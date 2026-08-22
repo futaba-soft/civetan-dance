@@ -1,0 +1,14 @@
+import { describe, context, subject, should, eq, intercept_module } from "#civetan"
+# Use a **static** import. Register below and import here — no hoisting needed.
+import { go } from "./sut.mjs"
+
+seen: string[] := []
+intercept_module "./tool.mjs", (original) ->
+  { ...original, run: (cmd: string, args: string[]) -> seen.push [cmd, ...args].join " " }
+
+describe "seeing what it tried to run without running it", ->
+  context "when go is called", ->
+    it := subject ->
+      go "axios"
+      [...seen]
+    it "the original does not run", (r) -> r should eq ["pnpm add axios"]

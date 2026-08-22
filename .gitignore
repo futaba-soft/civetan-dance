@@ -1,0 +1,27 @@
+# ── Dependencies, and what is generated ──────────────────────────────
+node_modules/
+# Declarations scripts/build.mjs writes for the specs' types
+types/
+.build/
+dist/
+# Compiled modules, cached by src/loader.mjs
+.cache/
+# `civet --typecheck` with -o pointed at one file sometimes leaves these beside it.
+# Left in place, they make tsc report errors about imports nobody wrote.
+*.civet.tsx
+civetan-dance-*.tgz
+
+# ── Written while running ────────────────────────────────────────────
+# The disposable workspaces spec/support.civet's workspace() makes
+spec/.tmp-*
+
+# ── The ports, and what they read ────────────────────────────────────
+# Clones of the upstream projects the ports run against. Someone else's code.
+packages/
+# The ports themselves: eight studies of real projects, kept out of this repository
+studies/
+
+# ── The benchmark's own workspace ────────────────────────────────────
+bench/node_modules
+bench/.work
+bench/package-lock.json

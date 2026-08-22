@@ -1,0 +1,201 @@
+# The CLI when a hook fails or never finishes, and what a file leaves behind.
+import { describe, context, given, subject, should, should_not, eq, include, include_properties, contain_exactly, have_length } from "#civetan"
+import { workspace, once } from "./support.civet"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
+
+lifecycle_errors := once ->
+  w := workspace "lifecycle-errors"
+  try
+    { serial: await w.run("-j", "1"), parallel: await w.run() }
+  finally
+    w.dispose()
+
+context "when suite lifecycle fails", ->
+  out := given -> await lifecycle_errors()
+
+  for mode of ["serial", "parallel"] as const
+    describe mode, ->
+      result := given -> out()[mode]
+
+      describe "reporting and exit code", ->
+        it := subject -> result()
+        it "reports before_all and after_all as suite failures", (r) ->
+          r.lines.filter((e: any) => e.type is "hook-error") should have_length 2
+        # The message alone does not identify the exception being sought.
+        it "shows the thrown type", (r) ->
+          r.lines.find((e: any) => e.type is "hook-error").message should include "Error:"
+        it "uses the test failure exit code", (r) -> r.code should eq 1
+        it "separates the totals", (r) ->
+          r.summary.totals should include_properties failed: 0, hook_errors: 2
+
+      describe "case handling", ->
+        it := subject -> result().lines.filter (e: any) => e.type is "case"
+        # Do not mix this with user .skip. The reasons they did not run differ.
+        it "blocks descendants of the failed suite", (cases) ->
+          cases.filter((e: any) => e.full.startsWith "before_all fails")
+            .every((e: any) => e.status is "blocked") should eq true
+        it "keeps a skipped suite skipped", (cases) ->
+          cases.filter((e: any) => e.full.startsWith "inactive suite")
+            .every((e: any) => e.status is "skipped") should eq true
+        it "does not run hooks in an inactive suite", (cases) ->
+          result().stdout should_not include "inactive hook must not run"
+
+file_lifecycle := once ->
+  w := workspace "file-lifecycle"
+  try
+    setup := join w.dir, "setup.civet"
+    serial_result := await w.run "--setup", setup, "-j", "1"
+    serial := w.read("trace.log").trim().split "\n"
+    w.write "trace.log", ""
+    parallel_result := await w.run "--setup", setup
+    parallel := w.read("trace.log").trim().split "\n"
+    { serial_result, serial, parallel_result, parallel }
+  finally
+    w.dispose()
+
+describe "file lifecycle", ->
+  out := given -> await file_lifecycle()
+
+  describe "order and file ownership", ->
+    it := subject -> out()
+    it "unwinds each file completely before moving to the next in serial mode", (o) ->
+      o.serial.map((line) => line.split(" ").at(-1)!) should contain_exactly(
+        "root-before", "a-before", "a-case", "a-after", "root-after",
+        "root-before", "b-before", "b-case", "b-after", "root-after",
+      )
+    it "keeps the same order within each worker in parallel mode", (o) ->
+      by_pid := new Map<string, string[]>
+      for line of o.parallel
+        pid := line.split(" ").at(0)!
+        by_pid.set pid, [...(by_pid.get(pid) ?? []), line]
+      traces := [...by_pid.values()].map (lines) =>
+        lines.map (line) => line.split(" ").at(-1)
+      traces should have_length 2
+      (traces.every (xs) =>
+        label := xs.1?.split("-").at(0)
+        JSON.stringify(xs) is JSON.stringify [
+          "root-before", `${label}-before`, `${label}-case`, `${label}-after`, "root-after"
+        ]
+      ) should eq true
+
+  for mode of ["serial", "parallel"] as const
+    describe mode, ->
+      lines := given -> out()[mode].map (line) => line.split(" ").at(-1)!
+      it := subject -> lines()
+      it "runs each root hook once per file", (xs) ->
+        xs.filter((x) => x is "root-before") should have_length 2
+        xs.filter((x) => x is "root-after") should have_length 2
+      it "runs each file hook once per file", (xs) ->
+        xs.filter((x) => x.endsWith("-before") and x !== "root-before") should have_length 2
+        xs.filter((x) => x.endsWith("-after") and x !== "root-after") should have_length 2
+      it "passes every case", ->
+        out()[`${mode}_result`].summary.totals.passed should eq 2
+
+lifecycle_timeout := once ->
+  w := workspace "lifecycle-timeout"
+  try
+    r := await w.run "-j", "1", "--timeout", "30"
+    { r, cleaned: existsSync(join(w.dir, "cleaned")) }
+  finally
+    w.dispose()
+
+context "when before_all never finishes", ->
+  out := given -> await lifecycle_timeout()
+  it := subject -> out()
+  it "ends with a hook error", (o) ->
+    o.r.summary.totals should include_properties hook_errors: 1, blocked: 1
+  it "does not run the case", (o) -> o.r.summary.totals.failed should eq 0
+  it "attempts the corresponding after_all", (o) -> o.cleaned should eq true
+  it "diagnoses the timeout", (o) ->
+    message := o.r.lines.find((e: any) => e.type is "hook-error").message
+    message should include "30ms"
+    # A number alone makes readers search for where to change it.
+    message should include "--timeout"
+
+# The hook can return while an assertion that was not awaited remains.
+pending_hook := once ->
+  w := workspace "lifecycle-pending"
+  try
+    await w.run "-j", "1", "--timeout", "300"
+  finally
+    w.dispose()
+
+context "when a hook leaves an assertion that never finishes", ->
+  it := subject -> await pending_hook()
+  it "reports a hook timeout", (r) ->
+    r.summary.totals should include_properties hook_errors: 1, blocked: 1
+  it "shows the limit in the diagnostic", (r) ->
+    r.lines.find((e: any) => e.type is "hook-error").message should include "300ms"
+  it "reaches run-end", (r) -> r.lines.at(-1).type should eq "run-end"
+
+case_pending := once ->
+  w := workspace "case-pending"
+  try
+    await w.run "-j", "1"
+  finally
+    w.dispose()
+
+context "when after leaves an assertion that never finishes", ->
+  it := subject -> await case_pending()
+  it "fails the case as a cleanup timeout", (r) ->
+    r.summary.totals should include_properties failed: 1, passed: 0
+  it "shows the limit in the diagnostic", (r) ->
+    r.lines.find((e: any) => e.type is "case" and e.status is "failed")
+      .failure.message should include "2000ms"
+  it "reaches run-end", (r) -> r.lines.at(-1).type should eq "run-end"
+
+after_all_timeout := once ->
+  w := workspace "lifecycle-after-timeout"
+  try
+    await w.run "-j", "1"
+  finally
+    w.dispose()
+
+context "when after_all never finishes", ->
+  it := subject -> await after_all_timeout()
+  it "separates case success from cleanup failure", (r) ->
+    r.summary.totals should include_properties passed: 1, hook_errors: 1
+  it "reaches run-end", (r) -> r.lines.at(-1).type should eq "run-end"
+  it "diagnoses the cleanup limit", (r) ->
+    r.lines.find((e: any) => e.type is "hook-error").message should include "2000ms"
+
+# given belongs to one case. Suite hooks run outside it, so neither reading nor writing works there.
+lifecycle_scope := once ->
+  w := workspace "lifecycle-scope"
+  try
+    await w.run "-j", "1"
+  finally
+    w.dispose()
+
+context "when a suite hook touches case-owned values", ->
+  out := given -> await lifecycle_scope()
+
+  describe "totals", ->
+    it := subject -> out().summary.totals
+    it "counts it as a hook failure, not a case failure", (t) ->
+      t should include_properties hook_errors: 5, failed: 0, blocked: 4, passed: 3
+
+  describe "diagnostics", ->
+    it := subject ->
+      out().lines.filter((e: any) => e.type is "hook-error").map (e: any) => e.message
+    it "says that reading param belongs to a case", (m) ->
+      m.0 should include "belongs to one case"
+    it "says that param.is only works while defining the spec", (m) ->
+      m.1 should include "while the spec is being defined"
+    # The cached value is warm only because the previous case left it there.
+    it "also rejects reading a resolved param", (m) ->
+      m.2 should include "belongs to one case"
+    it "says that spy_on is outside a case", (m) ->
+      m.3 should include "outside a case"
+    # register touches the array that walk is iterating.
+    it "says that should on subject defines a case", (m) ->
+      m.4 should include "defines a case"
+
+  describe "allowed operations", ->
+    it := subject -> out().lines.filter (e: any) => e.type is "case"
+    it "allows an assertion on a bare value inside a hook", (cases) ->
+      cases.find((e: any) => e.full.startsWith "a regular assertion inside a hook")
+        .status should eq "passed"
+    it "keeps the method original after spy_on fails", (cases) ->
+      cases.find((e: any) => e.full.startsWith "after spy_on").status should eq "passed"

@@ -1,0 +1,13 @@
+{
+  "name": "civetan-bench",
+  "private": true,
+  "type": "module",
+  "description": "Not part of the package. Its node_modules is where vitest lives so the repository does not carry it.",
+  "scripts": {
+    "bench": "node bench.mjs"
+  },
+  "devDependencies": {
+    "vitest": "4.1.11",
+    "civetan-dance": "file:.."
+  }
+}

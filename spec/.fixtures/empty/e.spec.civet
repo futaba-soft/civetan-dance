@@ -1,0 +1,6 @@
+import { describe, subject } from "#civetan"
+
+# File marked to skip. It is registered, so it is not zero cases.
+describe.skip "skip for now", ->
+  it := subject -> 1
+  it "come back to it later", -> undefined

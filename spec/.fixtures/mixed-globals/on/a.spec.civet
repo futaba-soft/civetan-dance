@@ -1,0 +1,4 @@
+# No imports: this half of the run asked for globals.
+describe "with globals", ->
+  it := subject -> 1
+  it should eq 1

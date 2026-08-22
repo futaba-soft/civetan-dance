@@ -1,0 +1,14 @@
+"civet react"
+import React from "react"
+import { describe, subject, should, eq } from "civetan-dance"
+import { Panel } from "@/panel.tsx"
+
+describe "Vite module adapter A", ->
+  it := subject ->
+    panel := Panel label: "application"
+    local := <strong data-source="civet">spec</strong>
+    [panel.type, panel.props, local.type, local.props,
+     import.meta.env.TEST, import.meta.env.VITE_FIXTURE, globalThis.viteSetupRuns]
+  it should eq ["section", { "data-source": "tsx", children: "application" },
+                "strong", { "data-source": "civet", children: "spec" },
+                true, "from-env-test", 1]

@@ -1,0 +1,2 @@
+import { describe_shared } from "./cases.civet"
+describe_shared "a"

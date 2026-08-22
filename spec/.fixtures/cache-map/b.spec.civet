@@ -1,0 +1,17 @@
+import { describe, context, subject, should, eq } from "civetan-dance"
+
+# An enum has no JavaScript spelling, so stripping has to move the text, and a switch moves
+# it again. Neither line below is the line it ends up on, so only the map can name them.
+enum Colour
+  Red = 1
+
+pick := (n: number) =>
+  switch n
+    when 1 then Colour.Red
+    else Colour.Red
+
+describe "a failing case after moved text", ->
+  it := subject -> pick 1
+
+  context "when it does not match", ->
+    it should eq 99

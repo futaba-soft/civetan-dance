@@ -1,0 +1,14 @@
+import { describe, subject, should, eq } from "civetan-dance"
+
+class Ordinary
+Wrapped := -> 2
+(Wrapped as any).displayName = "ConfirmationDialog"
+
+describe Ordinary, ->
+  it := subject -> 1
+  it should eq 1
+
+# displayName comes first. Use it when the component knows its own name.
+describe Wrapped, ->
+  it := subject -> 2
+  it should eq 2

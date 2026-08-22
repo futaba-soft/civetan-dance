@@ -1,0 +1,6 @@
+civetan-dance snapshot v1
+
+=== ["twice","should match the snapshot"] 1
+"value"
+=== ["twice","should match the snapshot"] 1
+"value"

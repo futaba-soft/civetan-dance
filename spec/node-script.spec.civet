@@ -1,0 +1,32 @@
+import { describe, context, param, subject, should, eq, throw_error } from "#civetan"
+import { successful_node_script } from "./support.civet"
+import type { NodeScriptResult } from "./support.civet"
+
+describe "successful_node_script", ->
+  result := param<NodeScriptResult>
+    killed: false
+    code: 0
+    stdout: '{"ok":true}\n'
+    stderr: ""
+
+  it := subject ->
+    successful_node_script "fixture.mjs", 25, -> Promise.resolve result()
+
+  context "when the script succeeds and writes output", ->
+    it "returns the process result", (r) -> r.stdout should eq '{"ok":true}\n'
+
+  context "when the script times out", ->
+    result.is { killed: true, code: 0, stdout: "", stderr: "", error: new Error "timed out" }
+    it should throw_error Error, "node fixture.mjs did not finish within 25ms"
+
+  context "when the script exits unsuccessfully", ->
+    result.is { killed: false, code: 7, stdout: "", stderr: "bad input", error: new Error "exit 7" }
+    it should throw_error Error, "node fixture.mjs exited with code 7\nbad input"
+
+  context "when the script cannot start", ->
+    result.is { killed: false, code: 0, stdout: "", stderr: "", error: new Error "spawn node EPERM" }
+    it should throw_error Error, "node fixture.mjs failed to start: spawn node EPERM"
+
+  context "when the script writes no output", ->
+    result.is { killed: false, code: 0, stdout: "", stderr: "a warning" }
+    it should throw_error Error, "node fixture.mjs produced no output\nstderr:\na warning"

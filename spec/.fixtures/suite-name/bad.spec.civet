@@ -1,0 +1,9 @@
+import { describe, subject, should, eq } from "civetan-dance"
+
+Mangled := -> 3
+Object.defineProperty Mangled, "name", value: "$5d3850c4d0b4e6c7$export$3ddf2d174ce01153"
+
+# Beautifying an unreadable name does not make it searchable with -g.
+describe Mangled, ->
+  it := subject -> 3
+  it should eq 3

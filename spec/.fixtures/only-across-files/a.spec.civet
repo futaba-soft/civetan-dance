@@ -1,0 +1,9 @@
+import { describe, subject, operator should, eq } from "#civetan"
+
+describe.only "picked", ->
+  it := subject -> 1
+  it should eq 1
+
+describe "beside it in the same file", ->
+  it := subject -> 2
+  it should eq 2

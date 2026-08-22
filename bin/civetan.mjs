@@ -1,0 +1,1400 @@
+#!/usr/bin/env node
+import { createRequire, register, registerHooks } from "node:module"
+import { MessageChannel } from "node:worker_threads"
+import { readdir, stat, readFile, writeFile, mkdir, realpath, rm, access } from "node:fs/promises"
+import { watch, openSync, writeSync, closeSync, statSync, readlinkSync, realpathSync, existsSync,
+  readFileSync, constants } from "node:fs"
+import { availableParallelism } from "node:os"
+import { pathToFileURL, fileURLToPath } from "node:url"
+import { spawn, fork } from "node:child_process"
+import { resolve as resolvePath, join, relative, dirname, basename, isAbsolute } from "node:path"
+import { StringDecoder } from "node:string_decoder"
+import { applyEdits, modify, parse } from "jsonc-parser"
+import { install_module_warning } from "../dist/warnings.js"
+import { memo_path } from "../dist/memo.js"
+import { RESOLVE as RESERVED_RESOLVE, ORIGINAL as RESERVED_ORIGINAL } from "../dist/reserved.js"
+
+// Stack traces must point to the original .civet source.
+process.setSourceMapsEnabled(true)
+
+// Off-thread hooks receive the interception plan through this channel.
+const { port1: plan_port, port2: hooks_port } = new MessageChannel()
+plan_port.unref()
+/** Use fast in-thread hooks unless a code-based Civet config requires asynchronous loading. */
+let deliver_plan
+const register_loader = async (where = []) => {
+  const { find_config_sync } = await import("../dist/civet.js")
+  const dirs = where.map((t) => {
+    const at = resolvePath(t)
+    try { return statSync(at).isDirectory() ? at : dirname(at) } catch { return dirname(at) }
+  })
+  // A lower code-based config is rejected later by the in-thread hook with a specific error.
+  const has_code_config = [process.cwd(), ...dirs].some((d) => {
+    const at = find_config_sync(d)
+    return !!at && !at.endsWith(".json")
+  })
+  if (has_code_config) {
+    register(new URL("../dist/loader.js", import.meta.url),
+      { parentURL: import.meta.url, data: { port: hooks_port }, transferList: [hooks_port] })
+    deliver_plan = (message) => plan_port.postMessage(message)
+    return
+  }
+  const loader = await import("../dist/loader.js")
+  registerHooks(loader.hooks)
+  // Same thread, same module: handed over rather than posted, and nothing to wait for.
+  deliver_plan = (message) => message.kind === "list"
+    ? loader.set_interceptions(message.urls)
+    : loader.set_interception_names(message.names)
+}
+
+const IS_SPEC = /\.spec\.civet$/
+const MEMO = memo_path(process.cwd())
+/** Read only when the memo is, so a run that never touches it never opens package.json. */
+let own_version
+const civetan_version = () => (own_version ??=
+  JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version)
+const SELF = process.argv[1]
+install_module_warning()
+
+// Complete partial non-blocking writes without splitting multibyte output.
+const IDLE = new Int32Array(new SharedArrayBuffer(4))
+const write_all = (fd, text) => {
+  const bytes = Buffer.from(text)
+  for (let at = 0; at < bytes.length;) {
+    let wrote
+    try {
+      wrote = writeSync(fd, bytes, at, bytes.length - at)
+    } catch (e) {
+      if (e?.code === "EINTR") continue
+      // Back off when the reader is behind instead of spinning.
+      if (e?.code === "EAGAIN") { Atomics.wait(IDLE, 0, 0, 1); continue }
+      throw e
+    }
+    if (wrote === 0) throw new Error(`write to fd ${fd} made no progress`)
+    at += wrote
+  }
+}
+
+/**
+ * Stops writing after a downstream reader such as `head` closes the pipe.
+ */
+const to_terminal = (fd) => {
+  let gone = false
+  const put = (s) => {
+    if (gone) return
+    try { write_all(fd, s) } catch (e) { if (e?.code === "EPIPE") gone = true; else throw e }
+  }
+  return { line: (s) => put(s + "\n"), write: put }
+}
+const err = to_terminal(2)
+
+// 2 means the run never got going: bad usage, an unreadable spec, a worker that died.
+const bad = (message) => { err.line(message); process.exit(2) }
+
+// Node reports what it could not do; these say what a TypeScript author most likely did.
+// The original error is always kept above the hint.
+const HINTS = [
+  [/does not provide an export named '(.+?)'/,
+    (m) => `'${m[1]}' may be a type. Node strips types but cannot distinguish a type import from a\n`
+      + `  value one. Move it to a separate type-only statement: import type { ${m[1]} } from …\n`
+      + `  tsc --noEmit with "verbatimModuleSyntax": true lists every one of them`],
+  [/ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX/,
+    () => `Node only strips types, so syntax that must be converted to JavaScript needs a build step:\n`
+      + `  enum, a namespace holding values, parameter properties, import = / export =.\n`
+      + `  tsc --noEmit with "erasableSyntaxOnly": true lists every one of them.\n`
+      + `  A project that already loads TypeScript another way can lend it: start civetan under\n`
+      + `  that loader — NODE_OPTIONS="--import tsx", for one — or use a module adapter`],
+  // JSX emitted from a .civet spec reaches Node before an external TypeScript loader.
+  [/ERR_INVALID_TYPESCRIPT_SYNTAX/,
+    () => `JSX needs a build step, which Node does not provide. A .civet file containing JSX must use\n`
+      + `  a module adapter that compiles it — --module-adapter vite, or one of your own.\n`
+      + `  Preloading a TypeScript loader does not reach this one: civetan compiles .civet itself,\n`
+      + `  and this is that compiling, before anything registered after it is asked`],
+  [/ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING/,
+    () => `Node refuses to strip types under node_modules. A dependency that ships .ts files cannot be\n`
+      + `  loaded this way; it must publish JavaScript`],
+  [/Unknown file extension "\.tsx"/,
+    () => `Node's type stripping cannot load .tsx files. JSX needs a build step: a module adapter,\n`
+      + `  or the loader the project already uses (NODE_OPTIONS="--import tsx", for one)`],
+  // Node uses separate errors for missing relative modules and missing bare specifiers.
+  [/Cannot find module '/,
+    () => `civetan already tried ./x.civet, ./x.ts, ./x/index.civet, ./x/index.ts and\n`
+      + `  ./x.js → ./x.ts. None of them exist. tsconfig paths and bundler aliases are not\n`
+      + `  resolved, and neither is ./x → ./x.js`],
+  [/Cannot find package '/,
+    () => `Node read this as a bare specifier: the name of a package.\n`
+      + `  If it is one, check that it is installed and that the subpath is listed in its "exports".\n`
+      + `  If it is a tsconfig or bundler alias, native mode does not resolve those. A module\n`
+      + `  adapter does, and so does the loader the project already uses`],
+]
+
+// Civet 0.11.16's signature for a `#` comment parsed without coffeeComment.
+const DIALECT_ERROR = /Cannot read properties of undefined \(reading ['"]length['"]\)/
+// "at name (path:line:col)" and "at path:line:col", with or without a file URL
+const FRAME = /^\s*at (?:.*?\()?((?:file:\/\/)?\/.*?\.civet):\d+:\d+\)?\s*$/
+const blamed = (message) => {
+  // Use the first existing .civet file in the stack.
+  for (const line of message.split("\n")) {
+    const found = FRAME.exec(line)?.[1]
+    if (!found) continue
+    const at = found.startsWith("file://") ? fileURLToPath(found) : found
+    if (existsSync(at)) return at
+  }
+  return ""
+}
+const dialect_hint = async (message) => {
+  if (!DIALECT_ERROR.test(message)) return ""
+  const at = blamed(message)
+  if (!at) return ""
+  try {
+    // "#" and a space: the other thing "#" can begin is a private field, which has none
+    if (!/^[ \t]*#[ \t]/m.test(await readFile(at, "utf8"))) return ""
+    // Nothing here runs on import, so asking costs no more than the answer.
+    const { options_for } = await import("../dist/civet.js")
+    const { parseOptions, config } = await options_for(at, "project")
+    if ("coffeeComment" in parseOptions) return ""
+    const here = (f) => relative(process.cwd(), f)
+    return `a line in ${here(at)} starts with "# ", and ${
+      config ? here(config) : "no civetconfig.json"} does\n`
+      + `  not set coffeeComment, so Civet compiled that line as an expression rather than a\n`
+      + `  comment. Add "parseOptions": { "coffeeComment": true } to the config for this file`
+  } catch { return "" }
+}
+
+// Put the actionable hint before stack frames and omit loader internals.
+const OURS = new URL("../dist/", import.meta.url).href
+const said = (message) => {
+  const lines = String(message).split("\n")
+  const first = lines.findIndex((l) => /^\s+at /.test(l))
+  if (first < 0) return { head: message, frames: [] }
+  return {
+    head: lines.slice(0, first).join("\n"),
+    frames: lines.slice(first).filter((l) => !l.includes(OURS)),
+  }
+}
+
+const explain = async (message) => {
+  const found = HINTS.map(([pattern, hint]) => {
+    const m = pattern.exec(message)
+    return m ? hint(m) : undefined
+  }).find(Boolean) ?? await dialect_hint(message)
+  if (!found) return message
+  const { head, frames } = said(message)
+  return [head, `\n  ${found}`, ...(frames.length ? ["", ...frames] : [])].join("\n")
+}
+
+const NO_CASES = "this file registered no test cases.\n"
+  + "  the runtime's own 'civetan-dance' matched the runner's, so this is most likely a\n"
+  + "  describe with nothing under it, or cases living in a module another spec already\n"
+  + "  imported. A spec can still reach a second copy through an alias, a deep import or\n"
+  + "  a duplicate install, and those are invisible until here"
+
+// A bundled adapter name or a path to an application-defined adapter.
+const API_VERSION = 1
+
+// Reject incompatible adapters before passing them this API's arguments.
+const conforms = (made, who) => {
+  const said = made.apiVersion
+  if (said === API_VERSION) return
+  if (said === undefined) {
+    bad(`${who} does not say which module adapter API it was written for.\n`
+      + `  Add: export const apiVersion = ${API_VERSION}`)
+  }
+  bad(`${who} was written for module adapter API ${said}, but this civetan supports ${API_VERSION}`)
+}
+
+// Validate the runtime before a missing method can look like a spec failure.
+const keeps_contract = (runtime, who) => {
+  if (!runtime || typeof runtime !== "object") {
+    bad(`${who} returned ${runtime === undefined ? "nothing" : String(runtime)}`
+      + " instead of a module runtime")
+  }
+  for (const name of ["resolveModule", "importModule", "close"]) {
+    if (typeof runtime[name] !== "function") {
+      // A URL rather than a path in this package: the contract is not one of the files
+      // that ship, and a consumer cannot open what they did not install.
+      bad(`the module runtime from ${who} has no ${name}(). See`
+        + " https://github.com/synpuls/civetan-dance/blob/main/docs/module-runtime.md")
+    }
+  }
+  return runtime
+}
+
+const create_module_plugin = async () => {
+  const { host } = await import("../dist/adapters/host.js")
+  const context = { apiVersion: API_VERSION, project, host }
+  if (!module_adapter) {
+    const made = await import("../dist/adapters/native.js")
+    return made.create_native_adapter(context)
+  }
+  if (module_adapter === "vite") {
+    const made = await import("../dist/adapters/vite.js")
+    return made.create_vite_adapter(context)
+  }
+  const at = pathToFileURL(resolvePath(module_adapter)).href
+  let made
+  try {
+    made = await import(at)
+  } catch (e) {
+    bad(`cannot load the module adapter ${module_adapter}: ${e.message}`)
+  }
+  conforms(made, module_adapter)
+  // API version 1 defines the default export as the adapter factory.
+  const make = made.default
+  if (typeof make !== "function") {
+    bad(`${module_adapter} must have a default export that is a function accepting`
+      + " { apiVersion, project, host }")
+  }
+  return keeps_contract(await make(context), module_adapter)
+}
+
+// Detect duplicate civetan instances before cases register into the wrong copy.
+const WHO = "civetan-dance"
+// Symbol.for provides a shared key without adding a public export.
+const MODULE_IDENTITY = Symbol.for("civetan-dance.module-identity")
+const same_civetan = async (plugin, from) => {
+  const ours = (await import("../dist/index.js")).describe[MODULE_IDENTITY]
+  // A path or private alias may be unresolvable by package name; zero-case detection covers it.
+  if (await plugin.resolveModule(WHO, from) === null) return
+  let theirs
+  try {
+    theirs = (await plugin.importModule(WHO, from))?.describe?.[MODULE_IDENTITY]
+  } catch (e) {
+    throw new Error(`the module runtime could not load '${WHO}': ${e.message}`)
+  }
+  if (theirs === ours) return
+  throw new Error(
+    `the module runtime loaded a different copy of '${WHO}' from the one held by the runner.\n`
+    + "  Cases registered through that copy would be invisible to this run.\n"
+    + "  Keep 'civetan-dance' out of whatever the adapter transforms, remove duplicate\n"
+    + "  installs of it, and point any alias at the one the runner was started from."
+    + (module_adapter === "vite" ? "\n  For Vite that is ssr.external." : ""))
+}
+
+const close_resources = async (disposers, plugin, primary) => {
+  const errors = []
+  for (const dispose of [...disposers].reverse()) {
+    try { await dispose() } catch (error) { errors.push(error) }
+  }
+  try { await plugin?.close() } catch (error) { errors.push(error) }
+  if (primary && errors.length) {
+    throw new AggregateError([primary, ...errors], "module setup and cleanup failed")
+  }
+  if (primary) throw primary
+  if (errors.length === 1) throw errors[0]
+  if (errors.length) throw new AggregateError(errors, "module cleanup failed")
+}
+
+/** Resolves every interception before setup can import its target. */
+const scan_interceptions = async (files) => {
+  const { intercepted } = await import("../dist/source.js")
+  const { plan_interceptions } = await import("../dist/intercept.js")
+  const entries = []
+  const failures = []
+  const targeted = new Set()
+  for (const file of files) {
+    let asked
+    try {
+      asked = intercepted(await readFile(file, "utf8"))
+    } catch (e) {
+      failures.push({ path: relative(process.cwd(), file), message: String(e?.message ?? e) })
+      continue
+    }
+    for (const { specifier, line } of asked) {
+      // An interception must never silently fall through to the real module.
+      try {
+        // Resolve natively before the module runtime exists; export names come later.
+        const asked_at = `${pathToFileURL(file).href}?${RESERVED_RESOLVE}=`
+          + encodeURIComponent(specifier)
+        const { at } = await import(asked_at)
+        if (at === null) throw new Error(`cannot find module '${specifier}'`)
+        // Wrappers require a file URL for the separately-addressable original.
+        if (!at.startsWith("file:")) {
+          throw new Error(`'${specifier}' resolves to ${at.split(":")[0]}:, not a file.`
+            + " Only a module that resolves to a file can be built differently: what stands"
+            + " in has to be put in front of the original, and a builtin or a data: URL has"
+            + " no original to name")
+        }
+        entries.push({ spec: file, specifier, url: at })
+        targeted.add(at)
+      } catch (e) {
+        failures.push({ path: relative(process.cwd(), file), message:
+          `intercept_module "${specifier}" (line ${line}) could not be prepared: `
+          + `${e?.message ?? e}\n` })
+      }
+    }
+  }
+  plan_interceptions(entries)
+  deliver_plan({ kind: "list", urls: [...targeted] })
+  return { targeted: [...targeted], failures: failures.map((f) => f.path), messages: failures }
+}
+
+/** Imports interception targets once the selected runtime can read them. */
+const name_interceptions = async (targeted) => {
+  const names = []
+  for (const url of targeted) {
+    names.push({ url, names: Object.keys(await import(`${url}?${RESERVED_ORIGINAL}`)) })
+  }
+  deliver_plan({ kind: "names", names })
+}
+
+const create_runtime = async (from, targeted = []) => {
+  let plugin
+  let closed = false
+  const disposers = []
+  try {
+    plugin = await create_module_plugin()
+    await same_civetan(plugin, from)
+    // Before setup, which is the first thing that imports anything of the project's — and a
+    // module already imported is one no spec can intercept.
+    await name_interceptions(targeted)
+    for (const setup of setups) {
+      const loaded = await plugin.importModule(setup)
+      if (loaded.default === undefined) continue
+      if (typeof loaded.default !== "function") {
+        throw new Error(`setup module ${setup} must export a function as its default`)
+      }
+      const dispose = await loaded.default()
+      if (dispose !== undefined && typeof dispose !== "function") {
+        throw new Error(`setup function in ${setup} must return a disposer function or undefined`)
+      }
+      if (dispose) disposers.push(dispose)
+    }
+    return {
+      importModule: (specifier, from) => plugin.importModule(specifier, from),
+      close: async () => {
+        if (closed) return
+        closed = true
+        await close_resources(disposers, plugin)
+      },
+    }
+  } catch (error) {
+    await close_resources(disposers, plugin, error)
+  }
+}
+
+
+// What is under test is .ts, handed to Node as it is. A Node that cannot read .ts cannot
+// run anything, so say so here rather than letting the first import fail.
+if (!process.features?.typescript) {
+  bad(`this version of Node cannot read .ts files, which is how civetan loads the code you are testing\n`
+    + `  running node ${process.versions.node}; civetan needs ^22.18.0 || >=24.0.0\n`
+    + `  (a node option can also turn it off: --no-experimental-strip-types / --no-strip-types)`)
+}
+
+/** As much of the text as fits in `room` bytes, never splitting a character */
+const cut_to = (text, room) => {
+  const b = Buffer.from(text)
+  if (b.length <= room) return text
+  return new StringDecoder("utf8").write(b.subarray(0, room))
+}
+
+const argv = process.argv.slice(2)
+
+/**
+ * What the CLI takes. docs/cli.md carries the same block, and a spec keeps the two identical
+ * — the text lives here because the CLI has to be able to print it with nothing installed
+ * beside it, and one of the two has to be the original.
+ */
+const USAGE = `civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [-j <count>]
+
+  -g, --grep <regex>          Run cases whose full names match the pattern
+  -f, --failed               Run only cases that failed last time
+                              (remembered under node_modules/.cache; combines with -g)
+  -w, --watch                Rerun when files change
+  -u, --update               Update snapshots
+      --new-snapshots <mode> Whether a case with no recorded snapshot may record one and
+                              pass: allow or fail (default: fail when CI is set in the
+                              environment, allow otherwise; -u always records)
+  -t, --timeout <ms>         Timeout per case (default: 5000; 0 disables it)
+  -j, --jobs <count>         Concurrency (default: CPU or spec count, whichever is smaller;
+                              1 when using a module adapter). A worker per file costs
+                              about 75ms to start, so -j 1 — which runs everything in
+                              this process — wins when the files are many and small
+  -r, --reporter <name>      Output format: documentation, dot, or json
+  -d, --detail <level>       Output detail: all or failures
+  -o, --output <file>        Write output to a file; use - for stdout
+      --color <mode>         Color mode: auto, always, or never
+      --slow <ms>            Show durations above this threshold (default: 100)
+      --file-timeout <ms>    Timeout per file (default: 60000; 0 disables it)
+      --module-adapter vite  Load specs through the application Vite graph, or give the
+                              path to a module runtime of your own
+      --project <path>       Application root for the adapter (default: current directory)
+      --setup <path>         Load a setup module before specs (repeatable)
+      --init                 Add the required Civet settings without replacing existing ones
+      --globals              With --init, enable globals and add their TypeScript types
+  -h, --help                 Print this and stop
+  -v, --version              Print the versions that decide how specs compile, and stop
+      --                     Treat all remaining arguments as paths`
+
+// Answered before anything else is read: these two must work in a directory with no
+// config, no specs, and nothing to load. `--` still means what it means, so a path called
+// --help is a path.
+{
+  const before = argv.indexOf("--")
+  const asked = argv.slice(0, before < 0 ? argv.length : before)
+  if (asked.includes("--help") || asked.includes("-h")) {
+    console.log(USAGE)
+    process.exit(0)
+  }
+  if (asked.includes("--version") || asked.includes("-v")) {
+    // Civet's version is here because it decides how a spec compiles: two civetans on the
+    // same spec with different Civet versions are two different programs.
+    const own = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
+    const { CIVET_VERSION } = await import("../dist/civet.js")
+    console.log(`${own.name} ${own.version} (civet ${CIVET_VERSION}, node ${process.version})`)
+    process.exit(0)
+  }
+}
+
+const targets = []
+/** How every spec file is named in events, in the memo, and to a worker */
+const label = (f) => relative(process.cwd(), f)
+/** A list of cases, each naming its spec file and the describe path down to it */
+function every_case(v) {
+  return Array.isArray(v) && v.every((c) =>
+    c && typeof c === "object" && typeof c.file === "string"
+    && Array.isArray(c.path) && c.path.every((n) => typeof n === "string"))
+}
+let grep, only, timeout, jobs, reporter, output, color = "auto", detail = "all"
+let jobs_given = false
+let file_timeout = 60_000, slow = 100, file_timeout_given = false
+let failed_only = false, watching = false, update = false
+// Frozen at 0.1.0 on purpose: turning a passing run into a failing one later would be a
+// change of behaviour, not an addition. Jest and Vitest draw the same line here.
+let new_snapshots = process.env.CI ? "fail" : "allow"
+let module_adapter, project = process.cwd(), project_given = false
+const setups = []
+let init = false, init_globals = false
+const REPORTERS = ["documentation", "dot", "json"]
+for (let i = 0; i < argv.length; i++) {
+  const raw = argv[i]
+  if (raw === "--") { targets.push(...argv.slice(i + 1)); break }
+  // --name=value is accepted wherever --name value is
+  // -o=x as well as --output=x. Anything longer before the = is a path, not an option.
+  const eq = raw.startsWith("-") && (raw.startsWith("--") || raw[2] === "=")
+    ? raw.indexOf("=") : -1
+  const a = eq > 0 ? raw.slice(0, eq) : raw
+  const attached = eq > 0 ? raw.slice(eq + 1) : undefined
+
+  const value = () => {
+    if (attached !== undefined) return attached
+    const v = argv[i + 1]
+    // An option where a value belongs is nearly always a forgotten argument
+    if (v === undefined || (v.length > 1 && v.startsWith("-"))) {
+      bad(`${a} needs a value${v === undefined ? "" : ` (got ${v})`}`)
+    }
+    return argv[++i]
+  }
+  /** Reject attached values on flag options. */
+  const alone = () => {
+    if (attached !== undefined) bad(`${a} takes no value (got ${a}=${attached})`)
+    return true
+  }
+  const one_of = (allowed) => {
+    const v = value()
+    if (!allowed.includes(v)) bad(`${a} must be one of: ${allowed.join(" | ")} (got ${v})`)
+    return v
+  }
+  const count = (least) => {
+    const given = value()          // reading it twice would advance past the next argument
+    const v = Number(given)
+    // "" would otherwise read as 0, and 1.5 lanes means nothing
+    if (given.trim() === "" || !Number.isSafeInteger(v) || v < least) {
+      bad(`${a} must be a whole number >= ${least} (got ${given})`)
+    }
+    return v
+  }
+
+  if (a === "-g" || a === "--grep") {
+    const v = value()
+    try { grep = new RegExp(v) } catch (e) { bad(`${a} is not a valid regular expression: ${v}`) }
+  }
+  else if (a === "-f" || a === "--failed") failed_only = alone()
+  // Internal, parent to worker: the cases -f asked for, narrowed to this worker's file.
+  // A list the parent wrote, so a malformed one is a bug here rather than a stale memo.
+  else if (a === "--only") {
+    try { only = JSON.parse(value()) } catch { bad(`${a} is not JSON`) }
+    if (!every_case(only)) bad(`${a} is not a list of { file, path }`)
+  }
+  else if (a === "-w" || a === "--watch") watching = alone()
+  else if (a === "-t" || a === "--timeout") timeout = count(0)
+  else if (a === "-j" || a === "--jobs") { jobs = count(1); jobs_given = true }
+  else if (a === "-u" || a === "--update") update = alone()
+  else if (a === "--new-snapshots") {
+    new_snapshots = value()
+    if (new_snapshots !== "allow" && new_snapshots !== "fail") {
+      bad(`${a} takes allow or fail: ${new_snapshots}`)
+    }
+  }
+  else if (a === "-r" || a === "--reporter") reporter = one_of(REPORTERS)
+  else if (a === "-d" || a === "--detail") detail = one_of(["all", "failures"])
+  else if (a === "-o" || a === "--output") {
+    output = value()
+    if (output === "") bad(`${a} needs a path (use - for stdout)`)
+  }
+  else if (a === "--file-timeout") { file_timeout = count(0); file_timeout_given = true }
+  else if (a === "--slow") slow = count(0)
+  // "vite", or a path to a module of the application's own
+  else if (a === "--module-adapter") module_adapter = value()
+  else if (a === "--project") { project = resolvePath(value()); project_given = true }
+  else if (a === "--setup") setups.push(resolvePath(value()))
+  else if (a === "--color") color = one_of(["auto", "always", "never"])
+  else if (a === "--init") init = alone()
+  else if (a === "--globals") init_globals = alone()
+  else if (raw.startsWith("-")) bad(`unknown option: ${raw}`)
+  else targets.push(raw)
+}
+if (init_globals && !init) bad("--globals can only be used with --init")
+if (project_given && !module_adapter) bad("--project needs --module-adapter")
+// Adapter mode defaults to one shared graph; README.md records the benchmark behind it.
+const startup_notes = []
+if (module_adapter && module_adapter !== "vite") project_given = true
+if (module_adapter && !jobs_given) {
+  jobs = 1
+  startup_notes.push("the module adapter runs serially by default: each worker would build"
+    + " its own module graph, and the memory adds up. --file-timeout and per-file process"
+    + " isolation are disabled — pass -j 2 or more to enable them")
+} else if (file_timeout_given && jobs === 1) {
+  // File timeout requires an isolated process to kill.
+  startup_notes.push("--file-timeout needs a worker per file, so it does nothing at -j 1")
+}
+
+/** Stream completed files to terminals; keep redirected output deterministic. */
+const streaming = reporter !== "json" && !output && !!process.stdout.isTTY
+
+// A worker's stdout is a pipe, never the parent's terminal, so only the parent can tell
+// whether escapes are worth emitting. Machine output and files never get them.
+const colored = reporter === "json" || output ? false
+  : color === "always" ? true
+  : color === "never" ? false
+  : process.env.NO_COLOR ? false
+  : process.env.FORCE_COLOR ? true
+  : !!process.stdout.isTTY
+
+/** Install package exports on globalThis when any selected spec enables civetan.globals. */
+const spread_globals = async (dirs) => {
+  const { settings_for } = await import("../dist/civet.js")
+  // globalThis is process-wide, so enable globals when any selected config requests them.
+  const asked = await Promise.all([...new Set(dirs)].map((d) => settings_for(d)))
+  if (!asked.some((s) => s.globals)) return
+  Object.assign(globalThis, await import("civetan-dance"))
+}
+
+/** Read the previous run's file/path case IDs once before workers start. */
+const replay = failed_only && MEMO && process.env.CIVETAN_WORKER !== "1"
+  // One node_modules can outlive the run that wrote under it — a restored CI cache brings
+  // one back — so replay only what this civetan wrote for this working directory.
+  ? await readFile(MEMO, "utf8").then(JSON.parse).then((held) =>
+      held?.version === civetan_version() && held?.cwd === process.cwd()
+        && every_case(held.cases) && held.cases.length ? held.cases : undefined)
+    .catch(() => undefined)
+  : undefined
+
+/** Detect an IPC-connected worker, then stop the marker from reaching child processes. */
+const AM_WORKER = process.env.CIVETAN_WORKER === "1" && process.connected === true
+delete process.env.CIVETAN_WORKER
+
+// ── worker: run one file and stream its events back ──────────────────
+if (AM_WORKER) {
+  await register_loader(targets.map((t) => dirname(resolvePath(t))))
+  const { run, cases_registered, begin_file } = await import("../dist/index.js")
+  const file = targets[0]
+  let runtime
+  // Serialize IPC and await it before exit without retaining one promise per event.
+  let sent = Promise.resolve()
+  const send = (event) => {
+    if (!process.send) return
+    sent = sent.then(() =>
+      new Promise((done) => process.send({ event }, undefined, undefined, done)))
+  }
+  const leave = async () => {
+    await sent
+    process.exit(0)
+  }
+  try {
+    // A spec whose interception could not be prepared is not read at all: reading it would
+    // run the code it meant to hold back.
+    const scanned = await scan_interceptions([file])
+    for (const m of scanned.messages) send({ type: "file-error", ...m })
+    const blocked = scanned.failures.length > 0
+    await spread_globals([dirname(file)])
+    try {
+      runtime = await create_runtime(file, scanned.targeted)
+    } catch (e) {
+      // The cause and what it cost are different things, and each has its own event.
+      send({ type: "runtime-error", phase: "setup",
+        message: await explain(String(e?.stack ?? e)) })
+      send({ type: "file-error", path: relative(process.cwd(), file),
+        message: "the module runtime never came up, so this file was not loaded" })
+    }
+    if (runtime && !blocked) {
+      const end_file = begin_file(file)
+      try { await runtime.importModule(file) } finally { end_file() }
+      if (cases_registered() === 0) {
+        send({ type: "file-error", path: relative(process.cwd(), file), message: NO_CASES })
+      } else {
+        await run({ grep, only, timeout, update_snapshots: update,
+          failed_only, new_snapshots,
+          reporter: { on: send }, finalize: () => runtime.close() })
+        runtime = undefined
+      }
+    }
+  } catch (e) {
+    send({ type: "file-error", path: relative(process.cwd(), file), message: await explain(String(e?.stack ?? e)) })
+  } finally {
+    // Only the paths that never reached run() come through here; the successful one closes
+    // through finalize. leave() ends the process, so a failure here has to become an event
+    // before it, or it goes nowhere.
+    if (runtime) {
+      try {
+        await runtime.close()
+      } catch (e) {
+        send({ type: "runtime-error", phase: "close",
+          message: await explain(String(e?.stack ?? e)) })
+      }
+    }
+    await leave()
+  }
+}
+
+// Project config used by Civet, editors, and civet --typecheck as well as this runner.
+const CONFIG = "civetconfig.json"
+const starter = (globals = false) => JSON.stringify({
+  parseOptions: { coffeeComment: true, operators: ["should", "should_not"] },
+  ...(globals ? { civetan: { globals: true } } : {}),
+}, null, 2) + "\n"
+const STARTER = starter()
+const GLOBAL_TYPES = "civetan-dance/globals"
+const TSCONFIG = "tsconfig.json"
+// Asked before the loader is registered. Civet's own config loader lives in node_modules,
+// and reading it once the loader is on means waiting for an interception plan nobody sent.
+const config_state = async () => {
+  const { config_state: ask } = await import("../dist/civet.js")
+  // Settings this cannot read are the reader's to fix, not a crash to report.
+  try { return await ask(process.cwd()) }
+  catch (e) { return bad(e?.message ?? String(e)) }
+}
+
+/** `civetan --init`. Writes the starter config, or says what is missing from the one there. */
+const parsed_jsonc = (file, text) => {
+  const errors = []
+  const value = parse(text, errors, { allowTrailingComma: true })
+  if (errors.length || !value || typeof value !== "object" || Array.isArray(value)) {
+    bad(`cannot update ${file}: it is not a valid JSON object`)
+  }
+  return value
+}
+const changed_jsonc = (text, path, value) => applyEdits(text, modify(text, path, value, {
+  formattingOptions: {
+    insertSpaces: true,
+    tabSize: 2,
+    eol: text.includes("\r\n") ? "\r\n" : "\n",
+  },
+}))
+const read_text = async (file) => {
+  try { return await readFile(file, "utf8") }
+  catch (e) { if (e?.code === "ENOENT") return undefined; bad(`cannot read ${file}: ${e.message}`) }
+}
+const nearest = async (name) => {
+  let dir = process.cwd()
+  while (true) {
+    const candidate = join(dir, name)
+    try { if ((await stat(candidate)).isFile()) return candidate } catch (e) {
+      if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") {
+        bad(`cannot read ${candidate}: ${e.message}`)
+      }
+    }
+    const parent = dirname(dir)
+    if (parent === dir) return join(process.cwd(), name)
+    dir = parent
+  }
+}
+
+const resolve_extends = async (specifier, from) => {
+  const relative_name = specifier.startsWith(".") || isAbsolute(specifier)
+  if (relative_name) {
+    const at = isAbsolute(specifier) ? specifier : resolvePath(dirname(from), specifier)
+    const candidates = at.endsWith(".json") ? [at] : [at, `${at}.json`, join(at, "tsconfig.json")]
+    for (const candidate of candidates) {
+      try { if ((await stat(candidate)).isFile()) return candidate } catch (e) {
+        if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") {
+          bad(`cannot read ${candidate}: ${e.message}`)
+        }
+      }
+    }
+  } else {
+    const require = createRequire(from)
+    for (const name of [specifier, `${specifier}/tsconfig.json`]) {
+      try { return require.resolve(name) } catch {}
+    }
+  }
+  bad(`cannot update ${TSCONFIG}: cannot resolve extends '${specifier}'`)
+}
+
+/** Read the effective inherited types so adding a local list does not replace them. */
+const inherited_types = async (file, seen = new Set()) => {
+  const at = resolvePath(file)
+  if (seen.has(at)) bad(`cannot update ${TSCONFIG}: circular extends through ${at}`)
+  seen.add(at)
+  const text = await read_text(at)
+  if (text === undefined) bad(`cannot update ${TSCONFIG}: cannot read ${at}`)
+  const config = parsed_jsonc(at, text)
+  if (config.compilerOptions !== undefined
+      && (!config.compilerOptions || typeof config.compilerOptions !== "object"
+          || Array.isArray(config.compilerOptions))) {
+    bad(`cannot update ${TSCONFIG}: compilerOptions in ${at} is not an object`)
+  }
+  const own = config.compilerOptions?.types
+  if (own !== undefined) {
+    if (!Array.isArray(own) || !own.every((x) => typeof x === "string")) {
+      bad(`cannot update ${TSCONFIG}: compilerOptions.types in ${at} is not a string array`)
+    }
+    return own
+  }
+  let found
+  const parents = config.extends === undefined ? []
+    : Array.isArray(config.extends) ? config.extends : [config.extends]
+  for (const parent of parents) {
+    if (typeof parent !== "string") {
+      bad(`cannot update ${TSCONFIG}: extends in ${at} is not a string or string array`)
+    }
+    const base = await resolve_extends(parent, at)
+    const types = await inherited_types(base, new Set(seen))
+    if (types !== undefined) found = types
+  }
+  return found
+}
+
+const global_types_update = async () => {
+  const file = await nearest(TSCONFIG)
+  const held = await read_text(file)
+  const text = held ?? "{}\n"
+  const config = parsed_jsonc(file, text)
+  if (config.compilerOptions !== undefined
+      && (!config.compilerOptions || typeof config.compilerOptions !== "object"
+          || Array.isArray(config.compilerOptions))) {
+    bad(`cannot update ${TSCONFIG}: compilerOptions is not an object`)
+  }
+  const own = config.compilerOptions?.types
+  if (own !== undefined && (!Array.isArray(own) || !own.every((x) => typeof x === "string"))) {
+    bad(`cannot update ${TSCONFIG}: compilerOptions.types is not a string array`)
+  }
+  const types = own ?? (held ? await inherited_types(file) : undefined) ?? []
+  if (types.includes(GLOBAL_TYPES)) return undefined
+  return {
+    file,
+    was: held,
+    text: changed_jsonc(text, ["compilerOptions", "types"], [...types, GLOBAL_TYPES]),
+    verb: held === undefined ? "wrote" : "updated",
+  }
+}
+
+const config_globals_update = async ({ at, nested }) => {
+  if (!at?.endsWith(".json")) {
+    bad(`cannot update ${relative(process.cwd(), at)} automatically; add`
+      + ' "civetan": { "globals": true } to its Civet settings')
+  }
+  const text = await read_text(at)
+  const config = parsed_jsonc(at, text)
+  const parent = nested ? config.civetConfig : config
+  if (!parent || typeof parent !== "object" || Array.isArray(parent)) {
+    bad(`cannot update ${relative(process.cwd(), at)}: its Civet settings are not an object`)
+  }
+  if (parent.civetan !== undefined
+      && (!parent.civetan || typeof parent.civetan !== "object" || Array.isArray(parent.civetan))) {
+    bad(`cannot update ${relative(process.cwd(), at)}: civetan is not an object`)
+  }
+  const path = nested ? ["civetConfig", "civetan", "globals"] : ["civetan", "globals"]
+  const current = nested ? config.civetConfig?.civetan?.globals : config.civetan?.globals
+  if (current === true) return undefined
+  return { file: at, was: text, text: changed_jsonc(text, path, true), verb: "updated" }
+}
+
+/** Whether this could write the file — asked of the directory when the file is not there yet. */
+const writable = async (file) => {
+  try {
+    await access(file, constants.W_OK)
+    return undefined
+  } catch (e) {
+    if (e?.code !== "ENOENT") return e.message
+  }
+  try {
+    await access(dirname(file), constants.W_OK)
+    return undefined
+  } catch (e) { return e.message }
+}
+
+/**
+ * Write every update, or none of them.
+ *
+ * `--globals` has two files to change, and half the change is a state nothing explains:
+ * the settings say globals are on while the types that make them compile are missing. So
+ * ask first whether each file can be written, and put back what was written if one still
+ * fails. Neither makes this atomic — nothing here can be — but together they leave the
+ * partial write to a disk that fills up between two calls.
+ */
+const apply_updates = async (...updates) => {
+  const doing = updates.filter(Boolean)
+  for (const update of doing) {
+    const why = await writable(update.file)
+    if (why) bad(`cannot write ${relative(process.cwd(), update.file)}: ${why}`)
+  }
+  const written = []
+  for (const update of doing) {
+    try { await writeFile(update.file, update.text) }
+    catch (e) {
+      // This one included: a write that failed partway leaves the file neither as it was
+      // nor as it should be.
+      for (const back of [update, ...written].reverse()) {
+        // The failure below is the one worth reporting, so a failed undo stays quiet.
+        try {
+          if (back.was === undefined) await rm(back.file, { force: true })
+          else await writeFile(back.file, back.was)
+        } catch {}
+      }
+      bad(`cannot write ${relative(process.cwd(), update.file)}: ${e.message}`)
+    }
+    written.push(update)
+  }
+  // Said only once nothing can still be undone.
+  for (const update of written) console.log(`${update.verb} ${relative(process.cwd(), update.file)}`)
+}
+
+const write_config = async (globals = false) => {
+  const { at, declared, writable, nested } = await config_state()
+  if (declared) {
+    if (globals) {
+      // Validate both files before changing either one.
+      const config_update = await config_globals_update({ at, nested })
+      const types_update = await global_types_update()
+      await apply_updates(config_update, types_update)
+      if (!config_update && !types_update) console.log("globals are already configured")
+    } else console.log(`${relative(process.cwd(), at)} already declares the operators`)
+    process.exit(0)
+  }
+  // Writing beside a package.json that already carries Civet settings would take them
+  // out of use without touching them: Civet reads the nearer file, and this would be it.
+  if (writable && !nested) {
+    // Through apply_updates like every other write, so a starter config is not left behind
+    // when the tsconfig beside it turns out to be unwritable.
+    const types_update = globals ? await global_types_update() : undefined
+    await apply_updates({ file: CONFIG, was: undefined, text: starter(globals), verb: "wrote" },
+      types_update)
+    if (!globals) console.log("  rerun with --init --globals to write specs without imports")
+    process.exit(0)
+  }
+  const where = nested ? '"civetConfig"."parseOptions"' : '"parseOptions"'
+  err.line(`${relative(process.cwd(), at)} does not declare civetan's operators.`)
+  err.line(`  Add to its ${where}:\n`)
+  err.line('    "operators": ["should", "should_not"]')
+  process.exit(2)
+}
+
+/** Offer interactive config creation only at a terminal. */
+const ASKED = "CIVETAN_CONFIG_ASKED"
+const offer_config = async () => {
+  if (!process.stdin.isTTY || process.env[ASKED] || process.env.CI) return
+  const { declared, writable } = await config_state()
+  // Do not shadow an existing Civet config.
+  if (declared || !writable) return
+  console.log(`no ${CONFIG} here. civetan needs one to read \`x should eq y\` as infix:\n`)
+  console.log(STARTER.split("\n").map((l) => "  " + l).join("\n"))
+  const said = await new Promise((done) => {
+    process.stdout.write(`write ${CONFIG}? [y/N] `)
+    process.stdin.setEncoding("utf8")
+    process.stdin.once("data", (d) => { process.stdin.pause(); done(String(d).trim().toLowerCase()) })
+    process.stdin.resume()
+  })
+  if (said !== "y" && said !== "yes") return console.log("")
+  await writeFile(CONFIG, STARTER)
+  console.log(`\n  wrote ${CONFIG}\n`)
+}
+
+if (init) await write_config(init_globals)
+
+if (targets.length === 0) {
+  err.line("give me a path to your specs (for example: civetan spec)")
+  process.exit(2)
+}
+
+await offer_config()
+
+// Before anything imports a .civet file, including the reporter itself.
+await register_loader(targets.map((t) => dirname(resolvePath(t))))
+
+// Held before anything can replace them, so the reporter is never captured by itself.
+const raw_out = process.stdout.write.bind(process.stdout)
+const raw_err = process.stderr.write.bind(process.stderr)
+
+// Ignore closed readers while preserving all other stream errors.
+for (const stream of [process.stdout, process.stderr]) {
+  stream.on("error", (e) => { if (e?.code !== "EPIPE") throw e })
+}
+
+// Open after path validation; synchronous writes bypass spec-output capture.
+let sink = to_terminal(1)
+const same_file = (a, b) => {
+  // By identity, not by name: a symlink or a hard link is the same file under another one.
+  try {
+    const x = statSync(a), y = statSync(b)
+    return x.dev === y.dev && x.ino === y.ino
+  } catch { return false }
+}
+
+/** Resolve symlinks even when the final target does not exist yet. */
+const canonical = (p) => {
+  let at = resolvePath(p)
+  for (let hops = 0; hops < 32; hops++) {
+    let link
+    try { link = readlinkSync(at) } catch { break }
+    at = resolvePath(dirname(at), link)
+  }
+  try { return resolvePath(realpathSync(dirname(at)), basename(at)) } catch { return at }
+}
+const open_sink = (files) => {
+  if (!output || output === "-") return         // "-" is stdout, said out loud
+  const at = resolvePath(output)
+  const already = statSync(at, { throwIfNoEntry: false })
+  // A regular file, a character device (/dev/stdout, /dev/null), or somewhere new.
+  // A pipe or a socket would block or vanish, and a directory is a mistake.
+  if (already && !already.isFile() && !already.isCharacterDevice()) {
+    bad(`-o must name a file (use - for stdout): ${output}`)
+  }
+  const means = canonical(output)
+  const clash = files.find((f) => canonical(f) === means || same_file(f, at))
+  if (clash) bad(`-o would overwrite the spec ${relative(process.cwd(), clash)}`)
+  // The memo may not exist yet, and it is written after the run is over
+  if (MEMO && (canonical(MEMO) === means || same_file(MEMO, at))) {
+    bad(`-o would be overwritten by ${MEMO}`)
+  }
+  let fd
+  try { fd = openSync(at, "w") } catch (e) { bad(`cannot write to ${output}: ${e.message}`) }
+  process.on("exit", () => { try { closeSync(fd) } catch {} })
+  // Treat write failures as run failures for named output files.
+  const put = (s) => {
+    try { write_all(fd, s) } catch (e) { bad(`cannot write to ${output}: ${e.message}`) }
+  }
+  sink = { line: (s) => put(s + "\n"), write: put }
+}
+
+/** Capture same-process spec output separately from reporter output. */
+/** Bytes, not characters: what the README says and what a stream actually carries */
+const CAPTURE_LIMIT = 1 << 20
+/** How long a worker's pipes may stay open after the worker itself has gone */
+const PIPE_GRACE = 500
+
+/** Forward signals to isolated worker process groups and descendants. */
+const alive = new Set()
+const end_group = (child, signal) => {
+  try { process.kill(-child.pid, signal) } catch { try { child.kill(signal) } catch {} }
+}
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, () => {
+    // Asked first, so a child that is itself a civetan can take its own workers down.
+    // SIGKILL would leave that child no chance to, and its workers are in other groups.
+    for (const c of alive) end_group(c, "SIGTERM")
+    setTimeout(() => {
+      for (const c of alive) end_group(c, "SIGKILL")
+      process.exit(130)
+    }, PIPE_GRACE).unref?.()
+  })
+}
+/** Bound events buffered for ordered reporting. */
+const amount = (name, fallback) => {
+  const given = Number(process.env[name])
+  return Number.isSafeInteger(given) && given > 0 ? given : fallback
+}
+const EVENT_LIMIT = amount("CIVETAN_EVENT_LIMIT", 50_000)
+const EVENT_BYTES = amount("CIVETAN_EVENT_BYTES", 32 << 20)
+const capture = () => {
+  const captured = []
+  // Per stream, and counted in the bytes that went in, so the limit means the same thing
+  // here as it does for a worker's pipe
+  const held = { stdout: 0, stderr: 0 }
+  const said_so = { stdout: false, stderr: false }
+  // One decoder per stream: a multi-byte character can straddle two chunks
+  const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") }
+  const grab = (stream) => function (chunk, encoding, callback) {
+    // The runner empties the array after every case, and the limit is about what is
+    // being held, not about how much a whole run may print.
+    if (captured.length === 0) {
+      held.stdout = held.stderr = 0
+      said_so.stdout = said_so.stderr = false
+    }
+    const bytes = typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.length
+    const text = typeof chunk === "string" ? chunk : decoders[stream].write(chunk)
+    // A spec that prints without stopping must not take the runner's memory with it
+    const room = CAPTURE_LIMIT - held[stream]
+    if (bytes > room) {
+      if (room > 0 && text) captured.push({ stream, text: cut_to(text, room) })
+      held[stream] = CAPTURE_LIMIT
+      if (!said_so[stream]) {
+        said_so[stream] = true
+        captured.push({ stream, text:
+          `[civetan] ${stream} past ${CAPTURE_LIMIT} bytes is being dropped\n` })
+      }
+    } else {
+      held[stream] += bytes
+      if (text) captured.push({ stream, text })
+    }
+    const done = typeof encoding === "function" ? encoding : callback
+    // A real Writable calls back on a later tick; callers may rely on that ordering
+    if (typeof done === "function") queueMicrotask(done)
+    return true
+  }
+  process.stdout.write = grab("stdout")
+  process.stderr.write = grab("stderr")
+  return {
+    captured,
+    release: () => { process.stdout.write = raw_out; process.stderr.write = raw_err },
+  }
+}
+
+const build_reporter = async () => {
+  const { reporters } = await import("../dist/reporter.js")
+  return reporters[reporter ?? "documentation"](sink, { color: colored, detail, slow })
+}
+
+// Report run-configuration notes immediately after run-start.
+const announcing = (r, notes) => notes.length === 0 ? r : {
+  progress: r.progress ? (e) => r.progress(e) : undefined,
+  on: (e) => {
+    r.on(e)
+    if (e.type !== "run-start") return
+    for (const text of notes) r.on({ type: "note", level: "warn", text })
+  },
+}
+
+// One tree, so `only` reaches across every file.
+const run_serially = async (files) => {
+  const { run, mark, cases_registered, begin_file } = await import("../dist/index.js")
+  const { captured, release } = capture()
+  const file_errors = []
+  const runtime_errors = []
+  // Before the runtime: the list has to be settled before anything of the project's is
+  // imported, and bringing the runtime up is the first thing that does.
+  const scanned = await scan_interceptions(files)
+  file_errors.push(...scanned.messages)
+  const blocked = new Set(scanned.failures)
+  // A config that cannot be read is not a failing test, and the worker path already says
+  // so. Serial has to say it too, or `-j 1` answers a broken config with a stack trace.
+  try {
+    await spread_globals(files.map((f) => dirname(f)))
+  } catch (e) {
+    runtime_errors.push({ phase: "setup", message: await explain(String(e?.message ?? e)) })
+  }
+  let runtime
+  try {
+    runtime = await create_runtime(files[0], scanned.targeted)
+  } catch (e) {
+    // Nothing was loaded, so naming a spec here would blame whichever one came first.
+    runtime_errors.push({ phase: "setup", message: await explain(String(e?.stack ?? e)) })
+  }
+  for (const f of runtime ? files : []) {
+    // A spec whose interception could not be prepared is not read at all. Reading it would
+    // run the code it meant to hold back.
+    if (blocked.has(relative(process.cwd(), f))) continue
+    // A file that throws half way through has still registered whatever came before it.
+    const undo = mark()
+    const before = cases_registered()
+    try {
+      const end_file = begin_file(f)
+      try { await runtime.importModule(f) } finally { end_file() }
+      if (cases_registered() === before) {
+        undo()
+        file_errors.push({ path: relative(process.cwd(), f), message: NO_CASES })
+      }
+    } catch (e) {
+      undo()
+      file_errors.push({ path: relative(process.cwd(), f), message: await explain(String(e?.stack ?? e)) })
+    }
+  }
+  const summary = await run({ grep, only: replay, timeout, failed_only, new_snapshots,
+    update_snapshots: update, slow, captured,
+    reporter: announcing(await build_reporter(), startup_notes),
+    file_errors, runtime_errors, finalize: () => runtime?.close() })
+  // Work that timed out is still running and may still write. Holding the streams keeps
+  // it out of the output; giving them back would let it corrupt whatever comes next.
+  if (!summary.timed_out) release()
+  return summary
+}
+
+// Workers isolate files while the parent preserves deterministic report order.
+const run_in_parallel = async (files, lanes) => {
+  const { SCHEMA, blank, inspect } = await import("../dist/reporter.js")
+  const report = announcing(await build_reporter(), startup_notes)
+  const totals = blank()
+  const failures = []
+  let timed_out = false
+  const began = performance.now()
+
+  const done = files.map(() => null)
+  const shown = files.map(() => false)
+  let cursor = 0
+  const draw = (i) => {
+    const { events, said } = done[i]
+    const path = label(files[i])
+    // The `file` event is the worker's own, at the head of its events: one place says it
+    // for both ways of running. What this file printed comes first, as it always has.
+    for (const stream of ["stdout", "stderr"]) {
+      if (said[stream]) report.on({ type: "output", path, stream, text: said[stream] })
+    }
+    for (const e of events) report.on(e)
+    shown[i] = true
+  }
+  const flush = () => {
+    // Streaming still draws a whole file at a time. Only which file comes next changes:
+    // whichever finished, instead of whichever is next in the list.
+    if (streaming) {
+      for (let i = 0; i < files.length; i++) if (done[i] && !shown[i]) draw(i)
+      return
+    }
+    while (cursor < files.length && done[cursor]) draw(cursor++)
+  }
+
+  let next = 0
+  const lane = async () => {
+    while (next < files.length) {
+      const index = next++
+      const file = files[index]
+      const said = { stdout: [], stderr: [] }
+      const held = { stdout: 0, stderr: 0 }
+      const lost = { stdout: 0, stderr: 0 }
+      // Read the pipe either way, but keep only the first CAPTURE_LIMIT bytes of it
+      const take = (stream) => (d) => {
+        const room = CAPTURE_LIMIT - held[stream]
+        if (d.length <= room) {
+          said[stream].push(d)
+          held[stream] += d.length
+        } else {
+          if (room > 0) { said[stream].push(d.subarray(0, room)); held[stream] = CAPTURE_LIMIT }
+          lost[stream] += d.length - Math.max(0, room)
+        }
+      }
+      /** Events are bounded too: a file with a great many cases is still one buffer */
+      let over = 0
+      const events = []
+      // The ones that carry the outcome are never the ones dropped
+      const always = new Set([
+        "run-start", "run-end", "file-error", "hook-error", "runtime-error", "note",
+      ])
+      let weight = 0
+      const remember = (e) => {
+        // A failure carries a rendered value and a diff; everything else is small and
+        // already limited by count. Only the heavy ones are worth measuring.
+        const size = e.failure ? JSON.stringify(e.failure).length : 0
+        if (always.has(e.type)
+            || (events.length < EVENT_LIMIT && weight + size <= EVENT_BYTES)) {
+          weight += size
+          events.push(e)
+        } else over++
+      }
+      const child = fork(SELF, [file, ...flags_for_child(file)], {
+        stdio: ["ignore", "pipe", "pipe", "ipc"],
+        env: { ...process.env, CIVETAN_WORKER: "1" },
+        detached: true,
+      })
+      alive.add(child)
+      child.on("exit", () => alive.delete(child))
+      // --file-timeout covers hangs outside individual cases, including imports.
+      let overdue = false
+      const limit = file_timeout > 0
+        // The whole group: a spec may have started something that outlives the worker
+        ? setTimeout(() => { overdue = true; end_group(child, "SIGKILL") }, file_timeout)
+        : undefined
+      child.stdout.on("data", take("stdout"))
+      child.stderr.on("data", take("stderr"))
+      child.on("message", (m) => {
+        // Treat worker messages as untrusted input.
+        if (!m || typeof m !== "object") return
+        const e = m.event
+        if (!e || typeof e !== "object" || typeof e.type !== "string") return
+        report.progress?.(e)            // as it happens, not as it will be told
+        remember(e)
+      })
+      // Wait for pipe closure after exit, with a grace period for inherited descriptors.
+      const code = await new Promise((resolve) => {
+        let settled = false
+        const finish = (v) => { if (!settled) { settled = true; resolve(v) } }
+        const how = (c, signal) => signal ? `was killed by ${signal}` : `exit ${c}`
+        child.on("error", (e) => finish(`could not be started: ${e.message}`))
+        child.on("close", (c, signal) => finish(how(c, signal)))
+        child.on("exit", (c, signal) => {
+          setTimeout(() => {
+            // Something else is holding the pipe. Say so: what it prints from here is lost
+            lost.stdout = -1
+            child.stdout?.destroy()
+            child.stderr?.destroy()
+            finish(how(c, signal))
+          }, PIPE_GRACE).unref?.()
+        })
+      })
+
+      clearTimeout(limit)
+      // Validate the worker transcript before appending parent-generated events.
+      const seen = inspect(events, SCHEMA, over === 0)
+      if (over) {
+        events.push({ type: "note", level: "warn",
+          text: `${label(file)}: ${over} events past ${EVENT_LIMIT} were dropped` })
+      }
+      if (overdue) {
+        events.push({ type: "file-error", path: label(file),
+          message: `did not finish within ${file_timeout}ms (--file-timeout)` })
+      }
+      // A worker that was killed has already been accounted for. Asking it to have kept
+      // the protocol on the way out would report the same thing twice.
+      if (seen.protocol_error && !overdue) {
+        events.push({ type: "file-error", path: label(file), message: seen.protocol_error })
+      }
+      const end = seen.end
+      if (end) {
+        for (const k of Object.keys(totals)) totals[k] += end.totals[k]
+        failures.push(...end.failures)
+        timed_out ||= end.timed_out
+      } else {
+        // No run-end means no totals came with it, but the events still say what happened
+        totals.runtime_errors += events.filter((e) => e.type === "runtime-error").length
+        if (!overdue && !events.some((e) => e.type === "file-error")) {
+          events.push({ type: "file-error", path: label(file),
+            message: `the worker ${code}` })
+        }
+      }
+      if (events.some((e) => e.type === "file-error")) totals.file_errors++
+      done[index] = {
+        events: events.filter((e) => e.type !== "run-start" && e.type !== "run-end"),
+        said: {
+          stdout: new StringDecoder("utf8").write(Buffer.concat(said.stdout))
+            + (lost.stdout < 0
+              ? "[civetan] the output pipe stayed open after the worker exited;"
+                + " anything printed after that is gone\n"
+              : lost.stdout ? `[civetan] ${lost.stdout} more bytes were dropped\n` : ""),
+          stderr: new StringDecoder("utf8").write(Buffer.concat(said.stderr))
+            + (lost.stderr ? `[civetan] ${lost.stderr} more bytes were dropped\n` : ""),
+        },
+      }
+      flush()
+    }
+  }
+  report.on({ type: "run-start", schema: SCHEMA })
+  await Promise.all(Array.from({ length: lanes }, lane))
+  flush()
+  const duration = performance.now() - began
+  report.on({ type: "run-end", schema: SCHEMA, totals, failures, timed_out, duration })
+  return { ...totals, failures, timed_out, duration }
+}
+
+// Workers never render, so they need nothing about shape or colour.
+const flags_for_child = (file) => {
+  const out = []
+  if (grep) out.push("-g", grep.source)
+  // Its own share of the memo, read once by the parent. A worker holds one file, so this
+  // is shorter than the pattern -f used to build out of every failed name and put here.
+  if (replay) out.push("--only", JSON.stringify(replay.filter((c) => c.file === label(file))))
+  if (timeout !== undefined) out.push("-t", String(timeout))
+  if (update) out.push("-u")
+  // Not for selection — the parent already sent this worker its share as --only — but so
+  // the worker knows the run skipped cases and must not treat untouched records as stale.
+  if (failed_only) out.push("-f")
+  out.push("--new-snapshots", new_snapshots)
+  if (module_adapter) out.push("--module-adapter", module_adapter, "--project", project)
+  for (const setup of setups) out.push("--setup", setup)
+  return out
+}
+
+if (watching) {
+  const args = argv.filter((a) => a !== "-w" && a !== "--watch")
+  let child, timer, again = false
+  const dim = (s) => colored ? `\x1b[2m${s}\x1b[0m` : s
+  const start = () => {
+    child = spawn(process.execPath, [SELF, ...args],
+      { stdio: "inherit", detached: true, env: { ...process.env, [ASKED]: "1" } })
+    alive.add(child)
+    const mine = child
+    child.on("exit", () => {
+      alive.delete(mine)
+      child = undefined
+      if (again) { again = false; start() }
+      else console.log("\n  " + dim("waiting for changes… (Ctrl-C to quit)"))
+    })
+  }
+  const kick = () => {
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      if (!child) return start()
+      again = true
+      const stuck = child
+      end_group(stuck, "SIGTERM")
+      // A spec in a synchronous loop never sees SIGTERM. Insist after a moment.
+      setTimeout(() => { if (stuck === child) end_group(stuck, "SIGKILL") }, PIPE_GRACE * 4)
+        .unref?.()
+    }, 60)
+  }
+  for (const t of [...targets, "src"]) {
+    try { watch(resolvePath(t), { recursive: true }, kick) } catch {}
+  }
+  start()
+} else {
+  const walked = new Set()
+  const collect = async (target, named) => {
+    const path = await realpath(resolvePath(target)).catch(() => resolvePath(target))
+    const info = await stat(path).catch(() => null)
+    if (!info) {
+      // Silence is fine for what we found ourselves, not for what was asked for
+      if (named) bad(`cannot read ${target}`)
+      return []
+    }
+    if (info.isFile()) return IS_SPEC.test(path) ? [path] : []
+    if (walked.has(path)) return []          // a directory symlink can point back up
+    walked.add(path)
+    let entries
+    try {
+      entries = await readdir(path, { withFileTypes: true })
+    } catch (e) {
+      bad(`cannot read ${relative(process.cwd(), path)}: ${e.message}`)
+    }
+    const found = await Promise.all(entries
+      .filter((e) => e.name !== "node_modules" && !e.name.startsWith("."))
+      .map((e) => collect(join(path, e.name), false)))
+    return found.flat().sort()
+  }
+
+  // The same spec can be named twice, or reached through two directories
+  const files = [...new Set((await Promise.all(targets.map((t) => collect(t, true)))).flat())]
+  if (files.length === 0) {
+    err.line(`no specs found under: ${targets.join(", ")}`)
+    process.exit(2)
+  }
+
+  // -g still applies — with a memo, both have to want the case.
+  if (failed_only && !replay) {
+    console.log("  " + (colored ? "\x1b[2m" : "")
+      + "nothing failed last time. Running everything" + (colored ? "\x1b[0m" : ""))
+  }
+
+  open_sink(files)
+  const lanes = Math.max(1, Math.min(jobs || availableParallelism(), files.length))
+  // A lone file still uses a worker unless -j 1 explicitly disables isolation.
+  const summary = jobs === 1
+    ? await run_serially(files)
+    : await run_in_parallel(files, lanes)
+
+  if (MEMO) {
+    await mkdir(dirname(MEMO), { recursive: true }).catch(() => {})
+    await writeFile(MEMO, JSON.stringify(
+      { version: civetan_version(), cwd: process.cwd(), cases: summary.failures }, null, 2))
+      .catch(() => {})
+  }
+  // 2 says the run itself did not hold together; 1 says the tests failed.
+  const code = summary.file_errors > 0 || summary.runtime_errors > 0 ? 2
+    : summary.failed > 0 || summary.hook_errors > 0 ? 1 : 0
+  // Drain queued stream writes before exit.
+  await new Promise((done) => {
+    let left = 2
+    const one = () => { if (--left === 0) done() }
+    raw_out("", one)
+    raw_err("", one)
+    setTimeout(done, 2000).unref?.()
+  })
+  process.exit(code)
+}

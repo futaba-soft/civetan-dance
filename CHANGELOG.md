@@ -1,0 +1,43 @@
+# Changelog
+
+What changed, and what that means for code already written against it. Dates are the day
+the version was published.
+
+The rules for what counts as a break are in
+[docs/releasing.md](https://github.com/synpuls/civetan-dance/blob/main/docs/releasing.md).
+
+## 0.1.0 — 2026-09-03
+
+First release. Nothing to migrate from.
+
+What it fixes in place from here on:
+
+- **The public surface**: the values and types reachable from `civetan-dance`. Removing one
+  is a break. `civetan-dance/globals` puts the same values on `globalThis`.
+- **The JSON reporter**, described in
+  [docs/json-reporter.md](docs/json-reporter.md). Its `schema` number says when the shape
+  of an event changed.
+- **The module runtime contract**, `apiVersion = 1`, described in
+  [docs/module-runtime.md](docs/module-runtime.md).
+- **The snapshot format**, whose first line names it: `civetan-dance snapshot v1`. A record
+  this version cannot read — a stamp it does not know, or damage below one it does — stops the
+  case rather than being overwritten. Replacing such a file takes a run that reaches every case
+  in it: `-u` with no `-g`, `-f`, or `.only`. That run is the one place a record is rewritten
+  without being read first.
+- **The CLI**: the options `civetan --help` prints, and the three exit codes (0 passed,
+  1 a test or hook failed, 2 the run did not hold together).
+- **What a run does without being asked**, because changing it later turns a passing run
+  into a failing one:
+  - A case with no recorded snapshot writes one and passes. With `CI` set in the
+    environment it fails instead; `--new-snapshots` says which, and `-u` always records.
+  - `.only` narrows the file it is written in. A worker holds one file and can never see
+    another's, so a focus that crossed files would mean one thing in parallel and another
+    under `-j 1`.
+  - A run that reaches every case removes records no case asked for, and with `-u` the
+    whole snapshot file when no case in that spec takes one any more.
+  - A snapshot file or a spec that changed while the run was reading it is left alone, and
+    the run says so rather than writing over what changed it.
+
+Not fixed, and expected to move: the wording of anything meant for a person to read, where
+under `node_modules/.cache` a run keeps what `-f` replays, and the shape of the
+documentation reporter's output.

@@ -1,0 +1,255 @@
+import { describe, context, param, given, subject, before, after, before_all, after_all, around,
+         should, should_not, eq, include, include_properties, contain_exactly, throw_error, change,
+         be, be_greater_than, soft } from "#civetan"
+import { cli, successful_node_script, once } from "./support.civet"
+
+describe "after", ->
+  log := given -> [] as string[]
+  before -> log().push "before"
+  after  -> log().push "after"
+
+  it := subject -> log().join ","
+  it should eq "before"          # after runs after this test case
+
+describe "after runs from inner to outer", ->
+  log := given -> [] as string[]
+  after -> log().push "outer"
+
+  context "with a nested group", ->
+    after -> log().push "inner"
+    it := subject -> log()
+    it should eq []
+
+describe "around", ->
+  log := given -> [] as string[]
+  around (run) ->
+    log().push "enter"
+    await run()
+    log().push "leave"
+
+  it := subject -> log().join ","
+  it should eq "enter"           # leave runs after the test case
+
+describe "skip", ->
+  it := subject -> 1
+  it should eq 1
+  it.skip "skips the case", -> throw new Error "must not run"
+  it "marks a case without a body as todo"
+
+describe.skip "skip a describe", ->
+  it := subject -> 1
+  it should eq 999
+
+# A value held by given is released as the value itself requests. Acquiring and releasing it
+# form one declaration, so there is no `after` to forget.
+released: string[] := []
+closeable := (name: string) =>
+  { name, [Symbol.asyncDispose]: -> released.push name }
+
+describe "resources held by given", ->
+  context "when a value defines how to release it", ->
+    pool := given -> closeable "pool"
+    # An after in the same group runs before release. It must be able to read what the case held.
+    after -> pool().name should eq "pool"
+    it := subject -> pool().name
+    it "keeps the resource open inside the case", (n) -> n should eq "pool"
+
+  context "when nested groups hold resources", ->
+    outer := given -> closeable "outer"
+    context "with a resource in the inner group", ->
+      inner := given -> closeable "inner"
+      it := subject -> [outer().name, inner().name]
+      it "makes both resources available", (r) -> r should eq ["outer", "inner"]
+
+  context "when those cases have finished", ->
+    it := subject -> [...released]
+    it "releases each case's resources from inner to outer", (r) ->
+      r should eq ["pool", "inner", "outer"]
+
+  # A param is a knob turned by context. It does not necessarily own the value it points to.
+  context "when a param holds a resource", ->
+    knob := param -> closeable "knob"
+    it := subject -> knob().name
+    it "does not release the resource", (n) ->
+      n should eq "knob"
+      released should_not include "knob"
+
+# A spec becomes JavaScript that Node runs directly, so it should accept syntax the running
+# Node understands. `using` starts in Node 24; leaving it in this file would make Node 22 fail
+# while parsing the entire suite, before a version check could skip the cases. Keep that syntax
+# in a fixture which only a Node that implements it is asked to load.
+describe "using", ->
+  if +process.versions.node.split(".").0 >= 24
+    result := once -> await cli "spec/.fixtures/using/a.spec.civet", "-r", "json", "-j", "1"
+    it := subject -> await result()
+    it "runs syntax implemented by this Node", (r) ->
+      r.code should eq 0
+      r.summary.totals should include_properties { passed: 2, failed: 0, file_errors: 0 }
+  else
+    it := subject -> undefined
+    it.skip "requires Node 24 syntax", ->
+
+describe "change", ->
+  account := given ->
+    balance: 0
+
+  describe "by", ->
+    it := subject -> account().balance += 100
+    it should change (-> account().balance), by: 100
+
+  describe "from / to", ->
+    it := subject -> account().balance += 50
+    it should change (-> account().balance), from: 0, to: 50
+
+  context "when the value does not change", ->
+    it := subject -> account().balance
+    it should_not change (-> account().balance)
+
+# A later describe checks that after and around ran outside the test case.
+trace: string[] := []
+
+describe "record hook execution", ->
+  after -> trace.push "after ran"
+  around (run) ->
+    trace.push "around before"
+    await run()
+    trace.push "around after"
+
+  it := subject -> "body"
+  it should eq "body"
+
+describe "check the hook record", ->
+  it := subject -> trace
+  it should contain_exactly "around before", "after ran", "around after"
+
+suite_trace: string[] := []
+
+describe "suite lifecycle", ->
+  before_all async ->
+    await Promise.resolve()
+    suite_trace.push "outer before_all"
+  after_all -> suite_trace.push "outer after_all"
+
+  before -> suite_trace.push "case before"
+  after -> suite_trace.push "case after"
+
+  context "with an inner group", ->
+    before_all -> suite_trace.push "inner before_all"
+    after_all async ->
+      await Promise.resolve()
+      suite_trace.push "inner after_all"
+
+    it := subject ->
+      suite_trace.push "case"
+      "ok"
+    it should eq "ok"
+
+# The cases to run are fixed once before the walk. Adding to the tree after it starts would
+# run a case that nobody selected.
+describe "collection APIs after a run starts", ->
+  LATE := "only works while a spec is being collected"
+
+  describe "describe", ->
+    it := subject -> describe "late", ->
+    it should throw_error Error, LATE
+
+  describe "before", ->
+    it := subject -> before ->
+    it should throw_error Error, LATE
+
+  describe "before_all", ->
+    it := subject -> before_all ->
+    it should throw_error Error, LATE
+
+  describe "given", ->
+    it := subject -> given -> 1
+    it should throw_error Error, LATE
+
+  describe "subject", ->
+    it := subject -> subject -> 1
+    it should throw_error Error, LATE
+
+context "when param.is is called during a run", ->
+  value := param -> 1
+  it := subject -> value.is 2
+  it should throw_error Error, "while the spec is being defined"
+
+# Context does not turn a given, so its type has no `.is`. Reject it at runtime too for calls
+# from JavaScript or through any, and say why.
+context "when code tries to turn a given", ->
+  world := given -> 1
+  it := subject -> (world as any).is 2
+  it should throw_error Error, "is a given, not a param"
+
+describe "suite lifecycle order", ->
+  it := subject -> suite_trace
+  it should contain_exactly(
+    "outer before_all", "inner before_all", "case before", "case", "case after",
+    "inner after_all", "outer after_all",
+  )
+
+describe "async failures", ->
+  context "when the promise rejects", ->
+    it := subject -> await Promise.reject new TypeError "bad"
+    it should throw_error TypeError
+    it should throw_error TypeError, /bad/
+
+  context "when the promise resolves", ->
+    it := subject -> await Promise.resolve 42
+    it should be_greater_than 41
+
+# Pass functions as values. `.is` treats a function as a factory, so it needs a matching form.
+double := (n: number) => n * 2
+triple := (n: number) => n * 3
+quadruple := (n: number) => n * 4
+
+describe "a given that holds a function value", ->
+  scale := param -> double
+  it := subject -> scale()
+
+  context "when passed in the declaration", ->
+    it should be double
+    it "returns a callable function", (f) -> f(3) should eq 6
+
+  context "when replaced in an inner group", ->
+    scale.is -> triple
+    it should be triple
+
+  context "when passed as a factory", ->
+    scale.is -> quadruple
+    it should be quadruple
+
+describe "soft assertion", ->
+  it := subject ->
+    name: "Alice"
+    age: 30
+
+  it "passes when every assertion passes", (u) ->
+    u.name should soft eq "Alice"
+    u.age  should soft be_greater_than 18
+
+describe "timeout", ->
+  context "when the case finishes within the limit", ->
+    it := subject -> await new Promise (r) -> setTimeout r, 1
+    it should eq undefined
+
+# A timed-out case body keeps running—there is nothing to stop. If it wakes after the run
+# returns and calls `describe`, `run_active` is already false, so the call looks like collection
+# for the next run. That run belongs to someone who did not write the stray work.
+describe "work left behind by a run", ->
+  left_behind := once ->
+    r := await successful_node_script "spec/.fixtures/stray/drive.mjs", 30000
+    JSON.parse r.stdout.trim()
+
+  context "when work adds definitions after the run returns", ->
+    it := subject -> await left_behind()
+    it "allows the work to wake", (r) -> r.stray_ran should be true
+    it "does not add to the tree", (r) ->
+      r.registered.after_stray should eq r.registered.before
+    it "rejects the work and says what it did", (r) ->
+      r.stray_said should include "left behind"
+    it "also rejects an attempt to reset the tree", (r) ->
+      r.stray_reset_said should include "left behind"
+    # If `describe.only` got through, has_only would be set and the later case would not run.
+    it "runs the next collection unchanged", (r) ->
+      r.second should eq { passed: 1, failed: 0, skipped: 0 }

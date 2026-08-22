@@ -1,0 +1,6 @@
+# The handshake fails first, so this file is never read
+import { describe, subject, should, eq } from "civetan-dance"
+
+describe "never loaded", ->
+  it := subject -> 1
+  it should eq 1

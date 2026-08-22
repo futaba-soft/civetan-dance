@@ -1,0 +1,6 @@
+import { describe, subject, should, eq } from "../../../dist/index.js"
+import { value } from "./value.ts"
+
+describe "a", ->
+  it := subject -> value - 1
+  it should eq 1

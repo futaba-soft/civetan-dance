@@ -1,0 +1,5 @@
+import { describe, subject, operator should, match_snapshot } from "#civetan"
+
+describe "same", ->
+  it := subject -> "from A"
+  it should match_snapshot

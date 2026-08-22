@@ -1,0 +1,215 @@
+# What the CLI writes, where it writes it, and in what order.
+import { describe, context, given, subject, should, should_not, eq, include, include_properties, be_at_most, be_greater_than, be_less_than } from "#civetan"
+import { workspace, once, cli, cli_with, cli_cut, cli_on_terminal, has_pty, memo_at, PLAIN } from "./support.civet"
+import { symlinkSync, existsSync } from "node:fs"
+import { join } from "node:path"
+
+# ── given interception keeps story output consistent across forms. ──────
+told := once ->
+  w := workspace "story"
+  try
+    await w.text "-j", "1"
+  finally
+    w.dispose()
+
+# param appears whether it is turned or not. It always shows the value active for that case.
+describe "param and given in the story", ->
+  it := subject -> (await told()).stdout
+  named := (s: string, kind: string) => s.split("\n").filter (l) => l.includes kind
+
+  it "shows a turned param with the intercepted value", (s) ->
+    named(s, "Param").some((l) => l.includes "triple → scale") should eq true
+  it "shows an unturned param with its default value", (s) ->
+    named(s, "Param").some((l) => l.includes "double → scale") should eq true
+  it "shows given on a Given line", (s) ->
+    named(s, "Given").every((l) => l.includes "1 → base") should eq true
+  it "does not show the interception call form", (s) ->
+    named(s, "Param").join(" ") should_not include ".is"
+  it "shows param before given", (s) ->
+    ls := s.split "\n"
+    ls.findIndex((l) => l.includes "→ scale") should be_less_than
+      ls.findIndex (l) => l.includes "→ base"
+
+# ── On failure, omit Param / Given / Subject only across consecutive cases in the same file and context. ──
+twins := once ->
+  w := workspace "twin"
+  try
+    await w.text "-j", "1"
+  finally
+    w.dispose()
+
+describe "duplicate story lines", ->
+  out := given -> await twins()
+
+  context "when it is the second case in the same context", ->
+    it := subject -> out().stdout
+    it "is omitted", (s) -> s should include "same setup"
+
+  context "when the file differs", ->
+    # The omitted side becomes `↑ same setup`, so count only the spoken lines.
+    it := subject ->
+      out().stdout.split("\n").filter((l) => l.trim().startsWith "Subject").length
+    it "is spoken again", (n) -> n should eq 2
+
+# ── Do not let a spec write forever. ────────────────────────────
+flooded := once ->
+  w := workspace "flood"
+  try
+    await w.run "-j", "1"
+  finally
+    w.dispose()
+
+held := (out: any, stream: string) =>
+  out.lines.filter((l: any) => l.type is "output" and l.stream is stream)
+    .reduce ((n: number, l: any) => n + Buffer.byteLength(l.text)), 0
+
+describe "a spec that writes without limit", ->
+  out := given -> await flooded()
+
+  describe "captured stdout", ->
+    it := subject -> held out(), "stdout"
+    it "stops growing at about 1 MiB", (n) -> n should be_at_most 1_100_000
+
+  describe "captured stderr", ->
+    it := subject -> held out(), "stderr"
+    it "counts it separately", (n) -> n should be_at_most 1_100_000
+
+  describe "reporting dropped output", ->
+    it := subject ->
+      out().lines.filter((l) => l.type is "output").map((l) => l.text).join ""
+    it "keeps the report in the output", (all) -> all should include "is being dropped"
+
+  context "when there is an invalid byte sequence", ->
+    it := subject -> out().lines.length
+    it "reads every line as JSON", (n) -> n should be_greater_than 0
+
+  context "when a character splits at a chunk boundary", ->
+    it := subject ->
+      out().lines.filter((l) => l.type is "output").map((l) => l.text).join ""
+    it "joins it back together", (all) -> all should include "é"
+
+  # The pipe accepts only 64 KiB at a time. If a large line such as a 1 MiB output event
+  # is cut off, run-end never arrives.
+  context "when a line exceeds 1 MiB", ->
+    it := subject -> out().lines.at(-1)
+    it "reaches run-end", (last) -> last.type should eq "run-end"
+
+# ── Output destination contract ───────────────────────────────────────
+readable := (line: string): boolean ->
+  try
+    JSON.parse line
+    return true
+  catch
+    return false
+
+flood_to_file := once ->
+  w := workspace "flood"
+  try
+    await w.run "-j", "1", "-o", join(w.dir, "out.json")
+    w.read "out.json"
+  finally
+    w.dispose()
+
+describe "output received by -o", ->
+  text := given -> await flood_to_file()
+
+  describe "large lines", ->
+    it := subject -> text().trim().split("\n").filter (l) -> not readable l
+    it "does not split in the middle", (bad) -> bad should eq []
+
+  describe "the end", ->
+    it := subject -> JSON.parse text().trim().split("\n").at(-1)!
+    it "writes through run-end", (last) -> last.type should eq "run-end"
+
+# When the reader closes first. `civetan | head -1` does this.
+cut := once -> await cli_cut "spec/.fixtures/flood", "-r", "json", "-j", "1"
+
+context "when the output reader closes first", ->
+  it := subject -> await cut()
+  it "does not print a stack trace", (r) -> r.stderr should eq ""
+  it "returns the execution exit code", (r) -> r.code should eq 0
+
+cut_failing := once -> await cli_cut "spec/.fixtures/flood-fail", "-r", "json", "-j", "1"
+
+describe "a failure stays a failure when the reader closes", ->
+  it := subject -> await cut_failing()
+  it "returns the test failure exit code", (r) -> r.code should eq 1
+  it "does not print a stack trace", (r) -> r.stderr should eq ""
+
+# Only a pipe silently absorbs write failures. A named file makes execution fail.
+if existsSync "/dev/full"
+  context "when -o points to an unwritable device", ->
+    it := subject -> await cli PLAIN, "-o", "/dev/full"
+    it "shows that execution could not complete", (r) -> r.code should eq 2
+    it "gives the reason", (r) -> r.stderr should include "cannot write to /dev/full"
+
+# ── Reject -o even through a symlink to the memo. ────────────────
+aimed_at_memo := once ->
+  w := workspace "hang"
+  link := join w.dir, "out.jsonl"
+  # The target does not exist yet and has a different name, so only traversal reveals it.
+  symlinkSync memo_at(process.cwd()), link
+  try
+    await cli w.dir, "-r", "json", "-o", link
+  finally
+    w.dispose()
+
+describe "-o is a symlink to the memo", ->
+  out := given -> await aimed_at_memo()
+
+  it := subject -> out()
+  it "does not run", (r) -> r.code should eq 2
+  it "gives the reason", (r) -> r.stderr should include "would be overwritten by"
+
+# ── When there are too many results to keep. ────────────────────────────
+# The limit only changes through an environment variable. Creating 50,000 real cases is impractical,
+# so cross the limit here at three cases.
+crowded := once ->
+  w := workspace "many"
+  try
+    await cli_with { CIVETAN_EVENT_LIMIT: "3" }, w.dir, "-r", "json"
+  finally
+    w.dispose()
+
+context "when results exceed the limit", ->
+  out := given -> await crowded()
+
+  describe "list", ->
+    it := subject -> out().lines.filter((l) => l.type is "case").length
+    it "does not keep them all", (n) -> n should be_at_most 3
+
+  describe "dropped results", ->
+    it := subject -> out().lines.find (l) => l.type is "note"
+    it "appears in a warning", (n) -> n.text should include "were dropped"
+
+  describe "totals", ->
+    it := subject -> out().summary.totals
+    it "remain correct", (t) -> t should include_properties passed: 18, failed: 2
+
+  describe "names of failed cases", ->
+    it := subject -> out().summary.failures.length
+    it "remain for --failed", (n) -> n should eq 2
+
+# Who is watching decides the order. A person at a terminal wants the run to move; a saved
+# log is read by something that diffs it, and gets the same bytes every run.
+ordered := (out: string) =>
+  out.split("\n").filter((l) => l.startsWith "spec/.tmp-").map (l) => l.trim()
+
+describe "the order files are drawn in", ->
+  place := once ->
+    w := workspace "draw-order"
+    try
+      { piped: (await w.text()).stdout, terminal: has_pty() ? await cli_on_terminal(w.dir, "--color", "never") : "" }
+    finally
+      w.dispose()
+
+  context "when the output is piped", ->
+    it := subject -> ordered (await place()).piped
+    it "keeps file order, whichever finishes first", (files) ->
+      files.map((f) => f.split("/").-1) should eq ["a.spec.civet", "b.spec.civet"]
+
+  context "when the output is a terminal", ->
+    it := subject -> await place()
+    it "draws whichever finished first", (out) ->
+      return if not has_pty()
+      ordered(out.terminal).map((f) => f.split("/").-1) should eq ["b.spec.civet", "a.spec.civet"]

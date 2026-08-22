@@ -1,0 +1,110 @@
+# `intercept_module` acts before a spec runs, so the process cannot inspect it from within.
+# Run it and inspect what did and did not happen.
+import { describe, context, given, subject, should, eq, include } from "#civetan"
+import { successful_node_script, workspace, once } from "./support.civet"
+import { wrap_export } from "../dist/intercept.js"
+
+place := once ->
+  w := workspace "intercept"
+  try
+    # Serial mode reads four files in one process. Parallel mode starts one worker per file.
+    # Only serial mode proves that another spec follows in the same worker.
+    { serial: await w.run("-j", "1"), parallel: await w.run() }
+  finally
+    w.dispose()
+
+for mode of ["serial", "parallel"] as const
+  describe mode, ->
+    out := given -> (await place())[mode]
+
+    context "with an intercepted spec", ->
+      it := subject ->
+        out().lines.filter (l: any) =>
+          l.type is "case" and l.full.includes "the original does not run"
+      it "observes the call without running the original", (cases) ->
+        cases.map((c: any) => c.status) should eq ["passed"]
+
+    context "with a spec that is not intercepted", ->
+      it := subject ->
+        out().lines.filter (l: any) =>
+          l.type is "case" and l.full.includes "spec without interception"
+      # The same module remains available unchanged. Interception belongs to one spec.
+      it "runs the original unchanged", (cases) ->
+        cases.map((c: any) => c.status) should eq ["passed", "passed"]
+
+    # "Interception failed, so the original ran" is not recoverable. In ni, importing the target
+    # ran its global install. Interception both inspects calls and prevents side effects.
+    describe "interception errors", ->
+      failed := (file: string) => (r: any) =>
+        r.lines.find((l: any) => l.type is "file-error" and l.path.endsWith file)?.message ?? ""
+
+      context "when intercepting a non-function", ->
+        it := subject -> failed("c.spec.civet") out()
+        it "does not load the file", (m) -> m should include "which is not a function"
+
+      context "when given a computed name", ->
+        it := subject -> failed("d.spec.civet") out()
+        it "reports that the name must be readable before execution", (m) ->
+          m should include "has to be a literal string"
+
+      # `?? target` left a path to the original. This is the worst failure, so stop when building
+      # the interception, before anything calls it.
+      context "when the replacement is not a function", ->
+        it := subject -> failed("e.spec.civet") out()
+        it "reports that the replacement must be a function", (m) ->
+          m should include "expected a function"
+
+      # Scanning only checks line starts. Runtime also accepts calls only in the file group.
+      # Different scan and acceptance rules would collect a spec and then reject it.
+      context "when declared inside describe", ->
+        it := subject -> failed("f.spec.civet") out()
+        it "reports that it belongs at the top level", (m) ->
+          m should include "belongs at the top of the spec"
+
+      # Report the duplicate instead of silently letting the last declaration win.
+      context "when the same module is named twice", ->
+        it := subject -> failed("g.spec.civet") out()
+        it "reports that the names belong together", (m) ->
+          m should include "name the same module"
+
+# The plan of intercepted modules arrives before the spec loads. Only interceptable modules wait for
+# it; builtins cannot appear there. Making them wait would make civetan wait for the plan while
+# reading a builtin to create that plan.
+describe "waiting for the interception plan", ->
+  # Builtins cannot be intercepted. The loader ignores them even if listed, which would silently run
+  # the original. Reject them while building the plan.
+  context "when intercepting a builtin", ->
+    it := subject ->
+      w := workspace "intercept-builtin"
+      try
+        r := await w.run()
+        r.lines.find((l: any) => l.type is "file-error")?.message ?? ""
+      finally
+        w.dispose()
+    it "rejects it because it is not a file", (message) ->
+      message should include "not a file"
+
+  context "when reading a builtin before the plan arrives", ->
+    it := subject -> successful_node_script "spec/.fixtures/stray/builtin.mjs", 20000
+    it "loads without waiting", (r) ->
+      { killed: r.killed, out: r.stdout.trim() } should eq
+        { killed: false, out: '{"builtin":"function"}' }
+
+# When civetan-dance itself is intercepted, this checks whether the runner still recognizes its copy.
+# The identity is a describe property for this reason: comparing the export itself fails `===` after
+# a proxy replaces the function.
+describe "intercepted export identity", ->
+  MODULE_IDENTITY := Symbol.for "civetan-dance.module-identity"
+  original := given ->
+    theirs := (): void => undefined
+    Object.defineProperty theirs, MODULE_IDENTITY, { value: Object.freeze {} }
+    { describe: theirs }
+  wrapped := given -> wrap_export("at", original(), "describe") as any
+
+  context "when inspecting the wrapped function", ->
+    it := subject -> wrapped() is original().describe
+    it "is not the original function", (same) -> same should eq false
+
+  context "when reading the property", ->
+    it := subject -> wrapped()[MODULE_IDENTITY] is (original().describe as any)[MODULE_IDENTITY]
+    it "passes through to the original", (same) -> same should eq true

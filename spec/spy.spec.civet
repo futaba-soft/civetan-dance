@@ -1,0 +1,288 @@
+import { describe, context, given, subject, after, should, should_not, throw_error,
+         spy, spy_on, stub, and_call_original, have_been_called, have_been_called_times,
+         have_been_called_with, have_been_last_called_with, eq, satisfy } from "#civetan"
+
+is_spy := (f: unknown) => typeof f is "function" and "calls" in f
+
+describe "spy", ->
+  send := given -> spy()
+
+  context "when it has not been called", ->
+    it := subject -> send()
+    it should_not have_been_called
+    it should have_been_called_times 0
+
+  context "when it has been called", ->
+    given -> send() 1, 2
+    it := subject -> send()
+    it should have_been_called
+    it should have_been_called_times 1
+    it should have_been_called_with 1, 2
+    it should_not have_been_called_with 3
+
+  context "when it has been called twice", ->
+    given ->
+      send() "a"
+      send() "b"
+    it := subject -> send()
+    it should have_been_last_called_with "b"
+    it should have_been_called_with "a"
+    it should have_been_called_times 2
+
+  context "when the previous case has called it", ->
+    it := subject -> send().calls
+    it "starts with an empty call log", (calls) -> calls should eq []
+
+describe "a spy with an implementation", ->
+  add := given -> spy (a: number, b: number) => a + b
+  context "when called", ->
+    it := subject -> add() 1, 2
+    it should eq 3
+  context "when it has been called", ->
+    given -> add() 1, 2
+    it := subject -> add().calls
+    it should eq [[1, 2]]
+
+# The pair follows the classification: a spy is a stub that returns a canned answer and also records calls.
+# Their arguments have the same shape. Only call recording differs.
+describe "spy_on", ->
+  target := given ->
+    greet: (n: string) => `hi ${n}`
+
+  context "when passed a value", ->
+    made := given -> spy_on target(), greet: "fixed"
+    it := subject -> [target().greet("a"), made().greet.calls]
+    it should eq ["fixed", [["a"]]]
+
+  context "when passed a function", ->
+    made := given -> spy_on target(), greet: (n: string) => `yo ${n}`
+    it := subject -> [target().greet("a"), made().greet.calls]
+    it should eq ["yo a", [["a"]]]
+
+  context "when passed and_call_original", ->
+    made := given -> spy_on target(), greet: and_call_original
+    it := subject -> [target().greet("a"), made().greet.calls]
+    it should eq ["hi a", [["a"]]]
+
+  describe "return value", ->
+    it := subject ->
+      made := spy_on target(), greet: "one"
+      Object.keys made
+    it "lists the replaced keys", (keys) -> keys should eq ["greet"]
+
+  context "when the case does not call spy_on", ->
+    it := subject -> target().greet "b"
+    it should eq "hi b"
+
+# A stub does not record calls. It only installs a canned answer.
+describe "stub", ->
+  target := given ->
+    greet: (n: string) => `hi ${n}`
+    tone: "loud"
+
+  context "when replacing a non-function value", ->
+    it := subject ->
+      stub target(), tone: "quiet"
+      target().tone
+    it should eq "quiet"
+
+  context "when replacing a function", ->
+    it := subject ->
+      stub target(), greet: -> "stubbed"
+      target().greet
+    it should_not satisfy "spy", is_spy
+
+  context "when replacing a missing key", ->
+    it := subject ->
+      stub (target() as any), extra: 1
+      (target() as any).extra
+    it should eq 1
+
+  # It uses defineProperty instead of assignment, so it can replace a getter.
+  context "when the property has a getter", ->
+    holder := given ->
+      o := {} as { now: number }
+      Object.defineProperty o, "now", { get: -> 1, configurable: true }
+      o
+    it := subject ->
+      stub holder(), now: 2
+      holder().now
+    it should eq 2
+
+  context "when the property cannot be changed", ->
+    fixed := given ->
+      o := {} as { locked: number }
+      Object.defineProperty o, "locked", { value: 1, writable: false, configurable: false }
+      o
+    it := subject -> stub fixed(), locked: 2
+    it should throw_error Error, "cannot replace locked"
+
+# Assignment would go through the prototype. defineProperty creates an own property that covers it.
+describe "properties on the prototype", ->
+  context "when replacing a property on the prototype", ->
+    it := subject ->
+      proto := { save: -> "real" }
+      target := Object.create(proto) as { save: -> string }
+      stub target, save: -> "fake"
+      [target.save(), Object.hasOwn(target, "save")]
+    it "covers it during the case", (r) -> r should eq ["fake", true]
+
+  # Assignment would invoke the inherited setter: the stub would fail and only the side effect would run.
+  context "when the prototype has a setter", ->
+    it := subject ->
+      seen: unknown[] := []
+      proto := {
+        set value(v: unknown)
+          seen.push v
+        get value(): unknown
+          7
+      }
+      target := Object.create(proto) as { value: unknown }
+      stub target, value: 42
+      [target.value, seen]
+    it "covers the value without invoking the setter", (r) -> r should eq [42, []]
+
+# If a batch fails partway through, remove everything that call installed.
+context "when a batch replacement fails partway through", ->
+  it := subject ->
+    target := { ok: "before", broken: -> "x" } as any
+    Object.defineProperty target, "locked",
+      value: 1, writable: false, configurable: false
+    try
+      stub target, ok: "after", locked: 2
+    catch
+      undefined
+    target.ok
+  it "restores earlier replacements", -> undefined
+  it should eq "before"
+
+# Cleanup works across test cases, so check it with a shared object.
+# This describe relies on declaration order.
+shared :=
+  greet: -> "original"
+
+describe "spy_on cleanup", ->
+  context "when the same method is passed to spy_on twice", ->
+    it := subject ->
+      spy_on shared, greet: and_call_original
+      spy_on shared, greet: and_call_original
+      shared.greet()
+    it should eq "original"
+
+  context "for the next case", ->
+    it := subject -> shared.greet
+    it should_not satisfy "spy", is_spy
+
+  context "when observed from after", ->
+    it := subject ->
+      spy_on shared, greet: and_call_original
+      shared.greet()
+    after -> shared.greet should satisfy "spy", is_spy
+    it should eq "original"
+
+  context "when after reads the call history", ->
+    made := given -> spy_on shared, greet: and_call_original
+    it := subject -> shared.greet()
+    after -> made().greet should have_been_called
+    it should eq "original"
+
+  context "when after calls spy_on", ->
+    it := subject -> shared.greet()
+    after -> spy_on shared, greet: and_call_original
+    it should eq "original"
+
+  context "for the following case", ->
+    it := subject -> shared.greet
+    it should_not satisfy "spy", is_spy
+
+# If the original came from the prototype, restoration must not leave an own property.
+# Assignment breaks this by leaving an own property, so check it across cases.
+inherited := Object.create({ save: -> "real" }) as { save: -> string }
+
+describe "restoring a property from the prototype", ->
+  context "for the case that stubs it", ->
+    it := subject ->
+      stub inherited, save: -> "fake"
+      [inherited.save(), Object.hasOwn(inherited, "save")]
+    it should eq ["fake", true]
+
+  context "when observed from the next case", ->
+    it := subject -> [inherited.save(), Object.hasOwn(inherited, "save")]
+    it should eq ["real", false]
+
+# These edges break easily during a fix. Each can leave a change behind after the case ends.
+describe "preserving original property attributes", ->
+  context "with a non-configurable but writable property", ->
+    holder := given ->
+      o := {} as { x: number }
+      Object.defineProperty o, "x", { value: 1, writable: true, enumerable: false, configurable: false }
+      o
+    it := subject ->
+      stub holder(), x: 2
+      [holder().x, Object.keys(holder())]
+    it "keeps it non-enumerable", (r) -> r should eq [2, []]
+
+  context "when replacing a non-enumerable property", ->
+    holder := given ->
+      o := { shown: 1 } as { shown: number, hidden: number }
+      Object.defineProperty o, "hidden", { value: 1, writable: true, enumerable: false, configurable: true }
+      o
+    it := subject ->
+      stub holder(), hidden: 2
+      Object.keys holder()
+    it "does not make it enumerable", (keys) -> keys should eq ["shown"]
+
+  # Read the original value only for and_call_original. Do not invoke a getter otherwise.
+  context "with an unused getter", ->
+    it := subject ->
+      woken .= 0
+      o := {} as { value: number }
+      Object.defineProperty o, "value",
+        get: ->
+          woken += 1
+          1
+        configurable: true
+      stub o, value: 42
+      [o.value, woken]
+    it "does not invoke the getter", (r) -> r should eq [42, 0]
+
+# An array tracks more than its own properties. Reject changes that restoration cannot undo.
+describe "arrays", ->
+  context "when replacing length", ->
+    it := subject -> stub [1, 2, 3], { length: 0 }
+    it should throw_error Error, "drops elements"
+
+  context "when replacing an index past the end", ->
+    it := subject -> stub ["a"], { 3: "x" }
+    it should throw_error Error, "past the end"
+
+  context "with an existing index", ->
+    it := subject ->
+      xs := ["a", "b"]
+      stub xs, { 1: "B" }
+      [xs.1, xs.length]
+    it should eq ["B", 2]
+
+  # Only an index past the end is unsafe. Everything else is a normal property.
+  context "with a hole", ->
+    it := subject ->
+      xs := new Array(3) as unknown[]
+      stub xs, { 1: "middle" }
+      [xs.1, xs.length]
+    it should eq ["middle", 3]
+
+  context "with a key that looks like an index but is not", ->
+    it := subject ->
+      xs := [] as any
+      stub xs, { "01": "x", "1e0": "y" }
+      [xs["01"], xs["1e0"], xs.length]
+    it should eq ["x", "y", 0]
+
+  context "with a Symbol key", ->
+    tag := Symbol "tag"
+    it := subject ->
+      xs := [] as any
+      xs[tag] = "before"
+      stub xs, { [tag]: "after" }
+      xs[tag]
+    it should eq "after"

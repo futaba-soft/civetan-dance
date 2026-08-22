@@ -1,0 +1,7 @@
+import { describe, subject, should, eq } from "#civetan"
+import { nested } from "./nested/value.civet?fresh"
+
+# This comment is a comment only with a's config.
+describe "package a", ->
+  it := subject -> nested
+  it should eq 1

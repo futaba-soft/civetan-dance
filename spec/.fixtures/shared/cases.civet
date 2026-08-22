@@ -1,0 +1,6 @@
+import { describe, subject, operator should, eq } from "#civetan"
+
+export describe_shared := (label: string) =>
+  describe label, ->
+    it := subject -> 1
+    it should eq 1

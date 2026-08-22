@@ -1,0 +1,2 @@
+# Search parent directories for civetconfig and read it with the query intact.
+export nested := 1

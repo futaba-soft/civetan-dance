@@ -1,0 +1,125 @@
+# What civetan compiles is cached. What the loaders after it produce is not, because nothing
+# in the key can say whether any are registered — `register` can be called from anywhere at
+# any time. So an entry must not decide whether a hook outside civetan is consulted, in
+# either direction: a warm run must still ask it, and must not borrow its work.
+import { describe, context, given, subject, should, eq, include, have_length } from "#civetan"
+import { workspace, once, cli_with, cli_in_with } from "./support.civet"
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+
+FIRST := "told-once"
+SECOND := "told-again"
+
+# `NODE_OPTIONS="--import …"` is how a project already using tsx reaches civetan.
+# A configuration that has to be run is only seen in time when civetan starts where it sits,
+# so that fixture is run from inside its own directory and this one is not.
+runner := (inside: boolean) =>
+  go := (dir: string, extra: Record<string, string>, flags: string[]) =>
+    if inside
+      cli_in_with dir, extra, "-r", "json", ".", ...flags
+    else
+      cli_with extra, dir, "-r", "json", ...flags
+  {
+    hooked: (dir: string, value: string, ...flags: string[]) =>
+      preload := pathToFileURL(join(dir, "preload.mjs")).href
+      go dir, { NODE_OPTIONS: `--import ${preload}`, CIVETAN_HOOK_VALUE: value }, flags
+    plain: (dir: string, ...flags: string[]) =>
+      go dir, { CIVETAN_HOOK_VALUE: FIRST }, flags
+  }
+
+# Each workspace is a fresh directory, so its path is new and the first run is always cold.
+# The runs are awaited in order because each one meets the cache the one before it left.
+without_then_with := (fixture: string, inside: boolean, ...flags: string[]) => once ->
+  { hooked, plain } := runner inside
+  w := workspace fixture
+  try
+    {
+      cold: await plain(w.dir, ...flags)
+      warm: await hooked(w.dir, FIRST, ...flags)
+      changed: await hooked(w.dir, SECOND, ...flags)
+    }
+  finally
+    w.dispose()
+
+with_then_without := (fixture: string, inside: boolean, ...flags: string[]) => once ->
+  { hooked, plain } := runner inside
+  w := workspace fixture
+  try
+    {
+      cold: await hooked(w.dir, FIRST, ...flags)
+      warm: await plain(w.dir, ...flags)
+    }
+  finally
+    w.dispose()
+
+WAYS := [
+  ["in this process", ["-j", "1"]]
+  ["in a worker", []]
+] as [string, string[]][]
+
+for [way, flags] of WAYS
+  grew := without_then_with "hook-cache", false, ...flags
+  kept := with_then_without "hook-cache", false, ...flags
+
+  describe `a loader hook registered outside civetan, ${way}`, ->
+    context "when the cache was written without it", ->
+      out := given -> await grew()
+      it := subject -> out()
+
+      it "fails on its own, because the marker is still a name", (r) ->
+        r.cold.code should eq 1
+        r.cold.stdout should include "__HOOK_VALUE__"
+
+      it "is still asked once it is registered", (r) -> r.warm.code should eq 0
+
+      # The entry is warm here. If it held what the hook produced, this run would still be
+      # told the first value and the spec's own assertion would fail.
+      it "says what it was told this time, not what it said before", (r) ->
+        r.changed.code should eq 0
+
+    context "when the cache was written with it", ->
+      out := given -> await kept()
+      it := subject -> out()
+
+      it "passes while it is registered", (r) -> r.cold.code should eq 0
+      it "does not lend its work to a run without it", (r) -> r.warm.code should eq 1
+
+# The two configuration kinds pick different hooks: JSON is read in this thread, and one that
+# has to be run cannot be. Both reach the same cache, so the invariant is checked on both.
+code_config := with_then_without "hook-cache-code", true, "-j", "1"
+
+describe "a loader hook, under a configuration that has to be run", ->
+  context "when the cache was written with it", ->
+    out := given -> await code_config()
+    it := subject -> out()
+
+    it "passes while it is registered", (r) -> r.cold.code should eq 0
+    it "does not lend its work to a run without it", (r) -> r.warm.code should eq 1
+
+# A warm entry carries the map back as text, so it has to be rebuilt. These are the positions
+# that rebuilding has to preserve: one file stripped in place, one whose text had to move.
+mapped := once ->
+  w := workspace "cache-map"
+  try
+    {
+      cold: await w.text("-j", "1")
+      warm: await w.text("-j", "1")
+    }
+  finally
+    w.dispose()
+
+sites := (r: any): string[] =>
+  trimmed := (r.stdout as string).split("\n").map((l: string) => l.trim())
+  named := trimmed.filter((l: string) => /\.spec\.civet:\d+$/.test(l))
+  named.map((l: string) => l.split("/").at(-1) ?? l)
+
+describe "where a failure is reported from", ->
+  out := given -> await mapped()
+  it := subject -> out()
+
+  it "names the line the assertion is on", (r) ->
+    sites(r.cold) should have_length 2
+    sites(r.cold) should eq ["a.spec.civet:8", "b.spec.civet:17"]
+
+  it "names the same lines once the entry is warm", (r) ->
+    sites(r.warm) should eq sites(r.cold)

@@ -1,0 +1,9 @@
+import { describe, before_all, after_all, subject, should, eq } from "civetan-dance"
+import { writeFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
+
+describe "stuck suite", ->
+  before_all -> await new Promise ->
+  after_all -> writeFileSync fileURLToPath(new URL("cleaned", import.meta.url)), "yes"
+  it := subject -> throw new Error "must not run"
+  it should eq "unreachable"

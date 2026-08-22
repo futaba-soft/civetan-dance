@@ -1,0 +1,342 @@
+# The CLI choosing which cases to run, and the records it keeps.
+import { describe, context, given, subject, should, eq, include, include_properties, contain_exactly } from "#civetan"
+import { workspace, once, cli, cli_in_with, memo_cases, note_texts, type Run, PLAIN } from "./support.civet"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
+
+RENAMED := """
+  import { describe, subject, should, match_snapshot } from "#civetan"
+
+  describe "renamed", ->
+    it := subject -> "from A"
+    it should match_snapshot
+  """
+
+# a and b have the same case name, so they get the same recorded key.
+snapshots := once ->
+  w := workspace "snapshot"
+  try
+    await w.run "-j", "1"                       # Record both first.
+    before := w.read "__snapshots__/b.spec.civet.snap"
+    w.write "a.spec.civet", RENAMED             # Make a's key unused.
+    await w.run "-u", "-j", "1"
+    { before, after: w.read "__snapshots__/b.spec.civet.snap" }
+  finally
+    w.dispose()
+
+describe "-u does not remove another file's snapshot", ->
+  snaps := given -> await snapshots()
+
+  describe "before -u", ->
+    it := subject -> snaps().before
+    it should include "from B"
+
+  describe "after -u", ->
+    it := subject -> snaps().after
+    it "is not rewritten", (after) -> after should eq snaps().before
+
+# A record this cannot read has to stop the case. Read as an empty one it would hold nothing
+# for any case, so each would record itself as new and pass, and the flush after them would
+# replace the damaged file — losing it with nothing said. One fixture file per kind of damage,
+# so a single run reaches them all.
+DAMAGED := ["above", "alien", "empty", "hookname", "midline", "name", "ordinal",
+            "spacing", "stamp", "twice"]
+SNAP := (kind: string) => `__snapshots__/${kind}.spec.civet.snap`
+STOPPED := /is damaged: |is not a snapshot record/
+
+damaged := once ->
+  w := workspace "damaged-snapshot"
+  try
+    before := DAMAGED.map (k) => w.read(SNAP(k))
+    r := await w.run "-j", "1"
+    after := DAMAGED.map (k) => w.read(SNAP(k))
+    kept := DAMAGED.filter((k, i) => after[i] is before[i])
+    said := r.lines.filter (e: any) => STOPPED.test(e.failure?.message ?? "")
+    { r, kept, explained: said.length }
+  finally
+    w.dispose()
+
+describe "a snapshot record this civetan cannot read", ->
+  it := subject -> await damaged()
+
+  it "fails every case that reaches one", (o) -> o.r.summary.totals.failed should eq DAMAGED.length
+  it "passes none of them", (o) -> o.r.summary.totals.passed should eq 0
+  it "leaves every record where it was", (o) -> o.kept should eq DAMAGED
+  it "says what stopped each one", (o) -> o.explained should eq DAMAGED.length
+
+# `.only` narrows the file it is written in. A worker holds one file and can never see
+# another's, so the same spec has to mean the same thing under -j 1 and in parallel.
+focused := once ->
+  w := workspace "only-across-files"
+  try
+    { parallel: await w.run(), serial: await w.run "-j", "1" }
+  finally
+    w.dispose()
+
+describe "describe.only with another spec file beside it", ->
+  it := subject -> await focused()
+
+  it "runs the focused case, and the other file untouched", (o) ->
+    o.parallel.summary.totals.passed should eq 2
+  it "excludes only what shares its file", (o) ->
+    o.parallel.summary.totals.excluded should eq 1
+  it "means the same thing under -j 1", (o) ->
+    o.serial.summary.totals should eq o.parallel.summary.totals
+
+# Recording a case that has no record is how the first snapshot gets written. On CI it
+# would hide a record someone deleted, or a file that never arrived, behind a green run.
+unrecorded := once ->
+  w := workspace "snapshot"
+  there := (extra: Record<string, string>, ...flags: string[]) =>
+    cli_in_with w.dir, extra, "-r", "json", ".", "-j", "1", ...flags
+  try
+    {
+      ci: await there { CI: "1" }
+      recorded: await there { CI: "1" }, "-u"
+      again: await there { CI: "1" }
+      local: await there { CI: "" }
+    }
+  finally
+    w.dispose()
+
+describe "a case whose snapshot was never recorded", ->
+  it := subject -> await unrecorded()
+
+  it "fails under CI rather than recording it", (o) -> o.ci.summary.totals.failed should eq 2
+  it "records it under -u", (o) -> o.recorded.summary.totals.passed should eq 2
+  it "passes under CI once recorded", (o) -> o.again.summary.totals.passed should eq 2
+  it "records it without CI", (o) -> o.local.summary.totals.passed should eq 2
+
+# A spec that stops taking snapshots leaves its whole file behind. No case opens it, so
+# nothing that walks the stores can see it.
+orphaned := once ->
+  w := workspace "snapshot"
+  kept := """
+    import { describe, subject, should, eq } from "#civetan"
+
+    describe "same", ->
+      it := subject -> "from A"
+      it should eq "from A"
+    """
+  try
+    await w.run "-j", "1"
+    w.write "a.spec.civet", kept
+    told := await w.run "-j", "1"
+    before := existsSync join(w.dir, "__snapshots__/a.spec.civet.snap")
+    await w.run "-j", "1", "-u"
+    { told, before, after: existsSync join(w.dir, "__snapshots__/a.spec.civet.snap") }
+  finally
+    w.dispose()
+
+describe "a snapshot file whose spec no longer takes one", ->
+  it := subject -> await orphaned()
+
+  it "says it is no longer used", (o) -> note_texts(o.told) should include "no longer used"
+  it "leaves it there without -u", (o) -> o.before should eq true
+  it "removes it with -u", (o) -> o.after should eq false
+
+# Writing the file whole is how a record is stored, so a file that moved since it was read
+# is one this would silently undo.
+contended := once ->
+  w := workspace "snapshot-conflict"
+  try
+    # The fixture ships an older record, so this run has one to rewrite — a store with
+    # nothing to write would never reach the point where it looks at the file again.
+    told := await w.there "-u"
+    { told, kept: w.read "__snapshots__/a.spec.civet.snap" }
+  finally
+    w.dispose()
+
+describe "a snapshot file that changed while the run held it", ->
+  it := subject -> await contended()
+
+  it "keeps what changed it", (o) -> o.kept should include "FROM SOMEWHERE ELSE"
+  it "says it did not write", (o) ->
+    note_texts(o.told) should include "changed while this run was reading them"
+
+# -u replaces a record without reading it, which only a run reaching every case may do.
+# Asking for --failed is what says it did not, whether or not a memo answered.
+partial := once ->
+  w := workspace "damaged-snapshot"
+  snap := "__snapshots__/above.spec.civet.snap"
+  try
+    before := w.read snap
+    await w.there "-u", "-f"
+    { before, after: w.read snap }
+  finally
+    w.dispose()
+
+describe "-u -f with nothing remembered", ->
+  it := subject -> await partial()
+
+  it "does not replace a record it could not read", (o) -> o.after should eq o.before
+
+# Filtering out every case is different from registering no cases.
+describe "a file where -g filters out every case", ->
+  it := subject -> await cli PLAIN, "-r", "json", "-g", "matches nothing"
+  it "does not produce a file-error", (r) -> r.summary.totals.file_errors should eq 0
+  it "counts them as filtered", (r) -> r.summary.totals.filtered should eq 2
+
+hook_snapshot := once ->
+  w := workspace "hook-snapshot"
+  try
+    r := await w.run "--setup", join(w.dir, "setup.civet"), "-u"
+    {
+      r
+      a: existsSync join(w.dir, "__snapshots__/a.spec.civet.snap")
+      b: existsSync join(w.dir, "__snapshots__/b.spec.civet.snap")
+      setup: existsSync join(w.dir, "__snapshots__/setup.civet.snap")
+    }
+  finally
+    w.dispose()
+
+hook_inline := once ->
+  w := workspace "hook-inline"
+  try
+    r := await w.run "--setup", join(w.dir, "setup.civet"), "-u"
+    { r, source: w.read "setup.civet" }
+  finally
+    w.dispose()
+
+describe "inline snapshot in a root hook", ->
+  out := given -> await hook_inline()
+  it := subject -> out()
+  it "fails without rewriting it", (o) ->
+    o.r.lines.find((e: any) => e.type is "hook-error")
+      .message should include "only be updated from the file it is written in"
+  it "leaves the original literal as is", (o) -> o.source should include "never rewritten"
+
+describe "snapshot taken by a root hook", ->
+  out := given -> await hook_snapshot()
+  it := subject -> out()
+  it "puts it beside the spec file that ran", (o) -> [o.a, o.b] should eq [true, true]
+  # Storing it beside the declaration makes every parallel worker read and write the same .snap.
+  it "does not put it beside the setup module", (o) -> o.setup should eq false
+  it "passes both files", (o) -> o.r.summary.totals.passed should eq 2
+
+# A bodyless `it.skip` passes type checking and execution, and counts separately from todo.
+# Use it to keep cases that do not run in some environments in the list (README's "keep it").
+describe "bodyless it.skip", ->
+  out := once ->
+    w := workspace "skip-bodyless"
+    try
+      await w.run "-j", "1"
+    finally
+      w.dispose()
+  it := subject -> await out()
+
+  it "counts as skipped, not todo", (r) ->
+    r.summary.totals should include_properties passed: 1, skipped: 1, todo: 1
+
+  it "keeps its name in the list", (r) ->
+    names := r.lines.filter((l: any) => l.type is "case").map (l: any) => [l.name, l.status]
+    names should include ["skip in this environment", "skipped"]
+
+# --failed remembers failed cases and filters the next run to them. It remembers the path, not the display name.
+# A display name flattens two structures into one string, so remembering it also runs
+# a different case with the same name.
+replayed := once ->
+  w := workspace "same-name"
+  try
+    # The memo is keyed by the directory the run was made in. Run there so this gets its
+    # own memo rather than reading the one this repository's own runs write.
+    first := await w.there()
+    memo := memo_cases w.dir
+    { first, memo, second: await w.there("-f") }
+  finally
+    w.dispose()
+
+# The same name can overlap across files as well as structures. That is more common.
+across := once ->
+  w := workspace "same-name-files"
+  try
+    await w.there()
+    memo := memo_cases w.dir
+    # Cover both paths. Parallel runs split files into workers, while serial run() matches by identity.
+    # Looking at only one misses the other path.
+    { memo, wide: await w.there("-f"), narrow: await w.there("-f", "-j", "1") }
+  finally
+    w.dispose()
+
+describe "--failed", ->
+  out := given -> await replayed()
+  ran := (r: Run) => r.lines.filter (l) => l.type is "case" and l.status !== "filtered"
+
+  describe "first run", ->
+    it := subject -> out().first
+    it "has the same display name for both", (r) ->
+      r.lines.filter((l) => l.type is "case").map(&.full) should eq
+        ["overlapping with a name case", "overlapping with a name case"]
+    it "fails only one", (r) ->
+      r.summary.totals should include_properties passed: 1, failed: 1
+
+  describe "remembered case", ->
+    it := subject -> out().memo
+    it "has one failed case by file and path", (m) -> m should eq [
+      { file: "a.spec.civet", path: ["overlapping", "with a name", "case"] }
+    ]
+
+  describe "second run", ->
+    it := subject -> out().second
+    it "runs only the failed case", (r) ->
+      ran(r).map(&.path) should eq [["overlapping", "with a name", "case"]]
+    it "filters out the other case with the same name", (r) ->
+      r.summary.totals should include_properties failed: 1, filtered: 1
+
+  context "when two specs have cases with the same name", ->
+    it := subject -> await across()
+    it "remembers the spec with the failure", (o) ->
+      o.memo should eq [{ file: "b.spec.civet", path: ["user", "works"] }]
+    it "runs only that spec's cases", (o) ->
+      for r of [o.wide, o.narrow]
+        r.lines.filter((l) => l.type is "case" and l.status is "failed")
+          .map(&.file) should eq ["b.spec.civet"]
+        r.summary.totals should include_properties failed: 1, filtered: 1
+
+# A recorded key must identify its owner. Otherwise it overwrites another record or deletes one it should keep.
+describe "snapshot keys", ->
+  context "when one suite has multiple hooks", ->
+    it := subject ->
+      w := workspace "suite-snapshots"
+      try
+        r := await w.run "-j", "1"
+        { r, keys: w.read("__snapshots__/a.spec.civet.snap").match(/^=== .*/gm) ?? [] }
+      finally
+        w.dispose()
+    it "keeps a separate key for each hook", (o) ->
+      o.keys should contain_exactly
+        '=== {"suite":["suite"],"hook":"before_all"} 1'
+        '=== {"suite":["suite"],"hook":"before_all"} 2'
+        '=== {"suite":["suite"],"hook":"after_all"} 1'
+    it "keeps the hooks from failing", (o) ->
+      o.r.summary.totals should include_properties hook_errors: 0, passed: 1
+
+  # A case key is a path. A case key is an array and a hook key is an object, so their shapes distinguish them.
+  context "when two specs read a case written in a helper", ->
+    it := subject ->
+      w := workspace "shared-cases"
+      try
+        r := await w.run()
+        { r, at: ["a.spec.civet", "b.spec.civet", "shared.civet"]
+                .filter (n) => existsSync join(w.dir, "__snapshots__", n + ".snap") }
+      finally
+        w.dispose()
+    it "is placed beside the spec that ran, not the declaring helper", (o) ->
+      o.at should eq ["a.spec.civet", "b.spec.civet"]
+    it "counts as two cases", (o) ->
+      o.r.summary.totals should include_properties passed: 2
+
+describe "-u and filtering", ->
+  out := given ->
+    w := workspace "partial-update"
+    try
+      await w.run "-j", "1"                            # Record both first.
+      before := w.read("__snapshots__/a.spec.civet.snap").match(/^=== .*/gm) ?? []
+      await w.run "-j", "1", "-u", "-g", "one"         # Select one and record it again.
+      { before, after: w.read("__snapshots__/a.spec.civet.snap").match(/^=== .*/gm) ?? [] }
+    finally
+      w.dispose()
+
+  describe "record for the unselected case", ->
+    it := subject -> out()
+    it "remains", (o) -> o.after should eq o.before

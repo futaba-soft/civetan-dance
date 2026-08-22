@@ -1,0 +1,229 @@
+#!/usr/bin/env node
+// Produces everything the package ships. Nothing under src/ is published: what a consumer
+// reads and what a consumer runs are the same generated JavaScript.
+//
+//   runtime  dist/**/*.js           the whole runtime. Civet sources compiled, .mjs copied
+//                                   with their import targets rewritten, and the vendored
+//                                   comparator with its types stripped.
+//   types    dist/**/*.d.ts         declarations, beside the JavaScript they describe, so a
+//                                   consumer's typecheck reads them instead of compiling Civet.
+//                                   dist/globals.d.ts is generated here too, from the names
+//                                   the built runtime actually exports.
+//   check    neither                rebuilds the runtime into a temporary directory and
+//                                   compares the bytes, so a stale dist cannot pass for a
+//                                   fresh one — the mtime test the build itself uses is only
+//                                   as good as the timestamps.
+//
+// `node scripts/build.mjs runtime` does only the runtime (this is what the tests need).
+// With no argument it does the runtime and the types.
+//
+// No source map is generated for any of it. The CLI turns Node's source map support on, so a
+// framework map would move our own stack frames onto src/*.civet paths — where the runner's
+// "is this our frame or the spec's" test no longer recognises them, and caller() would answer
+// with civetan's own declaration. Civet also writes the build machine's absolute path into a
+// map's `sources`, which has no business being in a published file.
+import { readFileSync, writeFileSync, rmSync, mkdirSync, mkdtempSync, readdirSync, statSync } from "node:fs"
+import { stripTypeScriptTypes } from "node:module"
+import { execFileSync } from "node:child_process"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { dirname, join, relative } from "node:path"
+import { tmpdir } from "node:os"
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+const DIST = join(ROOT, "dist")
+
+// Discovered, not listed: a new module must not be able to fall out of the build.
+const named = (dir, ending) =>
+  readdirSync(join(ROOT, dir))
+    .filter((f) => f.endsWith(ending))
+    .map((f) => f.slice(0, -ending.length))
+    .sort()
+const CIVET = named("src", ".civet")
+const PLAIN = named("src", ".mjs")
+const ADAPTERS = named("src/adapters", ".mjs")
+
+const step = (s) => console.log(`  \x1b[2m${s}\x1b[0m`)
+
+// Run the dependency's own entry point rather than npx, which would be free to fetch a
+// version different from the one this build was resolved against.
+const own = (path) => fileURLToPath(new URL(`../node_modules/${path}`, import.meta.url))
+const CIVET_CLI = own("@danielx/civet/dist/civet")
+const TSC_CLI = own("typescript/bin/tsc")
+const run = (cli, args) =>
+  execFileSync(process.execPath, [cli, ...args], { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"] })
+
+/** The vendored .ts, with types blanked out. "strip" keeps every line and column in place. */
+const vendored = (to) => {
+  writeFileSync(to, stripTypeScriptTypes(readFileSync(join(ROOT, "src/vendor/equals.ts"), "utf8"), { mode: "strip" }))
+}
+
+/**
+ * The .mjs modules are already JavaScript, so they are copied rather than compiled. Only
+ * their import targets move: inside dist every sibling is a .js, which is also how the
+ * compiled Civet refers to them.
+ */
+const RETARGET = /(\bfrom\s*"|\bimport\s*\(\s*"|new URL\(")(\.[^"]*?)\.(?:mjs|civet)(")/g
+const copied = (from, to) => {
+  writeFileSync(to, readFileSync(from, "utf8").replace(RETARGET, "$1$2.js$3"))
+}
+
+/**
+ * Whether what is in dist already stands for what is in src. Asked before every test run, so
+ * the answer has to be cheap: the oldest thing built against the newest thing it was built
+ * from, the way make decides. `build:check` is the one that compares the bytes.
+ *
+ * Asked of the two halves separately. `runtime` empties dist, so a stale runtime takes the
+ * declarations with it and both are rebuilt; a current one leaves them, and the far more
+ * expensive half is skipped.
+ */
+const js = (f) => !f.endsWith(".d.ts")
+const dts = (f) => f.endsWith(".d.ts")
+/** Everything each half is supposed to leave behind, so a gap cannot read as "nothing to do". */
+const EXPECTED = {
+  js: () => [...CIVET, ...PLAIN].map((m) => `${m}.js`)
+    .concat(ADAPTERS.map((m) => `adapters/${m}.js`), "vendor/equals.js"),
+  dts: () => CIVET.map((m) => `${m}.d.ts`).concat("vendor/equals.d.ts", "globals.d.ts"),
+}
+const current = (out, want, extra = []) => {
+  let built
+  try { built = walk(out).filter(want) } catch { return false }
+  // Every file, not merely one of them: a dist missing a single module would otherwise
+  // look finished, and the half that would have rebuilt it never runs.
+  const there = new Set(built.map((f) => relative(out, f)))
+  const wanted = EXPECTED[want === dts ? "dts" : "js"]()
+  if (there.size !== wanted.length || wanted.some((f) => !there.has(f))) return false
+  const from = [...walk(join(ROOT, "src")), join(ROOT, "civetconfig.json"),
+    fileURLToPath(import.meta.url), ...extra]
+  const when = (files) => files.map((f) => statSync(f).mtimeMs)
+  return Math.min(...when(built)) > Math.max(...when(from))
+}
+
+/** Everything that runs, in one directory tree that stands on its own. */
+const runtime = (out = DIST) => {
+  if (out === DIST && current(out, js)) return
+  rmSync(out, { recursive: true, force: true })
+  mkdirSync(join(out, "adapters"), { recursive: true })
+  mkdirSync(join(out, "vendor"), { recursive: true })
+
+  // One invocation for every Civet module: the compiler is slow to start and fast to repeat.
+  // `-o <dir>/.js` sets the output directory and the extension in one argument.
+  run(CIVET_CLI, [
+    "--js",
+    "--civet", "rewriteCivetImports=.js",
+    "--civet", "rewriteTsImports=true",
+    "-c", ...CIVET.map((m) => join(ROOT, `src/${m}.civet`)),
+    "-o", join(out, ".js"),
+  ])
+  for (const m of PLAIN) copied(join(ROOT, `src/${m}.mjs`), join(out, `${m}.js`))
+  for (const m of ADAPTERS) copied(join(ROOT, `src/adapters/${m}.mjs`), join(out, `adapters/${m}.js`))
+  vendored(join(out, "vendor/equals.js"))
+
+  // Asked of the output rather than trusted of the arguments: a map that reached a published
+  // file would be found here, whichever flag or config let it through. The comment is matched
+  // in the form a map actually takes — the loader carries the same words in a regexp literal,
+  // where the slashes are escaped, because it strips this comment off the specs it compiles.
+  for (const file of walk(out)) {
+    const code = readFileSync(file, "utf8")
+    if (code.includes("//# sourceMappingURL=")) throw new Error(`${relative(ROOT, file)}: a source map got in`)
+    if (code.includes(ROOT)) throw new Error(`${relative(ROOT, file)}: the build machine's path got in`)
+  }
+  if (out === DIST) step(`dist/**/*.js (${CIVET.length + PLAIN.length + ADAPTERS.length + 1} modules)`)
+}
+
+const walk = (dir) =>
+  readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)])
+
+/**
+ * Declarations, emitted beside the JavaScript they describe. Civet has no --declaration of
+ * its own, so we compile .civet to .ts first and let tsc emit from that. Both rewrites are
+ * forced on: inside the generated .ts the imports must read .js, which is how they are
+ * written in dist too.
+ */
+const types = async (out = DIST) => {
+  // package.json too: globals.d.ts is derived from whatever it names as the public entry.
+  if (out === DIST && current(out, dts, [join(ROOT, "package.json")])) return
+  const work = mkdtempSync(join(tmpdir(), "civetan-types-"))
+  try {
+    mkdirSync(join(work, "vendor"), { recursive: true })
+    for (const m of CIVET) {
+      run(CIVET_CLI, [
+        "--civet", "rewriteCivetImports=.js",
+        "--civet", "rewriteTsImports=true",
+        "-c", join(ROOT, `src/${m}.civet`),
+        "-o", join(work, `${m}.ts`),
+      ])
+    }
+    writeFileSync(join(work, "vendor/equals.ts"), readFileSync(join(ROOT, "src/vendor/equals.ts")))
+    // Listed explicitly rather than by wildcard: tsc skips dot-directories when expanding one.
+    writeFileSync(join(work, "tsconfig.json"), JSON.stringify({
+      compilerOptions: {
+        strict: true, target: "ES2023", module: "preserve", moduleResolution: "bundler",
+        declaration: true, emitDeclarationOnly: true, outDir: out,
+        // Named outright: the work happens outside the repository, where walking up from the
+        // tsconfig would never reach the node_modules that holds them.
+        types: ["node"], typeRoots: [join(ROOT, "node_modules/@types")], lib: ["ES2023"],
+      },
+      files: [...CIVET.map((m) => `./${m}.ts`), "./vendor/equals.ts"],
+    }, null, 2))
+
+    run(TSC_CLI, ["-p", join(work, "tsconfig.json")])
+    await globals(out)
+    if (out === DIST) step("dist/**/*.d.ts")
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
+}
+
+/**
+ * What `"civetan": { "globals": true }` puts on globalThis, said in TypeScript. Not a list
+ * kept by hand: the names are read back out of what was just built, so the declarations and
+ * the assignment cannot name different things. Only value exports become globals — a type
+ * has nothing to assign — which is why this asks the built JavaScript rather than the .d.ts.
+ */
+const globals = async (out) => {
+  // Whatever the package says its entry is, so that narrowing the public surface narrows
+  // this with it rather than leaving a global nobody can import.
+  const { exports: e } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"))
+  const entry = e["."].default.replace(/^\.\/dist\//, "")
+  const api = await import(pathToFileURL(join(out, entry)).href)
+  const names = Object.keys(api).sort()
+  writeFileSync(join(out, "globals.d.ts"),
+    "// Generated by scripts/build.mjs. Add \"types\": [\"civetan-dance/globals\"] to a tsconfig\n"
+    + "// to write specs without importing any of these.\n"
+    + 'import type * as api from "./index.js"\n\n'
+    + "declare global {\n"
+    + names.map((n) => `  const ${n}: typeof api.${n}\n`).join("")
+    + "}\n\nexport {}\n")
+}
+
+/** Whether dist is what this source would produce. A stale dist is a wrong test result. */
+const check = () => {
+  const work = mkdtempSync(join(tmpdir(), "civetan-check-"))
+  try {
+    runtime(work)
+    // Runtime only. The declarations answer to the typecheck run, and dist is legitimately
+    // holding a runtime-only build whenever the last thing asked for was a test.
+    const listed = (dir) =>
+      walk(dir).map((f) => relative(dir, f)).filter((f) => !f.endsWith(".d.ts")).sort()
+    const [fresh, shipped] = [listed(work), listed(DIST)]
+    if (fresh.join("\n") !== shipped.join("\n")) {
+      throw new Error(`dist holds a different set of files from those produced by this source:\n` +
+        `  only in dist:   ${shipped.filter((f) => !fresh.includes(f)).join(", ") || "-"}\n` +
+        `  only in a build: ${fresh.filter((f) => !shipped.includes(f)).join(", ") || "-"}`)
+    }
+    const differing = fresh.filter((f) =>
+      !readFileSync(join(work, f)).equals(readFileSync(join(DIST, f))))
+    if (differing.length) throw new Error(`dist is stale: ${differing.join(", ")}`)
+    step(`dist matches src (${fresh.length} files)`)
+  } finally {
+    rmSync(work, { recursive: true, force: true })
+  }
+}
+
+const only = process.argv[2]
+if (only === "check") check()
+else {
+  runtime()
+  if (only !== "runtime") await types()
+}

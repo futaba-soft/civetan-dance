@@ -1,0 +1,9 @@
+import { describe, subject, should, eq, intercept_module } from "#civetan"
+import { go } from "./sut.mjs"
+
+# An interception inside describe looks like it belongs to that suite, but it is actually
+# decided before the file is read.
+describe "writing it inside describe", ->
+  intercept_module "./tool.mjs", (original) -> { ...original, run: (=> 1) }
+  it := subject -> go "axios"
+  it "fails", (r) -> r should eq 1

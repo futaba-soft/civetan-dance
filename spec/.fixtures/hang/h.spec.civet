@@ -1,0 +1,5 @@
+import { describe } from "#civetan"
+
+# Loading never finishes. -t does not help because it applies per test case.
+while true
+  ;

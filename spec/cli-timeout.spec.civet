@@ -1,0 +1,59 @@
+# The CLI when a run runs out of time.
+import { describe, context, given, subject, should, eq, include, include_properties } from "#civetan"
+import { workspace, once, cli, PLAIN, note_texts } from "./support.civet"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
+
+describe "when --file-timeout has no effect", ->
+  context "when -j 1 is explicit", ->
+    it := subject -> await cli PLAIN, "-r", "json", "--file-timeout", "5000", "-j", "1"
+    # Put it in an event instead of stderr. JSON readers receive it too.
+    it "says in a note that it has no effect", (r) -> note_texts(r) should include "does nothing at -j 1"
+    it "places it after run-start", (r) ->
+      r.lines.0.type should eq "run-start"
+      r.lines.1.type should eq "note"
+
+  context "when running in parallel", ->
+    it := subject -> await cli PLAIN, "-r", "json", "--file-timeout", "5000"
+    it "stays quiet", (r) -> note_texts(r) should eq ""
+
+# ── Stop files that never finish. ─────────────────────────────
+hung := once ->
+  w := workspace "hang"
+  try
+    await w.run "--file-timeout", "2000"
+  finally
+    w.dispose()
+
+describe "a file that never finishes", ->
+  out := given -> await hung()
+
+  # The limit is not reached unless at least one file runs in a worker.
+  describe "file-error", ->
+    it := subject -> out().lines.find (l) => l.type is "file-error"
+    it "stops even with one file", (e) ->
+      e.message should include "did not finish within"
+
+  describe "exit code", ->
+    it := subject -> out().code
+    it "shows that execution could not complete", (c) -> c should eq 2
+
+# ── Do not run the rest of a file after a timeout. ────────────
+stopped := once ->
+  w := workspace "timeout"
+  try
+    r := await w.run "-t", "300"
+    { r, snapshots: existsSync join(w.dir, "__snapshots__") }
+  finally
+    w.dispose()
+
+describe "after a timeout", ->
+  out := given -> await stopped()
+
+  describe "remaining cases", ->
+    it := subject -> out().r.summary.totals
+    it "do not run", (t) -> t should include_properties failed: 1, skipped: 2, passed: 0
+
+  describe "snapshot", ->
+    it := subject -> out().snapshots
+    it "is not written", (b) -> b should eq false

@@ -1,0 +1,5 @@
+import { describe, subject, operator should, eq } from "#civetan"
+
+describe "another file entirely", ->
+  it := subject -> 3
+  it should eq 3

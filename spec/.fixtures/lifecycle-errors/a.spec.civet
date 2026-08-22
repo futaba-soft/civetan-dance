@@ -1,0 +1,18 @@
+import { describe, before_all, after_all, subject, should, eq } from "#civetan"
+
+describe "before_all fails", ->
+  before_all -> throw new Error "cannot prepare suite"
+  after_all -> throw new Error "cleanup also failed"
+
+  it := subject -> throw new Error "case must not run"
+  it should eq "unreachable"
+
+  describe "nested", ->
+    it := subject -> throw new Error "nested case must not run"
+    it should eq "unreachable"
+
+describe.skip "inactive suite", ->
+  before_all -> throw new Error "inactive hook must not run"
+  after_all -> throw new Error "inactive hook must not run"
+  it := subject -> 1
+  it should eq 1

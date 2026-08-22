@@ -1,0 +1,19 @@
+# Shows diff output. Fails on purpose.
+import { describe, subject, should, eq } from "#civetan"
+
+describe "structural diffs", ->
+  it := subject ->
+    id: 7
+    name: "Alice"
+    address:
+      city: "Paris"
+      zip: "75001"
+    roles: ["admin", "dev", "ops"]
+
+  it should eq
+    id: 7
+    name: "Alicia"
+    address:
+      city: "Lyon"
+      zip: "75001"
+    roles: ["admin", "ops"]

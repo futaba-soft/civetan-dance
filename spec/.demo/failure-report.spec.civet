@@ -1,0 +1,43 @@
+# Shows failure reports. Fails on purpose.
+import { describe, context, param, given, subject, should, should_not,
+         eq, include, have_property, be_greater_than, any } from "#civetan"
+import { Cop, Driver, Street } from "../examples/drive.ts"
+
+describe "failure reports", ->
+  drunk := param<boolean>()
+  cop   := param<Cop | undefined> undefined
+
+  driver := given -> new Driver { drunk: drunk() }
+  street := given -> new Street cop()
+
+  it := subject -> driver().driveOn(street()).currentOutcome()
+
+  context "when the driver is drunk and a cop is present", ->
+    drunk.is true
+    cop.is -> new Cop
+
+    it should eq { type: "safe" }
+    # The one-line `it should …` builds its matcher **at definition time**, so read the param inside the case
+    it "claims the driver was not arrested after an arrest", (outcome) ->
+      outcome should_not eq { type: "arrested", arrestedBy: cop() }
+
+  context "when showing values", ->
+    drunk.is false
+
+    it "shows a structural diff", (outcome) ->
+      outcome should eq
+        type: "accident"
+        inspectedBy: "cop"
+    it "shows an asymmetric matcher", (outcome) ->
+      outcome should eq
+        type: any Number
+    it "shows a property", (outcome) ->
+      outcome should have_property "inspectedBy.badge", "0721"
+    it "shows a collection", ->
+      street() should include "cop"
+    it "shows a comparison", (outcome) ->
+      outcome.type should be_greater_than 3
+
+  context "when the context does not set a param", ->
+    cop.is -> new Cop
+    it should eq { type: "safe" }

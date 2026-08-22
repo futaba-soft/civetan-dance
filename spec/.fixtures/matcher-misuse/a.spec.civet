@@ -1,0 +1,10 @@
+import { describe, subject, should, should_not, eq, have_length, throw_error } from "#civetan"
+
+# An assertion on subject defines one case. Even when its syntax is wrong,
+# only one case fails; the other cases in the same file still run to completion
+describe "a mistyped assertion", ->
+  it := subject -> 41 + 1
+
+  it should eq 42
+  it should_not throw_error Error, ((e: any) -> e.code)
+  it should have_length

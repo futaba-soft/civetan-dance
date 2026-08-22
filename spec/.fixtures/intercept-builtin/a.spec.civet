@@ -1,0 +1,8 @@
+# Builtins cannot be intercepted. **Silently passing through is the worst outcome**, so reject it there.
+import { describe, subject, should, eq, intercept_module } from "civetan-dance"
+
+intercept_module "node:v8", (original: any) => ({ ...original })
+
+describe "never reached", ->
+  it := subject -> 1
+  it should eq 1

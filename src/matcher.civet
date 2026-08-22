@@ -1,0 +1,635 @@
+import {
+  equals, iterableEquality, typeEquality, sparseArrayEquality, arrayBufferEquality,
+  subsetEquality, type Tester,
+} from "./vendor/equals.js"
+
+export type Awaitable<T> = T | Promise<T>
+
+# ═══ Protocol ════════════════════════════════════════════════════════════
+/** @internal Brands a matcher, so the runner can tell one from a plain value. */
+export MATCHER: unique symbol := Symbol "civetan.matcher"
+/** @internal Carries a matcher's expected value for the failure report to read. */
+export EXPECTS: unique symbol := Symbol "civetan.expects"
+/**
+ * Carries the expected type covariantly while accepting unknown actual values.
+ */
+export interface Expecting<T> extends ValueMatcher<unknown>
+  readonly [EXPECTS]: T
+/**
+ * Requires both an applicable actual type and an overlapping expected type.
+ */
+export type Applicable<T> = ValueMatcher<T> & { readonly [EXPECTS]?: T }
+
+export interface MatchResult
+  readonly pass: boolean
+  readonly actual?: unknown
+  readonly expected?: unknown
+  readonly detail?: string
+
+export interface ValueMatcher<in T>
+  readonly [MATCHER]: "value"
+  readonly desc: string
+  test(actual: T): Awaitable<MatchResult>
+export interface ActionMatcher
+  readonly [MATCHER]: "action"
+  readonly desc: string
+  test(action: () => Awaitable<unknown>): Awaitable<MatchResult>
+export type Matcher<T> = ValueMatcher<T> | ActionMatcher
+
+THROWS: unique symbol := Symbol "civetan.throws"
+/** …and asks the caught error something of its own */
+INSPECTS := Symbol "civetan.inspects"
+/** @internal Whether a matcher asks the caught error something of its own. */
+export inspects := (x: unknown): boolean => !!(x as any)?.[INSPECTS]
+
+# Runtime-only refusal for matchers whose negation is ambiguous.
+REFUSES_NEGATION := Symbol "civetan.refuses_negation"
+/** @internal Why a matcher cannot be negated, when it cannot. */
+export refuses_negation := (x: unknown): string | undefined =>
+  (x as any)?.[REFUSES_NEGATION]
+
+/** @internal Whether a matcher is the one that catches. */
+export is_throw_error := (x: unknown): boolean =>
+  !!x and (typeof x is "object" or typeof x is "function") and THROWS in x
+
+/** @internal Brands a matcher that records a failure instead of ending the case. */
+export SOFT: unique symbol := Symbol "civetan.soft"
+/** @internal Whether a matcher records its failure instead of ending the case. */
+export is_soft := (x: unknown): boolean =>
+  !!x and (typeof x is "object" or typeof x is "function") and SOFT in x
+/**
+ * name should soft eq "Alice" — records the failure and carries on.
+ * Use it to see several mismatches from a single case at once
+ */
+export soft := <M extends Matcher<any>>(m: M): M =>
+  ({ ...m, [SOFT]: true }) as M
+
+/** @internal Whether a value is a matcher at all. */
+export is_matcher := (x: unknown): x is Matcher<any> =>
+  !!x and (typeof x is "object" or typeof x is "function") and MATCHER in x
+/** @internal Whether a matcher wants the action rather than its result. */
+export is_action := (x: unknown): x is ActionMatcher =>
+  is_matcher(x) and x[MATCHER] is "action"
+
+value := <T>(desc: string, test: (a: T) => Awaitable<MatchResult>): ValueMatcher<T> =>
+  ({ [MATCHER]: "value", desc, test })
+/** @internal How the built-in value matchers are built. */
+export value_matcher := value
+action := (desc: string, test: (a: () => Awaitable<unknown>) => Awaitable<MatchResult>): ActionMatcher =>
+  ({ [MATCHER]: "action", desc, test })
+# Synchronous value matchers compose as asymmetric expected values at any depth.
+composes := <T>(m: ValueMatcher<T>): ValueMatcher<T> =>
+  {
+    ...m
+    asymmetricMatch: (a: T) => (m.test(a) as MatchResult).pass
+    toString: () => m.desc
+  } as ValueMatcher<T>
+
+plain := <T>(desc: string, ok: (a: T) => boolean, expected?: unknown): ValueMatcher<T> =>
+  composes value desc, (a: T) => ({ pass: ok(a), actual: a, expected })
+
+# ═══ Rendering values ════════════════════════════════════════════════════
+/** What fits on a terminal line */
+MAX := 240
+/** What an event payload may carry. Far more room, but still a bound */
+PAYLOAD := 64 * 1024
+/** Maximum elements rendered per container. */
+SPREAD := 200
+
+/** Maximum nodes visited for human output. */
+NODES := 5_000
+/** …and an event payload, which can afford more but not everything */
+PAYLOAD_NODES := 50_000
+
+interface Budget
+  /** Remaining characters per container. */
+  limit: number
+  /** Remaining nodes across the whole rendering. */
+  nodes: number
+  cut: boolean
+
+/** @internal How a value is rendered on one line in a failure. */
+export show := (v: unknown, depth = 0, seen: Set<unknown> = new Set): string =>
+  told v, { limit: MAX, nodes: NODES, cut: false }, depth, seen
+
+/**
+ * Bounded event rendering that reports whether it was truncated.
+ * @internal How a value is rendered into a captured-output event.
+ */
+export detailed := (v: unknown): { text: string, truncated: boolean } =>
+  b: Budget := { limit: PAYLOAD, nodes: PAYLOAD_NODES, cut: false }
+  { text: told(v, b, 0, new Set), truncated: b.cut }
+
+told := (v: unknown, b: Budget, depth: number, seen: Set<unknown>): string =>
+  try
+    return show_ v, b, depth, seen
+  catch e
+    return `[threw while formatting: ${e instanceof Error ? e.message : String e}]`
+
+/** Reads only the iterable prefix that can be shown. */
+take := <T>(xs: Iterable<T>, n: number): { got: T[], more: boolean } =>
+  got: T[] := []
+  for x of xs
+    if got.length >= n
+      return { got, more: true }
+    got.push x
+  { got, more: false }
+
+/** Renders a bounded iterable prefix. */
+some := <T>(xs: Iterable<T>, b: Budget, render: (x: T) => string): string =>
+  { got, more } := take xs, SPREAD
+  shown := got.map render
+  if more
+    b.cut = true
+    shown.push "… more"
+  shown.join ", "
+
+show_ := (v: unknown, b: Budget, depth: number, seen: Set<unknown>): string =>
+  if b.nodes <= 0
+    b.cut = true
+    return "…"
+  b.nodes--
+  return v.desc if is_matcher v
+  return "null" if v is null
+  return "undefined" if v is undefined
+  # a switch would bind `typeof v` to a temporary and stop TypeScript narrowing v
+  if v <? "string" then return JSON.stringify v
+  if v <? "bigint" then return `${v}n`
+  if v <? "symbol" then return v.toString()
+  if v <? "function" then return `[Function: ${v.name || "anonymous"}]`
+  if v <? "number" then return Object.is(v, -0) ? "-0" : String v
+  if v <? "boolean" then return String v
+  return "[Circular]" if seen.has v
+  return Array.isArray(v) ? "[Array]" : "[Object]" if depth > 3
+  seen = new Set(seen).add v
+  inner := (x: unknown) => told x, b, depth + 1, seen
+  return Number.isNaN(+v) ? "Invalid Date" : v.toISOString() if v instanceof Date
+  return String v if v instanceof RegExp
+  return `${v.name}: ${v.message}` if v instanceof Error
+  return cap(`[${some v, b, inner}]`, b) if Array.isArray v
+  if v instanceof Map
+    return cap(`Map { ${some v, b, ([k, x]) => `${inner k} => ${inner x}`} }`, b)
+  return cap(`Set { ${some v, b, inner} }`, b) if v instanceof Set
+  proto := Object.getPrototypeOf v
+  name := proto and proto !== Object.prototype and proto.constructor?.name
+  keys := Reflect.ownKeys(v as object)
+    .filter (k) => typeof k is "string" or typeof k is "symbol"
+  body := some keys, b, (k) =>
+    `${typeof k is "symbol" ? k.toString() : k}: ${inner (v as any)[k]}`
+  cap(`${name and name !== "Object" ? name + " " : ""}{ ${body} }`, b)
+
+cap := (s: string, b: Budget) =>
+  return s unless s.length > b.limit
+  b.cut = true
+  s.slice(0, b.limit - 1) + "…"
+/**
+ * Clones stateful regular expressions while preserving their flags.
+ */
+test_re := (re: RegExp, s: string) => new RegExp(re.source, re.flags).test s
+# Matcher descriptions become case names, so keep them short.
+brief := (v: unknown) =>
+  t := show v
+  t.length > 56 ? t.slice(0, 55) + "…" : t
+
+# ═══ Multi-line rendering and diffing ════════════════════════════════════
+/** Lines one value may expand into. A diff past this is not read by anyone */
+PRETTY_LINES := 2_000
+
+export interface Room
+  lines: number
+  /** Lay a value out over several lines even when it would fit on one */
+  expand?: boolean
+
+/** @internal How a value is rendered across several lines in a failure. */
+export pretty := (v: unknown, seen: Set<unknown> = new Set,
+                  room: Room = { lines: PRETTY_LINES }): string[] =>
+  # Charge the budget before recursively rendering more values.
+  spend := (out: string[]) =>
+    room.lines -= out.length
+    out
+  return ["…"] if room.lines <= 0
+
+  # Preserve line breaks for snapshot diffs.
+  if typeof v is "string" and v.includes "\n"
+    ls := v.split "\n"
+    return spend ls if ls.length <= room.lines
+    room.lines = 0
+    return [...ls.slice(0, PRETTY_LINES), `… ${ls.length - PRETTY_LINES} more lines`]
+  flat := show v, 0, seen
+  return spend [flat] if is_matcher v
+  return spend [flat] if flat.length <= 48 and not room.expand
+  return spend [flat] if v is null or typeof v !== "object" or seen.has v
+  next := new Set(seen).add v
+
+  # Stop iteration as soon as the line budget is exhausted.
+  each := <T>(xs: Iterable<T>, one: (x: T) => string[]) =>
+    out: string[][] := []
+    left .= true
+    for x of xs
+      unless room.lines > 0
+        left = false
+        break
+      out.push one x
+    out.push ["…"] unless left
+    out
+  wrap := (open: string, body: string[][], close: string) =>
+    room.lines -= 2
+    [
+      open
+      ...body.flatMap (ls, i) =>
+        ls.map (l, j) => "  " + l + (j is ls.length - 1 and i < body.length - 1 ? "," : "")
+      close
+    ]
+  # A getter that throws must not take the whole report down with it
+  at := (o: any, k: PropertyKey) =>
+    try
+      pretty o[k], next, room
+    catch e
+      spend [`[threw while reading: ${e instanceof Error ? e.message : String e}]`]
+
+  return wrap "[", each(v, (x) => pretty x, next, room), "]" if Array.isArray v
+  if v instanceof Map
+    return wrap "Map {",
+      each(v, ([k, x]) => label(`${show k, 0, next} =>`, pretty x, next, room)), "}"
+  return wrap "Set {", each(v, (x) => pretty x, next, room), "}" if v instanceof Set
+  return spend [flat] if v instanceof Date or v instanceof RegExp or v instanceof Error
+  proto := Object.getPrototypeOf v
+  name := proto and proto !== Object.prototype and proto.constructor?.name
+  keys := Reflect.ownKeys (v as object)
+  wrap(
+    `${name and name !== "Object" ? name + " " : ""}{`
+    each(keys, (k) => label(`${typeof k is "symbol" ? k.toString() : k}:`, at v, k))
+    "}"
+  )
+
+label := (head: string, body: string[]): string[] =>
+  body.length is 1 ? [`${head} ${body[0]}`] : [`${head} ${body[0]}`, ...body.slice 1]
+
+export interface DiffLine
+  tag: " " | "-" | "+"
+  text: string
+CONTEXT := 2
+MAX_CELLS := 250_000
+/** A diff is something a person reads. Past this it stops being one */
+MAX_DIFF := 200
+
+bounded := (lines: DiffLine[]): DiffLine[] =>
+  return lines unless lines.length > MAX_DIFF
+  [...lines.slice(0, MAX_DIFF), { tag: " ", text: `… ${lines.length - MAX_DIFF} more lines` }]
+
+collapse := (lines: DiffLine[]): DiffLine[] =>
+  keep := new Set<number>
+  lines.forEach (l, i) =>
+    return if l.tag is " "
+    for k .= i - CONTEXT; k <= i + CONTEXT; k++
+      keep.add k
+    return
+  out: DiffLine[] := []
+  hidden .= 0
+  lines.forEach (l, i) =>
+    if keep.has i
+      if hidden
+        out.push { tag: " ", text: `… ${hidden} lines` }
+        hidden = 0
+      out.push l
+    else
+      hidden++
+    return
+  out.push { tag: " ", text: `… ${hidden} lines` } if hidden
+  out
+
+/** @internal How two values are turned into the lines a failure shows. */
+export diff := (expected: unknown, actual: unknown): DiffLine[] | undefined =>
+  room := { lines: PRETTY_LINES }
+  a .= pretty expected, new Set, room
+  b .= pretty actual, new Set, room
+  if a.length is 1 and b.length is 1
+    # Expand short structures to locate their internal difference; omit scalar diffs.
+    inside := (v: unknown) => !!v and typeof v is "object"
+    return undefined unless inside(expected) or inside(actual)
+    wide: Room := { lines: PRETTY_LINES, expand: true }
+    a = pretty expected, new Set, wide
+    b = pretty actual, new Set, wide
+    return undefined if a.length is 1 and b.length is 1
+
+  # Trim common edges before the O(nm) LCS pass.
+  head .= 0
+  while head < a.length and head < b.length and a[head] is b[head]
+    head++
+  tail .= 0
+  while tail < a.length - head and tail < b.length - head
+      and a[a.length - 1 - tail] is b[b.length - 1 - tail]
+    tail++
+  lead := a.slice(0, head).map (text): DiffLine => ({ tag: " ", text })
+  trail := a.slice(a.length - tail).map (text): DiffLine => ({ tag: " ", text })
+  a = a.slice head, a.length - tail
+  b = b.slice head, b.length - tail
+
+  if a.length * b.length > MAX_CELLS
+    cut := 20
+    return bounded collapse [
+      ...lead
+      ...a.slice(0, cut).map (text): DiffLine => ({ tag: "-", text })
+      ...(a.length > cut ? [{ tag: "-" as const, text: `… ${a.length - cut} more lines` }] : [])
+      ...b.slice(0, cut).map (text): DiffLine => ({ tag: "+", text })
+      ...(b.length > cut ? [{ tag: "+" as const, text: `… ${b.length - cut} more lines` }] : [])
+      ...trail
+    ]
+
+  n := a.length
+  m := b.length
+  lcs: number[][] := Array.from { length: n + 1 }, () => new Array(m + 1).fill 0
+  for i .= n - 1; i >= 0; i--
+    for j .= m - 1; j >= 0; j--
+      lcs[i][j] = a[i] is b[j] ? lcs[i + 1][j + 1] + 1 : Math.max lcs[i + 1][j], lcs[i][j + 1]
+  out: DiffLine[] := []
+  i .= 0
+  j .= 0
+  while i < n and j < m
+    if a[i] is b[j]
+      out.push { tag: " ", text: a[i] }
+      i++
+      j++
+    else if lcs[i + 1][j] >= lcs[i][j + 1]
+      out.push { tag: "-", text: a[i++] }
+    else
+      out.push { tag: "+", text: b[j++] }
+  while i < n
+    out.push { tag: "-", text: a[i++] }
+  while j < m
+    out.push { tag: "+", text: b[j++] }
+  return undefined unless out.some (l) => l.tag !== " "
+  bounded collapse [...lead, ...out, ...trail]
+
+# ═══ Equality ═══════════════════════════════════════════════════════════
+LOOSE: Tester[] := [iterableEquality]
+STRICT: Tester[] := [iterableEquality, typeEquality, sparseArrayEquality, arrayBufferEquality]
+
+/** @internal How two values are compared for the built-in matchers. */
+export deep_equal := (a: unknown, b: unknown) => equals a, b, LOOSE
+deep_equal_strict := (a: unknown, b: unknown) => equals a, b, STRICT, true
+
+# ═══ Asymmetric matchers ════════════════════════════════════════════════
+# The vendored comparator recognizes `asymmetricMatch` recursively.
+export interface Asymmetric<T> extends Expecting<T>
+  asymmetricMatch(other: unknown): boolean
+
+# `plain` supplies the runtime method; this helper supplies its public type.
+asymmetric := <T>(desc: string, ok: (a: unknown) => boolean): Asymmetric<T> =>
+  plain<unknown>(desc, ok) as unknown as Asymmetric<T>
+
+export function any(c: NumberConstructor): Asymmetric<number>
+export function any(c: StringConstructor): Asymmetric<string>
+export function any(c: BooleanConstructor): Asymmetric<boolean>
+export function any<C extends abstract new (...a: any[]) => any>(c: C): Asymmetric<InstanceType<C>>
+export function any(c: Function): Asymmetric<any>
+  asymmetric `any ${c.name}`, (a) => is_instance a, c
+export containing := <T>(...xs: T[]): Asymmetric<any> =>
+  d := `containing ${xs.map(brief).join ", "}`
+  asymmetric d, (a) => includes a, xs
+export matching := (re: RegExp): Asymmetric<string> =>
+  asymmetric `matching ${re}`, (a) => typeof a is "string" and test_re re, a
+
+# ═══ Types of the expected value ════════════════════════════════════════
+# Asymmetric matchers may sit at any level of the expected value, while the actual
+# type is reconstructed from the expected value and checked against the subject.
+type Atomic = string | number | boolean | bigint | symbol | null | undefined
+# Do not widen nested literals. Widening makes `[[1,2],[3]]` fail against `(1|2|3)[][]`:
+# 2 becomes number and falls outside the union (found while porting es-toolkit's partition).
+# Without widening, `eq [1, 2]` still works for `number[]`: a literal tuple is assignable to number[].
+type NestedActualOf<E> = ActualOf<E>
+type ActualOf<E> =
+  E extends Asymmetric<infer T> ? T :
+  E extends Date | RegExp | Error | Function ? E :
+  E extends Atomic ? E :
+  E extends Map<infer K, infer V> ? Map<NestedActualOf<K>, NestedActualOf<V>> :
+  E extends Set<infer V> ? Set<NestedActualOf<V>> :
+  E extends readonly unknown[] ? { -readonly [K in keyof E]: NestedActualOf<E[K]> } :
+  E extends object ? { [K in keyof E]: NestedActualOf<E[K]> } :
+  E
+
+# ═══ Value matchers ═════════════════════════════════════════════════════
+export be := <const T>(expected: T): Expecting<T> =>
+  plain<unknown>(`be ${brief expected}`, (a) => Object.is(a, expected), expected) as Expecting<T>
+
+export eq := <const E>(expected: E): Expecting<ActualOf<E>> =>
+  plain<unknown>(`eq ${brief expected}`, (a) => deep_equal(a, expected), expected) as Expecting<ActualOf<E>>
+export eq_strict := <const E>(expected: E): Expecting<ActualOf<E>> =>
+  plain<unknown>(`eq strictly ${brief expected}`, (a) => deep_equal_strict(a, expected), expected) as Expecting<ActualOf<E>>
+# Widen booleans in contravariant partial-object matchers; other literals may name a union arm.
+type Widened<E> = E extends boolean ? boolean : E
+export include_properties := <E>(expected: E): ValueMatcher<{ [K in keyof E]?: Widened<NestedActualOf<E[K]>> }> =>
+  plain(`include properties ${brief expected}`,
+    (a) => equals(a, expected, [...LOOSE, subsetEquality]), expected)
+
+is_instance := (a: unknown, c: Function): boolean =>
+  if c is Number or c is String or c is Boolean or c is BigInt or c is Symbol
+    return typeof a is c.name.toLowerCase() or Object(a) instanceof c
+  Object(a) instanceof c
+
+export be_a := (c: Function): ValueMatcher<unknown> =>
+  plain `be a ${c.name}`, (a) => is_instance a, c
+
+export be_truthy: ValueMatcher<unknown> := plain "be truthy", (a) => !!a
+export be_falsy: ValueMatcher<unknown> := plain "be falsy", (a) => !a
+
+cmp := (desc: string, ok: (a: number, b: number) => boolean) =>
+  (n: number): ValueMatcher<number> => plain(`be ${desc} ${brief n}`, (a) => ok(a, n), n)
+export be_greater_than := cmp "greater than", (a, b) => a > b
+export be_at_least     := cmp "at least",     (a, b) => a >= b
+export be_less_than    := cmp "less than",    (a, b) => a < b
+export be_at_most      := cmp "at most",      (a, b) => a <= b
+
+export be_within := (delta: number) =>
+  of: (expected: number): ValueMatcher<number> =>
+    plain(`be within ${brief delta} of ${brief expected}`,
+      (a) => Math.abs(a - expected) <= delta, expected)
+
+includes := (a: unknown, xs: readonly unknown[]): boolean =>
+  return xs.every((x) => typeof x is "string" and a.includes x) if typeof a is "string"
+  items := a instanceof Set or a instanceof Map ? [...(a as any)] : a as unknown[]
+  return false unless Array.isArray items
+  xs.every (x) => items.some (i) => deep_equal i, x
+
+export include := <T>(...xs: T[]): ValueMatcher<string | Iterable<T>> =>
+  plain(`include ${xs.map(brief).join ", "}`, (a) => includes(a, xs), xs)
+
+export contain_exactly := <T>(...xs: T[]): ValueMatcher<Iterable<T>> =>
+  value `contain exactly ${xs.map(brief).join ", "}`, (a) =>
+    items := [...(a as Iterable<T>)]
+    rest := [...xs]
+    for i of items
+      at := rest.findIndex (x) => deep_equal i, x
+      return { pass: false, actual: a, expected: xs } if at < 0
+      rest.splice at, 1
+    { pass: rest.length is 0, actual: a, expected: xs }
+
+export match := (p: RegExp | string): ValueMatcher<string> =>
+  plain(`match ${typeof p is "string" ? brief p : String p}`,
+    (a) => typeof p is "string" ? a.includes(p) : test_re(p, a), p)
+
+# Report the measured length/size and treat nullish subjects as mismatches, not type errors.
+export have_length := (n: number): ValueMatcher<{ length: number } | null | undefined> =>
+  composes value `have length ${n}`,
+    (a) => ({ pass: a?.length is n, actual: a?.length, expected: n })
+export have_size := (n: number): ValueMatcher<{ size: number } | null | undefined> =>
+  composes value `have size ${n}`,
+    (a) => ({ pass: a?.size is n, actual: a?.size, expected: n })
+
+export function have_property(path: string, expected?: unknown): ValueMatcher<unknown>
+  argc := arguments.length
+  desc := `have property ${brief path}` + (argc > 1 ? ` = ${brief expected}` : "")
+  composes value desc, (a) =>
+    cur: any .= a
+    for key of path.split "."
+      return { pass: false, actual: a, detail: `no ${key}` } if cur == null or not (key in Object cur)
+      cur = cur[key]
+    return { pass: true, actual: cur } if argc <= 1
+    { pass: deep_equal(cur, expected), actual: cur, expected }
+
+export function satisfy<T>(pred: (a: T) => boolean): ValueMatcher<T>
+export function satisfy<T>(desc: string, pred: (a: T) => boolean): ValueMatcher<T>
+export function satisfy<T>(a: string | ((x: T) => boolean), b?: (x: T) => boolean): ValueMatcher<T>
+  pred := (typeof a is "function" ? a : b)!
+  plain typeof a is "string" ? a : "satisfy the predicate", pred
+
+export all := <T>(m: ValueMatcher<T>): ValueMatcher<Iterable<T>> =>
+  value `all ${m.desc}`, (a) =>
+    i .= 0
+    for x of a
+      r := await m.test x
+      return { pass: false, actual: x, expected: r.expected, detail: `element ${i} does not match` } unless r.pass
+      i++
+    { pass: true, actual: a }
+
+# ═══ Matchers applied to an act ═════════════════════════════════════════
+/**
+ * Assertions to run against a caught error.
+ */
+export type Inspect = (error: any) => unknown
+
+/**
+ * Builds a throw matcher; constructor precedes the optional inspection body to avoid an
+ * ambiguous single function argument.
+ */
+make_throw := (ctor?: Function, message?: string | RegExp | Inspect, body?: Inspect): ActionMatcher =>
+  # throw_error Ctor, (e) -> … — a function where the message goes is the body
+  if typeof message is "function"
+    body = message as Inspect
+    message = undefined
+  # An unnamed function where the constructor goes is almost always the body written
+  # without one. Left as `ctor.name` it prints as nothing at all: `should throw `.
+  named := ctor ? ((ctor.name or "an unnamed function")) : "an error"
+  mismatch :=
+    if not ctor or ctor.name
+      "it threw a different type"
+    else
+      "it threw a different type — if that was the body asking the error a question,"
+        + " the constructor comes first: throw_error Error, (e) -> …"
+  desc := "throw " + [named, message and show message].filter(Boolean).join " "
+  matcher := action desc, (run) =>
+    thrown: unknown .= undefined
+    threw .= false
+    try
+      await run()
+    catch e
+      thrown = e
+      threw = true
+    return { pass: false, detail: "it threw nothing" } unless threw
+    if ctor
+      # `instanceof` complains rather than answering when its right side cannot be a type
+      # — an arrow function has no prototype. That is a mistake in the spec, so it is
+      # reported as this case failing and not as a crash from inside the matcher.
+      fits .= false
+      try
+        fits = thrown instanceof ctor
+      catch
+        return { pass: false, actual: thrown, expected: named,
+                 detail: `${named} cannot be the type an error is checked against` }
+      return { pass: false, actual: thrown, expected: named, detail: mismatch } unless fits
+    if message !== undefined
+      text := thrown instanceof Error ? thrown.message : String thrown
+      ok := typeof message is "string" ? text.includes(message) : test_re(message, text)
+      return { pass: false, actual: text, expected: message, detail: "the message does not match" } unless ok
+    # Inspect only errors that matched the requested type and message.
+    await body thrown if body
+    { pass: true, actual: thrown }
+  Object.assign matcher, { [THROWS]: true, [INSPECTS]: !!body }
+
+# `to` requires `from`; `by` is a mutually exclusive way to describe the transition.
+export type ChangeOptions<T> =
+  { by?: number, from?: T, to?: never } |
+  { by?: never, from: T, to: T }
+
+export change := <T>(probe: () => T, opts: ChangeOptions<T> = {}): ActionMatcher =>
+  # Asked with `in`, not `!== undefined`: undefined is a value a probe can return.
+  has := (k: string) => k in opts
+  throw new Error "change: `to` describes where a transition ends, so it needs `from`" if
+    has("to") and not has "from"
+  # `by` is never read when `to` is present, so accepting both would print a claim
+  # about the delta that nothing checked.
+  throw new Error "change: `by` cannot be combined with `to`" if has("to") and has "by"
+  parts := [
+    has("from") and `from ${show opts.from}`
+    has("to") and `to ${show opts.to}`
+    has("by") and `by ${show opts.by}`
+  ].filter Boolean
+  action `change` + (parts.length ? ` ${parts.join " "}` : ""), (run) =>
+    before := probe()
+    if has("from") and not deep_equal(before, opts.from)
+      return { pass: false, actual: before, expected: opts.from, detail: "the value before the act is wrong" }
+    # `change` measures the final value even when the action throws.
+    threw: unknown .= undefined
+    try
+      await run()
+    catch e
+      threw = e
+    note := threw ? `, and it threw ${show threw}` : ""
+    after := probe()
+    if has "to"
+      return { pass: deep_equal(after, opts.to), actual: after, expected: opts.to,
+               detail: threw ? `it threw ${show threw}` : undefined }
+    if has "by"
+      delta := (after as number) - (before as number)
+      return { pass: delta is opts.by, actual: delta, expected: opts.by,
+               detail: `delta${note}` }
+    { pass: not deep_equal(before, after), actual: after, expected: before,
+      detail: `no change${note}` }
+
+/**
+ * throw_error NoLicense — throwing nothing, and throwing a different type, are both failures.
+ * It is a matcher as well as a function, so bare `should throw_error` works too.
+ */
+bare_throw := make_throw()
+export interface ThrowError extends ActionMatcher
+  (ctor?: Function, message?: string | RegExp): ActionMatcher
+  /** it should throw_error E, (e) -> … — ask the error itself */
+  (ctor: Function, body: Inspect): ActionMatcher
+  (ctor: Function, message: string | RegExp, body: Inspect): ActionMatcher
+
+export throw_error: ThrowError :=
+  Object.assign make_throw, bare_throw
+
+/**
+ * Matches a promise already held by the subject; thrown subject promises use `throw_error`.
+ */
+settle := (p: PromiseLike<unknown>) =>
+  p.then(((value: unknown) => ({ threw: false, value })),
+         ((error: unknown) => ({ threw: true, value: error })))
+
+export reject: ValueMatcher<PromiseLike<unknown>> :=
+  value "reject", (p) =>
+    { threw, value: v } := await settle p
+    threw ? { pass: true, actual: v } : { pass: false, actual: v, detail: "it resolved" }
+
+export reject_with := (message: string | RegExp): ValueMatcher<PromiseLike<unknown>> =>
+  matcher := value<PromiseLike<unknown>> `reject with ${brief message}`, (p) =>
+    { threw, value: v } := await settle p
+    return { pass: false, actual: v, expected: message, detail: "it resolved" } unless threw
+    text := v instanceof Error ? v.message : String v
+    ok := typeof message is "string" ? text.includes(message) : test_re(message, text)
+    { pass: ok, actual: text, expected: message,
+      detail: ok ? undefined : "the message does not match" }
+  Object.assign matcher, { [REFUSES_NEGATION]:
+    "should_not reject_with passes both when the promise resolves and when it rejects for"
+    + " another reason. Use should_not reject, or check the reason in its own case" }

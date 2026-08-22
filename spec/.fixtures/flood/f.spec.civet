@@ -1,0 +1,13 @@
+import { describe, subject, operator should, eq } from "#civetan"
+
+describe "outputs without limit", ->
+  it := subject ->
+    # Broken byte sequences and multibyte characters split at chunk boundaries
+    process.stdout.write Buffer.from [0xff, 0xfe, 0x41, 0x0a]
+    process.stdout.write Buffer.from [0xc3]              # First half of "é"
+    process.stdout.write Buffer.from [0xa9, 0x0a]        # Second half
+    for i of [0...60000]
+      console.log `out ${i} ${"é".repeat 20}`
+      console.error `err ${i} ${"ñ".repeat 20}`
+    1
+  it should eq 1

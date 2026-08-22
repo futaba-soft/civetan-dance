@@ -1,0 +1,101 @@
+{
+  "name": "civetan-dance",
+  "version": "0.1.0",
+  "description": "A behaviour-driven test framework for TypeScript, written in Civet",
+  "keywords": [
+    "civet",
+    "bdd",
+    "test",
+    "testing",
+    "test-runner",
+    "typescript",
+    "spec",
+    "behaviour-driven"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/synpuls/civetan-dance#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/synpuls/civetan-dance.git"
+  },
+  "bugs": {
+    "url": "https://github.com/synpuls/civetan-dance/issues"
+  },
+  "type": "module",
+  "imports": {
+    "#civetan": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/public.d.ts",
+      "default": "./dist/public.js"
+    },
+    "./globals": {
+      "types": "./dist/globals.d.ts"
+    }
+  },
+  "types": "./dist/public.d.ts",
+  "typesVersions": {
+    "*": {
+      "globals": [
+        "./dist/globals.d.ts"
+      ]
+    }
+  },
+  "dependencies": {
+    "@danielx/civet": "0.11.16",
+    "jsonc-parser": "^3.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0",
+    "vite": "^8.2.2",
+    "vite5": "npm:vite@^5.4.21"
+  },
+  "engines": {
+    "node": "^22.18.0 || >=24.0.0"
+  },
+  "os": [
+    "linux",
+    "darwin"
+  ],
+  "bin": {
+    "civetan": "bin/civetan.mjs"
+  },
+  "scripts": {
+    "build": "node --disable-warning=ExperimentalWarning scripts/build.mjs",
+    "build:check": "node --disable-warning=ExperimentalWarning scripts/build.mjs check",
+    "demo:failure": "node bin/civetan.mjs spec/.demo",
+    "predemo:failure": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
+    "prepack": "node --disable-warning=ExperimentalWarning scripts/build.mjs",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build:check && npm run test:packed",
+    "pretest": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
+    "pretest:failed": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
+    "pretest:watch": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
+    "test": "node bin/civetan.mjs spec",
+    "test:failed": "node bin/civetan.mjs spec -f",
+    "test:packed": "node --disable-warning=ExperimentalWarning scripts/packed.mjs",
+    "test:watch": "node bin/civetan.mjs spec -w",
+    "typecheck": "node --disable-warning=ExperimentalWarning scripts/build.mjs && tsc --noEmit && civet --typecheck --max-errors 0 -c src/*.civet spec/*.spec.civet spec/examples/*.spec.civet spec/.fixtures/using/*.spec.civet -o /dev/null"
+  },
+  "files": [
+    "bin",
+    "dist",
+    "docs/cli.md",
+    "docs/execution.md",
+    "docs/json-reporter.md",
+    "docs/module-runtime.md",
+    "docs/writing-specs.md",
+    "civetconfig.json",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

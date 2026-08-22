@@ -1,0 +1,5 @@
+{
+  "parseOptions": {
+    "coffeeComment": true
+  }
+}

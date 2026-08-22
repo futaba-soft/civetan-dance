@@ -1,0 +1,7 @@
+import { describe, subject, operator should, eq } from "#civetan"
+
+# List enough cases to cross the limit. Fail exactly two on purpose.
+for i of [0...20]
+  describe `case ${i}`, ->
+    it := subject -> i
+    it should eq (i is 5 or i is 12 ? -1 : i)

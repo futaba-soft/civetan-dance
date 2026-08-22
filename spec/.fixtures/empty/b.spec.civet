@@ -1,0 +1,5 @@
+import { describe } from "#civetan"
+
+# describe alone has no body
+describe "nothing is written", ->
+  return

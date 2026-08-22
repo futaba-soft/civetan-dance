@@ -1,0 +1,8 @@
+import { describe, subject, should, eq } from "civetan-dance"
+
+describe "outputs without limit and fails", ->
+  it := subject ->
+    for i of [0...60000]
+      console.log `out ${i} ${"é".repeat 20}`
+    1
+  it should eq 2

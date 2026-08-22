@@ -1,0 +1,6 @@
+# Declare it here, but run it for each spec file. Letting -u handle it rewrites the same line once per file.
+import { before_all, should, match_inline_snapshot } from "civetan-dance"
+
+before_all -> "from the root hook" should match_inline_snapshot """
+  never rewritten
+"""

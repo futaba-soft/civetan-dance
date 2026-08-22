@@ -1,0 +1,14 @@
+# A spec with no imports. The infix `should` comes from the operators in the same civetconfig.json
+describe "globals", ->
+  it := subject -> 1 + 1
+  it should eq 2
+
+  context "when matchers are also exposed as globals", ->
+    it := subject -> [1, 2, 3]
+    it should include 2
+
+  context "when hooks are also exposed as globals", ->
+    seen .= 0
+    before -> seen++
+    it := subject -> seen
+    it should eq 1

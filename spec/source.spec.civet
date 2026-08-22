@@ -1,0 +1,73 @@
+# Failure reports use a lexical scanner to extract source.
+# Keep strings, comments, and regular expressions out of structure detection.
+import { describe, context, param, given, subject, should, should_not,
+         eq, include, satisfy } from "#civetan"
+import { mask, condense, statement_head } from "../dist/source.js"
+# @ts-expect-error loader hook is internal JavaScript and deliberately has no public declaration
+import { CIVET_VERSION, cache_key } from "../dist/civet.js"
+
+describe "compile cache", ->
+  describe "Civet version", ->
+    it := subject -> CIVET_VERSION
+    it should eq "0.11.16"
+
+  describe "versions that affect compilation", ->
+    key := (identity: { civet: string, node: string, schema: number, config?: string }) ->
+      cache_key "a.civet", "x := 1", {}, identity
+    base := given -> key civet: "c", node: "n", schema: 1
+    it := subject -> [
+      key(civet: "d", node: "n", schema: 1) is base()
+      key(civet: "c", node: "m", schema: 1) is base()
+      key(civet: "c", node: "n", schema: 2) is base()
+      key(civet: "c", node: "n", schema: 1, config: "other") is base()
+    ]
+    it should eq [false, false, false, false]
+
+describe "mask", ->
+  input := param<string>()
+  it := subject -> mask input()
+
+  context "with a string and comment", ->
+    input.is 'x := "a -> b" # c'
+    it "preserves length", (m) -> m.length should eq input().length
+
+  context "with symbols inside a string", ->
+    input.is 'x := "a -> b # c { d }"'
+    it should_not include "->"
+    it should_not include "#"
+    it should_not include "{"
+    it should include '"'          # Keep the quotes themselves.
+
+  context "with a line comment", ->
+    input.is "x := 1 # ignore the rest"
+    it "removes the whole comment", (m) -> m.trim() should eq "x := 1"
+
+  context "with a block comment", ->
+    input.is "x := /* -> */ 1"
+    it should_not include "->"
+
+  context "with division", ->
+    input.is "x := a / b"
+    it should eq "x := a / b"
+
+  context "with a template string", ->
+    input.is "x := `a ${b} c`"
+    it should_not include "$"
+
+describe "condense", ->
+  context "with multiple lines", ->
+    it := subject -> condense "a\n  b\n  c"
+    it should eq "a ; b ; c"
+  context "when the source is too long", ->
+    it := subject -> condense "x".repeat 200
+    it should include "…"
+
+# If any path lacks a source map, a generated line number is applied to the source file and can pass
+# its end. Crashing there prevents the entire file from loading, not just the failure report.
+context "when the line number points outside the file", ->
+  it := subject -> statement_head "spec/source.spec.civet", 99_999, /should/
+  it "returns a line without crashing", (n) -> (typeof n) should eq "number"
+
+context "with a missing line", ->
+  it := subject -> statement_head "spec/source.spec.civet", 0, /should/
+  it "does not crash", (n) -> (typeof n) should eq "number"

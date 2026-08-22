@@ -1,0 +1,9 @@
+# The hook itself returns. Only assertions it does not await remain pending
+import { describe, before_all, subject, should, eq, value_matcher } from "#civetan"
+
+never := value_matcher "settle", -> new Promise ->
+
+describe "a hook that leaves an assertion pending", ->
+  before_all -> 1 should never
+  it := subject -> 1
+  it should eq 1

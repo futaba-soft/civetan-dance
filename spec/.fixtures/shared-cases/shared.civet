@@ -1,0 +1,6 @@
+# This is a helper, not a spec. This case exists once for each spec that imports it.
+import { describe, subject, should, match_snapshot } from "#civetan"
+
+describe "shared", ->
+  it := subject -> "value"
+  it should match_snapshot

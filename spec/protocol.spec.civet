@@ -1,0 +1,177 @@
+# Read a worker transcript before adding its totals. The other end is a child of the same package,
+# but it may run a different civetan version, or the spec itself may touch process.send.
+import { describe, context, param, subject, should, 
+         eq, be, include } from "#civetan"
+import { inspect, blank, SCHEMA, type Event } from "../dist/reporter.js"
+
+start := { type: "run-start", schema: SCHEMA } as Event
+finish := (over: Partial<Record<string, unknown>> = {}): Event =>
+  { type: "run-end", schema: SCHEMA, totals: blank(), failures: [],
+    timed_out: false, duration: 1, ...over } as Event
+why := (...events: unknown[]) => inspect(events, SCHEMA).protocol_error ?? ""
+
+describe "worker transcripts", ->
+  context "when the worker finishes", ->
+    it := subject -> inspect [start, finish()], SCHEMA
+    it "returns run-end", (t) -> t.end?.type should eq "run-end"
+    it "reports no protocol error", (t) -> t.protocol_error should be undefined
+
+  # A worker whose runtime did not start or whose spec did not load never enters a run.
+  context "when the worker never enters a run", ->
+    reason := param -> [] as Event[]
+    it := subject -> inspect reason(), SCHEMA
+
+    context "with a reason", ->
+      reason.is -> [{ type: "file-error", path: "a.spec.civet", message: "boom" }] as Event[]
+      it "accepts the transcript", (t) ->
+        [t.end, t.protocol_error] should eq [undefined, undefined]
+
+    context "with only a runtime failure", ->
+      reason.is -> [{ type: "runtime-error", phase: "setup", message: "boom" }] as Event[]
+      it "accepts the transcript", (t) -> t.protocol_error should be undefined
+
+    context "with no events", ->
+      it "reports that both result and reason are missing", (t) ->
+        (t.protocol_error ?? "") should include "neither a result nor a reason"
+
+  context "with only one boundary event", ->
+    it := subject -> [why(start), why(finish())]
+    it "rejects either missing boundary", (both) ->
+      both.0 should include "one run-end"
+      both.1 should include "one run-start"
+
+  context "with duplicate run-start events", ->
+    it := subject -> why start, start, finish()
+    it "rejects the transcript", (e) -> e should include "one run-start"
+
+  # Missing this check adds stale totals and produces NaN.
+  context "when only run-end has a different version", ->
+    it := subject -> why start, finish schema: SCHEMA - 1
+    it "rejects it even when run-start matches", (e) -> e should include "event schema"
+
+  context "when an event follows run-end", ->
+    it := subject -> why start, finish(), { type: "note", level: "info", text: "…" }
+    it "rejects the transcript", (e) -> e should include "after run-end"
+
+  context "with an unknown event", ->
+    it := subject -> [why(start, { type: "gossip" }, finish()), why(start, null, finish())]
+    it "rejects both unknown types and invalid values", (both) ->
+      both.0 should include "does not know"
+      both.1 should include "not an event"
+
+  context "when run-end is malformed", ->
+    it := subject -> [
+      why(start, finish totals: { ...blank(), passed: undefined })
+      why(start, finish totals: { ...blank(), passed: -1 })
+      why(start, finish failures: "nope")
+      why(start, finish timed_out: "yes")
+    ]
+    it "rejects every error before adding totals", (all) ->
+      all.0 should include "totals.passed"
+      all.1 should include "totals.passed"
+      all.2 should include "failures"
+      all.3 should include "timed_out"
+
+  # The checks below validate event contents and compare them with totals. The checks above only
+  # inspect type names, so a file-error with a numeric message would crash at e.message.split.
+  context "when a required event field is malformed", ->
+    it := subject -> [
+      why(start, { type: "file-error", path: "a.civet", message: 1 }, finish())
+      why(start, { type: "note", level: "shout", text: "…" }, finish())
+      why(start, { type: "hook-error", hook: "during", scope: "s", depth: 0, message: "m" },
+        finish())
+      why(start, { type: "output", path: "a", stream: "syslog", text: "…" }, finish())
+      why(start, { type: "group", name: "g", depth: 1.5 }, finish())
+      why(start, { type: "case", name: "c", full: "c", file: "a.civet", path: "c",
+        depth: 0, status: "passed", duration: 1 }, finish totals: { ...blank(), passed: 1 })
+    ]
+    it "rejects every error before the reporter sees it", (all) ->
+      all.0 should include "file-error whose message"
+      all.1 should include "note whose level"
+      all.2 should include "hook-error whose hook"
+      all.3 should include "output whose stream"
+      all.4 should include "group whose depth"
+      all.5 should include "case whose path"
+
+  # The root depth is -1. A before_all there reports failure at that depth, so 0 is not the minimum.
+  context "when a root hook fails", ->
+    it := subject -> why start,
+      { type: "hook-error", hook: "before_all", scope: "", depth: -1, message: "boom" }
+      finish totals: { ...blank(), hook_errors: 1 }
+    it "accepts depth -1", (e) -> e should eq ""
+
+  context "when an optional case field is malformed", ->
+    body := (over: Record<string, unknown>) =>
+      { type: "case", name: "c", full: "c", file: "a.civet", path: ["c"], depth: 0,
+        status: "passed", duration: 1, ...over }
+    it := subject -> [
+      why(start, body(location: { file: "a", line: "x" }), finish totals: { ...blank(), passed: 1 })
+      why(start, body(story: [{ kind: "Given" }]), finish totals: { ...blank(), passed: 1 })
+      why(start, body(failure: { kind: "assertion", message: "m" }),
+        finish totals: { ...blank(), passed: 1 })
+    ]
+    it "rejects values the reporter cannot render", (all) ->
+      for e of all
+        e should include "cannot render"
+
+  # A transcript tells the same run twice: totals accumulated during the run and individual events.
+  # If they disagree, one is false and there is no way to know which one.
+  context "when totals and events disagree", ->
+    passed := (n: number) => Array.from { length: n }, (_, i) =>
+      { type: "case", name: `c${i}`, full: `c${i}`, file: "a.civet", path: [`c${i}`],
+        depth: 0, status: "passed", duration: 1 }
+    it := subject -> [
+      why(start, ...passed(2), finish totals: { ...blank(), passed: 3 })
+      why(start, ...passed(3), finish totals: { ...blank(), passed: 2 })
+      why(start, { type: "hook-error", hook: "before_all", scope: "s", depth: 0, message: "m" },
+        finish())
+    ]
+    it "rejects both missing and excess events", (all) ->
+      all.0 should include "events add up to 2"
+      all.1 should include "events already show 3"
+      all.2 should include "hook_errors"
+
+  # The parent may discard events. Missing cases are then expected, so relax only that check.
+  # Discarding events cannot create excess cases, so keep that check strict.
+  context "when events have been discarded", ->
+    short := [start, finish totals: { ...blank(), passed: 3 }]
+    it := subject ->
+      [inspect(short, SCHEMA, false).protocol_error, inspect(short, SCHEMA).protocol_error]
+    it "accepts known discards and rejects unknown gaps", (both) ->
+      both.0 should be undefined
+      (both.1 ?? "") should include "events add up to 0"
+
+  # Counts can match while failure identities differ. --failed uses these identities to filter the
+  # next run, so a mismatched transcript describes a different run with the same failure count.
+  context "when counts match but failure identities do not", ->
+    fell := (name: string) =>
+      { type: "case", name, full: name, file: "a", path: [name], depth: 0,
+        status: "failed", duration: 1 }
+    ref := (name: string) => ({ file: "a", path: [name] })
+    it := subject ->
+      [
+        why(start, fell("a"), fell("b"),
+          finish failures: [ref("a"), ref("b"), ref("c")], totals: { ...blank(), failed: 2 })
+        why(start, fell("a"),
+          finish failures: [ref("nobody")], totals: { ...blank(), failed: 1 })
+      ]
+    it "rejects mismatches in either direction", (both) ->
+      both.0 should include "none of its events reported"
+      both.1 should include "run-end does not"
+
+  # Identity can collapse in two ways. A display name flattens structure into one string, while path
+  # alone cannot distinguish same-named cases in different specs. Both rerun a different case.
+  context "with a different case that reads the same", ->
+    at := (file: string, path: string[]) =>
+      { type: "case", name: path.-1, full: path.join(" "), file, path, depth: 0,
+        status: "failed", duration: 1 }
+    one := { ...blank(), failed: 1 }
+    it := subject -> [
+      # Different structure: "c" under describe "a b", and a > b > c.
+      why(start, at("x", ["a b", "c"]), finish failures: [{ file: "x", path: ["a", "b", "c"] }], totals: one)
+      # Different files: two specs contain cases with the same name.
+      why(start, at("x", ["a", "c"]), finish failures: [{ file: "y", path: ["a", "c"] }], totals: one)
+    ]
+    it "rejects both as different cases", (both) ->
+      for e of both
+        e should include "run-end does not"

@@ -1,0 +1,6 @@
+import { describe, subject, operator should, eq } from "#civetan"
+import { gone } from "./lib/gone.civet"   # the explicit .civet file is missing
+
+describe "missing .civet files", ->
+  it := subject -> gone
+  it should eq 1

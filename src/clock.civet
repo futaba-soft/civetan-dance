@@ -1,0 +1,164 @@
+/** A clock the spec advances explicitly. */
+import { stub } from "./spy.civet"
+
+type Timer = {
+  id: number
+  at: number
+  every?: number
+  frame?: boolean
+  fn: Function
+  args: unknown[]
+  seq: number
+}
+
+type Stopped = {
+  now: number
+  start: number
+  timers: Timer[]
+  next_id: number
+  seq: number
+  moving: boolean
+  real: { setTimeout: typeof setTimeout }
+}
+
+stopped: Stopped? .= undefined
+
+FRAME := 16
+
+/** Delay to the next shared 16 ms frame boundary. */
+until_frame := (state: Stopped): number => FRAME - ((state.now - state.start) % FRAME)
+
+/** Use a real macrotask to drain promise continuations between fake timers. */
+# Held from before any clock was installed. Reading `setTimeout` here instead would read
+# whatever is installed now, and waiting on a timer only `advance_ms` can move would be a
+# wait nothing ends.
+real_set_timeout := globalThis.setTimeout
+
+settled := (): Promise<void> =>
+  real := stopped?.real.setTimeout ?? real_set_timeout
+  new Promise<void> (resolve) => real (=> resolve()), 0
+
+/** Install the fake clock before a case schedules timers. */
+export install_clock := (): boolean =>
+  # Nested stop_clock calls share the outer queue; only its owner releases it.
+  return false if stopped
+  begin := Date.now()
+  state: Stopped := {
+    now: begin, start: begin, timers: [], next_id: 1, seq: 0, moving: false
+    real: { setTimeout: globalThis.setTimeout }
+  }
+  stopped = state
+
+  add := (fn: Function, ms: unknown, args: unknown[], extra: Partial<Timer> = {}): number =>
+    id := state.next_id++
+    delay := Number(ms) or 0
+    state.timers.push {
+      id, at: state.now + Math.max(0, delay), fn, args, seq: state.seq++, ...extra
+    }
+    id
+  drop := (id: unknown): void =>
+    at := state.timers.findIndex (t) => t.id is id
+    state.timers.splice at, 1 if at >= 0
+    return
+
+  replace := (): void =>
+    stub globalThis as any, {
+      setTimeout: (fn: Function, ms?: unknown, ...args: unknown[]) => add fn, ms, args
+      clearTimeout: drop
+      setInterval: (fn: Function, ms?: unknown, ...args: unknown[]) =>
+        add fn, ms, args, { every: Math.max(1, Number(ms) or 0) }
+      clearInterval: drop
+    }
+
+    # Do not add rAF capabilities the runtime did not already expose.
+    if typeof (globalThis as any).requestAnimationFrame is "function"
+      stub globalThis as any, {
+        requestAnimationFrame: (fn: Function) => add fn, until_frame(state), [], { frame: true }
+      }
+    if typeof (globalThis as any).cancelAnimationFrame is "function"
+      stub globalThis as any, { cancelAnimationFrame: drop }
+    # Keep Date.now(), new Date(), and Date() on the same clock without changing other APIs.
+    real_date := globalThis.Date
+    stub globalThis as any, {
+      Date: new Proxy real_date, {
+        construct: (target: any, args: any[], new_target: any) =>
+          # `args.length ? [x] : args` reads as optional element access, so it is spelled out
+          made .= args
+          made = [state.now] unless args.length
+          Reflect.construct target, made, new_target
+        apply: => new real_date(state.now).toString()
+        get: (target: any, name: string | symbol, receiver: any) =>
+          return (=> state.now) if name is "now"
+          Reflect.get target, name, receiver
+      }
+    }
+    # Also cover modules that captured the Date constructor before installation.
+    stub real_date as any, { now: => state.now }
+    return
+
+  # Do not leave the ownership marker set after a partial installation.
+  try
+    replace()
+  catch failed
+    stopped = undefined
+    throw failed
+  return true
+
+missing := (what: string): Error =>
+  new Error `${what} needs a stopped clock. Write stop_clock() in the describe first,`
+    + " so that the clock is stopped before the case schedules anything"
+
+/**
+ * Move the clock `ms` milliseconds, running what falls due on the way.
+ *
+ * Visits each due instant in order and settles promise work between callbacks.
+ */
+export advance_ms := async (ms: number): Promise<void> =>
+  state := stopped
+  throw missing "advance_ms" unless state
+  unless Number.isFinite(ms) and ms >= 0
+    throw new Error `advance_ms ${ms}: only a number of milliseconds, zero or more, can pass`
+  # Concurrent advances would race on the queue and final time.
+  if state.moving
+    throw new Error "advance_ms was called while another advance_ms was still moving the"
+      + " clock — from inside a timer's callback, or from a second one started alongside"
+      + " it. Let the first one finish first: `await` it before asking for more time"
+  # `until` is a Civet loop keyword, so the moment being moved to is spelled out
+  deadline := state.now + ms
+  state.moving = true
+  try
+    await move state, deadline
+  finally
+    state.moving = false
+  return
+
+move := async (state: Stopped, deadline: number): Promise<void> =>
+  loop
+    ready := state.timers.filter (t: Timer) => t.at <= deadline
+    ready.sort (a: Timer, b: Timer) => (a.at - b.at) or (a.seq - b.seq)
+    due := ready.0
+    unless due
+      break
+    state.now = due.at
+    if due.every
+      due.at += due.every
+      due.seq = state.seq++
+    else
+      state.timers.splice state.timers.indexOf(due), 1
+    # `x ? [y] : z` reads as optional element access, so the two arms are written out
+    params .= due.args
+    params = [state.now] if due.frame
+    due.fn(...params)
+    await settled()
+  # Never move backwards if a callback advanced the clock indirectly.
+  state.now = Math.max state.now, deadline
+  await settled()
+  return
+
+/** Number of scheduled fake timers. */
+export pending_timers := (): number => stopped?.timers.length ?? 0
+
+/** Release a clock owned by the completed case; nested stop_clock calls own nothing. */
+export release_clock := (installed = true): void =>
+  stopped = undefined if installed
+  return

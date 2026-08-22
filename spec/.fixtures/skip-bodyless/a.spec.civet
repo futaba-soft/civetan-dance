@@ -1,0 +1,9 @@
+# This keeps cases that do not run in the list. A skip without a body means
+# "skipped in this run", not "not written yet (todo)"
+import { describe, subject, should, eq } from "civetan-dance"
+
+describe "a case without a body", ->
+  it := subject -> 1
+  it should eq 1
+  it.skip "skip in this environment"
+  it "is not written yet"

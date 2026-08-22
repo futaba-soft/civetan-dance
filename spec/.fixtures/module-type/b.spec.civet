@@ -1,0 +1,5 @@
+import { describe, subject, should, eq } from "../../../dist/index.js"
+
+describe "b", ->
+  it := subject -> 2
+  it should eq 2

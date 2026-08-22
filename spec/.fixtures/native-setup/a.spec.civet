@@ -1,0 +1,5 @@
+import { describe, subject, should, eq } from "civetan-dance"
+
+describe "native setup", ->
+  it := subject -> globalThis.nativeSetupValue
+  it should eq "ready"

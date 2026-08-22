@@ -1,0 +1,1207 @@
+import { AsyncLocalStorage } from "node:async_hooks"
+import { fileURLToPath } from "node:url"
+import { relative } from "node:path"
+import {
+  condense, read_decl, read_override, source_lines, statement_head, type Src,
+} from "./source.civet"
+import { restore_spies } from "./spy.civet"
+import {
+  set_active_spec, settle_interceptions, unreached,
+  intercept_module as declare_interception,
+  type Interception,
+} from "./intercept.civet"
+import { current_phase, inside_execution, set_phase } from "./context.civet"
+import { flush_snapshots, set_case, set_new_snapshots, set_update_mode } from "./snapshot.civet"
+import {
+  reporters, blank, case_id, SCHEMA, stdout, type CaseRef, type Event, type Out,
+  type Reporter, type ReporterName, type Status, type Style, type Totals,
+} from "./reporter.civet"
+
+SELF := fileURLToPath import.meta.url
+
+import {
+  detailed, diff, is_action, is_soft, is_throw_error, show, type ActionMatcher, type Applicable,
+  type Awaitable, type Matcher, type MatchResult, type ValueMatcher,
+  is_matcher, inspects, refuses_negation } from "./matcher.civet"
+export * from "./matcher.civet"
+/**
+ * Which module a name resolves to, said before anything imports it.
+ * Must be declared at the spec's top level.
+ */
+export intercept_module := (specifier: string, interception: Interception): void =>
+  unless current.file
+    throw new Error `intercept_module "${specifier}" belongs at the top of the spec, not`
+      + " inside a describe or context. It is settled before the file is read, so it is not"
+      + " one suite's to arrange"
+  declare_interception specifier, interception
+export * from "./spy.civet"
+export { match_snapshot } from "./snapshot.civet"
+export { advance_ms } from "./clock.civet"
+import { install_clock, release_clock } from "./clock.civet"
+
+/**
+ * Stops the clock before each case in this group and restores it afterwards.
+ */
+export stop_clock := (): void =>
+  # Nested groups release only clocks they installed.
+  mine .= false
+  before ->
+    mine = false
+    mine = install_clock()
+    return
+  after ->
+    release_clock mine
+    return
+  return
+import { match_inline_snapshot as inline } from "./snapshot.civet"
+export match_inline_snapshot := (expected: string) => inline expected, caller()
+
+type Thunk = () => Awaitable<unknown>
+
+# ═══ Source locations ═══════════════════════════════════════════════════
+source_at := (frame: string | undefined): Src | undefined =>
+  # Remove the stack-frame wrapper first; paths may contain spaces.
+  bare := (frame ?? "").trim()
+    .replace(/^at\s+/, "")
+    .replace(/^.*?\((.*)\)$/, "$1")
+  m := /^(.*):(\d+):(\d+)$/.exec bare
+  return undefined unless m
+  [, file, line] := m
+  path .= file
+  try
+    path = fileURLToPath path if path.startsWith "file:"
+  catch
+    return undefined
+  try
+    return {
+      text: (source_lines(path)[Number(line) - 1] ?? "").trim()
+      at: `${path.split("/").pop()}:${line}`
+      path
+      line: Number line
+    }
+  catch
+    return undefined
+
+# Defer stack rendering until failure; source_lines caches each file during collection.
+site_of := (e: Error): Src | undefined =>
+  stack := e.stack?.split("\n").slice(1) ?? []
+  source_at stack.find (f) => not f.includes SELF
+
+caller := (): Src | undefined => site_of new Error()
+
+/** Assertion location, captured lazily as an Error to avoid rendering passing stacks. */
+type Site = Src | Error | undefined
+located := (s: Site): Src | undefined =>
+  s instanceof Error ? head_of site_of s : s
+
+HOME := SELF.slice 0, SELF.lastIndexOf("/") + 1
+is_ours := (f: string) => f.includes HOME
+decl_of := (src: Src | undefined, kw: string) =>
+  src ? read_decl(src.path, src.line, kw) : { bound: undefined, body: undefined }
+
+thrown_at := (e: unknown): Src | undefined =>
+  stack := (e as Error)?.stack?.split("\n").slice(1) ?? []
+  # Prefer spec code, then fall back to application code.
+  source_at stack.find (f) => f.includes(".civet:") and not is_ours f
+    ?? source_at stack.find (f) => not is_ours(f) and not f.includes "node:"
+
+ASSERTION := /\bshould(_not)?\b/
+
+head_of := (src: Src | undefined): Src | undefined =>
+  return src unless src
+  line := statement_head src.path, src.line, ASSERTION
+  return src if line is src.line
+  {
+    text: (source_lines(src.path)[line - 1] ?? "").trim()
+    at: `${src.at.replace(/:\d+$/, "")}:${line}`
+    path: src.path
+    line
+  }
+
+# ═══ Definition tree ═══════════════════════════════════════════════════
+interface Step
+  kind: "Given" | "Param" | "Subject"
+  label?: string
+  src?: string
+  bound?: string
+  slot?: Slot
+interface Mode
+  only?: boolean
+  skip?: boolean
+  todo?: boolean
+interface Example extends Mode
+  name: string
+  body: () => unknown
+  where?: Src
+type Around = (run: () => Promise<void>) => Awaitable<unknown>
+interface SuiteHook
+  body: Thunk
+  where?: Src
+interface Group extends Mode
+  name: string
+  parent?: Group
+  /** Internal ownership boundary; invisible in names and reporter depth. */
+  file?: boolean
+  /** Set on a file group when something inside it asked to be the only thing that runs. */
+  focus?: boolean
+  expects_error: Set<string>
+  children: (Group | Example)[]
+  before: Thunk[]
+  after: Thunk[]
+  /** Disposers for values owned by this group's givens. */
+  release: Thunk[]
+  before_all: SuiteHook[]
+  after_all: SuiteHook[]
+  around: Around[]
+  steps: Step[]
+
+root: Group := {
+  name: "", children: [], before: [], after: [], release: [], before_all: [], after_all: [],
+  around: [], steps: [], expects_error: new Set
+}
+has_only .= false
+current: Group .= root
+running: Group[] .= []
+# run() may not be re-entered, and a tree may not be discarded or added to from under one.
+run_active .= false
+
+/** Tracks async work left behind by a timed-out run. */
+in_run := new AsyncLocalStorage<object>
+
+# The definition tree is immutable while a run or its abandoned async work holds it.
+collecting := (what: string): void =>
+  if run_active
+    throw new Error `${what} only works while a spec is being collected. The run has`
+      + " already started, so anything added now could not be chosen or scheduled with"
+      + " the rest"
+  if in_run.getStore()
+    throw new Error `${what} was called by asynchronous work left behind by a completed run.`
+      + " Its definitions cannot be added to the next run"
+  return
+generation .= 0
+
+# Bundled function names are not stable enough for reporting, grep, or --failed.
+MANGLED := /\$[0-9a-f]{6,}/
+named_after := (f: Function): string =>
+  called := (f as { displayName?: string }).displayName ?? f.name
+  return called if called and not MANGLED.test called
+  throw new Error `describe received an unstable function name`
+    + ` (${called ? `'${called}'` : "empty"}). Pass an explicit string:`
+    + " describe \"…\", ->"
+
+define := (name: string | Function, body: () => void, mode: Mode): void =>
+  collecting "describe"
+  g: Group := {
+    name: typeof name is "string" ? name : named_after name
+    parent: current, expects_error: new Set
+    children: [], before: [], after: [], release: [], before_all: [], after_all: [],
+    around: [], steps: [], ...mode
+  }
+  if mode.only
+    has_only = true
+    focus_here()
+  current.children.push g
+  prev := current
+  current = g
+  try
+    body()
+  finally
+    current = prev
+  return
+
+export interface Describe
+  (name: string | Function, body: () => void): void
+  /** Run only this describe */
+  only(name: string | Function, body: () => void): void
+  /** Skip this describe */
+  skip(name: string | Function, body: () => void): void
+
+export describe: Describe := Object.assign(
+  (name: string | Function, body: () => void) => define(name, body, {}),
+  {
+    only: (name: string | Function, body: () => void) => define(name, body, { only: true })
+    skip: (name: string | Function, body: () => void) => define(name, body, { skip: true })
+  },
+)
+export context := describe
+
+/** @internal Add an invisible ownership boundary for one spec file. */
+export begin_file := (name: string): (() => void) =>
+  collecting "begin_file"
+  g: Group := {
+    name, parent: root, file: true, expects_error: new Set
+    children: [], before: [], after: [], release: [], before_all: [], after_all: [], around: [], steps: []
+  }
+  root.children.push g
+  previous := current
+  current = g
+  # An interception is one spec's, so which spec is being read is part of registering one.
+  set_active_spec name
+  () =>
+    current = previous
+    try
+      # Resolve top-level interceptions after the spec finishes loading.
+      settle_interceptions name
+    finally
+      set_active_spec undefined
+    return
+
+# ═══ param / given: preconditions ═══════════════════════════════════════
+export before := (fn: Thunk): void =>
+  collecting "before"
+  current.before.push fn
+  return
+export after := (fn: Thunk): void =>
+  collecting "after"
+  current.after.push fn
+  return
+export before_all := (fn: Thunk): void =>
+  collecting "before_all"
+  current.before_all.push { body: fn, where: caller() }
+  return
+export after_all := (fn: Thunk): void =>
+  collecting "after_all"
+  current.after_all.push { body: fn, where: caller() }
+  return
+export around := (fn: Around): void =>
+  collecting "around"
+  current.around.push fn
+  return
+
+/**
+ * A value that inner contexts can override. Without a default, every case must set it.
+ */
+export interface Param<T>
+  (): T
+  # `is` is an operator in Civet, so only the declaration is quoted (the output is a plain is)
+  /** Turn it in an inner context */
+  "is"(factory: () => Awaitable<T>): void
+  "is"(value: T): void
+
+/**
+ * A precondition made fresh for each case and shared by its inner contexts.
+ */
+export interface Given<T>
+  (): T
+
+interface Slot
+  name: string
+  declared_in: Group
+  required: boolean
+  set_in: Set<Group>
+  fired_at: number
+  order: number
+
+slots: Slot[] := []
+
+is_thenable := (x: unknown): x is Promise<unknown> =>
+  !!x and typeof (x as any).then is "function"
+# Avoid leaking RegExp.lastIndex between tests.
+fresh_re := (re: RegExp) => new RegExp re.source, re.flags
+
+make := <T>(base: (() => Awaitable<T>) | undefined, slot: Slot, turnable = true) =>
+  overrides := new Map<Group, () => Awaitable<T>>
+  cached: { gen: number, v: T }? .= undefined
+  fresh := () => cached?.gen is generation
+  # Suite hooks may not observe a value cached by an earlier case.
+  case_scoped := () =>
+    return unless current_phase() is "suite-hook"
+    why := `${slot.name} belongs to one case, and before_all / after_all run outside`
+      + " every case. Hold what a suite shares in a plain variable instead"
+    throw new Error why
+  factory := () =>
+    f .= base
+    for i .= running.length - 1; i >= 0; i--
+      o := overrides.get running[i]
+      if o
+        f = o
+        break
+    throw new Error `${slot.name} has not been set` unless f
+    slot.fired_at = generation
+    f
+  force := (): Promise<T> =>
+    case_scoped()
+    return cached!.v if fresh()
+    (cached = { gen: generation, v: await factory()() }).v
+  get := (() =>
+    case_scoped()
+    return cached!.v if fresh()
+    v := factory()()
+    if is_thenable v
+      throw new Error(
+        `${slot.name} is async. Declare it before the param / given / subject that uses it`)
+    (cached = { gen: generation, v: v as T }).v
+  ) as Param<T>
+  # After collection, current no longer identifies the intended context.
+  only_while_defining := () =>
+    return unless run_active
+    why := `${slot.name}.is only works while the spec is being defined. From a hook or`
+      + " a case it binds to every context at once, so use a plain variable instead"
+    throw new Error why
+  note_override := () =>
+    slot.set_in.add current
+    at := caller()
+    src := at and read_override(at.path, at.line)
+    current.steps.push { kind: "Param", src, bound: slot.name, slot }
+    return
+  get.is =
+    if turnable
+      (x: (() => Awaitable<T>) | T) =>
+        only_while_defining()
+        overrides.set(current, typeof x is "function" ? (x as () => Awaitable<T>) : () => x)
+        note_override()
+    else
+      () =>
+        throw new Error `${slot.name} is a given, not a param, so no context turns it.`
+          + " Declare it with param if an inner context has to change it"
+  # A given owns disposable values for the lifetime of one case.
+  release := (): Promise<void> =>
+    return unless fresh()
+    held := cached!.v as any
+    close := held?.[Symbol.asyncDispose] ?? held?.[Symbol.dispose]
+    await close.call held if typeof close is "function"
+    return
+  Object.assign get, { force, release }
+
+# Params and givens share construction; only params accept context overrides.
+declare := <T>(keyword: "param" | "given", base: (() => Awaitable<T>) | undefined,
+               turnable: boolean, decl: Src | undefined) =>
+  { bound, body: src } := decl_of decl, keyword
+  slot: Slot := {
+    name: bound ?? keyword
+    declared_in: current
+    # A given always brought its own factory; only an empty param is waiting to be set.
+    required: not base and turnable
+    set_in: new Set
+    fired_at: -1
+    order: slots.length
+  }
+  slots.push slot
+  current.steps.push { kind: turnable ? "Param" : "Given", src, bound, slot }
+  get := make base, slot, turnable
+  # Defer missing-param errors until they can be attributed to a case.
+  before =>
+    await get.force() if base or slot.set_in.size
+  # Only givens imply ownership.
+  current.release.push (=> await get.release()) unless turnable
+  get
+
+/**
+ * A value inner contexts override; without a default every case must set it.
+ */
+export function param<T>(factory: () => Awaitable<T>): Param<Awaited<T>>
+export function param<T>(value: T): Param<T>
+export function param<T>(): Param<T>
+export function param<T>(x?: (() => Awaitable<T>) | T): Param<T>
+  collecting "param"
+  base := arguments.length is 0 ? undefined
+    : typeof x is "function" ? (x as () => Awaitable<T>)
+    : () => x as T
+  declare "param", base, true, caller()
+
+/**
+ * A precondition made fresh for each case.
+ */
+export function given<T>(factory: () => Awaitable<T>): Given<Awaited<T>>
+  collecting "given"
+  declare("given", factory, false, caller()) as unknown as Given<Awaited<T>>
+
+# ═══ subject: what the test is about ════════════════════════════════════
+SUBJECT := Symbol "civetan.subject"
+export interface Subject<T>
+  /** it() — the subject's value */
+  (): T
+  /** it "loses their licence", -> … — runs the subject, then the body */
+  (name: string, body: (v: T) => unknown): void
+  /** it "not written yet" — a name and nothing else is a case still to be written */
+  (name: string): void
+  /** Run only this case */
+  only(name: string, body: (v: T) => unknown): void
+  /** Skip this case */
+  skip(name: string, body: (v: T) => unknown): void
+  /** Register a skipped case without a body; unlike a bodyless `it`, this is not a todo. */
+  skip(name: string): void
+  /** Internal: runs the subject and returns the resolved value */
+  force(): Promise<T>
+  readonly [SUBJECT]: true
+
+export function subject<T>(act: () => Awaitable<T>): Subject<Awaited<T>>
+export function subject<T>(label: string, act: () => Awaitable<T>): Subject<Awaited<T>>
+export function subject<T>(a: string | (() => Awaitable<T>), b?: () => Awaitable<T>)
+  collecting "subject"
+  act := (typeof a is "function" ? a : b)!
+  decl := caller()
+  { bound, body: src } := decl_of decl, "subject"
+  slot: Slot := {
+    name: bound ?? "subject"
+    declared_in: current
+    required: false
+    set_in: new Set
+    fired_at: -1
+    order: slots.length
+  }
+  slots.push slot
+  current.steps.push { kind: "Subject", label: typeof a is "string" ? a : undefined, src, bound, slot }
+  base := make act, slot
+
+  expects_error := (g: Group, path: string): boolean =>
+    return true if g.expects_error.has path
+    g.parent ? expects_error(g.parent, path) : false
+  run_named := async (owner: Group, path: string, body: (v: T) => unknown) =>
+    if body.length
+      await body await base.force()
+      return
+    try
+      await base.force()
+    catch e
+      throw e unless expects_error owner, path
+    await (body as () => unknown)()
+    return
+  s := ((name?: string, body?: (v: T) => unknown) =>
+    return base() if name is undefined
+    # A name with nothing under it is a case someone means to write
+    return register name, (=> undefined), caller(), { todo: true, skip: true } unless body
+    owner := current
+    where := caller()
+    register name, (=> await run_named(owner, where?.path ?? "", body)), where
+  ) as Subject<T>
+  s.force = base.force
+  named := (mode: Mode) => (name: string, body?: (v: T) => unknown) =>
+    owner := current
+    where := caller()
+    register name, (=> await run_named(owner, where?.path ?? "", body!)), where, mode
+  s.only = named { only: true }
+  s.skip = named { skip: true }
+  Object.defineProperty s, SUBJECT, { value: true }
+  s
+
+is_subject := (x: unknown): x is Subject<unknown> =>
+  typeof x is "function" and (x as any)[SUBJECT] is true
+
+# ═══ Assertions ═════════════════════════════════════════════════════════
+export type Phase = "setup" | "around" | "body" | "assertion" | "cleanup"
+interface PhaseError
+  phase: Phase
+  error: unknown
+PRIORITY: Phase[] := ["setup", "around", "body", "assertion", "cleanup"]
+PHASE_LABEL: Record<Phase, string> := {
+  setup: "setup", around: "around", body: "body", assertion: "assertion", cleanup: "after"
+}
+# Include the constructor name for non-expectation errors.
+describe_error := (e: unknown) =>
+  return String e unless e instanceof Error
+  # Except our own: an expectation already reads as one, and naming it says nothing
+  return e.message if e instanceof ExpectationError
+  named := e.constructor?.name
+  named and named !== "Object" ? `${named}: ${e.message}` : e.message
+
+/** @internal How a failed assertion travels from a matcher to the runner. */
+export class ExpectationError extends Error
+  result?: MatchResult
+  negated = false
+  where?: Src
+  @(message: string, result?: MatchResult, negated = false, where?: Src)
+    super message
+    @result = result
+    @negated = negated
+    @where = where
+
+# Used by the CLI to detect files that registered no cases.
+registered .= 0
+/** @internal The CLI counts what a file registered, to notice one that registered none. */
+export cases_registered := (): number => registered
+
+/** Private identity token used by the CLI to detect duplicate civetan installations. */
+Object.defineProperty describe, Symbol.for("civetan-dance.module-identity"),
+  value: Object.freeze {}
+  enumerable: false
+
+register := (name: string, body: () => unknown, where = caller(), mode: Mode = {}): void =>
+  collecting "it"
+  # After the guard, the way `define` does it. Setting it first would let an `it.only`
+  # that was refused for running mid-run still narrow the next run down to nothing.
+  if mode.only
+    has_only = true
+    focus_here()
+  current.children.push { name, body, where, ...mode }
+  registered++
+  return
+
+complain := (desc: string, r: MatchResult, negated: boolean): string =>
+  head := "actual" in r
+    ? `expected ${show r.actual} ${negated ? "not to" : "to"} ${desc}`
+    : `expected ${negated ? "not to" : "to"} ${desc}`
+  r.detail ? `${head}  (${r.detail})` : head
+
+pending: Promise<void>[] .= []
+soft_failures: unknown[] .= []
+
+verdict := (desc: string, r: MatchResult, negated: boolean, at?: Site, soft = false) =>
+  return if r.pass !== negated
+  e := new ExpectationError complain(desc, r, negated), r, negated, located at
+  if soft
+    soft_failures.push e
+    return
+  throw e
+
+judge := (desc: string, result: Awaitable<MatchResult>, negated: boolean,
+          at: Site, soft: boolean): void =>
+  if is_thenable result
+    pending.push (result as Promise<MatchResult>).then (r) => verdict desc, r, negated, at, soft
+    return
+  verdict desc, result as MatchResult, negated, at, soft
+  return
+
+/** it should eq X — applied to a subject, this registers one case */
+export function should<T>(s: Subject<T>, m: NoInfer<Applicable<T>>): void
+/** it should throw_error E — the subject is passed to the matcher as a thunk, not run */
+export function should(s: Subject<unknown>, m: ActionMatcher): void
+/** (-> f()) should throw_error E */
+export function should(action: () => unknown, m: ActionMatcher): void
+/** x should eq y — judged on the spot */
+export function should<T>(actual: T, m: NoInfer<Applicable<T>>): void
+export function should(actual: any, m: Matcher<any>): void
+  if arguments.length < 2
+    throw new Error '`should` is not configured as a Civet operator. Add "operators": '
+      + '["should", "should_not"] to civetconfig.json, or run `civetan --init`'
+  assert_with actual, m, false, new Error()
+
+export function should_not<T>(s: Subject<T>, m: NoInfer<Applicable<T>>): void
+export function should_not(s: Subject<unknown>, m: ActionMatcher): void
+export function should_not(action: () => unknown, m: ActionMatcher): void
+export function should_not<T>(actual: T, m: NoInfer<Applicable<T>>): void
+export function should_not(actual: any, m: Matcher<any>): void
+  if arguments.length < 2
+    throw new Error '`should_not` is not configured as a Civet operator. Add "operators": '
+      + '["should", "should_not"] to civetconfig.json, or run `civetan --init`'
+  assert_with actual, m, true, new Error()
+
+/**
+ * Diagnoses an unfinished matcher factory or plain predicate passed to `should`.
+ */
+not_a_matcher := (m: unknown): string =>
+  if typeof m is "function"
+    called := (m as Function).name || "it"
+    return `a function went where a matcher goes. If ${called} is a matcher that takes`
+      + ` arguments, it needs them: ${called} … . If it is a plain predicate, satisfy`
+      + " turns one into a matcher"
+  `should needs a matcher on the right, not ${show m}`
+
+assert_with := (actual: any, m: Matcher<any>, negated: boolean, at: Site): void =>
+  # A negated throw matcher cannot provide an error to its inspection body.
+  complaint :=
+    if not is_matcher m
+      not_a_matcher m
+    else if negated and inspects m
+      "throw_error with a body asks the error a question, and should_not leaves no error"
+        + " to ask. Drop the body, or assert on the error in its own case"
+    else if negated and refuses_negation m
+      refuses_negation(m)!
+    else ""
+  shown := (m as any)?.desc ?? (
+    typeof m is "function" ? ((m as Function).name or "…") : show m)
+  name := `${negated ? "should not" : "should"} ${shown}`
+  if complaint
+    # Register matcher misuse as a case failure instead of aborting collection.
+    # Everything from here to the end of the misuse and subject branches needs the location
+    # now rather than later: it names the case, and `expects_error` keys on its path.
+    return register name, (=> throw new Error complaint), located at unless run_active
+    throw new Error complaint
+  if is_subject actual
+    # This registers a case. Doing that from a hook or a case body would add to the very
+    # array the runner is walking, so the value has to be taken out of the subject first.
+    if run_active
+      throw new Error `${name} on a subject defines a case, so it only works while the`
+        + " spec is being defined. Inside a hook or a case, assert on it() instead"
+    where := located at
+    current.expects_error.add where?.path ?? "" if not negated and is_throw_error m
+    # Applying a matcher to a subject defines a case.
+    return register name, (=>
+      r := is_action(m)
+        ? await m.test(() => actual.force())
+        : await (m as ValueMatcher<any>).test(await actual.force())
+      verdict m.desc, r, negated, where, is_soft m
+      return
+    ), where
+  unless inside_execution()
+    // Registered as a failing case, not thrown: a throw here happens while the tree is
+    // still being built and takes the whole file down.
+    return register name, (=>
+      throw new Error(
+        "`should` here runs once while the file loads, not once per case. "
+        + 'Move it inside `it "…", -> …`, or apply it to a subject')
+    ), located at
+  # The one hot path: one assertion in a case body. It hands the Error along unread.
+  judge(
+    m.desc
+    is_action(m) ? m.test(actual as () => unknown) : (m as ValueMatcher<any>).test(actual)
+    negated, at, is_soft m
+  )
+
+# ═══ The runner ═════════════════════════════════════════════════════════
+# Exclude synthetic root and file groups from public case paths.
+names_of := (chain: Group[]): string[] =>
+  chain.filter((g) => g !== root and not g.file).map (g) => g.name
+
+# Shared helpers belong to the spec that imported them, which also owns snapshots and replay IDs.
+owner_of := (chain: Group[], g: Group): string =>
+  (g.file ? g.name : chain.findLast((x) => !!x.file)?.name) ?? ""
+
+/**
+ * Whether `.only` narrows this chain, asked of the file it is in.
+ *
+ * A worker holds one file and can never see another's `.only`, so a focus that reached
+ * across files would mean one thing in parallel and another under -j 1. Registering
+ * outside a file — a programmatic run() — has no file to ask, and falls back to the run.
+ */
+focus_of := (chain: Group[]): boolean =>
+  owner := chain.findLast((x) => !!x.file)
+  owner ? !!owner.focus : has_only
+
+/** Mark the file being read as focused, from wherever inside it `.only` was written. */
+focus_here := (): void =>
+  g: Group? .= current
+  while g
+    if g.file
+      g.focus = true
+      return
+    g = g.parent
+  return
+
+# Only a param can be unset: a given always brought its own factory.
+unset_params := (chain: Group[]): string[] =>
+  slots
+    .filter (s) => s.required and chain.includes s.declared_in
+    .filter (s) => not chain.some (g) => s.set_in.has g
+    .map (s) => s.name
+
+# Promise.race limits waiting but cannot stop the underlying work.
+CLEANUP_LIMITED := new Set ["after", "after_all", "cleanup", "close"]
+/** @internal How a passed deadline travels from a hook or case to the runner. */
+export class TimeoutError extends Error
+  @(what: string, ms: number)
+    # The parentheses cannot be omitted. A bare call takes the whole ternary as its argument.
+    where := CLEANUP_LIMITED.has(what)
+      ? " (the cleanup limit, shared by after, after_all and close)"
+      : " (-t / --timeout raises it)"
+    super `${what} did not finish within ${ms}ms${where}`
+
+deadline := <T>(work: Promise<T>, ms: number, what: string): Promise<T> =>
+  return work unless ms > 0
+  let timer: ReturnType<typeof setTimeout>
+  Promise.race [
+    work.finally => clearTimeout timer
+    new Promise<never> (_, reject) =>
+      timer = setTimeout(() => reject(new TimeoutError(what, ms)), ms)
+  ]
+
+export interface RunOptions
+  /** Filter by name, matched against describe-through-case joined together */
+  grep?: RegExp
+  /** Run these file/path case IDs. Composes with grep. */
+  only?: CaseRef[]
+  /** Time limit per case, in ms. 0 disables it */
+  timeout?: number
+  /** Time limit for after, in ms */
+  cleanup_timeout?: number
+  /** Re-record snapshots */
+  update_snapshots?: boolean
+  /**
+   * `--failed` was asked for, whether or not a memo answered. A run that skipped cases
+   * cannot tell an untouched snapshot from an obsolete one, and asking is what decides
+   * that — not whether there turned out to be anything to replay.
+   */
+  failed_only?: boolean
+  /** Whether a case with no record may write one and pass. Defaults to allowing it. */
+  new_snapshots?: "allow" | "fail"
+  /** Output shape */
+  reporter?: ReporterName | Reporter
+  /** Where the reporter writes. Defaults to stdout */
+  out?: Out
+  /** Escapes are only worth emitting for whoever owns the terminal */
+  color?: boolean
+  /** "failures" keeps passing cases out of the output entirely */
+  detail?: "all" | "failures"
+  /** Show how long a case took once it exceeds this many ms */
+  slow?: number
+  /** Files that never produced results. The caller loads specs, so only it can know */
+  file_errors?: { path: string, message: string }[]
+  /**
+   * The module runtime never came up. One failure, not one per file: nothing was loaded,
+   * so no single spec is the one that could not run.
+   */
+  runtime_errors?: { phase: "setup" | "close", message: string }[]
+  /** Close the bootstrap/module plugin before the final event is emitted. */
+  finalize?: () => Promise<void>
+  /**
+   * Anything the spec printed, filled by the caller while it holds the streams. Drained
+   * after every case, so each line is attributed to whatever produced it.
+   */
+  captured?: { stream: "stdout" | "stderr", text: string }[]
+
+export interface Summary extends Totals
+  /** The failed cases, in the order they were reported. What --failed keeps */
+  failures: CaseRef[]
+  /** Something is still running. Whatever it touches next cannot be trusted */
+  timed_out: boolean
+  duration: number
+
+run_body := (options: RunOptions): Promise<Summary> =>
+  # Partial runs update reached snapshots without deleting untouched entries.
+  set_update_mode !!options.update_snapshots,
+    not options.grep and not options.only and not options.failed_only and not has_only
+  set_new_snapshots options.new_snapshots !== "fail"
+  style: Style := {
+    color: options.color ?? false, detail: options.detail ?? "all", slow: options.slow
+  }
+  report: Reporter := typeof options.reporter is "object"
+    ? options.reporter
+    : reporters[options.reporter ?? "documentation"](options.out ?? stdout, style)
+  emit := (e: Event) =>
+    report.progress? e      # in one process the two orders are the same
+    report.on e
+    return
+  limit := options.timeout ?? 5000
+  cleanup_limit := options.cleanup_timeout ?? 2000
+  totals := blank()
+  timed_out .= false
+  failures: CaseRef[] := []
+  began := performance.now()
+
+  caught := options.captured
+  # Emitted next to the case that produced it, so the two are never far apart
+  spill := (path: string) =>
+    return unless caught?.length
+    # Work that timed out is still running. Attributing its output to whichever case
+    # happens to be next would be a lie, so it goes no further than here
+    if timed_out
+      caught.length = 0
+      return
+    for stream of ["stdout", "stderr"] as const
+      text := caught.filter((c) => c.stream is stream).map((c) => c.text).join ""
+      emit { type: "output", path, stream, text } if text
+    caught.length = 0
+    return
+
+  place := (src: Src | undefined) =>
+    src ? { file: relative(process.cwd(), src.path), line: src.line } : undefined
+
+  # Compute selection once so case status and suite-hook activation agree.
+  verdicts := new Map<Example, Status>
+  wanted := new Set<Group>
+  # --failed uses file/path IDs because joined names are ambiguous.
+  asked := options.only and new Set options.only.map (c) => case_id c
+  survey := (g: Group, chain: Group[], prefix: string, dropped: boolean): boolean =>
+    ch := [...chain, g]
+    here := g is root or g.file ? prefix : `${prefix}${g.name} `
+    trail := names_of ch
+    file := relative process.cwd(), owner_of(chain, g)
+    off := dropped or !!g.skip
+    any .= false
+    for c of g.children
+      if "children" in c
+        # Taken out of the condition on purpose: survey fills the maps as it goes, so it
+        # has to be called for every group, not only until one of them says yes.
+        hit := survey c, ch, here, off
+        any = any or hit
+        continue
+      focused := focus_of(ch) ? (c.only or ch.some((x) => x.only)) : true
+      matched := (not options.grep or fresh_re(options.grep).test(here + c.name))
+        and (not asked or asked.has case_id { file, path: [...trail, c.name] })
+      status: Status? :=
+        off or c.skip ? (c.todo ? "todo" : "skipped") :
+        not focused ? "excluded" :
+        not matched ? "filtered" : undefined
+      if status
+        verdicts.set c, status
+      else
+        any = true
+    wanted.add g if any
+    any
+
+  suite_hooks := async (
+    kind: "before_all" | "after_all", hooks: SuiteHook[], scope: string, trail: string[],
+    owner: string, depth: number, hook_limit: number,
+  ): Promise<boolean> =>
+    failed .= false
+    for hook of hooks
+      errors: unknown[] := []
+      pending = []
+      soft_failures = []
+      # Suite hooks use separate async state; snapshots belong to the spec running the hook.
+      running = []
+      set_case owner or (hook.where?.path ?? ""), trail, kind
+      set_phase "suite-hook"
+      expired .= false
+      try
+        try
+          await deadline Promise.resolve(hook.body()), hook_limit, kind
+        catch error
+          errors.push error
+          if error instanceof TimeoutError
+            timed_out = true
+            expired = true
+        # Do not wait again for work that already exceeded the deadline.
+        unless expired
+          # Bound unawaited assertions separately from the hook body.
+          try
+            for result of await deadline(Promise.allSettled(pending), hook_limit, kind)
+              errors.push result.reason if result.status is "rejected"
+          catch error
+            errors.push error
+            timed_out = true if error instanceof TimeoutError
+          errors.push ...soft_failures
+      finally
+        pending = []
+        soft_failures = []
+        set_phase "definition"
+        running = []
+      for error of errors
+        failed = true
+        totals.hook_errors++
+        thrown := thrown_at error
+        where .= hook.where
+        if error instanceof ExpectationError
+          where = error.where ?? hook.where
+        else
+          where = thrown ?? hook.where
+        emit {
+          type: "hook-error", hook: kind, scope, depth
+          message: describe_error error
+          location: place where
+        }
+      spill hook.where ? relative(process.cwd(), hook.where.path) : ""
+    failed
+
+  walk := (
+    g: Group, hooks: Thunk[], afters: Thunk[], arounds: Around[],
+    chain: Group[], steps: Step[], depth: number, prefix: string, dropped: boolean,
+    stopped: boolean,
+  ) =>
+    emit { type: "group", name: g.name, depth } if g !== root and not g.file
+    hs := [...hooks, ...g.before]
+    af := [...g.after, ...g.release, ...afters]   # innermost first, and holdings last
+    ar := [...arounds, ...g.around]
+    ch := [...chain, g]
+    st := [...steps, ...g.steps]
+    here := g is root or g.file ? prefix : `${prefix}${g.name} `
+    trail := names_of ch
+    off := dropped or !!g.skip
+    # Do not prepare suites whose cases cannot run.
+    active := g !== root and not timed_out and not stopped and wanted.has g
+    scope := g.file ? relative(process.cwd(), g.name) : `${prefix}${g.name}`.trim()
+    # The owning spec determines snapshot paths and --failed IDs.
+    owner := owner_of chain, g
+    where_from := relative process.cwd(), owner
+    # Emit one file event in both serial and worker runs.
+    emit { type: "file", path: where_from } if g.file
+    all_before := g.file ? [...root.before_all, ...g.before_all] : g.before_all
+    blocked := stopped or (active and
+      await suite_hooks "before_all", all_before, scope, trail, owner, depth, limit)
+    for c of g.children
+      # Reset interception ownership for each case or child suite.
+      set_active_spec owner or undefined
+      if "children" in c
+        await walk c, hs, af, ar, ch, st, depth + (c.file ? 0 : 1), here, off, blocked
+        continue
+      full := here + c.name
+      path := [...trail, c.name]
+      base := {
+        type: "case" as const, name: c.name, full, file: where_from, path, depth: depth + 1
+      }
+      # Fall back to the declaration file when no spec owns the case.
+      home := owner or (c.where?.path ?? "")
+
+      # Selection status takes precedence over a failed before_all.
+      status: Status? := verdicts.get(c) ?? (blocked ? "blocked" : undefined)
+      if status
+        totals[status]++
+        emit { ...base, status, duration: 0 }
+        continue
+
+      # Skip later cases because timed-out work still shares this process.
+      if timed_out
+        totals.skipped++
+        emit { ...base, status: "skipped", duration: 0 }
+        continue
+
+      unset := unset_params ch
+      if unset.length
+        totals.failed++
+        failures.push { file: where_from, path }
+        emit {
+          ...base, status: "failed", duration: 0, location: place c.where
+          failure: {
+            kind: "error"
+            message: `param has not been set: ${unset.join ", "}`
+              + `  (write ${unset[0]}.is … in this context)`
+            extras: []
+          }
+        }
+        continue
+
+      running = ch
+      set_case home, path
+      generation++
+      pending = []
+      soft_failures = []
+      set_phase "case"
+      started := performance.now()
+      errors: PhaseError[] := []
+      fail := (phase: Phase, error: unknown) => errors.push { phase, error }
+      settle := (phase: Phase) =>
+        rest := pending
+        pending = []
+        # Bound assertions that the case started without awaiting.
+        cap := phase is "cleanup" ? cleanup_limit : limit
+        try
+          for r of await deadline(Promise.allSettled(rest), cap, phase)
+            fail phase, r.reason if r.status is "rejected"
+        catch e
+          fail phase, e
+          timed_out = true if e instanceof TimeoutError
+        for e of soft_failures
+          fail phase, e
+        soft_failures = []
+        return
+      ran .= 0
+      core := () =>
+        ran++
+        try
+          try
+            for h of hs
+              await h()
+          catch e
+            fail "setup", e
+            return
+          try
+            await c.body()
+          catch e
+            fail "body", e
+        finally
+          await settle "assertion"
+        return
+      # Always restore the definition phase after a case.
+      try
+        try
+          wrapped := ar.reduceRight<() => Promise<void>>(
+            (next, wrap) => () =>
+              await wrap next
+              return
+            core
+          )
+          await deadline wrapped(), limit, "case"
+          unless ran is 1
+            fail "around", new Error(
+              `around called run() ${ran} times (it must call it exactly once)`)
+        catch e
+          fail(e instanceof TimeoutError ? "body" : "around", e)
+          timed_out = true if e instanceof TimeoutError
+        await settle "assertion"
+        # Validate interceptions after case-local imports have had a chance to run.
+        left := unreached()
+        if left.length
+          fail "assertion", new Error `no call reached ${left.join ", "};`
+            + " the declared interception was not used"
+        for fn of af
+          try
+            await deadline Promise.resolve(fn()), cleanup_limit, "after"
+          catch e
+            fail "cleanup", e
+            timed_out = true if e instanceof TimeoutError
+          finally
+            await settle "cleanup"
+        // The tool's cleanup wraps the user's: spies stay until every after has run.
+        for e of restore_spies()
+          fail "cleanup", e
+      finally
+        set_phase "definition"
+        # Prevent late callbacks from using this case's interception state.
+        set_active_spec undefined
+      duration := performance.now() - started
+
+      # Attribute output to the owning spec rather than the declaration file.
+      if errors.length is 0
+        totals.passed++
+        emit { ...base, status: "passed", duration }
+        spill where_from
+        continue
+      totals.failed++
+      failures.push { file: where_from, path }
+      # Report the earliest failing phase as the primary error.
+      ordered := [...errors].sort (a, b) => PRIORITY.indexOf(a.phase) - PRIORITY.indexOf(b.phase)
+      e := ordered[0].error
+
+      last := new Map<Slot | undefined, number>
+      st.forEach (x, i) =>
+        last.set x.slot, i if x.slot
+        return
+      shown := st.filter (x, i) =>
+        (x.kind !== "Subject" or x.slot?.fired_at is generation) and
+          (not x.slot or last.get(x.slot) is i)
+      by_order := (k: string) =>
+        shown.filter((x) => x.kind is k)
+             .sort (a, b) => (a.slot?.order ?? 0) - (b.slot?.order ?? 0)
+      # The settings this case ran under, then the world they built, then the act.
+      story := [
+        ...by_order "Param"
+        ...by_order "Given"
+        ...shown.filter (x) => x.kind is "Subject"
+      ].map (step) =>
+        kind: step.kind
+        text: (step.label ? `${step.label}  (${step.src})` : step.src ?? "")
+          + (step.bound and step.bound !== "it" ? ` → ${step.bound}` : "")
+
+      # Assertions point to their expression; exceptions point to the throwing frame.
+      where := e instanceof ExpectationError
+        ? (e.where ?? c.where)
+        : (thrown_at(e) ?? c.where)
+      compared := e instanceof ExpectationError and not e.negated and e.result and
+        "actual" in e.result and "expected" in e.result ? e.result : undefined
+      # Rendered once each: these are the two most expensive things in a failure
+      want := compared ? detailed compared.expected : undefined
+      got := compared ? detailed compared.actual : undefined
+      emit {
+        ...base, status: "failed", duration, story
+        location: place where
+        then: where?.text
+        failure: {
+          kind: e instanceof ExpectationError ? "assertion" : "error"
+          message: describe_error e
+          expected: want?.text
+          actual: got?.text
+          expected_truncated: want?.truncated || undefined
+          actual_truncated: got?.truncated || undefined
+          diff: compared
+            ? diff(compared.expected, compared.actual)?.map (l) =>
+                op: l.tag is "-" ? "delete" as const
+                  : l.tag is "+" ? "insert" as const : "equal" as const
+                text: l.text
+            : undefined
+          extras: ordered.slice(1).map (x) =>
+            phase: PHASE_LABEL[x.phase]
+            message: describe_error x.error
+        }
+      }
+      spill where_from
+    if active
+      all_after := g.file ? [...g.after_all, ...root.after_all] : g.after_all
+      await suite_hooks "after_all", all_after, scope, trail, owner, depth, cleanup_limit
+    return
+
+  emit { type: "run-start", schema: SCHEMA }
+  # Whatever the specs printed while loading belongs to no case
+  spill ""
+  for r of options.runtime_errors ?? []
+    totals.runtime_errors++
+    emit { type: "runtime-error", phase: r.phase, message: r.message }
+  broken := options.file_errors ?? []
+  for b of broken
+    totals.file_errors++
+    emit { type: "file-error", path: b.path, message: b.message }
+  survey root, [], "", false
+  await walk root, [], [], [], [], [], -1, "", false, false
+  # The spec files this run reached, so a snapshot file no case opened can be recognised.
+  ran: string[] := []
+  for c of root.children
+    ran.push c.name if "children" in c and c.file
+  # Do not write snapshots while timed-out work may still mutate values.
+  nothing := { written: 0, obsolete: [] as string[], dropped: [] as string[],
+               conflicts: [] as string[] }
+  snaps := timed_out ? nothing : flush_snapshots(ran)
+  emit { type: "note", level: "info", text: "Snapshots updated" } if snaps.written
+  if snaps.dropped.length
+    emit { type: "note", level: "info", text:
+      `${snaps.dropped.length} snapshot files are no longer used and were removed` }
+  if snaps.obsolete.length
+    emit { type: "note", level: "warn", text:
+      `${snaps.obsolete.length} snapshots are no longer used (-u tidies them up)` }
+  if snaps.conflicts.length
+    emit { type: "note", level: "warn", text:
+      `${snaps.conflicts.length} files changed while this run was reading them, so what it`
+      + ` recorded was not written: ${snaps.conflicts.join ", "}` }
+  # Every note comes before run-end, so a consumer can stop reading there
+  if timed_out
+    emit { type: "note", level: "warn", text: "Work that timed out has not been stopped."
+      + " The rest of this file was not run, its snapshots were not written,"
+      + " and anything the stray work prints is dropped" }
+  # Close the module runtime before run-end, using the cleanup limit.
+  if options.finalize
+    try
+      await deadline Promise.resolve(options.finalize()), cleanup_limit, "close"
+    catch error
+      totals.runtime_errors++
+      if error instanceof TimeoutError
+        # Flush output before marking later disposer work as untracked.
+        spill ""
+        timed_out = true
+      emit { type: "runtime-error", phase: "close", message: describe_error error }
+  spill ""
+  duration := performance.now() - began
+  emit { type: "run-end", schema: SCHEMA, totals, failures, timed_out, duration }
+  { ...totals, failures, timed_out, duration }
+
+/** Run the collected tree. Shared runner state permits only one run at a time. */
+export run := (options: RunOptions = {}): Promise<Summary> =>
+  throw new Error "run() is already in progress" if run_active
+  run_active = true
+  try
+    await in_run.run {}, => run_body options
+  finally
+    run_active = false
+
+/** @internal Return a rollback function for definitions added while loading one spec. */
+export mark := () =>
+  collecting "mark"
+  children := root.children.length
+  before_hooks := root.before.length
+  after_hooks := root.after.length
+  releases := root.release.length
+  before_all_hooks := root.before_all.length
+  after_all_hooks := root.after_all.length
+  arounds := root.around.length
+  steps := root.steps.length
+  count := slots.length
+  only := has_only
+  expected := new Set root.expects_error
+  () =>
+    root.children.length = children
+    root.before.length = before_hooks
+    root.after.length = after_hooks
+    root.release.length = releases
+    root.before_all.length = before_all_hooks
+    root.after_all.length = after_all_hooks
+    root.around.length = arounds
+    root.steps.length = steps
+    slots.length = count
+    has_only = only
+    root.expects_error.clear()
+    root.expects_error.add x for x of expected
+    current = root
+    return
+
+/** Clear collected definitions between programmatic runs. */
+export reset := (): void =>
+  throw new Error "reset() cannot be called while run() is in progress" if run_active
+  # Reject resets from asynchronous work left behind by a completed run.
+  if in_run.getStore()
+    throw new Error "reset() was called by work a finished run left behind. It would"
+      + " discard what the next run is being given"
+  registered = 0
+  root.children.length = 0
+  root.before.length = 0
+  root.after.length = 0
+  root.before_all.length = 0
+  root.after_all.length = 0
+  root.around.length = 0
+  root.steps.length = 0
+  # Drop top-level given disposers from the previous collection.
+  root.release.length = 0
+  slots.length = 0
+  current = root
+  running = []
+  has_only = false
+  root.expects_error.clear()
+  return
+
+void condense

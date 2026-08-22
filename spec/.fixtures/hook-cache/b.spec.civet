@@ -1,0 +1,8 @@
+import { describe, context, subject, should, eq } from "civetan-dance"
+
+# The marker below is not a name this file declares. Only a loader hook registered after
+# civetan can turn it into a value, so whether this file runs says whether that hook was asked.
+describe "a second spec that only a loader hook can complete", ->
+  it := subject -> __HOOK_VALUE__
+  context "when the hook has spoken", ->
+    it should eq process.env.CIVETAN_HOOK_VALUE

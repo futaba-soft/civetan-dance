@@ -1,0 +1,5 @@
+import { describe, subject, should, eq } from "civetan-dance"
+
+describe "slow", ->
+  it := subject -> await new Promise (go) => setTimeout go, 300
+  it "finishes last", -> 1 should eq 1

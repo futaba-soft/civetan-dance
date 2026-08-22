@@ -1,0 +1,5 @@
+# The root all hook runs as a template for each file. If snapshots gather beside this file,
+# every parallel worker writes the same .snap.
+import { before_all, should, match_snapshot } from "civetan-dance"
+
+before_all -> "from the root hook" should match_snapshot

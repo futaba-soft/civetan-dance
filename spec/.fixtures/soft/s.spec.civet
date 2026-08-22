@@ -1,0 +1,11 @@
+import { describe, subject, operator should, soft, throw_error, eq } from "#civetan"
+
+class NoLicense extends Error
+
+# soft does not stop on failure. Both failures are reported in one test case
+describe "soft", ->
+  it := subject -> 1
+  it "both failures are reported", ->
+    (-> throw new NoLicense "unlicensed") should soft throw_error TypeError
+    (-> 2) should soft throw_error NoLicense
+    3 should soft eq 4

@@ -1,0 +1,381 @@
+# The CLI reading specs: extensions, configuration, and what it says when it cannot.
+import { describe, context, given, subject, should, should_not, eq, include, include_properties, have_length, match } from "#civetan"
+import { workspace, once, cli, cli_in, cli_with, PLAIN } from "./support.civet"
+import { existsSync } from "node:fs"
+import { join } from "node:path"
+
+# ── Do not silently pass files that register no test cases. ──────
+# a: empty / b: describe only / c: setup only / d: one todo (this passes)
+empty := once ->
+  w := workspace "empty"
+  try
+    await w.run "-j", "1"
+  finally
+    w.dispose()
+
+empty_parallel := once ->
+  w := workspace "empty"
+  try
+    await w.run()
+  finally
+    w.dispose()
+
+describe "files with no test cases", ->
+  out := given -> await empty()
+
+  describe "reporting", ->
+    it := subject -> out().lines.filter (l) => l.type is "file-error"
+    it "reports three file-errors", (es) -> es should have_length 3
+    it "explains why", (es) -> es.0.message should include "registered no test cases"
+    it "does not include the file with only a todo", (es) ->
+      es.map((e) => e.path).join(" ") should_not include "d.spec.civet"
+
+  describe "totals", ->
+    it := subject -> out().summary.totals
+    it should include_properties passed: 0, failed: 0, todo: 1, file_errors: 3
+
+  context "when the file says to skip", ->
+    it := subject -> out().lines.filter (l) => l.type is "file-error"
+    it "does not treat it as zero", (es) ->
+      es.map((e) => e.path).join(" ") should_not include "e.spec.civet"
+
+  describe "exit code", ->
+    it := subject -> out().code
+    it "shows that execution could not complete", (c) -> c should eq 2
+
+  describe "the same in parallel", ->
+    it := subject -> (await empty_parallel()).summary.totals
+    it should include_properties todo: 1, file_errors: 3
+
+# Do not treat specs that call test cases from another module as empty.
+shared_cases := once ->
+  w := workspace "shared"
+  try
+    { serial: await w.run("-j", "1"), parallel: await w.run() }
+  finally
+    w.dispose()
+
+context "when test cases live in another module", ->
+  out := given -> await shared_cases()
+  describe "serial", ->
+    it := subject -> out().serial.summary.totals
+    it should include_properties passed: 2, file_errors: 0
+  describe "parallel", ->
+    it := subject -> out().parallel.summary.totals
+    it should include_properties passed: 2, file_errors: 0
+
+# civetconfig resolves per file, so the repo root setting does not affect nested packages.
+# Without coffeeComment, `# …` becomes an expression instead of a comment and fails with a
+# meaningless TypeError. The fixture's own text is the input: keep it free of punctuation,
+# or it fails to parse before it can fail to run.
+coffee_comment := once ->
+  w := workspace "coffee-comment"
+  try
+    await w.run "-j", "1"
+  finally
+    w.dispose()
+
+context "when a line meant as a comment becomes an expression", ->
+  it := subject -> await coffee_comment()
+  it "keeps the original error", (r) ->
+    r.lines.find((e: any) => e.type is "file-error").message should include "TypeError"
+  it "says what is missing from which setting", (r) ->
+    message := r.lines.find((e: any) => e.type is "file-error").message
+    message should include "coffeeComment"
+    message should include "civetconfig.json"
+
+# A leading `# ` can also be inside a string. Advice is wrong when the failure has another cause.
+coffee_innocent := once ->
+  w := workspace "coffee-innocent"
+  try
+    await w.run "-j", "1"
+  finally
+    w.dispose()
+
+context "when a leading # has another failure cause", ->
+  it := subject ->
+    (await coffee_innocent()).lines.find (e: any) => e.type is "file-error"
+  it "gives only the original reason", (e) -> e.message should include "boom"
+  it "does not mention coffeeComment", (e) -> e.message should_not include "coffeeComment"
+
+# ── When Node cannot read .ts, fail at startup rather than on the first import. ──────
+# Disable type stripping to create the same state instead of installing an old Node.
+describe "Node that cannot read .ts", ->
+  it := subject ->
+    await cli_with { NODE_OPTIONS: "--no-experimental-strip-types" }, PLAIN
+  it "shows that execution could not complete", (r) -> r.code should eq 2
+  it "gives the reason", (r) -> r.stderr should include "cannot read .ts files"
+  it "gives the required version", (r) -> r.stderr should include "^22.18.0 || >=24.0.0"
+
+# ── Complete relative imports without extensions. ──────────────────────
+# x: no extension / directory / .js specifier, y: missing after completion
+configs := once ->
+  w := workspace "config"
+  try
+    await w.run "-j", "1"
+  finally
+    w.dispose()
+
+describe "civetconfig per file", ->
+  it := subject -> (await configs()).summary.totals
+  it should include_properties passed: 2, failed: 0, file_errors: 0
+
+context "when no operator setting is configured for should", ->
+  it := subject -> await cli "spec/.fixtures/operator-missing", "-r", "json", "-j", "1"
+  it "shows that execution cannot run", (r) -> r.summary.totals.file_errors should eq 2
+  it "shows that the setting is required", (r) ->
+    errors := r.lines.filter (l) => l.type is "file-error"
+    errors.0.message should include "`should` is not configured as a Civet operator"
+    errors.1.message should include "`should_not` is not configured as a Civet operator"
+  it "also shows how to fix it", (r) ->
+    errors := r.lines.filter (l) => l.type is "file-error"
+    errors.0.message should include "civetan --init"
+
+describe 'package.json with "type": "module"', ->
+  it := subject -> await cli "spec/.fixtures/module-type", "-r", "json", "-j", "1"
+  it "runs the tests", (r) -> r.summary.totals.passed should eq 2
+  it "gives the warning once", (r) ->
+    r.stderr.split('should set "type": "module"').length - 1 should eq 1
+
+extensions := once ->
+  w := workspace "ext"
+  try
+    await w.run "-j", "1"
+  finally
+    w.dispose()
+
+describe "relative imports without extensions", ->
+  out := given -> await extensions()
+
+  context "when the import can be completed", ->
+    it := subject -> out().lines.filter (l: any) => l.type is "case"
+    named := (cs: any[], head: string) => cs.find (c: any) => c.full.startsWith head
+    it "resolves no extension, directory, .js, .mjs, and query imports", (cs) ->
+      named(cs, "completing extensions") should include_properties status: "passed"
+    # "." and ".." do not start with ./, but they are relative imports. Bundler code often uses them.
+    it "also completes \".\" when it points to a directory", (cs) ->
+      named(cs, "relative imports that point to directories") should include_properties status: "passed"
+    it "preserves existing extensions", (cs) ->
+      named(cs, "preserving existing extensions") should include_properties status: "passed"
+
+  context "when the import is still missing after completion", ->
+    it := subject ->
+      out().lines.find (l: any) => l.type is "file-error" and l.path.endsWith "y.spec.civet"
+    it "returns Node's original error", (e) -> e.message should include "ERR_MODULE_NOT_FOUND"
+    it "reports the original specifier", (e) -> e.message should include "lib/nowhere"
+    it "lists completed candidates in the hint", (e) ->
+      e.message should include "./x.civet, ./x.ts, ./x/index.civet"
+
+  # If the explicit .civet skips the existence check, the read becomes ENOENT
+  # and loses which file imported it.
+  context "when the explicit .civet file is missing", ->
+    it := subject ->
+      out().lines.find (l: any) => l.type is "file-error" and l.path.endsWith "z.spec.civet"
+    it "appears as a Node resolution error", (e) ->
+      e.message should include "ERR_MODULE_NOT_FOUND"
+    it "names the importing file", (e) -> e.message should include "z.spec.civet"
+
+  context "when the import uses Civetan's own language", ->
+    it := subject -> out().lines.filter (l: any) => l.type is "case"
+    named := (cs: any[], head: string) => cs.find (c: any) => c.full.startsWith head
+    it "reads the neighbouring .civet without an extension", (cs) ->
+      named(cs, "the neighbouring .civet") should include_properties status: "passed"
+    it "tries .civet before .ts", (cs) ->
+      named(cs, "when both .ts and .civet exist") should include_properties status: "passed"
+
+  context "when the JSON has no attribute", ->
+    it := subject -> out().lines.filter (l: any) => l.type is "case"
+    named := (cs: any[], head: string) => cs.find (c: any) => c.full.startsWith head
+    it "reads it", (cs) ->
+      named(cs, "JSON without an attribute") should include_properties status: "passed"
+    # A different object means the Node JSON module cache split.
+    it "gets the same object as the explicit import", (cs) ->
+      named(cs, "the same JSON as the explicit import") should include_properties status: "passed"
+
+# ── When Node cannot read a file, give the TypeScript fix too. ──────────
+# a: import a type without type / b: enum / c: .tsx / d: paths-like alias
+native_ts := once ->
+  w := workspace "native-ts"
+  try
+    { serial: await w.run("-j", "1"), parallel: await w.run() }
+  finally
+    w.dispose()
+
+hint_for := (r: any, file: string) =>
+  r.lines.find((l: any) => l.type is "file-error" and l.path.endsWith file)?.message ?? ""
+
+context "when Node cannot read a file", ->
+  out := given -> await native_ts()
+
+  # file → [Node's original error, every piece of advice added to it]
+  EXPECTED := [
+    ["a.spec.civet", "does not provide an export named", ["separate type-only statement"]]
+    ["b.spec.civet", "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX", ["erasableSyntaxOnly", "--import tsx"]]
+    ["c.spec.civet", "Unknown file extension", ["JSX needs a build step", "--import tsx"]]
+    # Node cannot tell an alias from a package it does not have, so both readings are offered.
+    ["d.spec.civet", "Cannot find package", ["listed in its", "alias"]]
+  ] as [string, string, string[]][]
+
+  for [file, raw, hints] of EXPECTED
+    describe file, ->
+      describe "serial", ->
+        it := subject -> hint_for out().serial, file
+        it "keeps the original error", (m) -> m should include raw
+        for hint of hints
+          it `adds the fix: ${hint}`, (m) -> m should include hint
+      describe "parallel", ->
+        it := subject -> hint_for out().parallel, file
+        it "keeps the original error", (m) -> m should include raw
+        for hint of hints
+          it `adds the fix: ${hint}`, (m) -> m should include hint
+
+# A missing relative import gets different advice from a bare specifier.
+describe "relative import still missing after completion", ->
+  it := subject ->
+    w := workspace "ext"
+    try
+      (await w.run "-j", "1").lines.find (l) => l.type is "file-error"
+    finally
+      w.dispose()
+  it "gives the candidates it tried", (e) -> e.message should include "already tried"
+  it "does not mention packages", (e) -> e.message should_not include "installed"
+
+# ── Argument checks ───────────────────────────────────────────────
+describe "arguments", ->
+  # Use a dedicated test spec so examples/ cannot affect the result.
+  context "when passed --name=value", ->
+    it := subject -> await cli PLAIN, "--jobs=2", "--detail=failures"
+    it "passes", (r) -> r.code should eq 0
+
+  context "when -j is not a whole number", ->
+    it := subject -> await cli PLAIN, "-j", "1.5"
+    it "shows that execution could not complete", (r) -> r.code should eq 2
+    it "gives the reason", (r) -> r.stderr should include "whole number"
+
+  context "when an option appears where a value belongs", ->
+    it := subject -> await cli PLAIN, "-o", "-w"
+    it "rejects it instead of consuming it", (r) -> r.code should eq 2
+
+  context "when --setup is passed without a module adapter", ->
+    it := subject ->
+      w := workspace "native-setup"
+      try
+        await w.run "--setup", join(w.dir, "setup.ts"), "-j", "1"
+      finally
+        w.dispose()
+    it "runs with the native module plugin", (r) ->
+      r.summary.totals should include_properties passed: 1, file_errors: 0
+
+  context "when --project is passed without a module adapter", ->
+    it := subject -> await cli "--project", "."
+    it "gives the reason without running", (r) ->
+      r.code should eq 2
+      r.stderr should include "--project needs --module-adapter"
+
+  context "when the same spec is given twice", ->
+    it := subject -> await cli PLAIN, PLAIN, "-r", "json"
+    it "runs only once", (r) -> r.summary.totals.passed should eq 2
+
+# reset() supports users who call run() twice in one process; the repo has no caller.
+# Only the root all hook was left behind.
+after_reset := once ->
+  w := workspace "reset-hooks"
+  try
+    r := await w.run "--setup", join(w.dir, "setup.civet"), "-j", "1"
+    { r, traced: existsSync join(w.dir, "trace.log") }
+  finally
+    w.dispose()
+
+context "when running after reset", ->
+  out := given -> await after_reset()
+  it := subject -> out()
+  it "does not leave the root all hook behind", (o) -> o.traced should eq false
+  it "runs the case as before", (o) ->
+    o.r.summary.totals should include_properties passed: 1, hook_errors: 0
+
+# The usage text lives in bin/civetan.mjs so `--help` works with nothing installed beside
+# it. docs/cli.md carries the same block, and the two drift unless something says so.
+describe "--help", ->
+  it := subject -> await cli "--help"
+
+  it "prints the usage and stops", (r) ->
+    r.code should eq 0
+    r.stdout should include "civetan [paths...]"
+
+  it "prints what docs/cli.md documents", (r) ->
+    reference := (await import("node:fs")).readFileSync "docs/cli.md", "utf8"
+    block := /```text\n(civetan \[paths[\s\S]*?)```/.exec(reference)?.1 ?? ""
+    r.stdout.trim() should eq block.trim()
+
+describe "--version", ->
+  it := subject -> await cli "--version"
+
+  # Civet is in there because it decides how a spec compiles: the same spec under two
+  # Civet versions is two programs, and a bug report without it is missing half the story.
+  it "names the package, Civet and Node on one line", (r) ->
+    r.code should eq 0
+    r.stdout.trim() should match /^civetan-dance \d+\.\d+\.\d+ \(civet \S+, node v\S+\)$/
+
+# `globalThis` belongs to the process, so a serial run has one answer to give two specs
+# that disagree. Yes is the answer that serves both: what a spec imports for itself is not
+# taken away by names it never reaches for.
+describe "specs that disagree about globals", ->
+  place := once ->
+    w := workspace "mixed-globals"
+    try
+      { serial: await w.text("-j", "1"), parallel: await w.text() }
+    finally
+      w.dispose()
+
+  context "in one process", ->
+    it := subject -> (await place()).serial
+    it "runs both", (r) ->
+      r.code should eq 0
+      r.stdout should include "2 passed"
+
+  context "in a worker each", ->
+    it := subject -> (await place()).parallel
+    it "runs both", (r) ->
+      r.code should eq 0
+      r.stdout should include "2 passed"
+
+# A config that cannot be read is not a failing test. Both ways of running have to say so
+# the same way, and 2 is what the exit codes keep for a run that did not hold together.
+describe "a config that cannot be read", ->
+  place := once ->
+    w := workspace "broken-config"
+    try
+      { serial: await w.text("-j", "1"), parallel: await w.text() }
+    finally
+      w.dispose()
+
+  context "in one process", ->
+    it := subject -> (await place()).serial
+    it "stops with 2 rather than a stack", (r) ->
+      r.code should eq 2
+      r.stderr should_not include "at async"
+
+  context "in a worker", ->
+    it := subject -> (await place()).parallel
+    it "stops with 2 as well", (r) -> r.code should eq 2
+
+# Civet keeps a package.json's settings under "civetConfig" and reads the nearer file
+# first, so writing one beside it would take those out of use without touching them.
+describe "--init beside a package.json that already has Civet settings", ->
+  out := given ->
+    w := workspace "nested-config"
+    try
+      # Keep cwd here; otherwise civetan finds the repository's own config.
+      { said: await cli_in(w.dir, "--init"), left: existsSync join(w.dir, "civetconfig.json") }
+    finally
+      w.dispose()
+
+  describe "what it writes", ->
+    it := subject -> out().left
+    it "writes nothing", (made) -> made should eq false
+
+  describe "what it says", ->
+    it := subject -> out().said
+    it "names the place the settings already live", (r) ->
+      r.code should eq 2
+      r.stderr should include '"civetConfig"."parseOptions"'

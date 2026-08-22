@@ -1,0 +1,6 @@
+# Without coffeeComment this line is an expression rather than a comment
+import { describe, subject, should, eq } from "civetan-dance"
+
+describe "a", ->
+  it := subject -> 1
+  it should eq 1

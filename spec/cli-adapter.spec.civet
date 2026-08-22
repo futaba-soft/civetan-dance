@@ -1,0 +1,305 @@
+# The CLI against a module runtime: the contract, the bundled Vite adapter, and identity.
+import { describe, context, given, subject, should, eq, include, include_properties, have_length } from "#civetan"
+import { workspace, once, cli, note_texts } from "./support.civet"
+import { symlinkSync, existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+
+runtime_close := once ->
+  w := workspace "runtime-close"
+  try
+    { serial: await w.run("--setup", join(w.dir, "setup.ts"), "-j", "1"),
+      parallel: await w.run("--setup", join(w.dir, "setup.ts")) }
+  finally
+    w.dispose()
+
+context "when module runtime close fails", ->
+  out := given -> await runtime_close()
+  for mode of ["serial", "parallel"] as const
+    describe mode, ->
+      result := given -> out()[mode]
+      it := subject -> result()
+      it "reports a structured error before run-end", (r) ->
+        r.lines.at(-2).type should eq "runtime-error"
+        r.lines.at(-1).type should eq "run-end"
+      it "counts it as a module graph failure", (r) ->
+        r.summary.totals should include_properties passed: 1, runtime_errors: 1
+      it "uses exit code 2", (r) -> r.code should eq 2
+
+# leave() ends the process, so a close failure disappears unless it becomes an event first.
+runtime_close_after_failure := once ->
+  w := workspace "runtime-close"
+  w.write "broken.spec.civet", "throw new Error(\"broken fixture\")\n"
+  try
+    await w.run "--setup", join(w.dir, "setup.ts"), "-j", "2"
+  finally
+    w.dispose()
+
+context "when a worker that could not read a spec has a close failure", ->
+  it := subject -> await runtime_close_after_failure()
+  it "reports it instead of discarding it", (r) ->
+    r.lines.filter((e: any) => e.type is "runtime-error") should have_length 2
+  # A worker that could not emit run-end brings no totals.
+  it "counts that worker too", (r) ->
+    r.summary.totals should include_properties runtime_errors: 2, file_errors: 1, passed: 1
+  it "uses exit code 2", (r) -> r.code should eq 2
+
+runtime_hang := once ->
+  w := workspace "runtime-hang"
+  try
+    await w.run "--setup", join(w.dir, "setup.ts"), "-j", "1"
+  finally
+    w.dispose()
+
+context "when module runtime close does not return", ->
+  it := subject -> await runtime_hang()
+  it "stops at the cleanup limit", (r) ->
+    r.lines.find((e: any) => e.type is "runtime-error").message should include "2000ms"
+  it "keeps the case result", (r) ->
+    r.summary.totals should include_properties passed: 1, runtime_errors: 1
+  it "reaches run-end", (r) -> r.lines.at(-1).type should eq "run-end"
+  it "uses exit code 2", (r) -> r.code should eq 2
+
+vite_adapter := once ->
+  w := workspace "vite"
+  modules := join w.dir, "node_modules"
+  mkdirSync modules, recursive: true
+  symlinkSync process.cwd(), join(modules, "civetan-dance"), "dir"
+  symlinkSync join(process.cwd(), "node_modules/vite"), join(modules, "vite"), "dir"
+  try
+    serial := await w.run "--module-adapter", "vite", "--project", w.dir,
+      "--setup", join(w.dir, "setup.ts"), "-j", "1"
+    parallel := await w.run "--module-adapter", "vite", "--project", w.dir,
+      "--setup", join(w.dir, "setup.ts"), "-j", "2"
+    { serial, parallel, closed: existsSync(join(w.dir, "adapter-closed")),
+      disposed: existsSync(join(w.dir, "setup-disposed")) }
+  finally
+    w.dispose()
+
+describe "Vite module adapter", ->
+  out := given -> await vite_adapter()
+
+  describe "serial", ->
+    it := subject -> out().serial
+    it "passes two cases without collection errors", (run) ->
+      run.lines.filter((line) => line.type is "file-error").map((line) => line.message) should eq []
+      run.lines.filter((line) => line.type is "case" and line.status is "failed").map((line) => line.failure.message) should eq []
+      run.summary.totals should include_properties passed: 2, failed: 0, file_errors: 0
+
+  describe "parallel", ->
+    it := subject -> out().parallel
+    it "passes two cases without collection errors", (run) ->
+      run.lines.filter((line) => line.type is "file-error").map((line) => line.message) should eq []
+      run.lines.filter((line) => line.type is "case" and line.status is "failed").map((line) => line.failure.message) should eq []
+      run.summary.totals should include_properties passed: 2, failed: 0, file_errors: 0
+
+  describe "cleanup", ->
+    it := subject -> [out().disposed, out().closed]
+    it "disposes setup before closing the Vite server", (closed) -> closed should eq [true, true]
+
+vite_adapter_failure := once ->
+  w := workspace "vite"
+  modules := join w.dir, "node_modules"
+  mkdirSync modules, recursive: true
+  symlinkSync process.cwd(), join(modules, "civetan-dance"), "dir"
+  symlinkSync join(process.cwd(), "node_modules/vite"), join(modules, "vite"), "dir"
+  w.write "broken.spec.civet", "throw new Error(\"broken fixture\")\n"
+  try
+    run := await cli join(w.dir, "broken.spec.civet"), "-r", "json",
+      "--module-adapter", "vite", "--project", w.dir, "-j", "1"
+    { run, closed: existsSync(join(w.dir, "adapter-closed")) }
+  finally
+    w.dispose()
+
+describe "Vite module adapter collection failure", ->
+  out := given -> await vite_adapter_failure()
+  it := subject -> out()
+  it "reports a file-error and closes the server", ({ run, closed }) ->
+    run.summary.totals should include_properties file_errors: 1
+    closed should eq true
+
+vite_adapter_setup_failure := once ->
+  w := workspace "vite"
+  modules := join w.dir, "node_modules"
+  mkdirSync modules, recursive: true
+  symlinkSync process.cwd(), join(modules, "civetan-dance"), "dir"
+  symlinkSync join(process.cwd(), "node_modules/vite"), join(modules, "vite"), "dir"
+  w.write "broken-setup.ts", "throw new Error(\"broken setup\")\n"
+  try
+    run := await cli w.dir, "-r", "json",
+      "--module-adapter", "vite", "--project", w.dir,
+      "--setup", join(w.dir, "setup.ts"),
+      "--setup", join(w.dir, "broken-setup.ts"), "-j", "1"
+    { run, disposed: existsSync(join(w.dir, "setup-disposed")),
+      closed: existsSync(join(w.dir, "adapter-closed")) }
+  finally
+    w.dispose()
+
+describe "Vite module adapter setup failure", ->
+  out := given -> await vite_adapter_setup_failure()
+  it := subject -> out()
+  it "disposes acquired setup and closes the server being created", ({ disposed, closed }) ->
+    [disposed, closed] should eq [true, true]
+  # Nothing was loaded, so no particular spec failed to load.
+  it "reports once regardless of the number of specs", ({ run }) ->
+    run.summary.totals should include_properties runtime_errors: 1, file_errors: 0
+    run.lines.filter((e: any) => e.type is "runtime-error") should have_length 1
+  it "shows that execution could not complete", ({ run }) -> run.code should eq 2
+
+vite_default_jobs := once ->
+  w := workspace "vite"
+  modules := join w.dir, "node_modules"
+  mkdirSync modules, recursive: true
+  symlinkSync process.cwd(), join(modules, "civetan-dance"), "dir"
+  symlinkSync join(process.cwd(), "node_modules/vite"), join(modules, "vite"), "dir"
+  try
+    await w.run "--module-adapter", "vite", "--project", w.dir,
+      "--setup", join(w.dir, "setup.ts"), "--file-timeout", "9000"
+  finally
+    w.dispose()
+
+# Each process builds the module graph from scratch, so -j only spreads the cold starts.
+context "when a module adapter is set without -j", ->
+  it := subject -> await vite_default_jobs()
+  it "says that it falls back to serial execution", (r) -> note_texts(r) should include "runs serially by default"
+  it "says what is lost", (r) ->
+    note_texts(r) should include "--file-timeout and per-file process isolation are disabled"
+  it "still passes everything", (r) ->
+    r.summary.totals should include_properties passed: 2, failed: 0, file_errors: 0
+
+# Put a second civetan-dance beside the spec. This also happens without an adapter.
+native_duplicate := once ->
+  w := workspace "native-duplicate"
+  stub := join w.dir, "node_modules/civetan-dance"
+  mkdirSync stub, recursive: true
+  writeFileSync join(stub, "package.json"),
+    '{"name":"civetan-dance","type":"module","exports":"./index.mjs"}'
+  # Keep it on one line: in Civet, a continuation `+` becomes another statement after writeFileSync's arguments.
+  writeFileSync join(stub, "index.mjs"),
+    'export const describe = Object.defineProperty(() => {}, Symbol.for("civetan-dance.module-identity"), { value: Object.freeze({}) })\n'
+  try
+    await w.run "-j", "1"
+  finally
+    w.dispose()
+
+context "when a spec grabs another civetan-dance in native mode", ->
+  out := given -> await native_duplicate()
+  it := subject -> out()
+  it "fails before reading the spec", (r) ->
+    r.summary.totals should include_properties runtime_errors: 1, passed: 0
+  it "says what happened", (r) ->
+    r.lines.find((e: any) => e.type is "runtime-error")
+      .message should include "a different copy of 'civetan-dance'"
+  it "uses exit code 2", (r) -> r.code should eq 2
+
+vite_duplicate := once ->
+  w := workspace "vite-duplicate"
+  modules := join w.dir, "node_modules"
+  mkdirSync modules, recursive: true
+  symlinkSync process.cwd(), join(modules, "civetan-dance"), "dir"
+  symlinkSync join(process.cwd(), "node_modules/vite"), join(modules, "vite"), "dir"
+  try
+    await w.run "--module-adapter", "vite", "--project", w.dir, "-j", "1"
+  finally
+    w.dispose()
+
+# Previously, each spec only reported that it had registered no cases.
+context "when a spec grabs another civetan-dance", ->
+  out := given -> await vite_duplicate()
+  message := given -> out().lines.find((e: any) => e.type is "runtime-error").message
+  it := subject -> out()
+  it "fails before reading the spec", (r) ->
+    r.summary.totals should include_properties runtime_errors: 1, file_errors: 0, passed: 0
+  it "says what happened", -> message() should include "a different copy of 'civetan-dance'"
+  it "also gives the fix", -> message() should include "ssr.external"
+  it "uses exit code 2", (r) -> r.code should eq 2
+
+vite_setup_failure_parallel := once ->
+  w := workspace "vite"
+  modules := join w.dir, "node_modules"
+  mkdirSync modules, recursive: true
+  symlinkSync process.cwd(), join(modules, "civetan-dance"), "dir"
+  symlinkSync join(process.cwd(), "node_modules/vite"), join(modules, "vite"), "dir"
+  w.write "broken-setup.ts", "throw new Error(\"broken setup\")\n"
+  try
+    await w.run "--module-adapter", "vite", "--project", w.dir,
+      "--setup", join(w.dir, "broken-setup.ts"), "-j", "2"
+  finally
+    w.dispose()
+
+# Parallel runs create a runtime per worker, so failures also occur per worker.
+context "when module runtime fails to start in parallel", ->
+  it := subject -> await vite_setup_failure_parallel()
+  it "reports the cause as a runtime-error", (r) ->
+    r.lines.filter((e: any) => e.type is "runtime-error" and e.phase is "setup")
+      should have_length 2
+  it "reports the impact as a file-error", (r) ->
+    r.lines.filter((e: any) => e.type is "file-error")
+      .every((e: any) => e.message.includes "never came up") should eq true
+  it "counts the cause and impact separately", (r) ->
+    r.summary.totals should include_properties runtime_errors: 2, file_errors: 2
+  it "uses exit code 2", (r) -> r.code should eq 2
+
+# Check an externally written adapter's contract before starting. A broken adapter that appears
+# as "no cases registered" makes the spec look broken.
+describe "module adapter contract", ->
+  place := once ->
+    w := workspace "adapter-contract"
+    at := (name: string) => join w.dir, name
+    said := (name: string) => cli w.dir, "--module-adapter", at(name), "--color", "never"
+    { w, said }
+
+  context "when the adapter follows the contract", ->
+    it := subject ->
+      { w, said } := await place()
+      await said "good.mjs"
+    it "works with only the two values passed by the host", (r) ->
+      r.code should eq 0
+      r.stdout should include "1 passed"
+
+  context "when the adapter declares no version", ->
+    it := subject ->
+      { said } := await place()
+      await said "no-version.mjs"
+    it "says what to add", (r) ->
+      r.code should eq 2
+      r.stderr should include "does not say which module adapter API"
+      r.stderr should include "export const apiVersion = 1"
+
+  context "when the adapter has the wrong version", ->
+    it := subject ->
+      { said } := await place()
+      await said "old-version.mjs"
+    it "gives both versions", (r) ->
+      r.code should eq 2
+      r.stderr should include "written for module adapter API 0"
+      r.stderr should include "supports 1"
+
+  context "when the runtime lacks a method", ->
+    it := subject ->
+      { said } := await place()
+      await said "half-a-runtime.mjs"
+    it "gives the missing name and the contract location", (r) ->
+      r.code should eq 2
+      r.stderr should include "has no close()"
+      # Point to a place anyone can open. The contract is not in the package, so an installed
+      # file would lead nowhere.
+      r.stderr should include "docs/module-runtime.md"
+      r.stderr should include "https://"
+
+  context "when the factory returns no runtime", ->
+    it := subject ->
+      { said } := await place()
+      await said "nothing.mjs"
+    it "says that it returned nothing", (r) ->
+      r.code should eq 2
+      r.stderr should include "returned nothing instead of a module runtime"
+
+  context "when it is not even a factory", ->
+    it := subject ->
+      { w, said } := await place()
+      r := await said "not-a-factory.mjs"
+      w.dispose()
+      r
+    it "says what to export", (r) ->
+      r.code should eq 2
+      r.stderr should include "{ apiVersion, project, host }"

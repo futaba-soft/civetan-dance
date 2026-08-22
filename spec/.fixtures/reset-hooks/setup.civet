@@ -1,0 +1,13 @@
+# reset() is for collecting twice in the same process; it is not public (get it from #civetan).
+# Calling it from setup is unnatural, but this is the only place to add all hooks to root,
+# and the only place where a leak is visible.
+import { before_all, after_all, reset } from "#civetan"
+import { appendFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
+
+trace := (event: string) =>
+  appendFileSync fileURLToPath(new URL("trace.log", import.meta.url)), `${event}\n`
+
+before_all -> trace "before_all"
+after_all -> trace "after_all"
+reset()

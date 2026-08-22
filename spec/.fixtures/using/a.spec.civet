@@ -1,0 +1,29 @@
+import { describe, context, subject, should, eq } from "#civetan"
+
+# Only Civet's JS mode rejected `using`. The loader leaves it as TypeScript and strips the
+# types last, preserving syntax the running Node understands. See src/adapters/README.md.
+describe "using", ->
+  context "when leaving a scope", ->
+    it := subject ->
+      trace: string[] := []
+      resource := { [Symbol.dispose]() { trace.push "released" } }
+      scope := =>
+        using held = resource
+        trace.push "in use"
+        held
+      scope()
+      trace
+    it "releases the resource immediately", (t) -> t should eq ["in use", "released"]
+
+  # Type annotations do not break it. The loader strips the types and preserves `using`.
+  context "with typed resources", ->
+    it := subject ->
+      opened: number[] := []
+      make := (id: number): { id: number, [Symbol.dispose](): void } =>
+        { id, [Symbol.dispose]() { opened.push id } }
+      scope := =>
+        using a = make 1
+        using b = make 2
+        [a.id, b.id]
+      [scope(), opened]
+    it "releases resources in reverse declaration order", (r) -> r should eq [[1, 2], [2, 1]]

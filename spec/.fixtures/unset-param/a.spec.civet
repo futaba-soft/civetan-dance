@@ -1,0 +1,18 @@
+import { describe, context, param, given, subject, should, eq } from "#civetan"
+
+# A spec defines a case without turning the knobs. It fails before it runs.
+describe "knobs", ->
+  n := param<number>()
+  m := param<number>()
+  doubled := given -> n() * 2
+
+  context "when only one is turned", ->
+    n.is 3
+    it := subject -> doubled()
+    it should eq 6
+
+  context "when both are turned", ->
+    n.is 3
+    m.is 1
+    it := subject -> doubled() + m()
+    it should eq 7

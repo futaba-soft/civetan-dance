@@ -1,0 +1,5 @@
+import { describe, subject, operator should, match_snapshot } from "#civetan"
+
+describe "spacing", ->
+  it := subject -> "value"
+  it should match_snapshot

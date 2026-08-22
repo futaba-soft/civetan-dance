@@ -1,0 +1,10 @@
+import { describe, subject, should, eq, intercept_module } from "#civetan"
+import { go } from "./sut.mjs"
+
+# When the interception target is not a function, the call silently falls through to the
+# original. It cannot report "the interception did not work, so it ran the original."
+intercept_module "./tool.mjs", (original) -> { ...original, run: undefined }
+
+describe "when the interception target is not a function", ->
+  it := subject -> go "axios"
+  it "fails", (r) -> r should eq 1

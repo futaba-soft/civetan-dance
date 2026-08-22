@@ -1,0 +1,42 @@
+import { describe, before_all, after_all, param, given, subject, spy_on,
+         should, eq } from "civetan-dance"
+
+describe "reading param", ->
+  value := param -> 1
+  before_all -> value()
+  it := subject -> 1
+  it should eq 1
+
+describe "writing param", ->
+  value := param -> 1
+  before_all -> value.is 2
+  it := subject -> 1
+  it should eq 1
+
+describe "reading a resolved param", ->
+  value := param -> 1
+  after_all -> value()
+  it := subject -> value()
+  it should eq 1
+
+target := { greet: -> "real" }
+
+describe "using spy_on", ->
+  before_all -> spy_on target, "greet"
+  it := subject -> 1
+  it should eq 1
+
+describe "after spy_on", ->
+  it := subject -> target.greet()
+  it should eq "real"
+
+describe "using should on a subject from a hook", ->
+  it := subject -> 1
+  before_all -> it should eq 1
+  it should eq 1
+
+# An assertion on a bare value passes inside a hook. If it fails, it becomes a hook-error.
+describe "a regular assertion inside a hook", ->
+  before_all -> 1 should eq 1
+  it := subject -> 1
+  it should eq 1

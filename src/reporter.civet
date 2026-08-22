@@ -1,0 +1,435 @@
+/** Event stream shared by runners, workers, and reporters. */
+export SCHEMA := 8
+
+/** Why a case did not run. Kept separate because CI needs to distinguish them. */
+export type Status =
+  "passed" | "failed" | "skipped" | "todo" | "filtered" | "excluded" | "blocked"
+
+export interface Location
+  /** Relative to the working directory, so it is stable and safe to publish */
+  file: string
+  line: number
+
+export interface DiffLine
+  op: "equal" | "delete" | "insert"
+  text: string
+
+export interface Failure
+  kind: "assertion" | "error"
+  message: string
+  /** civetan's own rendering of the values: the raw ones do not survive JSON */
+  expected?: string
+  actual?: string
+  /** The value was too large to render in full. What is here is a prefix */
+  expected_truncated?: boolean
+  actual_truncated?: boolean
+  diff?: DiffLine[]
+  extras: { phase: string, message: string }[]
+
+export interface Step
+  kind: string
+  text: string
+
+/** Stable case identity: owning spec file plus unjoined describe/case path. */
+export interface CaseRef
+  /** Relative to the working directory, so it is stable and safe to publish */
+  file: string
+  /**
+   * The describe names, outermost first, the case's own name last. Unjoined, because
+   * joining cannot tell `describe "a b"` around `"c"` from `describe "a"` around
+   * `describe "b"` around `"c"`.
+   */
+  path: string[]
+
+/** One `CaseRef` written as a string, for use as a key or in a set. */
+export case_id := (c: CaseRef): string => JSON.stringify [c.file, ...c.path]
+
+export interface CaseEvent extends CaseRef
+  type: "case"
+  /** The leaf name, as written */
+  name: string
+  /** The same names joined with spaces: what is printed, and what --grep matches */
+  full: string
+  depth: number
+  status: Status
+  duration: number
+  location?: Location
+  then?: string
+  story?: Step[]
+  failure?: Failure
+
+export interface Totals
+  /** Examples only. A file that never ran is counted separately, not as a failure */
+  passed: number
+  failed: number
+  skipped: number
+  todo: number
+  filtered: number
+  excluded: number
+  /** Never reached, because the before_all of the suite it lives in failed */
+  blocked: number
+  file_errors: number
+  /** before_all / after_all failures, attributed to their suite rather than a case */
+  hook_errors: number
+  /** module plugin / bootstrap teardown failures */
+  runtime_errors: number
+
+export type Event =
+  | { type: "run-start", schema: number }
+  | { type: "file", path: string }
+  | { type: "group", name: string, depth: number }
+  | CaseEvent
+  | { type: "note", level: "info" | "warn", text: string }
+  /** Whatever the spec itself printed. Kept apart so machine output stays parseable */
+  | { type: "output", path: string, stream: "stdout" | "stderr", text: string }
+  /** The file produced no results: it failed to load, or its worker died */
+  | { type: "file-error", path: string, message: string }
+  | { type: "hook-error", hook: "before_all" | "after_all", scope: string,
+      depth: number, message: string, location?: Location }
+  /** The module runtime never came up, or would not go away again */
+  | { type: "runtime-error", phase: "setup" | "close", message: string }
+  | { type: "run-end", schema: number, totals: Totals, failures: CaseRef[],
+      timed_out: boolean, duration: number }
+
+export interface Reporter
+  on(e: Event): void
+  /**
+   * Called as an event arrives rather than in the order it will be told. Only progress
+   * belongs here: the order cases finish in is not the order they are reported in.
+   */
+  progress?(e: Event): void
+
+/** Where a reporter writes. Injected so machine output can go somewhere else entirely. */
+export interface Out
+  line(s: string): void
+  write(s: string): void
+
+export interface Style
+  /** false strips every escape. Decided once, by whoever owns the terminal */
+  color: boolean
+  /** "failures" omits passing cases */
+  detail: "all" | "failures"
+  /** Show how long a case took once it exceeds this many ms. 0 never shows it */
+  slow?: number
+
+export stdout: Out :=
+  line: (s) => console.log s
+  write: (s) => process.stdout.write s
+
+export blank := (): Totals =>
+  { passed: 0, failed: 0, skipped: 0, todo: 0, filtered: 0, excluded: 0, blocked: 0,
+    file_errors: 0, hook_errors: 0, runtime_errors: 0 }
+
+export not_run := (t: Totals) => t.skipped + t.todo + t.filtered + t.excluded
+
+export type RunEnd = Extract<Event, { type: "run-end" }>
+
+export interface Transcript
+  /** Present only for a complete run */
+  end?: RunEnd
+  /** Protocol failure; totals are ignored when set */
+  protocol_error?: string
+
+KINDS := new Set [
+  "run-start", "run-end", "file", "group", "case", "note", "output",
+  "file-error", "hook-error", "runtime-error",
+]
+count := (n: unknown): boolean => Number.isSafeInteger(n) and (n as number) >= 0
+str := (v: unknown): boolean => typeof v is "string"
+# The root depth is -1, and a before_all placed there reports a failure at that depth.
+# The reporter accepts it with `"  ".repeat Math.max(0, d)`.
+deep := (n: unknown): boolean => Number.isSafeInteger(n) and (n as number) >= -1
+finite := (v: unknown): boolean => typeof v is "number" and Number.isFinite v
+yes_no := (v: unknown): boolean => typeof v is "boolean"
+one_of := (xs: string[]) => (v: unknown): boolean =>
+  typeof v is "string" and xs.includes(v as string)
+strs := (v: unknown): boolean => Array.isArray(v) and v.every (x) => typeof x is "string"
+
+STATUSES := ["passed", "failed", "skipped", "todo", "filtered", "excluded", "blocked"]
+
+# Validate every field reporters read across the worker boundary.
+SHAPES: Record<string, Record<string, (v: unknown) => boolean>> :=
+  "run-start": { schema: count }
+  "file": { path: str }
+  "group": { name: str, depth: deep }
+  "case":
+    name: str, full: str, file: str, path: strs, depth: deep, duration: finite
+    status: one_of(STATUSES)
+  "note": { level: one_of(["info", "warn"]), text: str }
+  "output": { path: str, stream: one_of(["stdout", "stderr"]), text: str }
+  "file-error": { path: str, message: str }
+  "hook-error":
+    hook: one_of(["before_all", "after_all"])
+    scope: str, depth: deep, message: str
+  "runtime-error": { phase: one_of(["setup", "close"]), message: str }
+  "run-end": { schema: count, timed_out: yes_no, duration: finite }
+
+# The parts of a case that are there or not there, checked only when they are.
+where_ok := (v: unknown): boolean =>
+  return true if v is undefined
+  return false unless v and typeof v is "object"
+  l := v as Location
+  str(l.file) and count(l.line)
+
+failure_ok := (v: unknown): boolean =>
+  return true if v is undefined
+  return false unless v and typeof v is "object"
+  f := v as Failure
+  return false unless one_of(["assertion", "error"])(f.kind) and str f.message
+  for x of [f.expected, f.actual]
+    return false unless x is undefined or str x
+  unless f.diff is undefined or (Array.isArray(f.diff) and f.diff.every (d) =>
+      !!d and typeof d is "object"
+        and one_of(["equal", "delete", "insert"])(d.op) and str d.text)
+    return false
+  Array.isArray(f.extras) and f.extras.every (x) =>
+    !!x and typeof x is "object" and str(x.phase) and str(x.message)
+
+story_ok := (v: unknown): boolean =>
+  v is undefined or (Array.isArray(v) and v.every (s) =>
+    !!s and typeof s is "object" and str((s as Step).kind) and str((s as Step).text))
+
+# Recompute totals independently from the event stream.
+tally := (seen: Event[]): Totals =>
+  t := blank()
+  # if/else rather than switch: Civet compiles switch through a temporary, and TypeScript
+  # stops narrowing the union the moment the tag goes through one.
+  for e of seen
+    if e.type is "case" then t[e.status]++
+    else if e.type is "hook-error" then t.hook_errors++
+    else if e.type is "runtime-error" then t.runtime_errors++
+    else if e.type is "file-error" then t.file_errors++
+  t
+
+/** Validate a worker transcript, including schema and totals consistency. */
+export inspect := (events: unknown[], schema: number, whole = true): Transcript =>
+  bad := (why: string): Transcript => ({ protocol_error: why })
+  for e of events
+    unless e and typeof e is "object"
+      return bad "the worker sent something that is not an event"
+    kind := (e as { type?: unknown }).type
+    unless typeof kind is "string" and KINDS.has kind
+      return bad `the worker sent an event this one does not know: ${String kind}`
+    fields := e as Record<string, unknown>
+    for [field, ok] of Object.entries SHAPES[kind]
+      unless ok fields[field]
+        return bad `the worker sent a ${kind} whose ${field} is not what a ${kind} has`
+    if kind is "case"
+      c := e as CaseEvent
+      unless where_ok(c.location) and failure_ok(c.failure) and story_ok(c.story)
+          and (c.then is undefined or str c.then)
+        return bad `the worker sent a case (${c.full}) this one cannot render`
+  seen := events as Event[]
+  starts := seen.filter (e) => e.type is "run-start"
+  ends := seen.filter (e) => e.type is "run-end"
+  # Nothing ran. The module runtime never came up, or the file would not load: the worker
+  # says why and leaves, so there is no run to start or to finish.
+  if starts.length is 0 and ends.length is 0
+    told := seen.some (e) => e.type is "file-error" or e.type is "runtime-error"
+    return told ? {} : bad "the worker sent back neither a result nor a reason"
+  return bad `expected one run-start, got ${starts.length}` unless starts.length is 1
+  return bad `expected one run-end, got ${ends.length}` unless ends.length is 1
+  end := ends.0 as RunEnd
+  for s of [starts.0 as { schema: number }, end]
+    unless s.schema is schema
+      return bad `the worker uses event schema ${s.schema}, but this process uses ${schema}: `
+        + "two versions of civetan are installed, or one of them is half upgraded"
+  return bad "the worker kept talking after run-end" unless seen.at(-1) is end
+  t := end.totals as unknown as Record<string, unknown>
+  return bad "run-end carries no totals" unless t and typeof t is "object"
+  for k of Object.keys blank()
+    return bad `run-end totals.${k} is not a count` unless count t[k]
+  unless Array.isArray(end.failures) and end.failures.every (f) =>
+      !!f and typeof f is "object" and str((f as CaseRef).file) and strs (f as CaseRef).path
+    return bad "run-end failures is not a list of cases"
+  return bad "run-end timed_out is not a boolean" unless typeof end.timed_out is "boolean"
+  # Two accounts of the same run: the totals it added up as it went, and the events that
+  # reported each one. Disagreement means one of them is invented, with no way to tell
+  # which — so neither is believed.
+  counted := tally seen
+  totals := end.totals as unknown as Record<string, number>
+  said := counted as unknown as Record<string, number>
+  # Whoever is holding these events may have had too many to keep, and drops the ones that
+  # only describe a case. The ones that carry an outcome of their own are never dropped.
+  for k of ["file_errors", "hook_errors", "runtime_errors"]
+    unless said[k] is totals[k]
+      return bad `run-end says ${k} is ${totals[k]}, but its events add up to ${said[k]}`
+  for k of STATUSES
+    # Fewer events than the run counted is what dropping looks like. More is not: nothing
+    # adds cases to a transcript on the way here.
+    if said[k] > totals[k]
+      return bad `run-end says ${k} is ${totals[k]}, but its events already show ${said[k]}`
+    if whole and said[k] < totals[k]
+      return bad `run-end says ${k} is ${totals[k]}, but its events add up to ${said[k]}`
+  fell := seen.filter((e) => e.type is "case" and e.status is "failed") as CaseEvent[]
+  known := new Set end.failures.map (f) => case_id f
+  for c of fell
+    unless known.has case_id c
+      return bad `the events call ${c.full} a failure, run-end does not`
+  if whole and end.failures.length > fell.length
+    return bad "run-end names failures that none of its events reported"
+  { end }
+
+pad := (d: number) => "  ".repeat Math.max(0, d)
+paint := (on: boolean) => (code: string, s: string) =>
+  on ? `\x1b[${code}m${s}\x1b[0m` : s
+aside := (s: Status) =>
+  s is "todo" ? " (todo)" :
+  s is "filtered" ? " (filtered)" :
+  s is "excluded" ? " (not focused)" :
+  s is "blocked" ? " (blocked)" : ""
+
+export documentation := (out: Out, style: Style): Reporter =>
+  c := paint style.color
+  dim := (s: string) => c "2", s
+  everything := style.detail is "all"
+  # Only the ones worth noticing, so the common case stays a clean list of names
+  took := (ms: number) =>
+    return "" unless style.slow and ms >= style.slow
+    dim ` (${ms >= 1000 ? `${(ms / 1000).toFixed 1}s` : `${Math.round ms}ms`})`
+
+  # Headers wait until something below them is worth printing, so `--detail failures`
+  # does not leave a tree of empty branches behind.
+  stack: { line: string, shown: boolean }[] := []
+  offset .= 0
+  put := (i: number, line: string) =>
+    stack.length = Math.min stack.length, i
+    stack[i] = { line, shown: false }
+    stack.length = i + 1
+    return
+  show_path := () =>
+    for g of stack
+      if g and not g.shown
+        out.line g.line
+        g.shown = true
+    return
+
+  # Several failures in one context share one story. Telling it once is enough — but only
+  # while it is the same context of the same file, and only for failures in a row
+  told .= ""
+  render := (e: CaseEvent) =>
+    p := pad e.depth
+    f := e.failure
+    out.line `${p}${c "31", `✗ ${e.name}`}${took e.duration}`
+    story := e.story ?? []
+    # The context is part of the key, so a matching story elsewhere is still told in full
+    key := JSON.stringify [e.file, e.path.slice(0, -1), story]
+    again := story.length > 0 and key is told
+    told = key
+    if again
+      out.line `${p}  ${dim "↑".padEnd 7} ${dim "same setup"}`
+    else
+      for s of story
+        out.line `${p}  ${dim s.kind.padEnd(7)} ${s.text}`
+    out.line `${p}  ${dim "Then   "} ${e.then ?? e.name}`
+    if f?.diff
+      out.line `${p}     ${c "31", "- expected"}  ${c "32", "+ actual"}`
+      for l of f.diff
+        tag := l.op is "delete" ? "-" : l.op is "insert" ? "+" : " "
+        code := l.op is "delete" ? "31" : l.op is "insert" ? "32" : "2"
+        out.line `${p}     ${c code, `${tag} ${l.text}`}`
+    else if f
+      out.line `${p}     ${c "31", f.message}`
+    if e.location
+      out.line `${p}     ${dim `${e.location.file}:${e.location.line}`}`
+    for x of f?.extras ?? []
+      out.line `${p}     ${c "31", `…and ${x.phase}: ${x.message}`}`
+    return
+
+  on: (e) =>
+    if e.type is "file"
+      told = ""
+      offset = 1
+      put 0, dim e.path
+      show_path() if everything
+    else if e.type is "group"
+      put e.depth + offset, `${pad e.depth}${e.name}`
+      show_path() if everything
+    else if e.type is "case"
+      if e.status is "failed"
+        show_path()
+        render e
+      else
+        told = ""      # only a run of failures shares a story
+      if e.status !== "failed" and everything
+        show_path()
+        if e.status is "passed"
+          out.line `${pad e.depth}${c "32", `✓ ${e.name}`}${took e.duration}`
+        else
+          out.line `${pad e.depth}${dim `- ${e.name}${aside e.status}`}`
+    else if e.type is "output"
+      if e.text.trim()
+        show_path()
+        for l of e.text.replace(/\n+$/, "").split "\n"
+          out.line `  ${dim `| ${l}`}`
+    else if e.type is "file-error"
+      show_path()
+      out.line c "31", `✗ ${e.path} produced no results`
+      for l of e.message.split "\n"
+        out.line `     ${c "31", l}`
+    else if e.type is "hook-error"
+      show_path()
+      out.line `${pad e.depth}${c "31", `✗ ${e.hook} in ${e.scope || "file"}`}`
+      out.line `${pad e.depth}   ${c "31", e.message}`
+      out.line `${pad e.depth}   ${dim `${e.location.file}:${e.location.line}`}` if e.location
+    else if e.type is "runtime-error"
+      show_path()
+      out.line c "31", `✗ module runtime ${e.phase} failed`
+      for l of e.message.split "\n"
+        out.line `     ${c "31", l}`
+    else if e.type is "note"
+      out.line `  ${c(e.level is "warn" ? "33" : "2", e.text)}`
+    else if e.type is "run-end"
+      t := e.totals
+      rest := not_run t
+      out.line `\n  ${t.passed} passed, ${t.failed} failed${
+        rest ? `, ${rest} skipped` : ""}${
+        t.blocked ? `, ${t.blocked} blocked` : ""}${
+        t.file_errors ? `, ${t.file_errors} could not run` : ""}`
+      out.line `  ${c "31", `${t.hook_errors} lifecycle hook errors`}` if t.hook_errors
+      out.line `  ${c "31", `${t.runtime_errors} module runtime errors`}` if t.runtime_errors
+    return
+
+/**
+ * One character per case the moment it lands, every failure in full once the run is
+ * over. The characters follow the order things finished in — that is what makes them
+ * progress. The failures that follow keep the run's own order, so they stay comparable.
+ */
+export dot := (out: Out, style: Style): Reporter =>
+  c := paint style.color
+  failed: CaseEvent[] := []
+  doc := documentation out, { ...style, detail: "all" }
+  progress: (e) =>
+    if e.type is "case"
+      out.write e.status is "failed" ? c("31", "F")
+        : e.status is "passed" ? c("32", ".") : c("2", "-")
+    else if e.type is "file-error" or e.type is "hook-error" or e.type is "runtime-error"
+      out.write c "31", "E"
+    return
+  on: (e) =>
+    if e.type is "case"
+      failed.push e if e.status is "failed"
+    else if e.type is "file-error" or e.type is "hook-error" or e.type is "runtime-error"
+      doc.on e
+    else if e.type is "note"
+      out.line ""
+      doc.on e
+    else if e.type is "run-end"
+      out.line ""
+      for f of failed
+        out.line ""
+        doc.on { ...f, depth: 1 }
+      doc.on e
+    return
+
+/** One JSON object per line. Concatenating parallel output cannot corrupt it. */
+export json := (out: Out, style: Style): Reporter =>
+  quiet := style.detail is "failures"
+  on: (e) =>
+    return if quiet and e.type is "group"
+    return if quiet and e.type is "case" and e.status !== "failed"
+    out.line JSON.stringify e
+    return
+
+export reporters := { documentation, dot, json }
+export type ReporterName = keyof typeof reporters

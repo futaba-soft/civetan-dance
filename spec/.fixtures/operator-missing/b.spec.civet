@@ -1,0 +1,5 @@
+import { describe, subject, should_not, eq } from "#civetan"
+
+describe "operator setting is required for should_not", ->
+  it := subject -> 1
+  it should_not eq 2

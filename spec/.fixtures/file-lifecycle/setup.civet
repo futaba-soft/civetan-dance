@@ -1,0 +1,9 @@
+import { before_all, after_all } from "civetan-dance"
+import { appendFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
+
+trace := (event: string) =>
+  appendFileSync fileURLToPath(new URL("trace.log", import.meta.url)), `${process.pid} ${event}\n`
+
+before_all -> trace "root-before"
+after_all -> trace "root-after"

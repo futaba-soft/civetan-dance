@@ -1,0 +1,17 @@
+import { describe, context, param, given, subject, operator should, eq } from "#civetan"
+
+double := (n: number) => n * 2
+triple := (n: number) => n * 3
+
+# Deliberately fail to see what appears in the story lines
+describe "story", ->
+  scale := param -> double
+  base  := given -> 1
+  it := subject -> scale() base()
+
+  context "when param is turned", ->
+    scale.is -> triple
+    it should eq 999
+
+  context "when param is not turned", ->
+    it should eq 999

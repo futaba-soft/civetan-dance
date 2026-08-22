@@ -1,0 +1,74 @@
+import { describe, context, given, subject, should,
+         eq, eq_strict, include_properties, any, containing, matching } from "#civetan"
+
+describe "eq: literal union", ->
+  value: "asc" | "desc" := "asc"
+  it := subject -> value
+  it should eq "asc"
+
+describe "include_properties: property presence", ->
+  context "when the property exists and matches", ->
+    it := subject -> include_properties({ limit: 10 }).test { limit: 10 }
+    it should include_properties pass: true
+  context "when the property is missing", ->
+    it := subject -> include_properties({ limit: 10 }).test {}
+    it should include_properties pass: false
+  context "when the value differs", ->
+    it := subject -> include_properties({ limit: 10 }).test { limit: 20 }
+    it should include_properties pass: false
+
+class User
+  name: string
+  constructor(n: string)
+    @name = n
+
+circA := {v: 1} as any
+circA.self = circA
+circB := {v: 1} as any
+circB.self = circB
+
+cases :=
+  . name: "number",              a: 1,                    b: 1,                    loose: true,  strict: true
+  . name: "NaN",                 a: NaN,                  b: NaN,                  loose: true,  strict: true
+  . name: "-0 and 0",            a: -0,                   b: 0,                    loose: false, strict: false
+  . name: "Date",                a: new Date(0),          b: new Date(0),          loose: true,  strict: true
+  . name: "RegExp",              a: /a/g,                 b: /a/g,                 loose: true,  strict: true
+  . name: "Map",                 a: new Map([["a", 1]]),  b: new Map([["a", 1]]),  loose: true,  strict: true
+  . name: "Set (different order)", a: new Set([1, 2]),      b: new Set([2, 1]),      loose: true,  strict: true
+  . name: "circular reference",    a: circA,                b: circB,                loose: true,  strict: true
+  . name: "undefined property",    a: {x: 1},               b: {x: 1, y: undefined}, loose: true,  strict: false
+  . name: "class vs plain object", a: new User("A"),        b: {name: "A"},          loose: true,  strict: false
+  . name: "nested array",          a: [1, [2, 3]],          b: [1, [2, 3]],          loose: true,  strict: true
+  . name: "different values",      a: {x: 1},               b: {x: 2},               loose: false, strict: false
+
+for { name, a, b, loose, strict } of cases
+  describe `eq: ${name}`, ->
+    it := subject -> eq(b as any).test(a)
+    it should include_properties pass: loose
+
+  describe `eq_strict: ${name}`, ->
+    it := subject -> eq_strict(b as any).test(a)
+    it should include_properties pass: strict
+
+describe "asymmetric matchers", ->
+  user := given ->
+    id: 7
+    name: "Alice"
+    email: "a@example.com"
+    tags: ["admin", "dev"]
+
+  context "when nested", ->
+    it := subject -> user()
+    it should eq
+      id: any Number
+      name: matching /^A/
+      email: containing "@"
+      tags: containing "admin"
+
+  context "when the type does not match", ->
+    it := subject -> eq({ id: any(String) } as any).test(user())
+    it should include_properties pass: false
+
+  context "when used as a Map value", ->
+    it := subject -> eq(new Map([["k", any(Number) as any]])).test(new Map([["k", 7]]))
+    it should include_properties pass: true

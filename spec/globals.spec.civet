@@ -1,0 +1,36 @@
+# One setting removes every import from a spec. It exposes the package exports directly,
+# without keeping a separate list. Only the infix `should` relies on operators in the same config.
+# Globals cannot replace it because it applies at compile time.
+import { describe, context, given, subject, should, eq, include, include_properties }
+  from "#civetan"
+import { workspace, once } from "./support.civet"
+
+ran := (fixture: string) => once ->
+  w := workspace fixture
+  try
+    await w.run()
+  finally
+    w.dispose()
+
+on := ran "globals"
+off := ran "globals-off"
+
+describe "globals", ->
+  context 'when config has "civetan": { "globals": true }', ->
+    out := given -> await on()
+
+    it := subject -> out().summary.totals
+    it "runs a spec without imports", (s) ->
+      s should include_properties { passed: 3, failed: 0, file_errors: 0 }
+
+  context "when config says nothing", ->
+    out := given -> await off()
+
+    context "when reading the same spec", ->
+      it := subject -> out().lines.find (l: any) => l.type is "file-error"
+      it "reports the missing name", (e: any) ->
+        e.message should include "describe is not defined"
+
+    context "for the exit code", ->
+      it := subject -> out().code
+      it should eq 2

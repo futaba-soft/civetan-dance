@@ -1,0 +1,5 @@
+{
+  "parseOptions": {
+    "operators": ["should", "should_not"]
+  }
+}

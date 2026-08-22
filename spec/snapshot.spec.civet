@@ -1,0 +1,39 @@
+import { describe, context, given, subject, should,
+         match_snapshot, match_inline_snapshot } from "#civetan"
+
+describe "snapshot", ->
+  user := given ->
+    id: 7
+    name: "Alice"
+    roles: ["admin", "dev"]
+    address:
+      city: "Paris"
+      zip: "75001"
+
+  context "with a structured value", ->
+    it := subject -> user()
+    it should match_snapshot
+
+  context "when used twice in the same case", ->
+    it := subject -> [user().name, user().id]
+    it "records both values", (xs) ->
+      xs[0] should match_snapshot
+      xs[1] should match_snapshot
+
+describe "inline snapshot", ->
+  it := subject ->
+    id: 7
+    name: "Alice"
+    roles: ["admin", "dev"]
+    address:
+      city: "Paris"
+      zip: "75001"
+
+  it should match_inline_snapshot """
+    {
+      id: 7,
+      name: "Alice",
+      roles: ["admin", "dev"],
+      address: { city: "Paris", zip: "75001" }
+    }
+  """

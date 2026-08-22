@@ -1,0 +1,339 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from "node:fs"
+import { resolve, dirname, join, basename } from "node:path"
+import { pretty, value_matcher, MATCHER, type ValueMatcher } from "./matcher.civet"
+import { source_lines, type Src } from "./source.civet"
+
+/**
+ * Snapshots stored beside the spec in `__snapshots__`, with delimiter collisions escaped.
+ */
+MARK := "=== "
+/** Snapshot format marker. Unknown formats require a full `-u` run before replacement. */
+STAMP := "civetan-dance snapshot v1"
+# A body line is escaped when it could be read back as a record header, or as the escape of
+# one: any run of spaces before the mark. Escaping only the bare mark left ` === x` alone,
+# and reading it took the space off — a value that changed between being written and read.
+AMBIGUOUS := /^ *=== /
+guard := (l: string) => AMBIGUOUS.test(l) ? " " + l : l
+unguard := (l: string) => l.startsWith(" ") and AMBIGUOUS.test(l) ? l.slice(1) : l
+
+interface Store
+  path: string
+  entries: Map<string, string>
+  used: Set<string>
+  dirty: boolean
+  /** Exactly what was read, so a file that moved underneath can be told apart from one that did not. */
+  read: string?
+
+stores := new Map<string, Store>
+/** Part of the temp name, so two civetan processes cannot take each other's file */
+serial .= 0
+update_mode .= false
+/** Only a complete run may remove snapshots for cases it did not encounter. */
+whole_run .= true
+export set_update_mode := (on: boolean, whole = true): void =>
+  update_mode = on
+  whole_run = whole
+  return
+
+/**
+ * Whether a case with no record may write one and pass.
+ *
+ * Locally that is how a snapshot first gets written. On CI it hides the two ways a record
+ * goes missing — someone deleted it, or the file it was in never arrived — behind a case
+ * that passes and a file that quietly grows one.
+ */
+record_new .= true
+export set_new_snapshots := (allow: boolean): void =>
+  record_new = allow
+  return
+
+# `case` is a reserved word, so the running one is held under another name
+running .= { file: "", id: "" }
+seq .= new Map<string, number>
+/** Select the case or suite hook that owns subsequent snapshots. */
+export set_case := (file: string, path: string[], hook?: string): void =>
+  id := hook ? JSON.stringify({ suite: path, hook }) : JSON.stringify path
+  # Preserve the sequence when the same hook records more than one snapshot.
+  return if running.file is file and running.id is id
+  running = { file, id }
+  seq = new Map
+  return
+
+/** The one run allowed to replace a record this cannot read, and how to ask for it. */
+replace_advice := (): string =>
+  (update_mode
+    ? " Recording it again needs a run that reaches every case in it,"
+      + " so drop -g / -f / .only and run -u once"
+    : " Record it again with -u, or delete it")
+
+strings := (v: unknown): boolean => Array.isArray(v) and v.every((x) => typeof x is "string")
+
+/**
+ * A record is named by its case's id and its number within that case.
+ *
+ * `set_case` builds the id, so only what it builds is accepted: a case's describe path, or
+ * a suite hook's suite and name. Accepting any JSON at all would let `=== null 1` through,
+ * and a name no case can ask for is a record that never matches and never goes away.
+ */
+valid_key := (key: string): boolean =>
+  at := key.lastIndexOf " "
+  return false if at <= 0
+  return false unless /^[1-9][0-9]*$/.test(key.slice(at + 1))
+  id := key.slice(0, at)
+  held: unknown .= undefined
+  try
+    held = JSON.parse id
+  catch
+    return false
+  # JSON.stringify wrote it, so what it wrote is the only spelling that round-trips.
+  return false unless JSON.stringify(held) is id
+  return true if strings held
+  return false unless held and typeof held is "object" and not Array.isArray(held)
+  it := held as { suite?: unknown, hook?: unknown }
+  return false unless strings it.suite
+  return false unless it.hook is "before_all" or it.hook is "after_all"
+  # Round-tripping the whole id is not enough on its own: JSON.parse keeps whatever order
+  # and extra keys it was given, and stringify hands them back unchanged. Rebuilding from
+  # the two properties set_case writes is what rejects a third one, or these two swapped.
+  JSON.stringify({ suite: it.suite, hook: it.hook }) is id
+
+/**
+ * The records of a file carrying this format's stamp, or what stopped the read.
+ *
+ * Damage below a stamp this reads is refused rather than taken as an empty file. Empty
+ * holds no record for any case, so every case would record itself as new and pass, and the
+ * flush after them would replace the damaged file without anything having said so.
+ */
+read_records := (lines: string[]): { entries: Map<string, string> } | { damage: string } =>
+  # Every file this writes ends in a newline, so one that does not was cut off.
+  return { damage: "it ends mid-line" } unless lines.-1 is ""
+  kept := lines.slice(0, -1)
+  entries := new Map<string, string>
+  key: string? .= undefined
+  body: string[] .= []
+  for i .= 0; i < kept.length; i++
+    line := kept[i]
+    if line.startsWith MARK
+      entries.set key, body.join "\n" if key !== undefined
+      name := line.slice MARK.length
+      unless valid_key name
+        return { damage: `line ${i + 1} does not name a record it wrote` }
+      if entries.has name
+        return { damage: `line ${i + 1} names a record it already holds` }
+      key = name
+      body = []
+    else if key !== undefined
+      body.push unguard line
+    else if i > 0 and line
+      # Line 1 holds the stamp and line 2 the blank after it. Nothing else belongs above
+      # the first record.
+      return { damage: `line ${i + 1} stands above every record` }
+  entries.set key, body.join "\n" if key !== undefined
+  # A file this wrote always holds at least one record: it is only written from a store, and
+  # a store only exists once a case has taken a snapshot into it. A stamp with nothing under
+  # it is therefore damage, and reading it as empty would record every case afresh.
+  return { damage: "it holds no record" } unless entries.size
+  return { entries }
+
+store_for := (file: string): Store =>
+  cached := stores.get file
+  return cached if cached
+
+  path := join dirname(file), "__snapshots__", basename(file) + ".snap"
+  entries .= new Map<string, string>
+  if existsSync path
+    lines := (readFileSync path, "utf8").split "\n"
+    # A run reaching every case rewrites the file from what it saw, so it is the way back
+    # from one this cannot read: it alone may replace without reading.
+    full_update := update_mode and whole_run
+    if lines.0 is not STAMP
+      unless full_update
+        throw new Error `${path} is not a snapshot record this civetan reads`
+          + ` (its first line should be "${STAMP}").` + replace_advice()
+    else
+      read := read_records lines
+      if "damage" in read
+        unless full_update
+          throw new Error `${path} is damaged: ${read.damage}.` + replace_advice()
+      else
+        entries = read.entries
+
+  s := { path, entries, used: new Set<string>, dirty: false,
+         read: existsSync(path) ? readFileSync(path, "utf8") : undefined }
+  stores.set file, s
+  s
+
+/**
+ * Write what the run recorded.
+ *
+ * `ran` names the spec files the run reached, so a file whose spec no longer takes any
+ * snapshot can be found: no case opened it, so no store exists for it, and nothing else
+ * in here would ever look at it.
+ */
+export flush_snapshots := (ran: string[] = []):
+    { written: number, obsolete: string[], dropped: string[], conflicts: string[] } =>
+  inline := flush_rewrites()
+  written .= inline.written
+  conflicts := inline.conflicts
+  dropped: string[] := []
+  obsolete: string[] := []
+  if whole_run
+    for file of ran
+      continue if stores.has file
+      path := join dirname(file), "__snapshots__", basename(file) + ".snap"
+      continue unless existsSync path
+      dropped.push path
+      if update_mode
+        rmSync path, force: true
+  for s of stores.values()
+    # Stale keys are tracked per snapshot file.
+    stale: string[] := []
+    for key of s.entries.keys()
+      stale.push key unless s.used.has key
+    # Partial runs cannot classify untouched entries as obsolete.
+    obsolete.push ...stale if whole_run
+    if update_mode and whole_run
+      for key of stale
+        s.entries.delete key
+      s.dirty = true if stale.length
+    continue unless s.dirty
+    # Written whole from what was read, so a file that moved since is one this would undo.
+    now := existsSync(s.path) ? readFileSync(s.path, "utf8") : undefined
+    if now !== s.read
+      conflicts.push s.path
+      continue
+    out: string[] := [STAMP, ""]
+    for [key, body] of [...s.entries].sort ([a], [b]) => a < b ? -1 : 1
+      out.push MARK + key, ...body.split("\n").map guard
+    mkdirSync dirname(s.path), recursive: true
+    # Atomic replacement avoids leaving a partial snapshot file.
+    tmp := `${s.path}.writing-${process.pid}-${serial++}`
+    writeFileSync tmp, out.join("\n") + "\n"
+    renameSync tmp, s.path
+    written++
+  stores.clear()
+  # Not a ternary: `? [` reads as an optional element access, so these open as statements.
+  left: string[] .= []
+  removed: string[] .= []
+  if update_mode
+    removed = dropped
+  else
+    left = [...obsolete, ...dropped]
+  { written, obsolete: left, dropped: removed, conflicts }
+
+/** A snapshot may be long, but a value this big is a mistake rather than a record */
+SNAPSHOT_LINES := 100_000
+
+# Never persist a truncated snapshot.
+render := (v: unknown) =>
+  room := { lines: SNAPSHOT_LINES }
+  lines := pretty v, new Set, room
+  if room.lines <= 0
+    throw new Error `this value is too large to snapshot`
+      + ` (it does not fit in ${SNAPSHOT_LINES} lines)`
+  lines.join "\n"
+
+compare := (actual: unknown) =>
+  # Without a source location the file would be `__snapshots__/.snap` in the working
+  # directory, which belongs to no spec and would collide with every other such case
+  unless running.file
+    throw new Error "a snapshot needs to know which file its case is in,"
+      + " and this one has no source location"
+  body := render actual
+  n := (seq.get(running.id) ?? 0) + 1
+  seq.set running.id, n
+  key := `${running.id} ${n}`
+  store := store_for running.file
+  store.used.add key
+
+  saved := store.entries.get key
+  if saved is undefined and not update_mode and not record_new
+    return { pass: false, actual, detail:
+      "no snapshot is recorded for this case, and this run does not record new ones."
+      + " Run it with -u to record this one" }
+  if saved is undefined or update_mode
+    if saved !== body
+      store.entries.set key, body
+      store.dirty = true
+    return { pass: true, actual, detail: saved is undefined ? "recorded a new snapshot" : undefined }
+  { pass: body is saved, actual: body, expected: saved }
+
+export match_snapshot: ValueMatcher<unknown> & (() => ValueMatcher<unknown>) :=
+  Object.assign(
+    () => value_matcher<unknown>("match the snapshot", compare),
+    value_matcher<unknown>("match the snapshot", compare),
+  ) as ValueMatcher<unknown> & (() => ValueMatcher<unknown>)
+
+dedent := (text: string): string =>
+  ls := text.split "\n"
+  while ls.length and not ls[0].trim()
+    ls.shift()
+  while ls.length and not ls.-1.trim()
+    ls.pop()
+  pad := Math.min ...ls.filter(&.trim()).map (l) => l.length - l.trimStart().length
+  ls.map (l) => l.slice pad
+    .join "\n"
+
+rewrites: { path: string, line: number, body: string }[] := []
+
+/**
+ * Inline snapshot matcher; update mode rewrites the triple-quoted source block.
+ */
+export match_inline_snapshot := (expected: string, where?: Src): ValueMatcher<unknown> =>
+  value_matcher "match the inline snapshot", (a) =>
+    body := render a
+    want := dedent expected
+    return { pass: true, actual: body } if body is want
+    if update_mode and where
+      # A hook written in one file but run for another — a root before_all is a template
+      # every spec file runs through — would have all of them rewriting the same literal.
+      if running.file and resolve(where.path) !== resolve(running.file)
+        return { pass: false, actual: body, expected: want, detail:
+          "an inline snapshot can only be updated from the file it is written in;"
+          + ` this one is in ${where.path} and the run is in ${running.file}` }
+      rewrites.push { path: where.path, line: where.line, body }
+      return { pass: true, actual: body, detail: "rewrote it" }
+    { pass: false, actual: body, expected: want }
+
+apply_rewrite := (ls: string[], line: number, body: string): boolean =>
+  open .= -1
+  for i .= line - 1; i < Math.min(ls.length, line + 3); i++
+    if ls[i]?.includes '"""'
+      open = i
+      break
+  return false if open < 0
+  close .= -1
+  for i .= open + 1; i < ls.length; i++
+    if ls[i]?.trim() is '"""'
+      close = i
+      break
+  return false if close < 0
+  pad := " ".repeat ls[close].length - ls[close].trimStart().length
+  ls.splice open + 1, close - open - 1, ...body.split("\n").map (l) => pad + l
+  true
+
+flush_rewrites := (): { written: number, conflicts: string[] } =>
+  by_file := new Map<string, typeof rewrites>
+  for r of rewrites
+    list := by_file.get(r.path) ?? []
+    list.push r
+    by_file.set r.path, list
+  n .= 0
+  conflicts: string[] := []
+  for [path, list] of by_file
+    was := source_lines path
+    # The whole file is written back from what was read when it loaded. If it has moved
+    # since — another civetan updating the same spec, or the author saving mid-run —
+    # writing would take that change out without saying so.
+    if readFileSync(path, "utf8") !== was.join "\n"
+      conflicts.push path
+      continue
+    ls := was.slice()
+    # Bottom-up edits keep the remaining line numbers stable.
+    for r of list.sort (a, b) => b.line - a.line
+      n++ if apply_rewrite ls, r.line, r.body
+    writeFileSync path, ls.join "\n"
+  rewrites.length = 0
+  { written: n, conflicts }
+
+void MATCHER

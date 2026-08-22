@@ -1,0 +1,6 @@
+import { describe, subject } from "#civetan"
+
+# One todo case. It counts as registered.
+describe "write it later", ->
+  it := subject -> 1
+  it "write it later"

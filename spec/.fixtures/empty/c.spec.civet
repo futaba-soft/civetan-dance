@@ -1,0 +1,7 @@
+import { describe, given, before } from "#civetan"
+
+# Write only setup and forget the test case
+describe "setup only", ->
+  user := given -> { name: "Alice" }
+  before -> undefined
+  return

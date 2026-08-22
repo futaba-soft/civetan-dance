@@ -1,0 +1,8 @@
+import { describe, subject, spy_on, operator should, eq } from "#civetan"
+
+obj := { greet: -> "original" }
+spy_on obj, "greet"          # Outside a test case. The whole file should fail.
+
+describe "never reached", ->
+  it := subject -> obj.greet()
+  it should eq "original"

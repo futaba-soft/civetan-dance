@@ -1,0 +1,47 @@
+import { describe, context, subject, operator should, eq } from "#civetan"
+import { a } from "./lib/dep"            # no extension
+import { b } from "./lib"                # directory → index.ts
+import { a as a2 } from "./lib/dep.js"   # NodeNext convention. The actual file is dep.ts
+import { c } from "./lib/other.mjs"      # .mjs → .mts
+import { a as a3 } from "./lib/dep?new"  # keep the query (creates a separate instance)
+import { twin } from "./lib/twin.js"     # the existing .js wins
+import { d } from "./lib/parent.ts"      # "." is used there
+import { near } from "./lib/neighbour"   # no extension → .civet (Civetan's own language)
+import { which } from "./lib/both"       # both .ts and .civet exist → .civet wins
+import { inside } from "./lib/nested"    # directory → index.civet
+import pack from "./lib/pack.json"       # JSON without an attribute
+
+describe "completing extensions", ->
+  it := subject -> [a, b, a2, c, a3]
+  it should eq [1, 2, 1, 3, 1]
+
+# "." and ".." do not start with ./, but they are relative imports. Bundler code often uses them.
+describe "relative imports that point to directories", ->
+  it := subject -> d
+  it should eq 4
+
+describe "preserving existing extensions", ->
+  it := subject -> twin
+  it should eq "js"
+
+# Civetan adds the extension, so it must read a neighbouring .civet without an extension.
+describe "the neighbouring .civet", ->
+  it := subject -> [near, inside]
+  it should eq ["civet", "index.civet"]
+
+# The order is a contract when both exist. Do not leave it ambiguous.
+context "when both .ts and .civet exist", ->
+  it := subject -> which
+  it should eq "civet"
+
+# Bundler code omits the attribute. Node must add it before loading the JSON.
+describe "JSON without an attribute", ->
+  it := subject -> pack.version
+  it should eq "2.0.0"
+
+# The resolved target must match the explicit import. Otherwise the cache splits.
+describe "the same JSON as the explicit import", ->
+  it := subject ->
+    explicit := await import("./lib/pack.json", with: { type: "json" })
+    explicit.default is pack
+  it should eq true

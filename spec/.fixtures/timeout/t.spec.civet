@@ -1,0 +1,10 @@
+import { describe, subject, operator should, eq, match_snapshot } from "#civetan"
+
+describe "1. times out", ->
+  it := subject -> new Promise (r) => setTimeout (=> r 1), 5000
+  it should eq 1
+
+describe "2. afterward", ->
+  it := subject -> 2
+  it should eq 2
+  it should match_snapshot

@@ -1,0 +1,151 @@
+# The CLI when a spec itself is written wrongly.
+import { describe, context, given, subject, should, should_not, eq, include, include_properties, have_length } from "#civetan"
+import { workspace, once, cli, type Run } from "./support.civet"
+
+misplaced := once ->
+  w := workspace "misplaced"
+  try
+    await w.run()
+  finally
+    w.dispose()
+
+describe "should outside a case", ->
+  out := given -> await misplaced()
+
+  describe "event for a failed case", ->
+    it := subject ->
+      out().lines.find (l) => l.type is "case" and l.status is "failed"
+    it "appears as failed", (o) -> o.status should eq "failed"
+    it "explains how to fix it", (o) -> o.failure.message should include "not once per case"
+
+  describe "remaining cases", ->
+    it := subject -> out().summary.totals
+    it should include_properties passed: 1, failed: 1
+
+# spy_on outside a case causes a definition error for the file.
+loose_spy := once ->
+  w := workspace "loose-spy"
+  try
+    await w.run "-j", "1"
+  finally
+    w.dispose()
+
+describe "spy_on outside a case", ->
+  out := given -> await loose_spy()
+
+  describe "file-error", ->
+    it := subject -> out().lines.find (l) => l.type is "file-error"
+    it "reports a file-error", (e) -> e.message should include "outside a case"
+
+  describe "cases in that file", ->
+    it := subject -> out().summary.totals
+    it should include_properties passed: 0, failed: 0, file_errors: 1
+
+# soft does not stop after a failure. This spec fails, so check it in a child process.
+softly := once ->
+  w := workspace "soft"
+  try
+    await w.text "-j", "1"
+  finally
+    w.dispose()
+
+describe "soft assertion", ->
+  out := given -> await softly()
+
+  context "when one test case has three failures", ->
+    it := subject -> out().stdout
+    it "does not stop at the first failure", (s) -> s should include "throw TypeError"
+    it "reports the rest together", (s) ->
+      s should include "throw NoLicense"
+      s should include "eq 4"
+
+  describe "number of test cases", ->
+    it := subject -> out().code
+    it "counts as one failure", (c) -> c should eq 1
+
+# Suite names are matched by -g, remembered by --failed, and used by readers to find cases. They are not decoration.
+suite_name := once ->
+  w := workspace "suite-name"
+  try
+    await w.run "-j", "1"
+  finally
+    w.dispose()
+
+context "when describe receives a function", ->
+  out := given -> await suite_name()
+
+  context "when the name is readable", ->
+    it := subject ->
+      out().lines.filter((e: any) => e.type is "group").map (e: any) => e.name
+    it "uses that name", (names) -> names should include "Ordinary"
+    # A function's own name is correct when it knows one.
+    it "prefers displayName", (names) -> names should include "ConfirmationDialog"
+
+  context "when the bundler mangles the name", ->
+    it := subject -> out()
+    it "fails without reading the spec", (r) ->
+      r.lines.find((e: any) => e.type is "file-error")
+        .message should include "unstable function name"
+    it "shows that execution could not complete", (r) -> r.code should eq 2
+
+describe "body after subject ends with an exception", ->
+  it := subject -> await cli "spec/.fixtures/exception-body", "-r", "json", "-j", "1"
+  it "runs only the no-argument body after the exception", (r) ->
+    r.summary.totals should include_properties passed: 7, failed: 2
+  it "fails the unexpected context and argument body with the original exception", (r) ->
+    failures := r.lines.filter (l) => l.type is "case" and l.status is "failed"
+    failures should have_length 2
+    failures.0.failure.message should include "subject boom"
+    failures.1.failure.message should include "subject boom"
+    failures.0.failure.message should_not include "body must not run"
+    failures.1.failure.message should_not include "body must not run"
+
+describe "top-level exception expectation", ->
+  it := subject -> await cli "spec/.fixtures/exception-leak", "-r", "json", "-j", "1"
+  it "does not leak into the next file", (r) ->
+    failure := r.lines.find (l) => l.type is "case" and l.status is "failed"
+    failure.failure.message should include "subject in b"
+    failure.failure.message should_not include "body in b"
+
+# Assertions written on subject evaluate at definition time. A throw there fails the whole file
+# and takes unrelated cases with it.
+describe "a mistyped matcher", ->
+  it := subject -> await cli "spec/.fixtures/matcher-misuse", "-r", "json", "-j", "1"
+  it "does not fail the file", (r) ->
+    r.summary.totals should include_properties passed: 1, failed: 2, file_errors: 0
+  it "says what is wrong", (r) ->
+    failures := r.lines.filter (l) => l.type is "case" and l.status is "failed"
+    failures.0.failure.message should include "should_not leaves no error to ask"
+    failures.1.failure.message should include "a function went where a matcher goes"
+  it "reads names as written", (r) ->
+    failures := r.lines.filter (l) => l.type is "case" and l.status is "failed"
+    [failures.0.name, failures.1.name] should eq
+      ["should not throw Error", "should have_length"]
+
+# A failure inside the body is that assertion's failure, not a matcher failure.
+# It must point to the body's line, not the subject's line, to be readable.
+context "when the throw_error body fails", ->
+  it := subject -> await cli "spec/.fixtures/throw-body", "-r", "json", "-j", "1"
+  failed := (r: Run) => r.lines.filter (l) => l.type is "case" and l.status is "failed"
+  it "points to the body's own lines", (r) ->
+    [failed(r).0.location.line, failed(r).1.location.line] should eq [10, 14]
+  it "shows the real diff", (r) ->
+    failed(r).0.failure should include_properties
+      kind: "assertion", actual: '"boom"', expected: '"should differ"'
+  it "runs the rest of the body when soft", (r) ->
+    failed(r).1.failure.extras should have_length 1
+    failed(r).1.failure.extras.0.message should include "second one"
+
+# Knobs can be defined without defaults. A context that forgets to turn one fails before running.
+context "when a param is not turned", ->
+  it := subject -> await cli "spec/.fixtures/unset-param", "-r", "json", "-j", "1"
+  it "fails only the case that forgot to turn one", (r) ->
+    r.summary.totals should include_properties passed: 1, failed: 1, file_errors: 0
+    failed := r.lines.find (l) => l.type is "case" and l.status is "failed"
+    failed.full should include "when only one is turned"
+  it "names the knob", (r) ->
+    failed := r.lines.find (l) => l.type is "case" and l.status is "failed"
+    failed.failure.message should include "param has not been set: m"
+  it "adds the fix", (r) ->
+    failed := r.lines.find (l) => l.type is "case" and l.status is "failed"
+    failed.failure.message should include "write m.is …"

@@ -1,0 +1,213 @@
+import { readFileSync } from "node:fs"
+
+/**
+ * Reads Civet source through a same-length mask that blanks strings, comments, and regexes,
+ * preserving offsets into the original text.
+ */
+
+export interface Src
+  text: string
+  at: string
+  path: string
+  line: number
+
+files := new Map<string, string[]>
+
+export source_lines := (path: string): string[] =>
+  cached := files.get path
+  return cached if cached
+  ls := (readFileSync path, "utf8").split "\n"
+  files.set path, ls
+  ls
+
+OPENERS := "([{"
+CLOSERS := ")]}"
+BEFORE_REGEX := "([{,;=:!&|?+-*%<>~^"
+
+# Preserve length so offsets still map to the original source.
+export mask := (text: string): string =>
+  out := text.split ""
+  blank := (from: number, to: number) =>
+    for k .= from; k < to and k < out.length; k++
+      out[k] = " " unless out[k] is "\n"
+    return
+
+  last_code .= ""
+  for i .= 0; i < text.length; i++
+    c := text[i]
+    if c is "#"
+      if text.startsWith "###", i
+        end := text.indexOf "###", i + 3
+        to := end < 0 ? text.length : end + 3
+        blank i, to
+        i = to - 1
+        continue
+      eol := text.indexOf "\n", i
+      to := eol < 0 ? text.length : eol
+      blank i, to
+      i = to - 1
+      continue
+    if c is "/" and text[i + 1] is "/"
+      eol := text.indexOf "\n", i
+      to := eol < 0 ? text.length : eol
+      blank i, to
+      i = to - 1
+      continue
+    if c is "/" and text[i + 1] is "*"
+      end := text.indexOf "*/", i + 2
+      to := end < 0 ? text.length : end + 2
+      blank i, to
+      i = to - 1
+      continue
+    if c is '"' or c is "'" or c is "`"
+      triple := text.startsWith c.repeat(3), i
+      quote := triple ? c.repeat(3) : c
+      j .= i + quote.length
+      while j < text.length
+        if text[j] is "\\"
+          j += 2
+          continue
+        break if text.startsWith quote, j
+        j++
+      to := Math.min j + quote.length, text.length
+      blank i + 1, to - quote.length
+      i = to - 1
+      last_code = quote
+      continue
+    if c is "/" and (last_code is "" or BEFORE_REGEX.includes last_code)
+      j .= i + 1
+      ok .= false
+      while j < text.length and text[j] !== "\n"
+        if text[j] is "\\"
+          j += 2
+          continue
+        if text[j] is "/"
+          ok = true
+          break
+        j++
+      if ok
+        blank i + 1, j
+        i = j
+        last_code = "/"
+        continue
+    last_code = c unless /\s/.test c
+  out.join ""
+
+indent_of := (l: string) => l.length - l.trimStart().length
+
+export statement := (path: string, line: number): { text: string, count: number } =>
+  ls := source_lines path
+  head := ls[line - 1] ?? ""
+  base := indent_of head
+  parts := [head]
+  for i .= line; i < ls.length; i++
+    l := ls[i]
+    unless l.trim()
+      parts.push l
+      continue
+    break if indent_of(l) <= base
+    parts.push l
+  while parts.length > 1 and not parts.-1.trim()
+    parts.pop()
+  { text: parts.join("\n"), count: parts.length }
+
+export statement_head := (path: string, line: number, keyword: RegExp): number =>
+  ls := source_lines path
+  here := ls[line - 1] ?? ""
+  return line if keyword.test mask here
+  # A line number can point outside the file. If any path has no working source map,
+  # a generated line is applied to the source file and runs past its end.
+  for i .= Math.min(line - 2, ls.length - 1); i >= 0; i--
+    l := ls[i] ?? ""
+    continue unless l.trim()
+    return i + 1 if indent_of(l) < indent_of(here)
+  line
+
+export condense := (text: string, limit = 72): string =>
+  one := text.split("\n").map(&.trim()).filter(Boolean).join " ; "
+  if one.length > limit then one.slice(0, limit - 1) + "…" else one
+
+export interface Decl
+  bound?: string
+  body: string
+
+/**
+ * Pulls the bound name (`me`) and the body (`new Me`) out of a declaration like
+ * `me := given<Map<string, number>> -> new Me`.
+ */
+export read_decl := (path: string, line: number, kw: string): Decl =>
+  { text } := statement path, line
+  m := mask text
+
+  # The word can also appear in a type annotation (`a: ReturnType<typeof given<C>>`),
+  # so prefer an occurrence that something is actually bound to, and only fall back to
+  # the first one when nothing binds.
+  BIND := /(?:^|\n)\s*(?:\{\s*([\w$]+)[^}]*\}|([\w$]+))\s*(?::[^=]*)?:?=\s*$/
+  depth .= 0
+  at .= -1
+  bind: RegExpExecArray? .= undefined
+  for i .= 0; i < m.length; i++
+    c := m[i]
+    if OPENERS.includes c
+      depth++
+    else if CLOSERS.includes c
+      depth--
+    else if depth is 0 and m.startsWith(kw, i)
+        and not /[\w$]/.test(m[i - 1] ?? "")
+        and not /[\w$]/.test(m[i + kw.length] ?? "")
+      found := BIND.exec(m.slice 0, i) ?? undefined
+      at = i if at < 0                 # remember the first, in case none binds
+      if found
+        at = i
+        bind = found
+        break
+  return { body: condense text } if at < 0
+
+  bound := bind ? (bind[1] ?? bind[2]) : undefined
+
+  # Type arguments may be nested.
+  i .= at + kw.length
+  while /\s/.test m[i] ?? ""
+    i++
+  if m[i] is "<"
+    d .= 0
+    for ; i < m.length; i++
+      if m[i] is "<"
+        d++
+      else if m[i] is ">" and --d is 0
+        i++
+        break
+  rest_mask := m.slice i
+  skip := /^\s*(?:\(\s*"[^"]*"\s*\)|"[^"]*"\s*,)?\s*(?:\(\s*\)|->|=>)?\s*/.exec rest_mask
+  i += skip ? skip[0].length : 0
+
+  { bound, body: condense text.slice i }
+
+export read_override := (path: string, line: number): string =>
+  { text } := statement path, line
+  m := mask text
+  at := m.search /[\w$]+\.is\b/
+  return condense text if at < 0
+  after := m.slice at
+  skip := /^[\w$]+\.is\s*(?:->|=>)?\s*/.exec after
+  condense text.slice at + (skip ? skip[0].length : 0)
+
+/**
+ * Reads literal top-level interception declarations before compilation or imports.
+ */
+# Keep the scanner's top-level rule aligned with the runtime check.
+CALL := /^intercept_module\s*\(?\s*(['"])/gm
+export intercepted := (text: string): { specifier: string, line: number }[] =>
+  masked := mask text
+  found: { specifier: string, line: number }[] := []
+  CALL.lastIndex = 0
+  while m := CALL.exec masked
+    quote := m[1]
+    open := m.index + m[0].length          # After the opening quote
+    close := masked.indexOf quote, open
+    continue if close < 0
+    found.push {
+      specifier: text.slice(open, close)
+      line: text.slice(0, open).split("\n").length
+    }
+  found

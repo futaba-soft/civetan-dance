@@ -1,0 +1,5 @@
+import { describe, subject, should, eq } from "#civetan"
+
+describe "operator setting is required", ->
+  it := subject -> 1
+  it should eq 1

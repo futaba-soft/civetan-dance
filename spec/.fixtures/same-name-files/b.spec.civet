@@ -1,0 +1,6 @@
+# Two specs use the same describe and case names. Only b fails.
+import { describe, subject, should, eq } from "#civetan"
+
+describe "user", ->
+  it := subject -> "b"
+  it "works", (v) -> v should eq "a"

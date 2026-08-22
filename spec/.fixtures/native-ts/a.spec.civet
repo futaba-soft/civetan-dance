@@ -1,0 +1,5 @@
+import { describe, subject, operator should, eq } from "#civetan"
+import * as m from "./use.ts"
+describe "x", ->
+  it := subject -> m
+  it should eq {}

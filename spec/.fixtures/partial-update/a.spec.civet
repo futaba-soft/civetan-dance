@@ -1,0 +1,10 @@
+# When -g selects only one, the other record was not "unused"; it was "not asked for".
+import { describe, subject, should, match_snapshot } from "#civetan"
+
+describe "one", ->
+  it := subject -> "first"
+  it should match_snapshot
+
+describe "two", ->
+  it := subject -> "second"
+  it should match_snapshot

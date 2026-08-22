@@ -1,0 +1,5 @@
+import { describe, subject, operator should, eq } from "#civetan"
+import { x } from "@app/nowhere"
+describe "x", ->
+  it := subject -> x
+  it should eq 1

@@ -1,0 +1,7 @@
+import { describe, given, subject, operator should, eq } from "#civetan"
+
+describe "same shape", ->
+  v := given -> 1
+  it := subject -> v()
+  it should eq 2
+  it should eq 3

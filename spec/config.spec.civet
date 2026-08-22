@@ -1,0 +1,55 @@
+# Civetan finds a Civet config twice over: once the way Civet does, and once without
+# waiting, because a synchronous loader hook has nowhere to wait. The second is a copy of
+# the first's walk, and a copy drifts unless something puts both to the same question.
+import { describe, context, given, subject, should, be, eq, include } from "#civetan"
+# @ts-expect-error the compile layer is internal JavaScript and has no public declaration
+import { find_config_sync, parse_options_sync } from "../dist/civet.js"
+import { findConfig, loadConfig } from "@danielx/civet/config"
+import { workspace, once } from "./support.civet"
+import { resolve } from "node:path"
+
+WHERE := [
+  "."                                  # the repository, whose config is JSON
+  "spec"                               # below it, so the walk has to climb
+  "spec/.fixtures/config/a"            # a config of its own, nearer than the one above
+  "spec/.fixtures/code-config"         # a config written as code
+  "/tmp"                               # nothing to find, however far it climbs
+]
+
+describe "finding a Civet config without waiting", ->
+  context "against the way Civet finds one", ->
+    it := subject ->
+      for dir of WHERE
+        at := resolve dir
+        [find_config_sync(at) ?? "", (await findConfig(at)) ?? ""]
+
+    it "lands on the same file every time", (pairs) ->
+      for [mine, civets] of pairs
+        mine should eq civets
+
+  context "reading what it found", ->
+    it := subject ->
+      at := find_config_sync resolve "."
+      [parse_options_sync(at), (await loadConfig(at)).parseOptions]
+    it "says what Civet says", ([mine, civets]) -> mine should eq civets
+
+  # JSON is a file to parse. The other forms are code, and running code is the one thing a
+  # synchronous hook cannot do — so it says so instead of guessing.
+  context "when the config has to be run", ->
+    it := subject -> parse_options_sync find_config_sync resolve "spec/.fixtures/code-config"
+    it "refuses to answer", (answer) -> answer should be undefined
+
+# The refusal is not the end of it: civetan looks before it chooses its hooks, and takes
+# the other kind for a run like this.
+describe "a project whose config is code", ->
+  out := given -> await once(-> 
+    w := workspace "code-config"
+    try
+      await w.text()
+    finally
+      w.dispose())()
+
+  it := subject -> out()
+  it "still runs", (r) ->
+    r.code should eq 0
+    r.stdout should include "1 passed"

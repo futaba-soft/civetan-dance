@@ -1,0 +1,8 @@
+import { describe, context, subject, should, eq } from "civetan-dance"
+
+describe "a failing case", ->
+  it := subject -> 1
+
+
+  context "when it does not match", ->
+    it should eq 2

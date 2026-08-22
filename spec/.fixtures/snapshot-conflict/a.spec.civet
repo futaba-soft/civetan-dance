@@ -1,0 +1,14 @@
+import { describe, subject, operator should, match_snapshot, eq } from "#civetan"
+import { writeFileSync } from "node:fs"
+
+describe "recorded", ->
+  it := subject -> "FROM THIS RUN"
+  it should match_snapshot
+
+# Stands in for another civetan writing the same file while this one is running.
+describe "someone else", ->
+  it := subject ->
+    writeFileSync "__snapshots__/a.spec.civet.snap",
+      'civetan-dance snapshot v1\n\n=== ["recorded","should match the snapshot"] 1\n"FROM SOMEWHERE ELSE"\n'
+    1
+  it should eq 1

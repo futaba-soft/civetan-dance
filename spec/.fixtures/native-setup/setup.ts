@@ -1,0 +1,1 @@
+globalThis.nativeSetupValue = "ready"

@@ -1,0 +1,50 @@
+# This lists the package exports. This spec asserts that this list matches `src/public.civet`, and
+# changing only one makes it fail. Removing an export is destructive. On failure, first ask whether
+# it may be removed instead of fixing the list.
+#
+# Inspect the package name, not `#civetan`. `#civetan` is internal and bypasses `exports["."]`,
+# so it does not prove what the package exposes.
+import { describe, context, subject, should, eq } from "#civetan"
+import * as api from "civetan-dance"
+
+VALUES := [
+  "describe", "context", "param", "given", "subject"
+  "before", "after", "before_all", "after_all", "around"
+  "should", "should_not", "soft"
+  "be", "be_a", "eq", "eq_strict"
+  "include", "include_properties", "contain_exactly", "have_length", "have_size", "all"
+  "have_property", "match", "satisfy"
+  "be_truthy", "be_falsy"
+  "be_within", "be_at_least", "be_at_most", "be_greater_than", "be_less_than"
+  "throw_error", "change", "reject", "reject_with"
+  "any", "containing", "matching"
+  "spy", "spy_on", "stub", "and_call_original"
+  "have_been_called", "have_been_called_times"
+  "have_been_called_with", "have_been_last_called_with"
+  "match_snapshot", "match_inline_snapshot"
+  "stop_clock", "advance_ms"
+  "intercept_module"
+]
+# Name hidden values so an accidental export fails with a reason.
+HIDDEN := [
+  "run", "reset"                                        # After designing an API that includes the loader.
+  "MATCHER", "EXPECTS", "SOFT", "SPY"                    # Brands that distinguish value kinds.
+  "is_matcher", "is_action", "is_soft", "is_throw_error"
+  "inspects", "refuses_negation"
+  "deep_equal", "show", "pretty", "detailed", "diff", "value_matcher"
+  "ExpectationError", "TimeoutError"
+  "begin_file", "cases_registered", "mark", "restore_spies"
+]
+
+describe "public API", ->
+  context "when running", ->
+    it := subject -> Object.keys(api).sort()
+    it "matches the list", (names) -> names should eq VALUES.slice().sort()
+
+  context "for hidden values", ->
+    it := subject -> HIDDEN.filter (n) => n in api
+    it "exports none of them", (leaked) -> leaked should eq []
+
+  # Do not inspect types or globals.d.ts here. Both concern `dist/*.d.ts`, while the build before
+  # `npm test` creates runtime files only. Their presence would depend on the previous command.
+  # `npm run test:packed` checks them against an installed package.

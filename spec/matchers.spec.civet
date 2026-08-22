@@ -1,0 +1,357 @@
+import { describe, context, given, subject, should, should_not,
+         be, be_a, be_truthy, be_falsy, be_greater_than, be_at_least, be_less_than,
+         be_at_most, be_within, include, contain_exactly, match, have_length,
+         have_size, have_property, satisfy, all, throw_error, change, eq,
+         reject, reject_with } from "#civetan"
+import { diff, spy, have_been_called_with, any, matching, include_properties,
+         match_inline_snapshot } from "#civetan"
+
+# What a failure reveals is as much a part of the expression as what can be written. Keep it fixed.
+# A separate write-up compares it with vitest on 12 axes.
+describe "failure output", ->
+  describe "a short structural diff", ->
+    # Even on one line, the difference is inside. Showing both values in full makes the reader find it.
+    it := subject -> diff { a: 1, b: { y: 2 } }, { a: 1, b: { y: 9 } }
+    it "points to the lines", (d) ->
+      (d ?? []).some((l) => l.tag is "-" and l.text.includes "y: 2") should eq true
+      (d ?? []).some((l) => l.tag is "+" and l.text.includes "y: 9") should eq true
+
+  describe "a scalar diff", ->
+    # The two values say everything. There is nothing to point to.
+    it := subject -> diff "a", "b"
+    it "omits the diff", (d) -> d should be undefined
+
+  describe "mismatched spy arguments", ->
+    it := subject ->
+      s := spy()
+      s "alice", 30
+      await have_been_called_with("alice", 31).test s
+    it "returns the call itself for one call", (r) ->
+      # Comparing a list of calls with the expected arguments does not produce a diff.
+      r.actual should eq ["alice", 30]
+      r.expected should eq ["alice", 31]
+
+  context "when the spy was called more than once", ->
+    it := subject ->
+      s := spy()
+      s "alice", 30
+      s "bob", 40
+      await have_been_called_with("alice", 31).test s
+    it "reports how many times it was called", (r) -> (r.detail ?? "") should include "called 2 times"
+
+
+class NoLicense extends Error
+
+describe "be", ->
+  it := subject -> "x"
+  it should be "x"
+  it should_not be "y"
+
+describe "be_a", ->
+  context "when given a class", ->
+    it := subject -> new NoLicense "nope"
+    it should be_a NoLicense
+    it should be_a Error
+  context "when given a primitive", ->
+    it := subject -> "abc"
+    it should be_a String
+    it should_not be_a Number
+
+describe "truthiness", ->
+  it := subject -> 0
+  it should be_falsy
+  it should_not be_truthy
+
+describe "comparison", ->
+  it := subject -> 5
+  it should be_greater_than 4
+  it should be_at_least 5
+  it should be_less_than 6
+  it should be_at_most 5
+  it should_not be_greater_than 5
+
+describe "be_within", ->
+  it := subject -> 0.1 + 0.2
+  it should be_within(0.0001).of 0.3
+  it should_not be_within(0.0001).of 0.4
+
+describe "include", ->
+  context "with a string", ->
+    it := subject -> "this string"
+    it should include "is str"
+  context "with an array", ->
+    it := subject -> [1, 2, 3]
+    it should include 1, 2
+    it should_not include 4
+  context "with an object element", ->
+    it := subject -> [{a: 1}, {a: 2}]
+    it should include a: 2
+
+describe "contain_exactly", ->
+  it := subject -> [3, 1, 2]
+  it should contain_exactly 1, 2, 3
+  it should_not contain_exactly 1, 2
+
+describe "match", ->
+  it := subject -> "civetan@1.0.0"
+  it should match /@\d+\.\d+\.\d+/
+  it should match "civetan"
+
+describe "length", ->
+  context "with an array", ->
+    it := subject -> [1, 2, 3]
+    it should have_length 3
+  context "with a Set", ->
+    it := subject -> new Set [1, 2]
+    it should have_size 2
+
+describe "have_property", ->
+  it := subject ->
+    name: "Alice"
+    address: city: "Paris"
+  it should have_property "name"
+  it should have_property "address.city", "Paris"
+  it should_not have_property "address.zip"
+
+describe "satisfy", ->
+  it := subject -> 7
+  it should satisfy (> 3)
+  it should satisfy "be odd", (n) => n % 2 is 1
+
+describe "all", ->
+  it := subject -> [2, 4, 6]
+  it should all be_a Number
+  it should_not all be_greater_than 4
+
+describe "throw_error", ->
+  context "when the subject throws", ->
+    it := subject -> throw new NoLicense "no licence"
+    it should throw_error NoLicense
+    it should throw_error NoLicense, "no licence"
+    it should throw_error NoLicense, /licence/
+    it should_not throw_error TypeError
+  context "when the subject does not throw", ->
+    it := subject -> "calm"
+    it should_not throw_error
+
+describe "to: for change", ->
+  context "when passed with from:", ->
+    n := given -> { at: 0 }
+    it := subject -> n().at = 3
+    it should change (-> n().at), from: 0, to: 3
+  context "when passed alone", ->
+    it := subject -> (-> change (-> 1), ({ to: 1 } as any))
+    it "rejects it", (make) -> make should throw_error Error, "needs `from`"
+  context "when passed with by:", ->
+    # When to is present, by is ignored. Accepting both would display an assertion that was not checked.
+    it := subject -> (-> change (-> 1), ({ from: 0, to: 1, by: 1 } as any))
+    it "rejects it", (make) ->
+      make should throw_error Error, "`by` cannot be combined with `to`"
+
+describe "async subjects", ->
+  user := given -> await Promise.resolve
+    name: "Alice"
+    roles: ["admin"]
+
+  context "when given is async", ->
+    it := subject -> user().name
+    it should eq "Alice"
+
+  context "when subject is async", ->
+    it := subject -> await Promise.resolve user().roles
+    it should contain_exactly "admin"
+
+# A matcher can take the expected value's place. A synchronous value matcher works at any nesting level.
+#
+# A real example is ni's test/sfw/sfw.spec.ts:
+#   expect(spy).toHaveBeenCalledWith(
+#     ["pnpm", "add", "axios"],
+#     expect.objectContaining({ nodeOptions: expect.objectContaining({ stdio: "inherit" }) }))
+# objectContaining only makes its own level a partial match, so another goes inside.
+# This requires the inner comparison to be asymmetric.
+describe "using matchers as expected values", ->
+  called := ->
+    s := spy()
+    s 42, { id: 7, user: { name: "x", tags: ["a", "b"] } }, "hello"
+    s
+
+  for [what, args] of [
+    ["any", [any(Number), any(Object), any(String)]]
+    ["matching", [42, any(Object), matching(/^hell/)]]
+    ["satisfy", [satisfy((n: number) => n > 40), any(Object), any(String)]]
+    ["include_properties", [42, include_properties({ id: 7 }), "hello"]]
+    ["be_a", [any(Number), be_a(Object), be_a(String)]]
+    ["three nested levels", [42, include_properties({ user: { name: matching(/^x/),
+        tags: have_length(2) } }), "hello"]]
+    # The same shape as ni's sfw.spec.ts: include_properties inside include_properties.
+    ["nested partial matches", [any(Number),
+      include_properties({ user: include_properties({ name: "x" }) }), "hello"]]
+  ] as [string, unknown[]][]
+    describe what, ->
+      it := subject -> called()
+      it should have_been_called_with ...args
+
+  # These must not pass through unchecked. The cases above cannot distinguish that from always matching.
+  for [what, args] of [
+    ["the predicate is false", [satisfy((n: number) => n > 100), any(Object), any(String)]]
+    ["the type differs", [any(String), any(Object), any(String)]]
+    ["the nested regular expression does not match", [42, include_properties({ user: {
+        name: matching(/^zzz/), tags: have_length(2) } }), "hello"]]
+    ["the nested length differs", [42, include_properties({ user: {
+        name: matching(/^x/), tags: have_length(9) } }), "hello"]]
+    ["the property is missing", [42, have_property("nope"), "hello"]]
+    ["the nested partial match fails", [any(Number),
+      include_properties({ user: include_properties({ name: "zzz" }) }), "hello"]]
+  ]
+    context `when ${what}`, ->
+      it := subject -> called()
+      it should_not have_been_called_with ...args
+
+  context "when matchers themselves are compared as values", ->
+    it := subject -> [have_length(2), satisfy((n: number) => n > 1)]
+    it should have_length 2
+
+# A matcher argument can be missed during a vitest migration
+# (its toMatchInlineSnapshot() takes no arguments).
+# This used to become `should undefined` and an internal TypeError without explanation.
+context "when should receives something that is not a matcher", ->
+  context "when a matcher is missing its argument", ->
+    it := subject -> 1 should (match_inline_snapshot as any)
+    it should throw_error Error, "a function went where a matcher goes"
+    it "names the matcher", ->
+      (-> 1 should (match_inline_snapshot as any)) should throw_error Error,
+        "match_inline_snapshot"
+
+  context "when the value is not a matcher at all", ->
+    it := subject -> 1 should (42 as any)
+    it should throw_error Error, "needs a matcher on the right"
+
+  # Fix both message branches. Making it unconditional again drops one.
+  describe "the conditional message", ->
+    it := subject -> -> 1 should (match_inline_snapshot as any)
+    it "asks for arguments for a matcher factory", (run) ->
+      run should throw_error Error, "it needs them"
+    it "points a bare predicate to satisfy", (run) ->
+      run should throw_error Error, "satisfy turns one into a matcher"
+
+# Inspect the thrown value in place, like passing a block to RSpec's raise_error.
+# There are four real examples: es-toolkit's exec, execa's timeout, ni's ExecError, and ddd.
+# AVA's t.throwsAsync returns the thrown value by default, so every AVA migration needs this.
+describe "passing a body to throw_error", ->
+  class Boom extends Error
+    constructor(public readonly code: number)
+      super `boom ${code}`
+
+  context "with a type and body", ->
+    it := subject -> throw new Boom 7
+    it should throw_error Boom, (e: Boom) -> e.code should eq 7
+
+  context "with a type, message, and body", ->
+    it := subject -> throw new Boom 7
+    it should throw_error Boom, "boom 7", (e: Boom) -> e.code should eq 7
+
+  context "when the body is async", ->
+    it := subject -> throw new Boom 7
+    it should throw_error Boom, (e: Boom) ->
+      await Promise.resolve()
+      e.code should eq 7
+
+  # The body only runs after every promise holds.
+  # Asking questions of an error with an unexpected type is meaningless.
+  context "when the type does not match", ->
+    # Call the matcher directly. An assertion would expose its failure instead.
+    it := subject ->
+      ran .= false
+      m := throw_error Boom, (-> ran = true)
+      r := await m.test -> throw new TypeError "nope"
+      [r.pass, ran]
+    it should eq [false, false]
+
+  # As with the type, do not ask questions unless the message matches.
+  context "when the message does not match", ->
+    it := subject ->
+      ran .= false
+      m := throw_error Boom, "wrong message", (-> ran = true)
+      r := await m.test -> throw new Boom 7
+      [r.pass, ran]
+    it should eq [false, false]
+
+  # A failure in the body remains that assertion's failure.
+  # It does not become a second failure that reexamines what the subject threw.
+  context "when the body fails", ->
+    it := subject ->
+      m := throw_error Boom, (-> throw new Error "body message")
+      await m.test -> throw new Boom 7
+    it should throw_error Error, "body message"
+
+  # Negation and a body do not fit. A passing assertion has no error to pass,
+  # and questioning the error when it fails makes no sense.
+  context "when used with should_not", ->
+    # The type also rejects this form. This checks the message if it gets through.
+    it := subject ->
+      // @ts-expect-error an action matcher is not applicable to a number
+      1 should_not throw_error Boom, ((e: Boom) -> e.code)
+    it should throw_error Error, "should_not leaves no error to ask"
+
+describe "reject: a promise held by the subject", ->
+  # `throw_error` checks whether the subject itself threw. This checks a promise created **during the action**.
+  # Only this form needs to run first so it can cancel afterward.
+  context "when the promise rejects", ->
+    it := subject ->
+      p := Promise.reject new Error "boom foo"
+      p should reject
+      p should reject_with "foo"
+      p should reject_with /^boom/
+      "done"
+    it "checks in place and lets the case continue", (r) -> r should eq "done"
+
+  # Call it directly. An assertion would expose its failure instead.
+  context "when the promise resolves", ->
+    it := subject -> await reject_with("foo").test Promise.resolve 42
+    it "reports that it resolved", (r) ->
+      [r.pass, r.actual, r.detail] should eq [false, 42, "it resolved"]
+
+  context "when the promise rejects with a different message", ->
+    it := subject -> await reject_with("foo").test Promise.reject new Error "other"
+    it "reports that the message does not match", (r) ->
+      [r.pass, r.actual, r.detail] should eq [false, "other", "the message does not match"]
+
+  # Convert a non-Error rejection to a String before comparing it.
+  context "when the promise rejects with a non-Error", ->
+    it := subject -> await reject_with("42").test Promise.reject 42
+    it "compares it as a string", (r) -> [r.pass, r.actual] should eq [true, "42"]
+
+  # It cannot distinguish a resolution from rejection for another reason, so passing it means nothing.
+  context "when should_not reject_with is used", ->
+    it := subject -> Promise.resolve(1) should_not reject_with "foo"
+    it should throw_error Error, "Use should_not reject"
+
+# A thrown value is not always an Error. Confusing it with "threw nothing"
+# turns the failure into an unrelated TypeError and hides the cause.
+context "when a non-Error is thrown", ->
+  context "when null is thrown", ->
+    it := subject -> await throw_error.test -> throw null
+    it "distinguishes it from throwing nothing", (r) -> r.pass should be true
+
+  context "when undefined is thrown", ->
+    it := subject -> await throw_error.test -> throw undefined
+    it "distinguishes it from throwing nothing", (r) -> r.pass should be true
+
+  context "when nothing is thrown", ->
+    it := subject -> await throw_error.test -> 1
+    it "reports that nothing was thrown", (r) -> [r.pass, r.detail] should eq [false, "it threw nothing"]
+
+# This form omits the constructor and passes only a body. Civet's `->` creates a function with a prototype,
+# so it cannot be distinguished from a constructor at runtime.
+context "when the constructor is omitted", ->
+  it := subject -> await (throw_error ((e: any) -> e)).test -> throw new TypeError "x"
+  it "reports an unnamed function", (r) -> r.expected should eq "an unnamed function"
+  it "says that the constructor comes first", (r) ->
+    r.detail! should include "the constructor comes first"
+
+# `=>` has no prototype, so instanceof itself complains.
+# Report this case's failure, not a crash from inside the matcher.
+context "when passed a value that cannot be used as a type", ->
+  it := subject -> await (throw_error ((e: any) => e)).test -> throw new TypeError "x"
+  it "reports that it cannot be used as a type", (r) ->
+    r.detail! should include "cannot be the type an error is checked against"

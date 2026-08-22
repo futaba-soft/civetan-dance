@@ -1,0 +1,5 @@
+import { describe, subject, should, eq } from "civetan-dance"
+
+describe "quick", ->
+  it := subject -> 1
+  it should eq 1

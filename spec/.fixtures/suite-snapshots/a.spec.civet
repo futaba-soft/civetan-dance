@@ -1,0 +1,9 @@
+# One suite has two hooks on the same side. If keys use the suite alone, all three write to the same place.
+import { describe, before_all, after_all, subject, should, eq, match_snapshot } from "#civetan"
+
+describe "suite", ->
+  before_all -> "first" should match_snapshot
+  before_all -> "second" should match_snapshot
+  after_all -> "third" should match_snapshot
+  it := subject -> 1
+  it should eq 1

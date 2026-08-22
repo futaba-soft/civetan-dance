@@ -1,0 +1,234 @@
+import { deep_equal, show, value_matcher, type ValueMatcher } from "./matcher.civet"
+import { current_phase } from "./context.civet"
+
+/** @internal Brands a spy, so the runner can tell one from an ordinary function. */
+export SPY: unique symbol := Symbol "civetan.spy"
+
+export interface Spy<A extends unknown[] = any[], R = any>
+  (...args: A): R
+  readonly calls: A[]
+  readonly results: R[]
+  reset(): void
+  readonly [SPY]: true
+
+/** Original descriptors, recorded once per property and case. */
+touched := new Map<object, Map<PropertyKey, unknown>>
+
+/** Marks a property that was inherited or absent rather than an own `undefined`. */
+ABSENT := Symbol "civetan.absent"
+
+/** Restore one property descriptor. */
+undo := (target: object, key: PropertyKey, was: unknown): void =>
+  try
+    if was is ABSENT
+      Reflect.deleteProperty(target, key) or throw new Error "delete refused"
+    else
+      Object.defineProperty target, key, was as PropertyDescriptor
+    return
+  catch cause
+    throw new Error `civetan could not restore ${String key}`, { cause }
+
+/**
+ * Restores every replaced property and returns cleanup failures to the runner.
+ * @internal The runner puts every replaced property back after a case.
+ */
+export restore_spies := (): unknown[] =>
+  errors: unknown[] := []
+  # Restore in reverse mutation order for proxies and arrays with dependent properties.
+  for [target, keys] of [...touched].reverse()
+    for [key, was] of [...keys].reverse()
+      try
+        undo target, key, was
+      catch e
+        errors.push e
+  touched.clear()
+  errors
+
+remember := (target: object, key: PropertyKey, was: unknown): void =>
+  keys := touched.get(target) ?? new Map<PropertyKey, unknown>
+  touched.set target, keys
+  keys.set key, was unless keys.has key
+  return
+
+/**
+ * Captures an own descriptor, distinguishing absence from an own undefined value.
+ */
+held := (target: object, key: PropertyKey): unknown =>
+  Object.getOwnPropertyDescriptor(target, key) ?? ABSENT
+
+/**
+ * Defines an own property without invoking inherited setters, preserving descriptor flags.
+ */
+place := (target: object, key: PropertyKey, was: unknown, v: unknown): void =>
+  spec: PropertyDescriptor :=
+    if was is ABSENT
+      { value: v, writable: true, enumerable: true, configurable: true }
+    else
+      d := was as PropertyDescriptor
+      "value" in d ? { ...d, value: v }
+        : { value: v, writable: true, enumerable: d.enumerable, configurable: true }
+  Object.defineProperty target, key, spec
+  return
+
+/**
+ * Rejects array changes whose `length` side effects cannot be restored.
+ */
+out_of_reach := (target: object, key: PropertyKey): string? =>
+  return undefined unless Array.isArray target
+  return "changing array length drops elements and cannot be restored" if key is "length"
+  # Symbols and ordinary string keys are just properties on the array; only a real array
+  # index past the end grows length. "01", "1e0" and 2**32-1 are not array indices.
+  return undefined unless typeof key is "string"
+  n := Number key
+  return undefined unless String(n) is key and n >= 0 and n < 2 ** 32 - 1
+  # Filling a hole below length can be undone without changing length.
+  return undefined if n < (target as unknown[]).length
+  `${key} is past the end of the array and would increase length permanently`
+
+make := <A extends unknown[], R>(impl?: (...args: A) => R): Spy<A, R> =>
+  calls: A[] := []
+  results: R[] := []
+  f := ((...args: A): R =>
+    calls.push args
+    r := impl ? impl(...args) : (undefined as R)
+    results.push r
+    r
+  ) as Spy<A, R>
+  Object.defineProperties f,
+    calls: { value: calls }
+    results: { value: results }
+    [SPY]: { value: true }
+  (f as any).reset = =>
+    calls.length = 0
+    results.length = 0
+    return
+  f
+
+export function spy(): Spy<any[], undefined>
+export function spy<A extends unknown[], R>(impl: (...args: A) => R): Spy<A, R>
+export function spy(impl?: (...args: any[]) => any)
+  make impl
+/**
+ * spy_on obj, m: and_call_original — record the calls and let the real one run.
+ *
+ * Records calls while invoking the replaced implementation.
+ */
+export and_call_original: unique symbol := Symbol "civetan.and_call_original"
+
+/**
+ * Shared transactional property replacement for `stub` and `spy_on`.
+ */
+put_back_later := <S extends object>(
+  what: string, target: object, spec: S,
+  wrap: (v: unknown, original: () => unknown, key: PropertyKey) => unknown,
+): Record<PropertyKey, unknown> =>
+  # Outside a case there is no matching cleanup boundary.
+  unless current_phase() is "case"
+    throw new Error `${what} outside a case: it would replace the property for longer`
+      + " than one case. Move it into a param, a given, a before, or a case body"
+
+  # Plan every key before mutating the target.
+  planned: { key: PropertyKey, was: unknown, made: unknown }[] := []
+  for key of Reflect.ownKeys spec
+    barrier := out_of_reach target, key
+    throw new Error `${what} cannot replace ${String key}: ${barrier}` if barrier
+    was := held target, key
+    try
+      # Defer reading the original so unused getters stay dormant.
+      planned.push { key, was, made: wrap (spec as any)[key], (=> (target as any)[key]), key }
+    catch cause
+      throw new Error `${what} cannot replace ${String key}`, { cause }
+
+  # A null prototype makes `__proto__` an ordinary result key.
+  out: Record<PropertyKey, unknown> := Object.create null
+  done: { key: PropertyKey, was: unknown }[] := []
+  for { key, was, made } of planned
+    try
+      place target, key, was, made
+    catch cause
+      # Roll back only this call, in reverse mutation order.
+      failed: unknown[] := []
+      for undoing of [...done].reverse()
+        try
+          undo target, undoing.key, undoing.was
+        catch e
+          failed.push e
+      trouble := new Error `${what} cannot replace ${String key}`, { cause }
+      throw failed.length ? new AggregateError [trouble, ...failed],
+        `${what} could not replace ${String key}; earlier replacements could not be restored`
+        : trouble
+    done.push { key, was }
+    remember target, key, was
+    out[key] = made
+  out
+
+/** Map replacement values and functions to their resulting spy types. */
+type Made<T, S> = {
+  [K in keyof S]:
+    S[K] extends typeof and_call_original
+      ? (T[K & keyof T] extends (...a: infer A) => infer R ? Spy<A, R> : Spy<any[], any>) :
+    S[K] extends Spy<infer A, infer R> ? Spy<A, R> :
+    S[K] extends (...a: infer A) => infer R ? Spy<A, R> :
+    Spy<any[], S[K]>
+}
+
+/** Reject unknown keys unless the target type has an index signature. */
+type OnlyIts<T, S> = S & Record<Exclude<keyof S, keyof T>, never>
+
+/** Replace properties without recording calls. */
+export stub := <T extends object, S extends Partial<Record<keyof T, unknown>>>(
+  target: T, spec: OnlyIts<T, S>,
+): S => put_back_later("stub", target, spec, (v) => v) as S
+
+/** Replace properties and record calls to function replacements. */
+export spy_on := <T extends object, S extends Partial<Record<keyof T, unknown>>>(
+  target: T, spec: OnlyIts<T, S>,
+): Made<T, S> =>
+  put_back_later("spy_on", target, spec, (v, original, key) =>
+    if v is and_call_original
+      was := original()
+      unless typeof was is "function"
+        throw new Error `spy_on cannot call the original ${String key}: it is not a function`
+      return make (...args: any[]) => (was as Function).apply target, args
+    return v if is_spy v
+    return make(v as (...a: any[]) => unknown) if typeof v is "function"
+    make => v
+  ) as Made<T, S>
+
+is_spy := (x: unknown): x is Spy =>
+  typeof x is "function" and (x as any)[SPY] is true
+calls_of := (x: unknown): unknown[][] =>
+  throw new Error "not a spy" unless is_spy x
+  x.calls
+shown := (xs: unknown[]) => xs.map (x) => show x
+  .join ", "
+
+export have_been_called: ValueMatcher<Spy> :=
+  value_matcher "have been called", (s) =>
+    n := calls_of(s).length
+    { pass: n > 0, actual: n, detail: `called ${n} ${n is 1 ? "time" : "times"}` }
+
+export have_been_called_times := (n: number): ValueMatcher<Spy> =>
+  value_matcher `have been called ${n} ${n is 1 ? "time" : "times"}`, (s) =>
+    got := calls_of(s).length
+    { pass: got is n, actual: got, expected: n }
+
+export have_been_called_with := (...args: unknown[]): ValueMatcher<Spy> =>
+  value_matcher `have been called with ${shown args}`, (s) =>
+    calls := calls_of s
+    # One call is comparable with what was expected, so it is reported as that rather than
+    # as a list holding it: a list against an argument list diffs into nothing useful.
+    pass: calls.some (c) => deep_equal c, args
+    actual: calls.length is 1 ? calls.0 : calls
+    expected: args
+    detail: calls.length is 0 ? "never called"
+      : calls.length > 1 ? `called ${calls.length} times, none of them with this` : undefined
+
+export have_been_last_called_with := (...args: unknown[]): ValueMatcher<Spy> =>
+  value_matcher `have been last called with ${shown args}`, (s) =>
+    calls := calls_of s
+    last := calls.-1
+    pass: calls.length > 0 and deep_equal last, args
+    actual: last
+    expected: args
+    detail: calls.length is 0 ? "never called" : undefined

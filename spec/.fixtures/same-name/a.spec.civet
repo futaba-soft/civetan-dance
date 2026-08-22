@@ -1,0 +1,12 @@
+# Both display names are "overlapping with a name case". Only the structure differs.
+# If --failed remembers cases by name, both run instead of the failed one.
+import { describe, context, subject, should, eq } from "#civetan"
+
+describe "overlapping with a name", ->
+  it := subject -> 1
+  it "case", (n) -> n should eq 1
+
+describe "overlapping", ->
+  context "with a name", ->
+    it := subject -> 2
+    it "case", (n) -> n should eq 1

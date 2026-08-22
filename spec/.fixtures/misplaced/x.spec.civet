@@ -1,0 +1,7 @@
+import { describe, given, subject, operator should, eq } from "#civetan"
+
+describe "written outside", ->
+  user := given -> { active: false }
+  it := subject -> user()
+  user() should eq { active: true }     # Outside a test case. This should become a failing test case.
+  it should eq { active: false }

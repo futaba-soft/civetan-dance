@@ -1,0 +1,5 @@
+import { describe, subject } from "#civetan"
+
+describe "next file", ->
+  it := subject -> throw new Error "subject in b"
+  it "must not inherit a's expectation", -> throw new Error "body in b"

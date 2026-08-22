@@ -1,0 +1,13 @@
+civetan-dance snapshot v1
+
+=== ["snapshot","when used twice in the same case","records both values"] 1
+"Alice"
+=== ["snapshot","when used twice in the same case","records both values"] 2
+7
+=== ["snapshot","with a structured value","should match the snapshot"] 1
+{
+  id: 7,
+  name: "Alice",
+  roles: ["admin", "dev"],
+  address: { city: "Paris", zip: "75001" }
+}

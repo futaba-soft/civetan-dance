@@ -1,0 +1,112 @@
+import { describe, context, param, given, subject,
+         should, should_not, soft,
+         be, be_a, eq, eq_strict,
+         include, include_properties, contain_exactly, have_length, have_size, all,
+         have_property, match, satisfy,
+         be_truthy, be_falsy,
+         be_within, be_at_least, be_at_most, be_greater_than, be_less_than,
+         throw_error, change, reject, reject_with,
+         any, containing, matching,
+         spy, have_been_called, have_been_called_times, have_been_called_with,
+         have_been_last_called_with,
+         match_snapshot, match_inline_snapshot } from "civetan-dance"
+
+describe "showing a user", ->
+  role := param "admin"
+  user := given ->
+    name: "Aoi"
+    role: role()
+    tags: ["civet", "typescript"]
+
+  it := subject -> user()
+
+  context "when the user is an admin", ->
+    role.is "admin"
+
+    it "returns the same user", (actual) ->
+      actual should be user()
+      actual should be_a Object
+      actual should eq { name: "Aoi", role: "admin", tags: ["civet", "typescript"] }
+      actual should eq_strict { name: "Aoi", role: "admin", tags: ["civet", "typescript"] }
+      actual should include_properties name: "Aoi", role: "admin"
+      actual should have_property "tags.0", "civet"
+      actual.name should match /^Aoi$/
+      actual.role should satisfy "is not empty", (value: string) -> value.length > 0
+      actual.tags should have_length 2
+      actual.tags should include "civet"
+      actual.tags should contain_exactly "typescript", "civet"
+      actual.tags should all be_a String
+      true should be_truthy
+      false should be_falsy
+
+    it "uses matchers as expected values", (actual) ->
+      actual should eq
+        name: matching /^Aoi/
+        role: any String
+        tags: containing "typescript"
+
+    # Use soft to run multiple checks through to the end.
+    it "passes a successful soft check", (actual) ->
+      actual.name should soft eq "Aoi"
+
+  context "when the user is not an admin", ->
+    role.is "user"
+    it "does not return an admin", (actual) -> actual.role should_not eq "admin"
+
+describe "counting stock", ->
+  stock := given -> new Set ["apple", "orange", "pear"]
+  it := subject -> stock().size
+
+  context "with three kinds", ->
+    it should be_at_least 3
+    it should be_at_most 3
+    it should be_greater_than 2
+    it should be_less_than 4
+    it should be_within(0.1).of 3
+    it "reads the size of a Set", -> stock() should have_size 3
+
+describe "updating a basket", ->
+  basket := given -> { count: 1 }
+  it := subject -> basket().count += 2
+
+  context "when two items are added", ->
+    it should change (-> basket().count), from: 1, to: 3
+
+describe "handling a failing operation", ->
+  reason := param "Out of stock"
+
+  context "for a synchronous operation", ->
+    it := subject -> throw new RangeError reason()
+    it should throw_error RangeError, "Out of stock"
+
+  # A subject awaits a promise and yields its value, so reject takes the promise itself,
+  # not the subject. Pass the unawaited promise directly.
+  context "for an asynchronous operation", ->
+    it := subject -> reason()
+    it "checks that the promise rejects", (message) ->
+      Promise.reject(new RangeError message) should reject
+      Promise.reject(new RangeError message) should reject_with /stock/
+
+describe "sending notifications", ->
+  notify := given -> spy()
+  it := subject ->
+    notify() "Aoi", { channel: "mail" }
+    notify() "Ren", { channel: "chat" }
+    notify()
+
+  context "when sending to two people in order", ->
+    it "records the calls", (called) ->
+      called should have_been_called
+      called should have_been_called_times 2
+      called should have_been_called_with "Aoi", { channel: "mail" }
+      called should have_been_last_called_with "Ren", { channel: "chat" }
+
+describe "recording an order", ->
+  order := given -> { id: 7, item: "apple", quantity: 2 }
+  it := subject -> order()
+
+  context "when the contents are ready to save", ->
+    it should match_snapshot
+    it should match_inline_snapshot """
+      { id: 7, item: "apple", quantity: 2 }
+    """

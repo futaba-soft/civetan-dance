@@ -1,0 +1,193 @@
+import { describe, context, before, after, subject, should, should_not, eq, be, be_greater_than,
+         stop_clock, advance_ms, stub, match, throw_error } from "#civetan"
+
+# node has no requestAnimationFrame. The rule replaces it **only when present**,
+# so this file defines it first and checks that it is replaced.
+(globalThis as any).requestAnimationFrame ?= (fn: () => void) => setTimeout fn, 16
+(globalThis as any).cancelAnimationFrame ?= (id: any) => clearTimeout id
+
+describe "stop_clock", ->
+  stop_clock()
+
+  context "when setTimeout is scheduled and the clock advances partway", ->
+    it := subject ->
+      log: string[] := []
+      setTimeout (=> log.push "10ms"), 10
+      setTimeout (=> log.push "30ms"), 30
+      await advance_ms 20
+      mid := [...log]
+      await advance_ms 20
+      [mid, log]
+    it "runs only callbacks due by that time", (r) ->
+      r should eq [["10ms"], ["10ms", "30ms"]]
+
+  context "when two callbacks are scheduled for the same time", ->
+    it := subject ->
+      log: string[] := []
+      setTimeout (=> log.push "first"), 5
+      setTimeout (=> log.push "second"), 5
+      await advance_ms 5
+      log
+    it "runs them in scheduling order", (log) -> log should eq ["first", "second"]
+
+  context "when clearTimeout is called", ->
+    it := subject ->
+      log: string[] := []
+      id := setTimeout (=> log.push "fired"), 10
+      clearTimeout id
+      await advance_ms 100
+      log
+    it "does not run the callback", (log) -> log should eq []
+
+  context "when setInterval is scheduled", ->
+    it := subject ->
+      log: number[] := []
+      id := setInterval (=> log.push log.length), 10
+      await advance_ms 35
+      clearInterval id
+      await advance_ms 100
+      log
+    it "runs at each interval until cleared", (log) -> log should eq [0, 1, 2]
+
+  context "when requestAnimationFrame is scheduled", ->
+    it := subject ->
+      seen: number[] := []
+      (globalThis as any).requestAnimationFrame (t: number) => { seen.push t; return }
+      await advance_ms 16
+      seen.length
+    it "runs it as a frame", (n) -> n should eq 1
+
+  # The screen draws at fixed intervals, not once per request. Two requests 5ms apart share one frame.
+  # Scheduling each one 16ms after its request makes frame-driven animation code (vue's Root)
+  # advance at a different cadence from the real implementation.
+  context "when two frames are requested a short time apart", ->
+    it := subject ->
+      seen: number[] := []
+      raf := (globalThis as any).requestAnimationFrame
+      raf (t: number) => { seen.push t; return }
+      await advance_ms 5
+      raf (t: number) => { seen.push t; return }
+      await advance_ms 11
+      { count: seen.length, same: seen.0 is seen.1 }
+    it "puts them on the same frame", (r) -> r should eq { count: 2, same: true }
+
+  # jQuery animation advances by elapsed time, so it cannot finish while the clock stands still.
+  context "when the stopped clock advances", ->
+    it := subject ->
+      before := Date.now()
+      await advance_ms 250
+      [Date.now() - before, Date.now()]
+    it "advances Date.now by the same amount", (r) ->
+      r.0 should eq 250
+      r.1 should be_greater_than 0
+
+  # jQuery.now() uses `+(new Date())`, not Date.now. Stopping only one makes
+  # the two times disagree within the same case.
+  context "when time is read with new Date()", ->
+    it := subject ->
+      before := new Date
+      await advance_ms 250
+      after := new Date
+      [+after - +before, after.getTime() is Date.now(), after instanceof Date]
+    it "advances with Date.now and points to the same time", (r) -> r should eq [250, true, true]
+
+  # Date() can be called without new and returns a string. This is the third entry point.
+  # 250ms can stay within the real clock's current second and match without stopping it, so advance two seconds.
+  context "when time is read with Date()", ->
+    it := subject ->
+      before := Date()
+      await advance_ms 2000
+      after := Date()
+      { moved: after is not before, same: after is new Date().toString() }
+    it "advances by the requested amount and matches new Date()", (r) ->
+      r should eq { moved: true, same: true }
+
+  context "when new Date receives arguments", ->
+    it := subject -> new Date(2020, 0, 2).getFullYear()
+    it "keeps that instant", (n) -> n should eq 2020
+
+  context "when a callback waits for a promise", ->
+    it := subject ->
+      log: string[] := []
+      setTimeout (=>
+        Promise.resolve().then => { log.push "continuation"; return }
+        return), 10
+      setTimeout (=> log.push "next timer"), 20
+      await advance_ms 30
+      log
+    # Finish that timer's continuation before the next timer.
+    it "runs microtasks between timers", (log) -> log should eq ["continuation", "next timer"]
+
+  context "when the clock has not advanced", ->
+    it := subject ->
+      log: string[] := []
+      setTimeout (=> log.push "fired"), 0
+      await Promise.resolve()
+      log
+    it "does not run even a 0ms callback", (log) -> log should eq []
+
+describe "advance_ms", ->
+  context "when stop_clock has not been called", ->
+    it := subject ->
+      => advance_ms 10
+    it "rejects the call and names what is missing", (f) ->
+      f should throw_error Error, /stop_clock/
+
+  describe "with a stopped clock", ->
+    stop_clock()
+    context "when passed a negative number", ->
+      it := subject -> => advance_ms -1
+      it "rejects it", (f) -> f should throw_error Error, /milliseconds/
+
+    # If two calls share one clock, each chooses the next callback from a schedule the other consumes.
+    context "when called before the previous advance_ms finishes", ->
+      it := subject ->
+        failed .= ""
+        setTimeout (=>
+          advance_ms(5).catch (e: Error) => { failed = e.message; return }
+          return), 10
+        await advance_ms 10
+        failed
+      it "rejects it", (message) -> message should match /still moving/
+
+describe "nested stop_clock", ->
+  stop_clock()
+  # after hooks run in registration order, with stop_clock's hook first. If the inner hook restores the clock,
+  # this case's after hook can only reach the still-replaced setTimeout.
+  seen: string[] := []
+
+  context "when an inner describe calls stop_clock again", ->
+    stop_clock()
+    after ->
+      try
+        setTimeout (=> seen.push "after ran too"), 1
+        await advance_ms 1
+      catch e
+        seen.push `rejected: ${(e as Error).message}`
+      return
+
+    it := subject ->
+      log: string[] := []
+      setTimeout (=> log.push "fired"), 10
+      await advance_ms 10
+      log
+    it "keeps using the clock stopped by the outer describe", (log) -> log should eq ["fired"]
+
+  context "for the next case", ->
+    it := subject -> seen
+    it "keeps the clock after the inner stop_clock ends", (log) ->
+      log should eq ["after ran too"]
+
+describe "a runtime without cancelAnimationFrame", ->
+  # "Replace only when present" applies to each name. Adding the missing half to a runtime that has only one
+  # makes code that branches on typeof take a branch it would not take in production.
+  before ->
+    stub globalThis as any, { cancelAnimationFrame: undefined }
+    return
+  stop_clock()
+
+  context "when the clock is stopped", ->
+    it := subject ->
+      [typeof (globalThis as any).requestAnimationFrame
+       typeof (globalThis as any).cancelAnimationFrame]
+    it "replaces only requestAnimationFrame", (r) -> r should eq ["function", "undefined"]

@@ -1,0 +1,200 @@
+# The module runtimes make the same promises, defined in src/adapters/README.md. These specs
+# ask each runtime the same questions and require the same answers.
+import { describe, context, before_all, after_all, subject,
+         should, should_not, eq, be } from "#civetan"
+
+# A well-known symbol on describe identifies the copy held by the runner.
+MODULE_IDENTITY := Symbol.for "civetan-dance.module-identity"
+# @ts-expect-error module runtimes are internal JavaScript and have no public declaration
+import { close_all, once } from "../dist/adapters/once.js"
+# @ts-expect-error module runtimes are internal JavaScript and have no public declaration
+import { host } from "../dist/adapters/host.js"
+# @ts-expect-error module runtimes are internal JavaScript and have no public declaration
+import { create_native_adapter } from "../dist/adapters/native.js"
+# @ts-expect-error module runtimes are internal JavaScript and have no public declaration
+import { create_vite_adapter } from "../dist/adapters/vite.js"
+import { workspace } from "./support.civet"
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs"
+import { basename, dirname, join, resolve } from "node:path"
+
+# A given belongs to one case, so plain variables hold values shared by the suite.
+places: any[] := []
+runtimes := new Map<string, any>
+specs := new Map<string, string>
+
+# The adapter runs on the target's Vite, so its path depends on the Vite version. Vite 6 added
+# environments, and resolveId now belongs to each environment's container. Keep both versions
+# here and ask them the same questions.
+VITES := [["vite", "node_modules/vite"], ["vite5", "node_modules/vite5"]]
+
+# This package publishes different files for browser and node. This is the only way to tell
+# which graph resolveModule asks—the bare `server.pluginContainer` answers from the client
+# side, where .vite/deps contains the bundled browser version.
+publish_dual := (modules: string): void =>
+  dual := join modules, "dual"
+  mkdirSync dual, recursive: true
+  writeFileSync join(dual, "package.json"), JSON.stringify {
+    name: "dual", version: "1.0.0", type: "module"
+    exports: { ".": { browser: "./browser.js", node: "./node.js", default: "./default.js" } }
+  }
+  # Include a default export too. `export * from` carries only named exports and drops default,
+  # so this checks that the promise to return a namespace still holds.
+  for [file, where] of [["browser.js", "browser"], ["node.js", "node"], ["default.js", "default"]]
+    writeFileSync join(dual, file),
+      `export const where = "${where}"\nexport default () => "${where} default"\n`
+  return
+
+set_up := (kind: string, vite_at: string?): Promise<void> =>
+  w := workspace "vite"
+  modules := join w.dir, "node_modules"
+  mkdirSync modules, recursive: true
+  symlinkSync process.cwd(), join(modules, "civetan-dance"), "dir"
+  symlinkSync join(process.cwd(), vite_at), join(modules, "vite"), "dir" if vite_at
+  publish_dual modules
+  places.push w
+  specs.set kind, resolve w.dir, "a.spec.civet"
+  runtimes.set kind, vite_at
+    ? await create_vite_adapter { apiVersion: 1, project: w.dir, host }
+    : await create_native_adapter { apiVersion: 1, project: w.dir, host }
+  return
+
+before_all ->
+  await set_up "native", undefined
+  for [kind, at] of VITES
+    await set_up kind, at
+
+after_all ->
+  # Call it a second time here. A broken promise appears as a hook error. Checking cleanup
+  # itself costs less than starting another disposable runtime.
+  for r of runtimes.values()
+    await r.close()
+    await r.close()
+  for p of places
+    p.dispose()
+
+# The adapter itself keeps the cleanup promise. Whether Vite permits a second call is separate;
+# a real server cannot distinguish a kept promise from one Vite happened to permit.
+describe "close contract", ->
+  context "when called twice", ->
+    it := subject ->
+      calls .= 0
+      close := once ->
+        calls++
+        "done"
+      [await close(), await close(), calls]
+    it "calls the underlying function only once", (r) -> r should eq ["done", "done", 1]
+
+  context "when called after a rejection", ->
+    it := subject ->
+      close := once -> Promise.reject new Error "close boom"
+      first := await close().catch (e: any) => e.message
+      second := await close().catch (e: any) => e.message
+      [first, second]
+    # If the second call quietly succeeds, a run with failed cleanup ends as a success.
+    it "keeps returning the same failure", (r) -> r should eq ["close boom", "close boom"]
+
+  # An async rejection and a synchronous throw both mean cleanup failed to the caller. Without
+  # remembering it, the second close would repeat the first cleanup.
+  context "when called after a synchronous throw", ->
+    it := subject ->
+      calls .= 0
+      close := once ->
+        calls++
+        throw new Error "close boom"
+      first := await close().catch (e: any) => e.message
+      second := await close().catch (e: any) => e.message
+      [first, second, calls]
+    it "returns the same failure and calls the underlying function once", (r) ->
+      r should eq ["close boom", "close boom", 1]
+
+# Fake closers check that acquired resources close even when creation fails. A real server cannot
+# distinguish that promise from cleanup that happened to run in a favorable order.
+describe "contract to close every acquired resource", ->
+
+  context "when the first closer fails", ->
+    it := subject ->
+      closed: string[] := []
+      close := close_all(
+        => { closed.push "runner"; throw new Error "runner boom" }
+        => { closed.push "server"; return }
+      )
+      failed := await close().catch (e: any) => e.message
+      [failed, closed]
+    it "calls the later closer and preserves the failure", (r) ->
+      r should eq ["runner boom", ["runner", "server"]]
+
+  context "when both closers fail", ->
+    it := subject ->
+      close := close_all(
+        => { throw new Error "runner boom" }
+        => { throw new Error "server boom" }
+      )
+      failed := await close().catch (e: any) => e
+      [failed.name, failed.errors.map((e: any) => e.message)]
+    it "returns both as one failure", (r) ->
+      r should eq ["AggregateError", ["runner boom", "server boom"]]
+
+  context "with a missing closer", ->
+    it := subject ->
+      closed: string[] := []
+      close := close_all undefined, => { closed.push "server"; return }
+      await close()
+      closed
+    it "skips it and continues", (r) -> r should eq ["server"]
+
+describe "module runtime", ->
+  for kind of ["native", "vite", "vite5"]
+    context "for ${kind}", ->
+      of_kind := => runtimes.get(kind)!
+      spec := => specs.get(kind)!
+
+      context "when a name cannot be resolved", ->
+        it := subject -> await of_kind().resolveModule "nothing-installed-here", spec()
+        it "returns null", (at) -> at should be null
+
+      context "when a name can be resolved", ->
+        it := subject -> await of_kind().resolveModule "civetan-dance", spec()
+        it "returns its resolved location", (at) -> at should_not be null
+
+      context "with an absolute path", ->
+        it := subject ->
+          await of_kind().importModule resolve(dirname(spec()), "setup.ts"), spec()
+        it "reads that file", (m) -> typeof m.default should eq "function"
+
+      context "when importing a name from the spec's location", ->
+        it := subject -> await of_kind().importModule "civetan-dance", spec()
+        it "returns the runner's instance", (m) ->
+          m.describe[MODULE_IDENTITY] should be (describe as any)[MODULE_IDENTITY]
+
+      # `export * from` does not carry default. Only named imports take this path, so the
+      # absolute-path case does not catch it.
+      context "when importing a named package with a default export", ->
+        it := subject ->
+          m := await of_kind().importModule "dual", spec()
+          [typeof m.default, m.default?(), m.where]
+        it "returns both default and named exports", (r) ->
+          r should eq ["function", "node default", "node"]
+
+      # buildStart runs once per build. If the adapter calls it again for safety, a plugin that
+      # acquires a resource there acquires two.
+      context "when the target plugin has buildStart", ->
+        it := subject ->
+          await of_kind().importModule "civetan-dance", spec()
+          at := join dirname(spec()), "build-started"
+          existsSync(at) ? readFileSync(at, "utf8").length : 0
+        it "calls buildStart only once", (n) -> n should eq (kind is "native" ? 0 : 1)
+
+      # Resolution and loading are two halves of one question; they must not ask different graphs.
+      # The spec runs on the application's server side, so the server graph answers both.
+      context "with a package that publishes different browser and node files", ->
+        it := subject ->
+          at := await of_kind().resolveModule "dual", spec()
+          loaded := await of_kind().importModule "dual", spec()
+          # Bind this first: an expression at line end consumes the next line's key as an argument.
+          file := basename (at ?? "").replace(/[?#].*$/, "")
+          { file, where: loaded.where }
+        it "resolves and loads the node side", (r) ->
+          r should eq { file: "node.js", where: "node" }
+
+      # after_all checks that close is idempotent. The old test started a disposable runtime and
+      # closed it twice, which only fixed Vite's incidental behavior in place.

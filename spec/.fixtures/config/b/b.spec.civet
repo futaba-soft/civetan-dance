@@ -1,0 +1,5 @@
+import { describe, subject, should, eq } from "#civetan"
+
+describe "package b", ->
+  it := subject -> [1, 2, 3]#
+  it should eq 3

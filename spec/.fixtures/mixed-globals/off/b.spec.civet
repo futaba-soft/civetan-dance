@@ -1,0 +1,6 @@
+# Imports what it needs, and is not harmed by names it does not reach for.
+import { describe, subject, should, eq } from "civetan-dance"
+
+describe "without globals", ->
+  it := subject -> 1
+  it should eq 1

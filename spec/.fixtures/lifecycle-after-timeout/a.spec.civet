@@ -1,0 +1,6 @@
+import { describe, after_all, subject, should, eq } from "civetan-dance"
+
+describe "stuck cleanup", ->
+  after_all -> await new Promise ->
+  it := subject -> 1
+  it should eq 1

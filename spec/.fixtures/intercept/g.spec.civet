@@ -1,0 +1,10 @@
+import { describe, subject, should, eq, intercept_module } from "#civetan"
+import { go } from "./sut.mjs"
+
+# The same module can stand only once. Say so instead of silently letting the later one win.
+intercept_module "./tool.mjs", (original) -> { ...original, run: (=> 1) }
+intercept_module "./tool.mjs", (original) -> { ...original, run: (=> 2) }
+
+describe "naming the same module twice", ->
+  it := subject -> go "axios"
+  it "fails", (r) -> r should eq 1

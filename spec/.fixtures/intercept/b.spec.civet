@@ -1,0 +1,12 @@
+import { describe, context, subject, should, eq, throw_error } from "#civetan"
+import { go } from "./sut.mjs"
+import { version } from "./tool.mjs"
+
+# A different spec in the same worker uses the bare module.
+describe "spec without interception", ->
+  context "when it uses the same module", ->
+    it := subject -> go "axios"
+    it should throw_error Error, "the real one ran"
+  context "when it reads a non-function export", ->
+    it := subject -> version
+    it "as is", (v) -> v should eq "1.0.0"

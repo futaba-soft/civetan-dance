@@ -1,0 +1,10 @@
+import { describe, subject, should, eq, intercept_module } from "#civetan"
+import { version } from "./tool.mjs"
+
+# A non-function cannot be intercepted. It is read while the importing side is evaluated,
+# before the spec says anything.
+intercept_module "./tool.mjs", -> { version: "9.9.9" }
+
+describe "trying to intercept a non-function", ->
+  it := subject -> version
+  it "fails", (v) -> v should eq "9.9.9"

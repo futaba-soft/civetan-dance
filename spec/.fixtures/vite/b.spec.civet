@@ -1,0 +1,6 @@
+import { describe, subject, should, eq } from "civetan-dance"
+import { Panel } from "@/panel.tsx"
+
+describe "Vite module adapter B", ->
+  it := subject -> [Panel(label: "second").props.children, globalThis.viteSetupRuns]
+  it should eq ["second", 1]

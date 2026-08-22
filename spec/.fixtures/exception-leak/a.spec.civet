@@ -1,0 +1,4 @@
+import { subject, should, throw_error } from "#civetan"
+
+it := subject -> throw new Error "expected in a"
+it should throw_error Error

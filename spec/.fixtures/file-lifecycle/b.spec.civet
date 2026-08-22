@@ -1,0 +1,14 @@
+import { describe, before_all, after_all, subject, should, eq } from "civetan-dance"
+import { appendFileSync } from "node:fs"
+import { fileURLToPath } from "node:url"
+
+trace := (event: string) =>
+  appendFileSync fileURLToPath(new URL("trace.log", import.meta.url)), `${process.pid} ${event}\n`
+
+before_all -> trace "b-before"
+after_all -> trace "b-after"
+describe "b", ->
+  it := subject ->
+    trace "b-case"
+    2
+  it should eq 2

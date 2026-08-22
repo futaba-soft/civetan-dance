@@ -1,0 +1,244 @@
+import { execFile, execFileSync, spawn } from "node:child_process"
+import { promisify } from "node:util"
+import { mkdtempSync, cpSync, rmSync, readFileSync, writeFileSync, readdirSync, realpathSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { join, resolve } from "node:path"
+import type { Awaitable } from "#civetan"
+
+exec := promisify execFile
+FIXTURES := "spec/.fixtures"
+BIN := resolve "bin/civetan.mjs"
+
+export interface Run
+  stdout: string
+  stderr: string
+  code: number
+  lines: any[]
+  summary: any
+
+/** Read one JSON reporter event per line. Drop unreadable lines because they came from elsewhere. */
+told := (stdout: string): any[] =>
+  stdout.trim().split("\n").filter(Boolean).flatMap (l) =>
+    try
+      [JSON.parse l]
+    catch
+      []
+
+/** Run the CLI directly. Return failures with their exit code instead of throwing. */
+export cli := (...args: string[]): Promise<Run> =>
+  cli_with {}, ...args
+
+/**
+ * Run with another directory as the workspace. The cwd controls where civetconfig.json lookup
+ * starts, so testing it requires moving this. Use an absolute path for bin.
+ */
+export cli_in := (dir: string, ...args: string[]): Promise<Run> =>
+  cli_in_with dir, {}, ...args
+
+/** Run from another directory and with extra environment variables: both at once. */
+/**
+ * What a spec's own run must not inherit from the run watching it.
+ *
+ * CI decides whether a case with no snapshot may record one, and the workspaces here
+ * record their first snapshots as they go. Left alone, every one of them would pass on a
+ * workstation and fail on CI. A spec that is about CI sets it back.
+ */
+CLEARED := { CI: "" }
+
+export cli_in_with := (dir: string, extra: Record<string, string>, ...args: string[]): Promise<Run> =>
+  env := { ...process.env, ...CLEARED, ...extra }
+  r := await exec("node", [BIN, ...args], { env, cwd: dir }).catch (e) => e
+  stdout := (r.stdout ?? "") as string
+  lines := told stdout
+  {
+    stdout
+    stderr: (r.stderr ?? "") as string
+    code: (r.code ?? 0) as number
+    lines
+    summary: lines.find (l) => l.type is "run-end"
+  }
+
+/** Run with extra environment variables to test settings available only through the environment. */
+export cli_with := (extra: Record<string, string>, ...args: string[]): Promise<Run> =>
+  # Nothing to clear for the worker marker: a worker unsets CIVETAN_WORKER as it starts, so
+  # what a spec runs from inside one never inherits it. These helpers running clean says so.
+  env := { ...process.env, ...CLEARED, ...extra }
+  r := await exec("node", ["bin/civetan.mjs", ...args], { env, maxBuffer: 32 * 1024 * 1024 })
+    .catch (e) => e
+  stdout := (r.stdout ?? "") as string
+  lines := told stdout
+  {
+    stdout
+    stderr: (r.stderr ?? "") as string
+    code: (r.code ?? 0) as number
+    lines
+    summary: lines.find (l) => l.type is "run-end"
+  }
+
+/**
+ * Observe when the stdout reader exits first, as in `civetan | head -1`.
+ * execFile reads to the end, so only this helper uses spawn directly.
+ */
+export cli_cut := (...args: string[]): Promise<{ code: number, stderr: string }> =>
+  new Promise (done: (r: { code: number, stderr: string }) => void) =>
+    child := spawn "node", ["bin/civetan.mjs", ...args], {
+      env: { ...process.env }
+      stdio: ["ignore", "pipe", "pipe"]
+    }
+    stderr .= ""
+    child.stderr!.on "data", (c: Buffer) => stderr += c
+    # Read the first chunk and close the reader. The next write receives EPIPE.
+    child.stdout!.once "data", => child.stdout!.destroy()
+    child.on "close", (code: number | null) => done { code: code ?? 0, stderr }
+
+/**
+ * What a killed run leaves behind, cleared by the next one.
+ *
+ * A directory is named after the process that made it, so ownership is the only safe test:
+ * four spec files use `workspace()` and each runs in its own worker, so sweeping by age
+ * would delete one a neighbour is still using. `kill(pid, 0)` asks whether that process is
+ * still there — EPERM means it is and belongs to someone else.
+ */
+swept .= false
+sweep := (): void =>
+  return if swept
+  swept = true
+  for name of readdirSync "spec"
+    owner := /^\.tmp-(\d+)-/.exec(name)?.1
+    continue unless owner
+    alive .= true
+    try
+      process.kill +owner, 0
+    catch e
+      alive = (e as NodeJS.ErrnoException).code is "EPERM"
+    # Not `rmSync … unless alive`: the postfix modifier is swallowed by the object, and
+    # `force: true unless alive` passes undefined for force.
+    unless alive
+      rmSync join("spec", name), recursive: true, force: true
+  return
+
+/**
+ * Copy test specs to a disposable directory and run the CLI there.
+ *
+ * The copy lives inside the package because that is the only place `#civetan` and
+ * `civetan-dance` resolve from — Node's lookup stops at `node_modules`, so a copy under
+ * there reaches neither. Its name starts with `.` so normal discovery ignores it.
+ */
+export workspace := (fixture: string) =>
+  sweep()
+  dir := mkdtempSync join("spec", `.tmp-${process.pid}-`)
+  cpSync join(FIXTURES, fixture), dir, recursive: true
+  # Keep the parentheses. An unparenthesized object requires `key: value` on its first line;
+  # otherwise the leading shorthand is discarded as a statement.
+  {
+    dir
+    run: (...flags: string[]) => cli dir, "-r", "json", ...flags
+    # Move the working directory there before running. The memo is keyed by the directory the
+    # run was made in, so memo tests must use this path to get one of their own.
+    there: (...flags: string[]) => cli_in dir, "-r", "json", ".", ...flags
+    text: (...flags: string[]) => cli dir, "--color", "never", ...flags
+    read: (p: string) => readFileSync join(dir, p), "utf8"
+    write: (p: string, text: string) => writeFileSync join(dir, p), text
+    dispose: => rmSync dir, recursive: true, force: true
+  }
+
+/**
+ * Run a script with plain node. This covers paths outside the CLI: programmatic `run()` and
+ * registering the loader directly.
+ *
+ * Not returning is also a result, so impose a limit. Output cannot distinguish a stuck run from one
+ * that answered without stopping; only `killed` can.
+ */
+export interface NodeScriptResult
+  error?: Error
+  killed: boolean
+  code: number
+  stdout: string
+  stderr: string
+
+export node_script := (path: string, ms = 30000): Promise<NodeScriptResult> =>
+  env := { ...process.env }
+  r := await exec("node", [path], { env, timeout: ms }).catch (e) => e
+  {
+    error: r instanceof Error ? r : undefined
+    killed: (r.killed ?? false) as boolean
+    code: (r.code ?? 0) as number
+    stdout: (r.stdout ?? "") as string
+    stderr: (r.stderr ?? "") as string
+  }
+
+/** Run a plain Node.js script that is expected to finish successfully and write output. */
+export successful_node_script := async (
+  path: string
+  ms = 30000
+  run: (path: string, ms?: number) => Promise<NodeScriptResult> = node_script
+) =>
+  r := await run path, ms
+  if r.killed
+    throw new Error `node ${path} did not finish within ${ms}ms`
+  if r.code is not 0
+    stderr := r.stderr.trim()
+    detail := stderr ? `\n${stderr}` : ""
+    throw new Error `node ${path} exited with code ${r.code}${detail}`, { cause: r.error }
+  if r.error
+    stderr := r.stderr.trim()
+    detail := stderr ? `\n${stderr}` : ""
+    throw new Error `node ${path} failed to start: ${r.error.message}${detail}`, { cause: r.error }
+  unless r.stdout.trim()
+    stderr := r.stderr.trim()
+    detail := stderr ? `\nstderr:\n${stderr}` : ""
+    throw new Error `node ${path} produced no output${detail}`
+  r
+
+/**
+ * Starting a child process is expensive, so run each scenario once and reuse it.
+ * Some callers only build values synchronously, so the result need not be a promise.
+ * Defer the call to the next tick so a synchronous throw does not leave only the assignment done.
+ */
+export once := <T>(make: () => Awaitable<T>) =>
+  cached: Promise<T>? .= undefined
+  => cached ?? (cached = Promise.resolve().then make)
+
+/**
+ * Run the CLI with a terminal on the other end.
+ *
+ * Some answers depend on who is watching, and a pipe can never ask that question. `script`
+ * lends a pty; where it is missing there is nothing to lend, and the caller skips.
+ */
+export has_pty := (): boolean =>
+  try
+    execFileSync "script", ["--version"], stdio: "ignore"
+    true
+  catch
+    false
+
+export cli_on_terminal := (...args: string[]): Promise<string> =>
+  env := { ...process.env }
+  # -q drops script's own banner, -e returns the command's exit code, /dev/null discards
+  # the typescript file. The pty is the point; the recording is not.
+  r := await exec("script", ["-qec", ["node", BIN, ...args].join(" "), "/dev/null"], { env })
+    .catch (e) => e
+  (r.stdout ?? "") as string
+
+/**
+ * Where the CLI keeps the memo of failed cases for a run made in `dir`.
+ *
+ * The formula is src/memo.mjs's, written out again rather than imported: dist/memo.js
+ * carries no declarations, and a spec that imports it stops typechecking. Drift shows up
+ * as a memo test finding no file, which is what a test of a file's location should do.
+ */
+export memo_at := (dir: string): string =>
+  cwd := realpathSync(resolve(dir))
+  key := createHash("sha256").update(cwd).digest("hex").slice(0, 16)
+  # Every workspace is made inside this package, so the nearest node_modules is this one's.
+  join resolve("node_modules"), ".cache", "civetan-failed", `${key}.json`
+
+/** The cases the CLI remembered from the last run made in `dir`. */
+export memo_cases := (dir: string): any[] =>
+  JSON.parse(readFileSync(memo_at(dir), "utf8")).cases
+
+export PLAIN := "spec/.fixtures/plain"
+
+# --file-timeout works by killing the process holding the file. With one process, there is no process to kill.
+export note_texts := (r: Run) =>
+  r.lines.filter((e: any) => e.type is "note").map((e: any) => e.text).join "\n"

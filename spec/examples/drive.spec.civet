@@ -1,0 +1,47 @@
+import { describe, context, param, given, subject,
+         should, be, eq, include_properties, throw_error } from "civetan-dance"
+import { Cop, Driver, Street } from "./drive.ts"
+
+describe "driving", ->
+  drunk := param<boolean>()
+  cop   := param<Cop | undefined> undefined
+
+  driver := given -> new Driver { drunk: drunk() }
+  street := given -> new Street cop()
+
+  it := subject -> driver().driveOn(street()).currentOutcome()
+
+  context "when drunk", ->
+    drunk.is true
+
+    context "when a police officer is present", ->
+      cop.is -> new Cop
+
+      it "is arrested by that officer", (outcome) ->
+        outcome should include_properties { type: "arrested", arrestedBy: cop() }
+        driver().currentState() should include_properties { type: "arrested", arrestedBy: cop() }
+
+    context "when no police officer is present", ->
+      it "has an accident", (outcome) -> outcome should eq { type: "accident" }
+
+  context "when sober", ->
+    drunk.is false
+
+    context "when a police officer is present", ->
+      cop.is -> new Cop
+
+      it "passes inspection and finishes", (outcome) ->
+        outcome should include_properties { type: "safe", inspectedBy: cop() }
+
+    context "when no police officer is present", ->
+      it should eq { type: "safe" }
+
+  context "when an arrested driver tries to drive again", ->
+    drunk.is true
+    cop.is -> new Cop
+
+    it := subject ->
+      driver().driveOn street()
+      driver().driveOn street()
+
+    it should throw_error Error, "An arrested driver cannot drive."

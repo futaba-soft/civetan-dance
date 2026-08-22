@@ -1,0 +1,153 @@
+# `civetan --init` writes the required config without replacing existing settings.
+# The cwd determines where config lookup starts, so test it outside the repository.
+import { describe, context, given, subject, should, should_not, eq, include } from "#civetan"
+import { cli, cli_in } from "./support.civet"
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { parse } from "jsonc-parser"
+# @ts-expect-error the compile layer is internal JavaScript and has no public declaration
+import { find_config_sync } from "../dist/civet.js"
+
+# The directory lasts until the case ends. Symbol.dispose cleans up the value held by given.
+ran := (config?: string, args: string[] = [], tsconfig?: string, base?: string, times = 1) => given ->
+  dir := mkdtempSync join(tmpdir(), "civetan-init-")
+  # Civet looks upwards, and the temp directory's parents are shared with whoever else is
+  # using this machine. One left there turns these cases into three unreadable ENOENTs.
+  # Parentheses stay: without them this reads as find_config_sync(dirname)(dir). And the
+  # `if` is a block rather than a trailing one, which a following line gets swallowed by.
+  above := find_config_sync dirname(dir)
+  if above
+    throw new Error `${above} sits above the temp directory, so --init cannot be asked here`
+  writeFileSync join(dir, "civetconfig.json"), config if config
+  writeFileSync join(dir, "tsconfig.json"), tsconfig if tsconfig
+  writeFileSync join(dir, "base.json"), base if base
+  out .= await cli_in dir, "--init", ...args
+  for [1...times]
+    out = await cli_in dir, "--init", ...args
+  {
+    dir
+    out
+    read: => readFileSync join(dir, "civetconfig.json"), "utf8"
+    read_types: => readFileSync join(dir, "tsconfig.json"), "utf8"
+    has_types: => existsSync join(dir, "tsconfig.json")
+    [Symbol.dispose]: => rmSync dir, recursive: true, force: true
+  }
+
+describe "civetan --init", ->
+  context "when Civet config does not exist yet", ->
+    made := ran()
+
+    context "for the exit code", ->
+      it := subject -> made().out.code
+      it should eq 0
+
+    context "for the written config", ->
+      it := subject -> JSON.parse made().read()
+      it "declares operators", (c) ->
+        c.parseOptions.operators should eq ["should", "should_not"]
+      it "enables # comments", (c) ->
+        c.parseOptions.coffeeComment should eq true
+
+    context "for the output", ->
+      it := subject -> made().out.stdout
+      it "shows how to enable globals", (out) -> out should include "--init --globals"
+
+    context "for TypeScript settings", ->
+      it := subject -> made().has_types()
+      it "does not create them for import-based specs", (made) -> made should eq false
+
+  context "with --globals", ->
+    made := ran undefined, ["--globals"]
+
+    context "for the Civet config", ->
+      it := subject -> JSON.parse made().read()
+      it "enables runtime globals", (c) -> c.civetan.globals should eq true
+
+    context "for TypeScript", ->
+      it := subject -> JSON.parse made().read_types()
+      it "creates the global types setting", (c) ->
+        c.compilerOptions.types should eq ["civetan-dance/globals"]
+
+  context "when --globals follows an earlier --init", ->
+    config := '{"parseOptions":{"operators":["should","should_not"]},"other":true}'
+    tsconfig := '''
+      {
+        "compilerOptions": {
+          // existing ambient types stay available
+          "types": ["node"],
+          "strict": true,
+        },
+      }
+      '''
+    made := ran config, ["--globals"], tsconfig, undefined, 2
+
+    context "for existing config", ->
+      it := subject -> JSON.parse made().read()
+      it "preserves other settings", (c) -> c.other should eq true
+      it "enables globals", (c) -> c.civetan.globals should eq true
+
+    context "for existing types", ->
+      it := subject -> made().read_types()
+      it "preserves comments", (text) -> text should include "existing ambient types"
+      it "keeps settings and merges the type", (text) ->
+        c := parse text
+        c.compilerOptions.strict should eq true
+        c.compilerOptions.types should eq ["node", "civetan-dance/globals"]
+
+  context "when tsconfig inherits types", ->
+    made := ran(
+      '{"parseOptions":{"operators":["should","should_not"]}}',
+      ["--globals"],
+      '{"extends":"./base.json","compilerOptions":{"strict":true}}',
+      '{"compilerOptions":{"types":["node"]}}',
+    )
+
+    it := subject -> JSON.parse made().read_types()
+    it "keeps the effective inherited list", (c) ->
+      c.compilerOptions.types should eq ["node", "civetan-dance/globals"]
+
+  context "when existing types are invalid", ->
+    made := ran(
+      '{"parseOptions":{"operators":["should","should_not"]}}',
+      ["--globals"],
+      '{"compilerOptions":{"types":"node"}}',
+    )
+
+    it := subject -> made()
+    it "changes neither configuration", (r) ->
+      r.out.code should eq 2
+      r.read() should_not include '"globals"'
+
+  context "when --globals is used without --init", ->
+    out := given -> await cli "--globals"
+    it := subject -> out()
+    it "rejects it", (r) ->
+      r.code should eq 2
+      r.stderr should include "only be used with --init"
+
+  context "when operators are already declared", ->
+    made := ran '{"parseOptions":{"operators":["should","should_not"]}}'
+
+    context "for the exit code", ->
+      it := subject -> made().out.code
+      it should eq 0
+
+    context "for the output", ->
+      it := subject -> made().out.stdout
+      it should include "already declares"
+
+  context "with config but no operators", ->
+    made := ran '{"parseOptions":{"coffeeComment":true}}'
+
+    context "for the exit code", ->
+      it := subject -> made().out.code
+      it should eq 2
+
+    context "for the error", ->
+      it := subject -> made().out.stderr
+      it "shows the line to add", (e) -> e should include '"operators": ["should", "should_not"]'
+
+    context "for the original file", ->
+      it := subject -> made().read()
+      it "does not rewrite it", (text) -> text should_not include "operators"

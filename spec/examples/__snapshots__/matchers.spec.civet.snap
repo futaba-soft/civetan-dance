@@ -1,0 +1,4 @@
+civetan-dance snapshot v1
+
+=== ["recording an order","when the contents are ready to save","should match the snapshot"] 1
+{ id: 7, item: "apple", quantity: 2 }

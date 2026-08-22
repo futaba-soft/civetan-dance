@@ -1,0 +1,6 @@
+import { describe, subject, operator should, eq } from "#civetan"
+import { missing } from "./lib/nowhere"   # still missing after completion
+
+describe "missing modules", ->
+  it := subject -> missing
+  it should eq 1

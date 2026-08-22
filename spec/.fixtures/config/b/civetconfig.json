@@ -1,0 +1,6 @@
+{
+  "parseOptions": {
+    "coffeeComment": false,
+    "operators": ["should", "should_not"]
+  }
+}

@@ -1,0 +1,133 @@
+# The vite adapter reads tools from the application side. The package decides what location to
+# name, and can name it in several ways. A narrow reader makes an installed tool unusable—a
+# harder failure to handle than a missing tool, because the package is there.
+import { describe, context, after, given, subject, should, eq, throw_error } from "#civetan"
+# @ts-expect-error module runtimes are internal JavaScript and have no public declaration
+import { from_project } from "../dist/adapters/package-entry.js"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { pathToFileURL } from "node:url"
+
+# Put every file the package might name in place. The selected file is the assertion; a missing
+# file must not turn it into a different failure.
+FILES := ["x.js", "x.mjs", "x.cjs", "a.mjs", "b.mjs", "node.mjs", "node.cjs",
+          "m.mjs", "main.cjs", "types.d.ts"]
+
+place := (manifest: any, installed = true, name = "widget") =>
+  dir := mkdtempSync join("spec", ".tmp-entry-")
+  writeFileSync join(dir, "package.json"), '{"name":"host","type":"module"}\n'
+  if installed
+    pkg := join dir, "node_modules", ...name.split("/")
+    mkdirSync join(pkg, "lib"), recursive: true
+    body := JSON.stringify { name, version: "1.0.0", type: "module", ...manifest }
+    writeFileSync join(pkg, "package.json"), body
+    writeFileSync join(pkg, f), "export default 1\n" for f of FILES
+    # The index returned when the package names a directory.
+    writeFileSync join(pkg, "lib", "index.js"), "export default 1\n"
+  dir
+
+# Return only the selected file. The prefix is only a tmp name.
+chosen := (dir: string, url: string, name = "widget") =>
+  base := pathToFileURL(join dir, "node_modules", ...name.split("/")).href
+  url.startsWith(base + "/") ? url.slice(base.length + 1) : url
+
+describe "read tools from the application", ->
+  describe "exports lookup", ->
+    for [what, manifest, want] of [
+      ["when types is beside default under import"
+       { exports: { ".": { import: { types: "./types.d.ts", default: "./x.js" } } } }, "x.js"]
+      ["when exports is a string", { exports: "./x.mjs" }, "x.mjs"]
+      ["when \".\" is a string", { exports: { ".": "./x.mjs" } }, "x.mjs"]
+      ["when exports lists conditions without a subpath"
+       { exports: { import: "./x.mjs", require: "./x.cjs" } }, "x.mjs"]
+      ["when conditions are nested"
+       { exports: { ".": { node: { import: "./node.mjs", require: "./node.cjs" } } } }, "node.mjs"]
+      ["when default exists without import"
+       { exports: { ".": { require: "./x.cjs", default: "./x.mjs" } } }, "x.mjs"]
+      ["when candidates are listed in an array", { exports: { ".": ["./a.mjs", "./b.mjs"] } }, "a.mjs"]
+      # Read conditions in package order, not in an order chosen here.
+      ["when default appears before node"
+       { exports: { ".": { default: "./x.mjs", node: "./node.mjs" } } }, "x.mjs"]
+      # Skip null and invalid targets inside an array and continue.
+      ["when an array starts with null", { exports: { ".": [null, "./b.mjs"] } }, "b.mjs"]
+      ["when an array starts with a target outside \"./\""
+       { exports: { ".": ["x.mjs", "./b.mjs"] } }, "b.mjs"]
+      ["when an array starts with a condition blocked by null"
+       { exports: { ".": [{ import: null }, "./b.mjs"] } }, "b.mjs"]
+      # node throws here. This is the only deliberate difference: the result is one file to
+      # import, so use another valid path when one exists.
+      ["when one condition has an invalid target"
+       { exports: { ".": { import: "x.mjs", default: "./b.mjs" } } }, "b.mjs"]
+      # node asks for node-addons by default; --no-addons disables it.
+      ["when node-addons appears before default"
+       { exports: { ".": { "node-addons": "./b.mjs", default: "./x.mjs" } } }, "b.mjs"]
+    ] as [string, any, string][]
+      context what, ->
+        dir := given -> place manifest
+        after -> rmSync dir(), recursive: true, force: true
+        it := subject -> chosen dir(), from_project dir(), "widget"
+        it "uses that file as the entry", (r) -> r should eq want
+
+  describe "without exports", ->
+    for [what, manifest, want] of [
+      ["when module points to ESM", { module: "./m.mjs", main: "./main.cjs" }, "m.mjs"]
+      ["when only main exists", { main: "./main.cjs" }, "main.cjs"]
+      # exports: null is the same as omitting exports. An older field answers.
+      ["when exports is null and main exists", { exports: null, main: "./main.cjs" }, "main.cjs"]
+      # Fields older than exports can name a location instead of a file.
+      ["when main points to a directory", { main: "./lib" }, "lib/index.js"]
+      # A package that names nothing is still importable. Directory rules answer.
+      ["when the package names nothing", { }, "index.js"]
+    ] as [string, any, string][]
+      context what, ->
+        dir := given -> place manifest
+        after -> rmSync dir(), recursive: true, force: true
+        it := subject ->
+          # Add index.js for a package that names nothing.
+          writeFileSync join(dir(), "node_modules", "widget", "index.js"), "export default 1\n"
+          chosen dir(), from_project dir(), "widget"
+        it "uses that file as the entry", (r) -> r should eq want
+
+  describe "package location", ->
+    context "when the package is installed in a parent directory", ->
+      dir := given -> place { exports: { ".": "./x.mjs" } }
+      after -> rmSync dir(), recursive: true, force: true
+      it := subject ->
+        # The package is absent from this node_modules and present in its parent.
+        app := join dir(), "app"
+        mkdirSync app, recursive: true
+        writeFileSync join(app, "package.json"), '{"name":"app","type":"module"}\n'
+        chosen dir(), from_project app, "widget"
+      it "walks up to the parent's node_modules", (r) -> r should eq "x.mjs"
+
+    context "with a scoped name", ->
+      dir := given -> place { exports: { ".": "./x.mjs" } }, true, "@acme/widget"
+      after -> rmSync dir(), recursive: true, force: true
+      it := subject -> chosen dir(), from_project(dir(), "@acme/widget"), "@acme/widget"
+      it "walks through the scope as one segment", (r) -> r should eq "x.mjs"
+
+  describe "unreadable packages", ->
+    context "when the package is not installed", ->
+      dir := given -> place {}, false
+      after -> rmSync dir(), recursive: true, force: true
+      it := subject -> from_project dir(), "widget"
+      it should throw_error undefined, /is not installed in/
+
+    # The forms below are rejected by node. Reject them the same way.
+    for [what, manifest] of [
+      # null means this path is closed. It does not continue to the next condition.
+      ["when null blocks import", { exports: { ".": { import: null, default: "./x.mjs" } } }]
+      # Only package.json is exported. The manifest is readable, but it has no entry.
+      ["when no path points to the package itself", { exports: { "./package.json": "./package.json" } }]
+      # When exports exists, it is the only answer. Do not fall back to main.
+      ["when exports omits \".\" and main exists"
+       { exports: { "./sub": "./x.mjs" }, main: "./main.cjs" }]
+      ["when a target does not start with \"./\"", { exports: { ".": "x.mjs" } }]
+      ["when a target points outside the package", { exports: { ".": "../x.mjs" } }]
+      ["when subpaths and conditions are mixed", { exports: { ".": "./x.mjs", import: "./x.mjs" } }]
+    ] as [string, any][]
+      context what, ->
+        dir := given -> place manifest
+        after -> rmSync dir(), recursive: true, force: true
+        it := subject -> from_project dir(), "widget"
+        it should throw_error undefined, /has no importable entry/

@@ -1,0 +1,69 @@
+# Tests a client with retries. It uses async work, mocks, state changes, and exceptions.
+import { describe, context, param, given, subject, 
+         should, 
+         eq, have_length, 
+         throw_error, change, spy, have_been_called_times } from "civetan-dance"
+import { Client, Pool, Unavailable, type Clock } from "./retry.ts"
+
+describe "Pool#next", ->
+  hosts := param<string[]>()
+  it := subject -> new Pool hosts()
+
+  context "with hosts", ->
+    hosts.is ["a", "b"]
+    it "cycles through them in order", (pool) ->
+      [pool.next(), pool.next(), pool.next()] should eq ["a", "b", "a"]
+
+  context "with no hosts", ->
+    hosts.is []
+    it "throws when used", (pool) ->
+      (-> pool.next()) should throw_error Unavailable, "No hosts are available"
+
+describe "Client#get", ->
+  # Controls which attempt succeeds. 0 fails through the last attempt.
+  succeed_on := param<number>()
+  tries      := param 3
+
+  attempts := given -> spy()
+  waits    := given -> [] as number[]
+  clock: ReturnType<typeof given<Clock>> := given ->
+    wait: (ms: number) =>
+      waits().push ms
+      Promise.resolve()
+
+  send := given ->
+    (host: string, path: string) =>
+      attempts() host, path
+      if succeed_on() and attempts().calls.length is succeed_on()
+        Promise.resolve `contents of ${host}${path}`
+      else
+        Promise.reject new Error "cannot connect"
+
+  pool   := given -> new Pool ["a", "b", "c"]
+  client := given -> new Client pool(), send(), clock(), tries()
+  it := subject -> await client().get "/x"
+
+  context "when the first attempt succeeds", ->
+    succeed_on.is 1
+    it should eq "contents of a/x"
+    it "does not wait", -> waits() should eq []
+    it "tries once", -> attempts() should have_been_called_times 1
+
+  context "when the second attempt succeeds", ->
+    succeed_on.is 2
+    it should eq "contents of b/x"
+    it "waits once", -> waits() should eq [10]
+    it "logs both attempts", ->
+      pool().log should eq [{ host: "a", ok: false }, { host: "b", ok: true }]
+
+  # A failure and what it leaves behind are separate concerns, so they use separate cases.
+  context "when every attempt fails", ->
+    succeed_on.is 0
+    it should throw_error Unavailable
+    it "doubles the wait", -> waits() should eq [10, 20]
+    it "tries all three hosts", -> pool().log should have_length 3
+
+  context "with a different number of attempts", ->
+    succeed_on.is 0
+    tries.is 5
+    it should change (-> attempts().calls.length), from: 0, to: 5

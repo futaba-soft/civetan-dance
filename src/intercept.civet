@@ -1,0 +1,137 @@
+/** Module replacements planned before imports and selected per active spec. */
+export type Interception = (original: any) => unknown
+
+planned := new Map<string, string>
+asked := new Map<string, { specifier: string, at: string, interception: Interception }>
+made := new Map<string, Record<string, unknown>>
+originals := new Map<string, any>
+
+# A worker runs several specs, so replacements are scoped to the active one.
+active: string? .= undefined
+
+key := (spec: string, at: string) => `${spec}\0${at}`
+
+/** Record every literal interception before the loader imports any target modules. */
+export plan_interceptions := (entries: { spec: string, specifier: string, url: string }[]) =>
+  planned.clear()
+  asked.clear()
+  made.clear()
+  for e of entries
+    planned.set key(e.spec, e.specifier), e.url
+  return
+
+/** Which URLs the loader has to build differently. */
+export intercepted_urls := (): string[] => [...new Set planned.values()]
+
+export set_active_spec := (spec: string | undefined): void =>
+  active = spec
+  return
+
+/**
+ * intercept_module "tinyexec", (original) -> …
+ *
+ * The factory receives the real module and returns replacement exports.
+ */
+export intercept_module := (specifier: string, interception: Interception): void =>
+  unless active
+    throw new Error `intercept_module "${specifier}" has to be written in a spec file,`
+      + " at the top level. From a hook or a case there is no import left to intercept."
+      + " (A module runtime that builds its own graph — the vite adapter — reaches a"
+      + " different copy of civetan from the loader, and interception cannot cross"
+      + " that: it is not supported there.)"
+  at := planned.get key active, specifier
+  # Dynamic specifiers cannot be prepared before imports begin.
+  unless at
+    throw new Error `intercept_module "${specifier}" was not found when ${active} was read.`
+      + " The specifier has to be a literal string, written at the top level of the spec,"
+      + " so that the module can be built differently before anything imports it"
+  k := key active, at
+  if asked.has k
+    { specifier: first } := asked.get(k)!
+    throw new Error `intercept_module "${specifier}" and "${first}" name the same module`
+      + "; combine them into one interception"
+  asked.set k, { specifier, at, interception }
+  return
+
+/** Return the active case's export replacements for `at`. */
+export interception_for := (at: string, original: any): Record<string, unknown> | undefined =>
+  return undefined unless active
+  k := key active, at
+  return made.get k if made.has k
+  entry := asked.get k
+  return undefined unless entry
+  { specifier, interception } := entry
+  what := interception original
+  if what and typeof (what as any).then is "function"
+    throw new Error `intercept_module "${specifier}" returned a promise;`
+      + " interception factories must be synchronous"
+  returned := (what ?? {}) as Record<string, unknown>
+  # Treat unchanged spread properties as pass-through exports.
+  overrides: Record<string, unknown> := {}
+  for name of Object.keys returned
+    continue if name in original and Object.is returned[name], original[name]
+    unless name in original
+      throw new Error `intercept_module "${specifier}" sets '${name}', which it does not export`
+    unless typeof original[name] is "function"
+      throw new Error `intercept_module "${specifier}" sets '${name}', which is not a function.`
+      + " Only function exports can be intercepted after import"
+    unless typeof returned[name] is "function"
+      throw new Error `intercept_module "${specifier}" sets '${name}' to`
+        + ` ${returned[name] is null ? "null" : typeof returned[name]}; expected a function`
+    overrides[name] = returned[name]
+  made.set k, overrides
+  overrides
+
+/** Record the original namespace exposed by a wrapper. */
+export note_original := (at: string, original: any): void =>
+  originals.set at, original
+  return
+
+/** Validate loaded interceptions after spec collection. */
+export settle_interceptions := (spec: string): void =>
+  for [k, entry] of asked
+    continue unless k.startsWith `${spec}\0`
+    original := originals.get entry.at
+    # Case-local imports are validated later by `unreached`.
+    continue unless original
+    was := active
+    active = spec
+    try
+      interception_for entry.at, original
+    finally
+      active = was
+  return
+
+/**
+ * Interceptions that nothing has gone through yet, asked after a case has run.
+ *
+ * Checked after a case because the intercepted module may be imported by the case itself.
+ */
+export unreached := (): string[] =>
+  return [] unless active
+  found: string[] := []
+  for [k, entry] of asked
+    continue unless k.startsWith `${active}\0`
+    found.push `intercept_module "${entry.specifier}" (${entry.at})` unless originals.has entry.at
+  found
+
+/**
+ * One export of an intercepted module, able to stand for another later.
+ *
+ * Functions are proxied at call time; non-functions pass through unchanged.
+ */
+export wrap_export := (at: string, original: any, name: string): unknown =>
+  value := original[name]
+  return value unless typeof value is "function"
+  instead := (): any => interception_for(at, original)?[name]
+  handler := {
+    apply: (target: any, self: unknown, args: unknown[]) =>
+      Reflect.apply (instead() ?? target), self, args
+    # `new` through the wrapper would otherwise build the original's prototype: newTarget is
+    # the wrapper, and the wrapper stands for the original. What stands in has its own.
+    construct: (target: any, args: unknown[], new_target: any): object =>
+      over := instead()
+      return Reflect.construct over, args, over if over
+      Reflect.construct target, args, new_target
+  }
+  new Proxy value, handler

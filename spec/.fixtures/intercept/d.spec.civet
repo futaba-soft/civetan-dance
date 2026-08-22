@@ -1,0 +1,9 @@
+import { describe, subject, should, eq, intercept_module } from "#civetan"
+
+# Without a string literal, it cannot be read before the run.
+name := "./tool.mjs"
+intercept_module name, -> {}
+
+describe "passing a constructed name", ->
+  it := subject -> 1
+  it should eq 1

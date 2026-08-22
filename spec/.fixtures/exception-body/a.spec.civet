@@ -1,0 +1,26 @@
+import { describe, context, given, subject, should, eq, throw_error, soft } from "#civetan"
+
+describe "body after an exception", ->
+  log := given<string[]> -> []
+  it := subject ->
+    log().push "acted"
+    throw new Error "subject boom"
+
+  context "when an exception is expected", ->
+    it should throw_error Error, "subject boom"
+    it "runs the body with no arguments", -> log() should eq ["acted"]
+
+  context "when no exception is expected", ->
+    it "does not run the body with no arguments", -> throw new Error "body must not run"
+
+  context "with a body that receives the result", ->
+    it should throw_error Error
+    it "does not swallow the exception when it has an argument", (value) -> throw new Error "body must not run"
+
+  context "with a default argument", ->
+    it should throw_error Error
+    it "treats a length-0 argument list as having no arguments", (value = null) -> log() should eq ["acted"]
+
+  context "when a soft exception is expected", ->
+    it should soft throw_error Error
+    it "treats it as an exception expectation", -> log() should eq ["acted"]

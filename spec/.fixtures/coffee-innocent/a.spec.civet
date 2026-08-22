@@ -1,0 +1,4 @@
+banner := """
+  # A # in a string is not a comment even at the start of a line
+"""
+throw new Error `boom ${banner}`

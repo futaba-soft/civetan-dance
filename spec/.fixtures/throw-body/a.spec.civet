@@ -1,0 +1,15 @@
+import { describe, context, subject, should, eq, soft, throw_error } from "#civetan"
+
+# A failure inside the body appears on the body's own line as that assertion's failure.
+# It does not become a second failure that rereads what the subject threw.
+describe "a failure in the body", ->
+  it := subject -> throw new Error "boom"
+
+  context "when the assertion is strict", ->
+    it should throw_error Error, (e: any) ->
+      e.message should eq "should differ"
+
+  context "when the assertion is soft", ->
+    it should throw_error Error, (e: any) ->
+      e.message should soft eq "first one"
+      e.message should soft eq "second one"

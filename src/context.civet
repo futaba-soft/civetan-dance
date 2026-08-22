@@ -1,0 +1,18 @@
+/**
+ * Shared runner phase used to enforce where definition and case APIs may run.
+ */
+export type ExecutionPhase = "definition" | "case" | "suite-hook"
+
+phase: ExecutionPhase .= "definition"
+
+export current_phase := (): ExecutionPhase => phase
+
+/**
+ * Whether case-scoped APIs are executing rather than being collected.
+ */
+export inside_execution := (): boolean => phase !== "definition"
+
+/** Only the runner calls this */
+export set_phase := (p: ExecutionPhase): void =>
+  phase = p
+  return

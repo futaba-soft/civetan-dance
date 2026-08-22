@@ -1,0 +1,38 @@
+# Explicit public surface. The build verifies this list against generated exports so internal
+# helpers do not become package or global APIs accidentally.
+export {
+  # ── definitions and hooks ─────────────────────────────────────
+  describe, context, param, given, subject
+  before, after, before_all, after_all, around
+
+  # ── assertion ────────────────────────────────────────────────
+  should, should_not, soft
+
+  # ── matcher ──────────────────────────────────────────────────
+  be, be_a, eq, eq_strict
+  include, include_properties, contain_exactly, have_length, have_size, all
+  have_property, match, satisfy
+  be_truthy, be_falsy
+  be_within, be_at_least, be_at_most, be_greater_than, be_less_than
+  throw_error, change, reject, reject_with
+
+  # These answer synchronously from the value, so they can sit inside an expected value.
+  any, containing, matching
+
+  # ── spies and stubs ──────────────────────────────────────────
+  spy, spy_on, stub, and_call_original
+  have_been_called, have_been_called_times
+  have_been_called_with, have_been_last_called_with
+
+  # ── snapshot ─────────────────────────────────────────────────
+  match_snapshot, match_inline_snapshot
+
+  # ── stopped clock ─────────────────────────────────────────────
+  stop_clock, advance_ms
+
+  # ── module replacement ────────────────────────────────────────
+  intercept_module
+} from "./index.civet"
+
+# Public helper types for shared spec utilities.
+export type { Subject, Awaitable, Spy } from "./index.civet"

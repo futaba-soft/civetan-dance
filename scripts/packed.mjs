@@ -1,0 +1,207 @@
+#!/usr/bin/env node
+// What a consumer gets, asked of the tarball rather than of the working tree.
+//
+// Every other test runs against this repository, where the package resolves to itself and
+// every file is present whether or not it ships. The questions here cannot be asked that
+// way: what `files` left out, what `exports` refuses, whether the declarations stand on
+// their own once the sources are gone.
+//
+// Not part of `npm test`: packing runs the build and installing takes a couple of seconds,
+// and a build that rewrote dist underneath a running test would be its own kind of wrong.
+// CI runs it separately, and so can you: `npm run test:packed`.
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs"
+import { fileURLToPath, pathToFileURL } from "node:url"
+import { dirname, join } from "node:path"
+import { tmpdir } from "node:os"
+
+const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+// `npm publish` puts its own settings in the environment, and a publish that is only
+// rehearsing sets dry-run among them. The pack below would inherit it, name a tarball, and
+// write nothing — and this whole check is about a tarball that exists.
+const NPM_ENV = { ...process.env, npm_config_dry_run: "" }
+const run = (cmd, args, opts = {}) =>
+  execFileSync(cmd, args,
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: NPM_ENV, ...opts })
+
+let failures = 0
+const asked = (what, fn) => {
+  try {
+    const said = fn()
+    if (said === true) return console.log(`  \x1b[32m✓\x1b[0m ${what}`)
+    console.log(`  \x1b[31m✗\x1b[0m ${what}\n      ${said}`)
+  } catch (e) {
+    // stderr first: a failed command puts its reason there, and e.message is only the
+    // command line that produced it.
+    const why = String(e.stderr || e.stdout || e.message).trim() || String(e.message)
+    console.log(`  \x1b[31m✗\x1b[0m ${what}\n      ${why.split("\n").slice(0, 8).join("\n      ")}`)
+  }
+  failures++
+}
+
+const work = mkdtempSync(join(tmpdir(), "civetan-packed-"))
+try {
+  // Built first and packed without scripts, so nothing rewrites dist while this runs.
+  run(process.execPath, [join(ROOT, "scripts/build.mjs")], { cwd: ROOT })
+  // --json rather than the last line of the output: inside a publish, npm writes more
+  // than the filename there, and the last line is then something else entirely.
+  const named = JSON.parse(run("npm",
+    ["pack", "--ignore-scripts", "--json", "--pack-destination", work], { cwd: ROOT }))[0].filename
+  const tarball = join(work, named)
+
+  const consumer = join(work, "consumer")
+  mkdirSync(join(consumer, "spec"), { recursive: true })
+  const put = (path, text) => writeFileSync(join(consumer, path), text)
+  put("package.json", '{ "name": "consumer", "private": true, "type": "module" }\n')
+  run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock", tarball], { cwd: consumer })
+  const installed = join(consumer, "node_modules/civetan-dance")
+  const civetan = join(consumer, "node_modules/.bin/civetan")
+
+  console.log("\n  what ships")
+  const listed = run("tar", ["tzf", tarball]).split("\n").filter(Boolean)
+  asked("the README's linked guides ship", () => {
+    const guides = ["docs/cli.md", "docs/execution.md", "docs/writing-specs.md"]
+    const missing = guides.filter((f) => !listed.includes(`package/${f}`))
+    return missing.length === 0 || `missing: ${missing}`
+  })
+  // Redistributing someone else's file carries their terms with it, and dropping the file
+  // that holds them is the kind of mistake only the tarball can show.
+  asked("the notices for what dist/vendor holds ship", () =>
+    listed.includes("package/THIRD_PARTY_NOTICES.md") || "THIRD_PARTY_NOTICES.md is missing")
+  asked("no Civet source", () =>
+    listed.every((f) => !f.endsWith(".civet")) || `shipped: ${listed.filter((f) => f.endsWith(".civet"))}`)
+  asked("no source maps", () => {
+    const mapped = walk(join(installed, "dist"))
+      .filter((f) => readFileSync(f, "utf8").includes("//# sourceMappingURL="))
+    return mapped.length === 0 || `mapped: ${mapped}`
+  })
+  asked("nothing names the machine it was built on", () => {
+    const leaked = walk(installed).filter((f) => readFileSync(f, "utf8").includes(ROOT))
+    return leaked.length === 0 || `leaked: ${leaked}`
+  })
+
+  console.log("\n  what a consumer reaches")
+  // Against what this repository builds, not against a list kept here: which names belong in
+  // public.civet is spec/public-api.spec.civet's question. This one is whether `files` and
+  // `exports` deliver them.
+  const ours = Object.keys(await import(pathToFileURL(join(ROOT, "dist/public.js")).href)).sort()
+  asked("the root export is what this repository built", () => {
+    const names = JSON.parse(node(consumer,
+      'const m = await import("civetan-dance"); console.log(JSON.stringify(Object.keys(m).sort()))'))
+    const missing = ours.filter((n) => !names.includes(n))
+    const extra = names.filter((n) => !ours.includes(n))
+    return (!missing.length && !extra.length) || `missing ${missing} / extra ${extra}`
+  })
+  for (const deep of ["civetan-dance/dist/index.js", "civetan-dance/src/index.civet"]) {
+    asked(`${deep} is refused`, () =>
+      node(consumer, `await import("${deep}").then(() => console.log("resolved"),
+        (e) => console.log(e.code))`).trim() === "ERR_PACKAGE_PATH_NOT_EXPORTED"
+        || "it resolved")
+  }
+
+  console.log("\n  running specs")
+  put("civetconfig.json",
+    '{ "parseOptions": { "coffeeComment": true, "operators": ["should", "should_not"] } }\n')
+  put("spec/a.spec.civet",
+    'import { describe, subject, should, eq, include } from "civetan-dance"\n\n'
+    + 'describe "consumer", ->\n  it := subject -> [1, 2, 3]\n  it should include 2\n  it should eq [1, 2, 3]\n')
+  asked("the CLI runs a spec", () =>
+    run(civetan, ["spec"], { cwd: consumer }).includes("2 passed") || "it did not pass")
+
+  put("civetconfig.json",
+    '{ "parseOptions": { "coffeeComment": true, "operators": ["should", "should_not"] },\n'
+    + '  "civetan": { "globals": true } }\n')
+  put("spec/a.spec.civet",
+    'describe "no imports", ->\n  it := subject -> 1 + 1\n  it should eq 2\n')
+  asked("globals let a spec drop its imports", () =>
+    run(civetan, ["spec"], { cwd: consumer }).includes("1 passed") || "it did not pass")
+
+  console.log("\n  types")
+  // The version this repository typechecks against, so the answer does not change with
+  // whatever npm hands out today.
+  const { devDependencies } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"))
+  run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock",
+    "-D", `typescript@${devDependencies.typescript}`], { cwd: consumer })
+  put("tsconfig.json", JSON.stringify({
+    compilerOptions: {
+      strict: true, target: "ES2023", module: "preserve", moduleResolution: "bundler",
+      // Not skipped: the point is whether the shipped declarations stand up on their own.
+      noEmit: true, skipLibCheck: false, lib: ["ES2023"], types: ["civetan-dance/globals"],
+    },
+    files: ["use.ts"],
+  }, null, 2) + "\n")
+  put("use.ts",
+    'import { subject, should, eq, type Subject, type Spy, type Awaitable } from "civetan-dance"\n'
+    + 'const s: Subject<number> = subject(() => 1)\nshould(s, eq(1))\n'
+    + 'declare const spied: Spy<[number], string>\ndeclare const later: Awaitable<number>\n'
+    + 'void spied; void later\n'
+    // From "types", not from an import: this is the globals entry doing its job.
+    + 'describe("global", () => { const it = subject(() => 1); should(it, eq(1)) })\n')
+  asked("the declarations and the globals entry typecheck", () => {
+    run(join(consumer, "node_modules/.bin/tsc"), ["-p", "tsconfig.json"], { cwd: consumer })
+    return true
+  })
+  // Values and types are two surfaces, and narrowing one does not narrow the other. The
+  // values come from the built runtime, as above; only the type-only names are written
+  // here, and they are the ones `src/public.civet` exports with `export type`.
+  const TYPES = ["Awaitable", "Spy", "Subject"]
+  asked("the declarations expose those values and only the three named types", () => {
+    const named = JSON.parse(node(consumer,
+      // typescript is CommonJS; which half of the namespace carries the API depends on
+      // the version and on how node wrapped it.
+      'const held = await import("typescript")\n'
+      + 'const ts = held.ModuleKind ? held : held.default\n'
+      + 'const file = "node_modules/civetan-dance/dist/public.d.ts"\n'
+      + 'const program = ts.createProgram([file], { module: ts.ModuleKind.ESNext,\n'
+      + '  moduleResolution: ts.ModuleResolutionKind.Bundler })\n'
+      + 'const at = checker => checker.getSymbolAtLocation(program.getSourceFile(file))\n'
+      + 'const checker = program.getTypeChecker()\n'
+      + 'console.log(JSON.stringify(checker.getExportsOfModule(at(checker))\n'
+      + '  .map((s) => s.getName()).sort()))'))
+    const want = [...ours, ...TYPES].sort()
+    const missing = want.filter((n) => !named.includes(n))
+    const extra = named.filter((n) => !want.includes(n))
+    return (!missing.length && !extra.length) || `missing ${missing} / extra ${extra}`
+  })
+  // The names are generated from the public entry rather than kept by hand, so this only
+  // has to catch them drifting apart.
+  asked("the globals entry declares exactly what the package exports", () => {
+    const text = readFileSync(join(installed, "dist/globals.d.ts"), "utf8")
+    const named = [...text.matchAll(/^  const (\w+):/gm)].map((m) => m[1]).sort()
+    return named.join() === ours.join() || `globals: ${named}`
+  })
+
+  console.log("\n  civetan --init")
+  const bare = join(work, "bare")
+  mkdirSync(bare, { recursive: true })
+  asked("it writes a config where there is none", () => {
+    run(civetan, ["--init"], { cwd: bare })
+    return JSON.parse(readFileSync(join(bare, "civetconfig.json"), "utf8"))
+      .parseOptions.operators.includes("should") || "the operators are not in it"
+  })
+  writeFileSync(join(bare, "tsconfig.json"),
+    '{ "compilerOptions": { "types": ["node"], "strict": true } }\n')
+  asked("--init --globals updates runtime and types settings", () => {
+    run(civetan, ["--init", "--globals"], { cwd: bare })
+    const civet = JSON.parse(readFileSync(join(bare, "civetconfig.json"), "utf8"))
+    const ts = JSON.parse(readFileSync(join(bare, "tsconfig.json"), "utf8"))
+    return civet.civetan?.globals === true
+      && ts.compilerOptions.strict === true
+      && ts.compilerOptions.types.join() === "node,civetan-dance/globals"
+      || "globals or existing TypeScript settings were not preserved"
+  })
+} finally {
+  rmSync(work, { recursive: true, force: true })
+}
+
+function walk(dir) {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+    e.isDirectory() ? walk(join(dir, e.name))
+    : /\.(js|d\.ts|json|mjs)$/.test(e.name) ? [join(dir, e.name)] : [])
+}
+function node(cwd, source) {
+  return run(process.execPath, ["--input-type=module", "-e", source], { cwd })
+}
+
+console.log(failures ? `\n  ${failures} failed\n` : "\n  all good\n")
+process.exit(failures ? 1 : 0)

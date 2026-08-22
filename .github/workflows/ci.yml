@@ -1,0 +1,61 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # 22.18.0 is the first Node version that can read .ts files as-is.
+    # Below it, civetan cannot run anything, so keep testing the lower bound itself.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: ["22.18.0", "22", "24"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+      # Compiled specs. `npm ci` empties node_modules, so this restores after it, not
+      # before. A miss only costs the compile it would have skipped.
+      - uses: actions/cache@v4
+        with:
+          path: node_modules/.cache/civetan
+          key: civetan-${{ runner.os }}-${{ matrix.node }}-${{ hashFiles('package-lock.json') }}-${{ github.sha }}
+          restore-keys: civetan-${{ runner.os }}-${{ matrix.node }}-${{ hashFiles('package-lock.json') }}-
+      - run: npm run typecheck
+      - run: npm test
+      # A spec that should fail. Exit code 1 is correct.
+      # Actions' bash uses -e, so disable it explicitly and capture the exit code.
+      - run: |
+          set +e
+          npm run demo:failure
+          code=$?
+          set -e
+          test "$code" -eq 1
+      # Install the package itself in an empty project and check it.
+      # Only here can we see what the working tree cannot answer: what files drops, what exports rejects,
+      # and whether declarations stand after source disappears.
+      - run: npm run test:packed
+
+  unsupported-node:
+    # Node below the lower bound should fail at startup, not on the first import.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.17.1"
+      - run: npm ci --ignore-scripts
+      - run: |
+          set +e
+          node bin/civetan.mjs spec 2>err.txt
+          code=$?
+          set -e
+          test "$code" -eq 2
+          grep -q "cannot read .ts files" err.txt
