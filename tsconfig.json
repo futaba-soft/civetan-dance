@@ -4,6 +4,7 @@
     "target": "ES2023",
     "module": "preserve",
     "moduleResolution": "bundler",
+    "forceConsistentCasingInFileNames": false,
     "allowImportingTsExtensions": true,
     "noEmit": true,
     "types": [

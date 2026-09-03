@@ -10,7 +10,7 @@ A behaviour-driven test framework for TypeScript. Specs are written in
 > civetan-dance is currently a prototype. Its syntax is not yet stable and may
 > change in backward-incompatible ways.
 
-Requires Node.js `^22.18.0 || >=24.0.0` on Linux or macOS. Windows is not
+Requires Node.js `^22.18.0 || >=24.0.0 <26.0.0` on Linux or macOS. Windows is not
 supported because the runner relies on process groups and POSIX signals.
 
 Type checking specs requires TypeScript 5.4 or newer, the version that brought
