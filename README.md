@@ -1,5 +1,8 @@
 # civetan-dance
 
+<img width="500" alt="ChatGPT Image 2026年8月31日 02_22_08" src="https://github.com/user-attachments/assets/281a56fe-588d-499e-8653-531a5a1f7562" />
+
+
 A behaviour-driven test framework for TypeScript. Specs are written in
 [Civet](https://civet.dev/) and read from conditions to expected behaviour.
 
