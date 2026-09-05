@@ -67,6 +67,11 @@ REFUSES_NEGATION := Symbol "civetan.refuses_negation"
 export refuses_negation := (x: unknown): string | undefined =>
   (x as any)?.[REFUSES_NEGATION]
 
+/** @internal Attach an actionable negation refusal before an immutable matcher is frozen. */
+export mark_refuses_negation := <T extends object>(value: T, reason: string): T =>
+  Object.defineProperty value, REFUSES_NEGATION, { value: reason, enumerable: false }
+  value
+
 /** @internal Whether a matcher is the one that catches. */
 export is_throw_error := (x: unknown): boolean =>
   !!x and (typeof x is "object" or typeof x is "function") and THROWS in x

@@ -26,6 +26,8 @@ import { successful_node_script } from "./support.civet"
 # [x] wedged close は S1 の attempt cleanup limit で打ち切られる
 # [x] fake transcript と scripted response/event の順序を固定する
 # [x] 全 driver 呼び出しの budget は case deadline を越えない
+# S5 prerequisite:
+# [x] artifact reason is settled only after the final Settle outcome is known
 
 browser_driver_conformance "fake", => create_fake_browser_driver()
 
@@ -82,6 +84,25 @@ describe "browser resource registry", ->
       result.seen should eq [result.bound]
 
 describe "browser driver lifecycle", ->
+  context "a failed final outcome", ->
+    it := subject async ->
+      fake := create_fake_browser_driver {
+        artifacts: [{ kind: "screenshot", path: "failed.png" }]
+      }
+      execution := create_case_execution 1_000
+      run := await fake.start_run {}, execution.run
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 9, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], scope
+        allocation.settled "failed"
+        return
+      await execution.run.close()
+      { completion, reasons: fake.artifact_reasons }
+
+    it "collects the failure screenshot with a failed reason", (result: any) ->
+      result.completion.cleanup_failures should eq []
+      result.reasons should eq ["failed"]
+
   context "normal cleanup", ->
     it := subject async ->
       fake := create_fake_browser_driver {
@@ -92,7 +113,7 @@ describe "browser driver lifecycle", ->
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 3, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], scope
-        allocation.passed()
+        allocation.settled "passed"
         return
       after_attempt := [...fake.transcript]
       await execution.run.close()
@@ -154,7 +175,7 @@ describe "browser driver lifecycle", ->
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], scope
-        allocation.passed()
+        allocation.settled "passed"
         allocation
       allocation := (completion.outcome as any).value
       button := target { kind: "role", role: "button", name: text_pattern("Save") }
@@ -196,7 +217,7 @@ describe "browser driver lifecycle", ->
       completion := await execution.run_attempt { ordinal: 2, retry: 0 }, async (scope) ->
         scope.defer (=> continued = true; return), label: "later attempt cleanup"
         allocation := await allocate_browser_attempt run, [visitor], scope
-        allocation.passed()
+        allocation.settled "passed"
         return
       await execution.run.close()
       { completion, continued }
@@ -268,7 +289,7 @@ describe "scripted fake browser driver", ->
       event_value := await armed.wait scope.deadline.budget(5_000)
       frozen := await armed.freeze()
       await armed.dispose()
-      allocation.passed()
+      allocation.settled "passed"
       { assertion, read, event_value, frozen, arm: armed.arm }
     await execution.run.close()
     { completion, transcript: fake.transcript, budgets: fake.budgets,
@@ -284,7 +305,7 @@ describe "scripted fake browser driver", ->
     value.arm should eq { observation: "download ready", mode: "direct-before-scenario" }
     result.transcript.map((entry: any) -> entry.op) should eq [
       "start-run", "start-attempt", "bind", "bind", "bind", "arm", "resolve", "act",
-      "assert", "read", "artifact", "close-attempt", "close-run"
+      "assert", "read", "freeze", "artifact", "close-attempt", "close-run"
     ]
     result.transcript.find((entry: any) -> entry.op is "assert") should eq {
       op: "assert", assertion: "visible", polarity: "positive"
@@ -325,7 +346,7 @@ describe "scripted fake browser driver", ->
         second_value := await after_binding.wait scope.deadline.budget()
         await buffered.dispose()
         await after_binding.dispose()
-        allocation.passed()
+        allocation.settled "passed"
         { first: buffered.arm, second: after_binding.arm, first_value, second_value }
       await execution.run.close()
       (completion.outcome as any).value
@@ -360,7 +381,7 @@ describe "scripted fake browser driver", ->
           undefined
         catch error
           error as BrowserDriverDiagnostic
-        allocation.passed()
+        allocation.settled "passed"
         { no_match, too_many }
       await execution.run.close()
       (completion.outcome as any).value

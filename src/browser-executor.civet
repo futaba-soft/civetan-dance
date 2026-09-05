@@ -1,6 +1,6 @@
 import type { Awaitable } from "./matcher.civet"
 import {
-  type Action, type Expectation, type Observation, type Scenario, type ScopeRecipe,
+  type Action, type AllOfExpectation, type Expectation, type Observation, type Scenario, type ScopeRecipe,
   type SourceSpan, type Target,
 } from "./browser-ir.civet"
 import {
@@ -26,10 +26,14 @@ export interface PreparedRun
   readonly attempt: BrowserAttemptDriver
   readonly registry: ResourceRegistry
   readonly observers: ReadonlyMap<Observation<unknown>, ArmedObserver<unknown>>
+  readonly frozen: ReadonlyMap<Observation<unknown>, Promise<unknown>>
+  readonly scenario_completed_at: number
   readonly steps: readonly BrowserStepRecord[]
   readonly failure?: { readonly step: BrowserStepRecord, readonly error: unknown }
+  settled(outcome: "passed" | "failed"): void
 
 export type ScenarioThunk = () => Awaitable<Scenario>
+export type BrowserExpectationMatcher = Expectation<any> | AllOfExpectation
 
 bounded_deadline := (parent: Deadline, local_limit_ms?: number): Deadline =>
   return parent if local_limit_ms is undefined or local_limit_ms <= 0
@@ -66,6 +70,17 @@ export class BrowserExecutorDiagnostic extends Error
     @name = "BrowserExecutorDiagnostic"
     @code = code
 
+export interface BrowserExpectationFailure
+  readonly expectation: Expectation<unknown>
+  readonly error: unknown
+  readonly step: BrowserStepRecord
+
+export interface BrowserSettleResult
+  readonly pass: boolean
+  readonly detail?: string
+  readonly failures: readonly BrowserExpectationFailure[]
+  readonly steps: readonly BrowserStepRecord[]
+
 action_target := (action: Action, scenario: Scenario): string =>
   if action.kind is "capture" or action.kind is "handler"
     return action_target action.trigger, scenario
@@ -78,6 +93,81 @@ action_target := (action: Action, scenario: Scenario): string =>
     if command.kind is "drag"
       return `${command.from.description} -> ${command.to.description}`
   scenario.primary.label
+
+observation_target := (observation: Observation<unknown>): string =>
+  scope := observation.scope
+  scope.kind is "target" ? scope.target.description : scope.ref.label
+
+pause_before_retry := async (deadline: Deadline, maximum_ms = 5): Promise<void> =>
+  remaining := deadline.remaining_ms()
+  if remaining is not undefined and remaining <= 0
+    throw new BrowserExecutorDiagnostic "browser-expectation-timeout",
+      "browser expectation deadline expired"
+  delay .= maximum_ms
+  delay = Math.min delay, remaining if remaining is not undefined
+  await new Promise<void> (resolve, reject) =>
+    done := (): void =>
+      deadline.signal.removeEventListener "abort", aborted
+      resolve()
+      return
+    timer := setTimeout done, Math.max(0, delay)
+    aborted := (): void =>
+      clearTimeout timer
+      deadline.signal.removeEventListener "abort", aborted
+      reject new BrowserExecutorDiagnostic("browser-expectation-aborted",
+        "browser expectation was aborted")
+      return
+    if deadline.signal.aborted
+      aborted()
+      return
+    deadline.signal.addEventListener "abort", aborted, once: true
+    return
+  return
+
+/**
+ * The remaining time, refused by name once there is none.
+ *
+ * Every wait below turns on this call, so its message is what a reader sees when an
+ * expectation runs out of time. A bare `budget()` throws too, but says "deadline expired"
+ * without saying whose, and a settle failure that does not name the expectation is the one
+ * kind of failure output this is all for.
+ */
+time_left := (deadline: Deadline, what: string): OperationBudget =>
+  if deadline.expired()
+    throw new BrowserExecutorDiagnostic "browser-expectation-timeout",
+      `${what} ran out of time`
+  deadline.budget()
+
+poll_state := async (
+  prepared: PreparedRun, expected: Expectation<unknown>, polarity: "positive" | "complement",
+  deadline: Deadline
+): Promise<void> =>
+  observation := expected.observation
+  unless observation.temporal is "state"
+    throw new Error "poll_state needs a state observation"
+  scope := observation.scope
+  prepared.registry.get scope.ref if scope.kind is "resource"
+  window := observation.window
+  if window.kind is "continuous"
+    finishes_at := prepared.scenario_completed_at + window.for_ms
+    while true
+      value := await prepared.attempt.read observation, time_left(deadline, expected.description)
+      accepted .= await expected.predicate.test value
+      time_left deadline, expected.description
+      accepted = not accepted if polarity is "complement"
+      unless accepted
+        throw new BrowserExecutorDiagnostic "browser-expectation-failed",
+          `state stopped satisfying ${expected.description} during its ${window.for_ms}ms window`
+      remaining_window := finishes_at - performance.now()
+      return if remaining_window <= 0
+      await pause_before_retry deadline, Math.min(5, remaining_window)
+  while true
+    value := await prepared.attempt.read observation, time_left(deadline, expected.description)
+    accepted .= await expected.predicate.test value
+    time_left deadline, expected.description
+    accepted = not accepted if polarity is "complement"
+    return if accepted
+    await pause_before_retry deadline
 
 export prepare_browser_run := async (
   subject: ScenarioThunk, expectations: readonly Expectation<any>[], driver: BrowserDriver,
@@ -106,6 +196,7 @@ export prepare_browser_run := async (
   steps: BrowserStepRecord[] := []
   failure: PreparedRun["failure"] .= undefined
   observers := new Map<Observation<unknown>, ArmedObserver<unknown>>
+  frozen := new Map<Observation<unknown>, Promise<unknown>>
   await execution.with_stage "prepare", async =>
     observer_index .= 0
     for expected of expectations
@@ -115,18 +206,20 @@ export prepare_browser_run := async (
       id := `observation-${observer_index}`
       text := observation.description
       source := observation.source
-      target := observation.scope.label
+      target := observation_target observation
       try
         armed := await allocation.driver.arm observation, allocation.registry,
           attempt.deadline.budget expected.timeout
         if armed.arm.mode is "after-binding"
           window := observation.window
-          valid_window := window.kind is "from-binding" and window.ref.id is observation.scope.id
+          scope := observation.scope
+          valid_window := scope.kind is "resource" and window.kind is "from-binding" and
+            window.ref.id is scope.ref.id
           unless valid_window
             await armed.dispose()
             throw new BrowserExecutorDiagnostic "browser-observation-window-unavailable",
               `event observation ${JSON.stringify observation.description} uses unbound scope ` +
-              `${JSON.stringify observation.scope.label}; use from_binding for that resource ` +
+              `${JSON.stringify target}; use from_binding for that resource ` +
               "or a driver-supported ancestor buffer"
         observers.set observation, armed
         attempt.defer (=> armed.dispose()), label: `dispose observer ${observation.description}`
@@ -233,5 +326,135 @@ export prepare_browser_run := async (
         failure = { step, error }
       index++
     return
-  allocation.passed() unless failure
-  { attempt: allocation.driver, registry: allocation.registry, observers, steps, failure }
+  scenario_completed_at := performance.now()
+  for expected of expectations
+    observation := expected.observation as Observation<unknown>
+    continue unless observation.temporal is "stream"
+    window := observation.window
+    closes_at_scenario := window.kind is "scenario-stream" or
+      (window.kind is "from-binding" and window.closes.kind is "scenario-complete")
+    if closes_at_scenario
+      observer := observers.get observation
+      frozen.set observation, Promise.resolve(observer!.freeze()) if observer
+  final_outcome: "passed" | "failed" | undefined .= undefined
+  settled := (outcome: "passed" | "failed"): void =>
+    if final_outcome and final_outcome is not outcome
+      throw new Error `browser run was already settled as ${final_outcome}`
+    final_outcome = outcome
+    allocation.settled outcome
+    return
+  {
+    attempt: allocation.driver, registry: allocation.registry, observers, frozen,
+    scenario_completed_at, steps, failure, settled
+  }
+
+export settle_browser_run := async (
+  prepared: PreparedRun, expectations: readonly Expectation<any>[],
+  polarity: "positive" | "complement" = "positive", deadline?: Deadline
+): Promise<BrowserSettleResult> =>
+  execution := current_execution "settle a browser run"
+  parent := deadline ?? execution.deadline
+  failures: BrowserExpectationFailure[] := []
+  steps := prepared.steps as BrowserStepRecord[]
+  if prepared.failure
+    prepared.settled "failed"
+    detail := prepared.failure.error instanceof Error
+      ? prepared.failure.error.message
+      : String prepared.failure.error
+    return { pass: false, detail, failures, steps }
+  await execution.with_stage "settle", async =>
+    index .= 0
+    for candidate of expectations
+      expected := candidate as Expectation<unknown>
+      index++
+      observation := expected.observation
+      id := `expectation-${index}`
+      source := expected.source
+      target := observation_target observation
+      # Expectations settle one after another under one deadline, so a failure that waited
+      # out the whole of it leaves the rest with no time. Reporting those as their own
+      # timeouts would invent verdicts nothing measured: they were not judged, and after a
+      # failure that is what the report says.
+      if failures.length and parent.expired()
+        text := expected.description
+        detail := "not judged: the deadline was spent by an earlier expectation"
+        steps.push { id, kind: "expectation", text, status: "skipped", source, target, detail }
+        continue
+      expectation_deadline := bounded_deadline parent, expected.timeout
+      assertion: typeof expected.driver_assertion .= expected.driver_assertion
+      if polarity is "complement" and expected.negation.kind is "complement"
+        assertion = expected.negation.driver_assertion ?? assertion
+      try
+        if polarity is "complement" and expected.negation.kind is "refused"
+          throw new BrowserExecutorDiagnostic "browser-negation-refused", expected.negation.reason
+        if observation.temporal is "state"
+          if assertion
+            scope := observation.scope
+            subject := if scope.kind is "target"
+              await prepared.attempt.resolve scope.target, time_left(expectation_deadline, expected.description)
+            else
+              prepared.registry.get scope.ref
+              scope.ref
+            result := await prepared.attempt.assert assertion, subject, polarity,
+              time_left(expectation_deadline, expected.description)
+            time_left(expectation_deadline, expected.description)
+            unless result.pass
+              throw new BrowserExecutorDiagnostic "browser-expectation-failed",
+                result.detail ?? `browser assertion did not satisfy ${expected.description}`
+          else
+            await poll_state prepared, expected, polarity, expectation_deadline
+        else if observation.temporal is "event"
+          observer := prepared.observers.get observation
+          throw new BrowserExecutorDiagnostic("browser-observer-missing",
+            `event observation ${JSON.stringify observation.description} was not armed`) unless observer
+          value := await observer.wait time_left(expectation_deadline, expected.description)
+          pass := await expected.predicate.test value
+          time_left(expectation_deadline, expected.description)
+          unless pass
+            throw new BrowserExecutorDiagnostic "browser-expectation-failed",
+              `observed event did not satisfy ${expected.description}`
+        else
+          value_promise := prepared.frozen.get observation
+          value: unknown .= undefined
+          if value_promise
+            value = await value_promise
+          else
+            observer := prepared.observers.get observation
+            throw new BrowserExecutorDiagnostic("browser-observer-missing",
+              `stream observation ${JSON.stringify observation.description} was not armed`) unless observer
+            window := observation.window
+            if window.kind is "continuous"
+              closes_at := prepared.scenario_completed_at + window.for_ms
+              remaining_window := closes_at - performance.now()
+              await pause_before_retry expectation_deadline, remaining_window if remaining_window > 0
+              time_left(expectation_deadline, expected.description)
+            value = await observer.freeze()
+          pass := await expected.predicate.test value
+          time_left(expectation_deadline, expected.description)
+          unless pass
+            throw new BrowserExecutorDiagnostic "browser-expectation-failed",
+              `observed stream did not satisfy ${expected.description}`
+        steps.push { id, kind: "expectation", text: expected.description,
+          status: "passed", source, target }
+      catch error
+        detail := error instanceof Error ? error.message : String error
+        step: BrowserStepRecord := { id, kind: "expectation", text: expected.description,
+          status: "failed", source, target, detail }
+        steps.push step
+        failures.push { expectation: expected, error, step }
+    return
+  prepared.settled failures.length ? "failed" : "passed"
+  detail := failures.length ? failures.map((failure) => failure.step.detail).join("\n") : undefined
+  { pass: failures.length is 0, detail, failures, steps }
+
+export execute_browser_matcher := async (
+  subject: ScenarioThunk, matcher: BrowserExpectationMatcher, driver: BrowserDriver,
+  attempt: AttemptScope, polarity: "positive" | "complement" = "positive",
+  configuration: BrowserRunConfiguration = {}
+): Promise<BrowserSettleResult> =>
+  expectations := matcher.family is "all-of" ? matcher.expectations : [matcher]
+  if matcher.family is "all-of" and polarity is "complement"
+    throw new BrowserExecutorDiagnostic "browser-negation-refused",
+      "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
+  prepared := await prepare_browser_run subject, expectations, driver, attempt, configuration
+  settle_browser_run prepared, expectations, polarity, attempt.deadline

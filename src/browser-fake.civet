@@ -21,6 +21,7 @@ export type TranscriptEntry =
   | { readonly op: "start-attempt", readonly attempt: number }
   | { readonly op: "arm", readonly observation: string,
       readonly mode: "direct-before-scenario" | "ancestor-buffer-before-scenario" | "after-binding" }
+  | { readonly op: "freeze", readonly observation: string }
   | { readonly op: "capture-arm", readonly action: string }
   | { readonly op: "capture-wait", readonly action: string }
   | { readonly op: "capture-dispose", readonly action: string }
@@ -268,7 +269,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               throw new BrowserDriverDiagnostic "browser-fake-script-missing",
                 `fake browser has no scripted observer result for ${JSON.stringify description}`
             mode: ArmedObserver<T>["arm"]["mode"] .= "after-binding"
-            if registry.has observation.scope
+            scope := observation.scope
+            ref := scope.kind is "resource" ? scope.ref : undefined
+            if ref and registry.has ref
               mode = "direct-before-scenario"
             else if script.ancestor_observations?.includes description
               mode = "ancestor-buffer-before-scenario"
@@ -284,7 +287,10 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               fired = true
               release! scripted.value as T
               return
-            binding := registry.on_bind observation.scope, => fire() if scripted.fire is "binding"
+            unless ref
+              throw new BrowserDriverDiagnostic "browser-observation-scope-invalid",
+                `event and stream observation ${JSON.stringify description} needs a resource scope`
+            binding := registry.on_bind ref, => fire() if scripted.fire is "binding"
             fire() if scripted.fire is "arm"
             wait := (wait_budget: OperationBudget): Promise<T> =>
               ensure_attempt_open "wait for observer"
@@ -293,7 +299,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               result
             freeze := (): Promise<T> =>
               ensure_attempt_open "freeze observer"
-              fire() if scripted.fire is "freeze"
+              transcript.push { op: "freeze", observation: description }
+              fire() if scripted.fire is "freeze" or
+                (scripted.fire is undefined and observation.temporal is "stream")
               result
             dispose := (): void =>
               return if disposed

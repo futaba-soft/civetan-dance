@@ -2,10 +2,11 @@ import { fileURLToPath } from "node:url"
 import { relative } from "node:path"
 import { source_lines } from "./source.civet"
 import {
-  MATCHER, MATCH_WITH_CONTEXT, EXECUTION_PLAN, type ActionMatcher, type ActionMatchContext,
+  MATCHER, MATCH_WITH_CONTEXT, EXECUTION_PLAN, mark_refuses_negation,
+  type ActionMatcher, type ActionMatchContext,
   type Awaitable, type MatchResult,
 } from "./matcher.civet"
-import type { RawBrowserRuntime } from "./browser-driver.civet"
+import type { DriverAssertion, RawBrowserRuntime } from "./browser-driver.civet"
 
 /** Pure browser-test descriptors. This module deliberately has no driver dependency. */
 
@@ -696,7 +697,7 @@ export OBSERVATION_TYPE: unique symbol := Symbol "civetan.browser-observation-ty
 
 interface ObservationBase<T>
   readonly family: "observation"
-  readonly scope: ResourceRef<unknown>
+  readonly scope: ObservationScope
   readonly window: ObservationWindow
   readonly description: string
   readonly source: SourceSpan
@@ -713,8 +714,19 @@ export interface StreamObservation<T> extends ObservationBase<T>
 
 export type Observation<T> = StateObservation<T> | EventObservation<T> | StreamObservation<T>
 
+export type ObservationScope =
+  { readonly kind: "target", readonly target: Target }
+  | { readonly kind: "resource", readonly ref: ResourceRef<unknown> }
+
+export type StateObservationSubject = Target | ResourceRef<any>
+
+observation_scope := (subject: StateObservationSubject): ObservationScope =>
+  if subject.family is "target"
+    return Object.freeze { kind: "target" as const, target: subject }
+  Object.freeze { kind: "resource" as const, ref: subject as ResourceRef<unknown> }
+
 make_observation := <T>(
-  temporal: "state" | "event" | "stream", scope: ResourceRef<any>,
+  temporal: "state" | "event" | "stream", scope: ObservationScope,
   description: string, window: ObservationWindow
 ): Observation<T> =>
   stable_window := clone_window window
@@ -730,11 +742,12 @@ make_observation := <T>(
   with_source(base, new Error()) as Observation<T>
 
 export state_observation := <T>(
-  scope: ResourceRef<any>, description: string,
+  subject: StateObservationSubject, description: string,
   window: StateObservationWindow = after_scenario_window()
 ): StateObservation<T> =>
   unless window.kind is "after-scenario" or window.kind is "continuous"
     throw new Error "a state observation needs an after-scenario or continuous window"
+  scope := observation_scope subject
   make_observation<T>("state", scope, description, window) as StateObservation<T>
 
 export event_observation := <T>(
@@ -743,7 +756,8 @@ export event_observation := <T>(
 ): EventObservation<T> =>
   unless window.kind is "scenario-event" or window.kind is "from-binding"
     throw new Error "an event observation needs a scenario-event or from-binding window"
-  make_observation<T>("event", scope, description, window) as EventObservation<T>
+  stable_scope := observation_scope scope
+  make_observation<T>("event", stable_scope, description, window) as EventObservation<T>
 
 export stream_observation := <T>(
   scope: ResourceRef<any>, description: string,
@@ -752,7 +766,8 @@ export stream_observation := <T>(
   unless window.kind is "scenario-stream" or window.kind is "from-binding" or
       window.kind is "continuous"
     throw new Error "a stream observation needs a scenario-stream, from-binding, or continuous window"
-  make_observation<T>("stream", scope, description, window) as StreamObservation<T>
+  stable_scope := observation_scope scope
+  make_observation<T>("stream", stable_scope, description, window) as StreamObservation<T>
 
 export interface Predicate<T>
   readonly description: string
@@ -762,13 +777,14 @@ export predicate := <T>(description: string, test: (value: T) => Awaitable<boole
   Object.freeze { description, test }
 
 export type NegationPolicy =
-  { readonly kind: "complement" }
+  { readonly kind: "complement", readonly driver_assertion?: DriverAssertion }
   | { readonly kind: "refused", readonly reason: string }
 
 export interface Expectation<T> extends ActionMatcher
   readonly family: "expectation"
   readonly observation: Observation<T>
   readonly predicate: Predicate<T>
+  readonly driver_assertion?: DriverAssertion
   readonly timeout?: number
   readonly negation: NegationPolicy
   readonly description: string
@@ -781,18 +797,39 @@ export interface ExpectationOptions
   readonly timeout?: number
   readonly description?: string
   readonly negation?: NegationPolicy
+  readonly driver_assertion?: DriverAssertion
+
+clone_driver_assertion := (assertion: DriverAssertion | undefined): DriverAssertion | undefined =>
+  return undefined unless assertion
+  if assertion.kind is "visible" or assertion.kind is "hidden"
+    return Object.freeze { kind: assertion.kind }
+  if assertion.kind is "text"
+    expected := clone_pattern assertion.expected
+    return Object.freeze { kind: "text" as const, expected }
+  if assertion.kind is "value" or assertion.kind is "url" or assertion.kind is "title"
+    kind := assertion.kind
+    supplied := assertion.expected
+    expected := supplied instanceof RegExp ? clone_regex(supplied) : supplied
+    return Object.freeze { kind, expected }
+  if assertion.kind is "count" or assertion.kind is "checked" or assertion.kind is "enabled"
+    kind := assertion.kind
+    expected := assertion.expected
+    return Object.freeze { kind, expected } as DriverAssertion
+  expected := assertion.expected
+  Object.freeze { kind: "aria-snapshot" as const, expected }
 
 default_negation := (temporal: "state" | "event" | "stream"): NegationPolicy =>
   if temporal is "state"
     return Object.freeze { kind: "complement" as const }
   reason := temporal is "event"
-    ? "event negation is refused because absence needs a complete observation window"
+    ? "event negation is refused because absence needs a complete observation window; write a positive captured-event expectation or an explicit-duration stream expectation instead"
     : "stream negation is refused; use a positive none-expectation or a continuous window"
   Object.freeze { kind: "refused" as const, reason }
 
 clone_negation := (policy: NegationPolicy): NegationPolicy =>
   if policy.kind is "complement"
-    return Object.freeze { kind: "complement" as const }
+    driver_assertion := clone_driver_assertion policy.driver_assertion
+    return Object.freeze { kind: "complement" as const, driver_assertion }
   reason := policy.reason
   Object.freeze { kind: "refused" as const, reason }
 
@@ -806,6 +843,7 @@ export expectation := <T>(
     throw new Error "expectation timeout needs a non-negative number"
   description := options.description ?? `${observation.description} ${wanted.description}`
   negation := clone_negation(options.negation ?? default_negation(observation.temporal))
+  driver_assertion := clone_driver_assertion options.driver_assertion
   result := (): MatchResult => ({ pass: false, detail: NO_EXECUTOR })
   test := (_action: () => Awaitable<unknown>): Awaitable<MatchResult> => result()
   contextual := (
@@ -815,6 +853,7 @@ export expectation := <T>(
     family: "expectation" as const
     observation
     predicate: wanted
+    driver_assertion
     timeout
     negation
     description
@@ -823,7 +862,47 @@ export expectation := <T>(
     test
     [MATCH_WITH_CONTEXT]: contextual
   }
+  mark_refuses_negation base, negation.reason if negation.kind is "refused"
   with_source(base, new Error()) as Expectation<T>
+
+export interface AllOfExpectation extends ActionMatcher
+  readonly family: "all-of"
+  readonly expectations: readonly Expectation<unknown>[]
+  readonly description: string
+  readonly source: SourceSpan
+  readonly [MATCH_WITH_CONTEXT]: (
+    action: () => Awaitable<unknown>, context: ActionMatchContext
+  ) => Awaitable<MatchResult>
+
+export all_of := (...members: unknown[]): AllOfExpectation =>
+  unless members.length
+    throw new Error "all_of needs at least one browser Expectation"
+  expectations: Expectation<unknown>[] := []
+  for member of members
+    if (member as any)?.family is "all-of"
+      throw new Error "nested all_of is not supported; put every expectation in one all_of block"
+    unless (member as any)?.family is "expectation"
+      throw new Error "all_of accepts only a browser Expectation"
+    expectations.push member as Expectation<unknown>
+  stable := Object.freeze [...expectations]
+  description := `all of (${stable.map((expected) => expected.description).join ", "})`
+  result := (): MatchResult => ({ pass: false, detail: NO_EXECUTOR })
+  test := (_action: () => Awaitable<unknown>): Awaitable<MatchResult> => result()
+  contextual := (
+    _action: () => Awaitable<unknown>, _context: ActionMatchContext
+  ): Awaitable<MatchResult> => result()
+  base := {
+    family: "all-of" as const
+    expectations: stable
+    description
+    [MATCHER]: "action" as const
+    desc: description
+    test
+    [MATCH_WITH_CONTEXT]: contextual
+  }
+  mark_refuses_negation base,
+    "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
+  with_source(base, new Error()) as AllOfExpectation
 
 export interface VisitorPlan
   readonly ref: ResourceRef<unknown, "visitor">

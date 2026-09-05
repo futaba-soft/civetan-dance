@@ -24,7 +24,7 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
           allocation := await allocate_browser_attempt run, [visitor], scope
           context_value := allocation.registry.get visitor.context
           page_value := allocation.registry.get visitor.page
-          allocation.passed()
+          allocation.settled "passed"
           { registry: allocation.registry, context_value, page_value }
         escaped := try
           (first.outcome as any).value.registry.get visitor.page
@@ -35,7 +35,7 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
           allocation := await allocate_browser_attempt run, [visitor], scope
           context_value := allocation.registry.get visitor.context
           page_value := allocation.registry.get visitor.page
-          allocation.passed()
+          allocation.settled "passed"
           { registry: allocation.registry, context_value, page_value }
         await execution.run.close()
         { first, second, escaped }
@@ -56,13 +56,13 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
         first := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
           allocation := await allocate_browser_attempt run, [visitor], scope
           browser := allocation.driver.raw_runtime(allocation.registry).browser
-          allocation.passed()
+          allocation.settled "passed"
           browser
         await run.invalidate new Error "browser crashed"
         second := await execution.run_attempt { ordinal: 1, retry: 1 }, async (scope) ->
           allocation := await allocate_browser_attempt run, [visitor], scope
           browser := allocation.driver.raw_runtime(allocation.registry).browser
-          allocation.passed()
+          allocation.settled "passed"
           browser
         await execution.run.close()
         { first, second }
@@ -77,7 +77,7 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
         run := await make().start_run {}, execution.run
         completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
           allocation := await allocate_browser_attempt run, [visitor], scope
-          allocation.passed()
+          allocation.settled "passed"
           allocation
         allocation := (completion.outcome as any).value
         attempt_error := try

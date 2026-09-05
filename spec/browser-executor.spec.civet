@@ -1,11 +1,14 @@
-import { describe, context, subject, should, eq } from "#civetan"
+import { describe, context, subject, should, eq, include, refuses_negation } from "#civetan"
 import {
   atomic_action, capture_action, event_observation, expectation, from_binding_window,
+  all_of, continuous_window,
   handler_action, predicate, raw_action, resource_ref, scenario, visitor_plan, target, text_pattern,
-  runtime_mutation_action, state_observation,
+  runtime_mutation_action, state_observation, stream_observation,
 } from "../dist/browser-ir.js"
 import { identify_browser_resource } from "../dist/browser-driver.js"
-import { prepare_browser_run } from "../dist/browser-executor.js"
+import {
+  execute_browser_matcher, prepare_browser_run, settle_browser_run,
+} from "../dist/browser-executor.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
 
@@ -29,8 +32,476 @@ import { create_case_execution, run_with_execution } from "../dist/execution.js"
 # [x] action timeout override は case deadline を越えない
 # [x] 全 step record が source、target、status を持ち、raw は kind: raw になる
 # [x] raw runtime が page/context/registry/signal/deadline/defer/resolve を渡す
+# S5 TDD list:
+# [x] state positive delegates to assert exactly once without executor polling
+# [x] state should_not uses complement polarity without result inversion
+# [x] event should_not is refused with an actionable alternative
+# [x] stream should_not is refused with a positive none-expectation alternative
+# [x] continuous observes for exactly its explicit duration
+# [x] a positive event is armed before the scenario and awaited until it matches
+# [x] a stream freezes when the scenario completes
+# [x] a captured event opens immediately before its trigger and closes after capture
+# [x] all expectations share one absolute Settle deadline
+# [x] an expectation timeout override cannot exceed the parent's remainder
+# [x] failures are reported in source order
+# [x] an expectation the shared deadline never reached is not judged rather than timed out
+# [x] state expectations are not judged after an action failure
+# [x] only state expectations without a driver assertion use read polling
+# S6 TDD list:
+# [x] all_of forces the subject once, allocates once, and executes actions once
+# [x] every all_of observer arms before the first action
+# [x] all_of aggregates multiple failures in source order
+# [x] mixed state/event/stream expectations work in one all_of
+# [x] a single expectation and one-member all_of use the same executor transcript
+# [x] should_not all_of is refused
+# [x] nested/empty/non-browser all_of diagnostics are fixed in browser-ir.spec.civet
 
 describe "browser executor", ->
+  context "all_of execution", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      save := target { kind: "role", role: "button", name: text_pattern("Save") }
+      state := expectation(
+        state_observation<boolean>(save, "save visible")
+        predicate<boolean>("visible", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      event := expectation(
+        event_observation<string>(visitor.page, "save request")
+        predicate<string>("is POST", (value) -> value is "POST")
+      )
+      stream := expectation(
+        stream_observation<string[]>(visitor.page, "page errors")
+        predicate<string[]>("has no errors", (values) -> values.length is 0)
+      )
+      combined := all_of state, event, stream
+      fake := create_fake_browser_driver {
+        assertions: { visible: [{ pass: true }] }
+        observers: {
+          "save request": { value: "POST", fire: "wait" }
+          "page errors": { value: [], fire: "freeze" }
+        }
+      }
+      forced .= 0
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 30, retry: 0 }, (attempt) ->
+          execute_browser_matcher(
+            (-> forced++; scenario [visitor], visitor.page, [atomic_action { kind: "reload" }])
+            combined, fake, attempt, "positive"
+          )
+      await execution.run.close()
+      { result: (completion.outcome as any).value, forced, transcript: fake.transcript }
+
+    it "runs one mixed scenario after arming every observer", (result: any) ->
+      result.result.pass should eq true
+      result.forced should eq 1
+      operations := result.transcript.map((entry: any) -> entry.op)
+      operations.filter((op: string) -> op is "start-attempt").length should eq 1
+      operations.filter((op: string) -> op is "act").length should eq 1
+      operations.filter((op: string) -> op is "arm").length should eq 2
+      (operations.lastIndexOf("arm") < operations.indexOf("act")) should eq true
+
+    context "with several failures", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        make_state := (name: string) -> expectation(
+          state_observation<boolean>(visitor.page, name)
+          predicate<boolean>(name, -> true)
+          description: name
+          driver_assertion: { kind: "visible" }
+        )
+        expectations := [make_state("first"), make_state("second"), make_state("third")]
+        combined := all_of ...expectations
+        fake := create_fake_browser_driver {
+          assertions: { visible: [{ pass: false }, { pass: false }, { pass: false }] }
+        }
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 31, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, [])
+              combined, fake, attempt, "positive"
+            )
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "reports all failures in source order", (result: any) ->
+        result.pass should eq false
+        result.failures.map((failure: any) -> failure.expectation.description) should eq [
+          "first", "second", "third"
+        ]
+
+    context "when an earlier failure spends the whole deadline", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        slow := expectation(
+          state_observation<boolean>(visitor.page, "slow")
+          predicate<boolean>("slow", async ->
+            await new Promise<void> (resolve) -> setTimeout resolve, 60
+            false)
+          description: "slow"
+        )
+        later := expectation(
+          state_observation<boolean>(visitor.page, "later")
+          predicate<boolean>("later", -> true)
+          description: "later"
+          driver_assertion: { kind: "visible" }
+        )
+        combined := all_of slow, later
+        fake := create_fake_browser_driver { reads: { slow: [false] } }
+        execution := create_case_execution 40
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 41, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, [])
+              combined, fake, attempt, "positive"
+            )
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "does not invent a timeout for the one it never reached", (result: any) ->
+        result.failures.map((failure: any) -> failure.expectation.description) should eq ["slow"]
+        later := result.steps.find (step: any) -> step.text is "later"
+        later.status should eq "skipped"
+        later.detail should include "not judged"
+
+    context "with one expectation", ->
+      it := subject async ->
+        run := async (wrapped: boolean) ->
+          visitor := visitor_plan "Alice"
+          state := expectation(
+            state_observation<boolean>(visitor.page, "ready")
+            predicate<boolean>("ready", -> true)
+            driver_assertion: { kind: "visible" }
+          )
+          matcher := wrapped ? all_of(state) : state
+          fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
+          execution := create_case_execution 1_000
+          completion := await run_with_execution execution, ->
+            execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+              execute_browser_matcher(
+                (-> scenario [visitor], visitor.page, [atomic_action { kind: "reload" }])
+                matcher, fake, attempt, "positive"
+              )
+          await execution.run.close()
+          { result: (completion.outcome as any).value, transcript: fake.transcript }
+        [await run(false), await run(true)]
+
+      it "uses the identical executor path and transcript shape", ([single, grouped]: any[]) ->
+        single.result.pass should eq true
+        grouped.result.pass should eq true
+        grouped.transcript should eq single.transcript
+  context "Settle with a web-first state assertion", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      save := target { kind: "role", role: "button", name: text_pattern("Save") }
+      visible := state_observation<boolean> save, "save button visibility"
+      expected := expectation visible, predicate<boolean>("visible", -> true),
+        driver_assertion: { kind: "visible" }
+      fake := create_fake_browser_driver {
+        assertions: { visible: [{ pass: true, actual: "visible" }] }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 20, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, [atomic_action { kind: "reload" }])
+            [expected], fake, attempt
+          )
+          result := await settle_browser_run prepared, [expected], "positive"
+          { result, transcript: [...fake.transcript], reasons: fake.artifact_reasons }
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "calls assert once and does not wrap the driver assertion in read polling", (result: any) ->
+      result.result.pass should eq true
+      result.transcript.filter((entry: any) -> entry.op is "assert").length should eq 1
+      result.transcript.filter((entry: any) -> entry.op is "read").length should eq 0
+      result.transcript.find((entry: any) -> entry.op is "assert").polarity should eq "positive"
+      result.reasons should eq ["passed"]
+
+    context "under should_not", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        save := target { kind: "role", role: "button", name: text_pattern("Save") }
+        visible := state_observation<boolean> save, "save button visibility"
+        expected := expectation visible, predicate<boolean>("visible", -> true),
+          driver_assertion: { kind: "visible" }
+          negation: { kind: "complement", driver_assertion: { kind: "hidden" } }
+        fake := create_fake_browser_driver {
+          assertions: { hidden: [{ pass: true, actual: "hidden" }] }
+        }
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 21, retry: 0 }, async (attempt) ->
+            prepared := await prepare_browser_run(
+              (-> scenario [visitor], visitor.page, [])
+              [expected], fake, attempt
+            )
+            result := await settle_browser_run prepared, [expected], "complement"
+            { result, transcript: fake.transcript }
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "delegates to the complementary assertion and trusts its pass result", (result: any) ->
+        result.result.pass should eq true
+        call := result.transcript.find((entry: any) -> entry.op is "assert")
+        call.assertion should eq "hidden"
+        call.polarity should eq "complement"
+
+  context "negation contracts", ->
+    it := subject ->
+      visitor := visitor_plan "Alice"
+      event := expectation(
+        event_observation<string>(visitor.page, "save request")
+        predicate<string>("is POST /api/save", -> true)
+      )
+      stream := expectation(
+        stream_observation<string[]>(visitor.page, "page errors")
+        predicate<string[]>("has no page errors", -> true)
+      )
+      { event: refuses_negation(event), stream: refuses_negation(stream) }
+
+    it "refuses event and stream should_not with actionable positive alternatives", (reasons: any) ->
+      reasons.event.includes("write a positive") should eq true
+      reasons.event.includes("explicit") should eq true
+      reasons.stream.includes("positive none-expectation") should eq true
+
+  context "a positive event window", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      observed := event_observation<string> visitor.page, "save request"
+      expected := expectation observed, predicate<string>("is POST", (value) -> value is "POST")
+      fake := create_fake_browser_driver {
+        observers: { "save request": { value: "POST", fire: "wait" } }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 22, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, [atomic_action { kind: "reload" }])
+            [expected], fake, attempt
+          )
+          result := await settle_browser_run prepared, [expected]
+          { result, transcript: fake.transcript, budgets: fake.budgets }
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "arms before the action and waits during Settle until the event matches", (result: any) ->
+      result.result.pass should eq true
+      operations := result.transcript.map((entry: any) -> entry.op)
+      (operations.indexOf("arm") < operations.indexOf("act")) should eq true
+      budgets := result.budgets.map((entry: any) -> entry.op)
+      (budgets.indexOf("act") < budgets.lastIndexOf("wait")) should eq true
+
+  context "a scenario stream window", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      observed := stream_observation<string[]> visitor.page, "console messages"
+      expected := expectation observed,
+        predicate<string[]>("has one saved message", (values) -> values should eq ["saved"]; true)
+      fake := create_fake_browser_driver {
+        observers: { "console messages": { value: ["saved"], fire: "freeze" } }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 23, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, [atomic_action { kind: "reload" }])
+            [expected], fake, attempt
+          )
+          frozen_before_settle := fake.transcript.some((entry: any) -> entry.op is "freeze")
+          result := await settle_browser_run prepared, [expected]
+          { frozen_before_settle, result, transcript: fake.transcript }
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "freezes at scenario completion rather than extending into Settle", (result: any) ->
+      result.result.pass should eq true
+      result.frozen_before_settle should eq true
+      operations := result.transcript.map((entry: any) -> entry.op)
+      (operations.indexOf("act") < operations.indexOf("freeze")) should eq true
+
+    context "with an explicit duration", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        observed := stream_observation<string[]>(
+          visitor.page, "late console messages", continuous_window(30)
+        )
+        expected := expectation observed,
+          predicate<string[]>("has one late message", (values) -> values should eq ["late"]; true)
+        fake := create_fake_browser_driver {
+          observers: { "late console messages": { value: ["late"], fire: "freeze" } }
+        }
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 29, retry: 0 }, async (attempt) ->
+            prepared := await prepare_browser_run(
+              (-> scenario [visitor], visitor.page, [atomic_action { kind: "reload" }])
+              [expected], fake, attempt
+            )
+            frozen_at_completion := fake.transcript.some((entry: any) -> entry.op is "freeze")
+            started := performance.now()
+            result := await settle_browser_run prepared, [expected]
+            { result, frozen_at_completion, elapsed: performance.now() - started }
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "extends past scenario completion only for the declared interval", (result: any) ->
+        result.result.pass should eq true
+        result.frozen_at_completion should eq false
+        (result.elapsed >= 25 and result.elapsed < 200) should eq true
+
+  context "a state without a web-first assertion", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      title := state_observation<string> visitor.page, "page title"
+      expected := expectation title, predicate<string>("equals Saved", (value) -> value is "Saved")
+      fake := create_fake_browser_driver {
+        reads: { "page title": ["Loading", "Saved"] }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 24, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, [])
+            [expected], fake, attempt
+          )
+          result := await settle_browser_run prepared, [expected]
+          { result, transcript: fake.transcript }
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "polls with read until its predicate matches", (result: any) ->
+      result.result.pass should eq true
+      result.transcript.filter((entry: any) -> entry.op is "read").length should eq 2
+      result.transcript.filter((entry: any) -> entry.op is "assert").length should eq 0
+
+  context "a continuous state window", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      hidden := state_observation<boolean>(
+        visitor.page, "banner hidden", { kind: "continuous", starts: "scenario-complete", for_ms: 30 }
+      )
+      expected := expectation hidden, predicate<boolean>("remains hidden", (value) -> value)
+      fake := create_fake_browser_driver {
+        reads: { "banner hidden": Array(20).fill(true) }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 25, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, [])
+            [expected], fake, attempt
+          )
+          started := performance.now()
+          result := await settle_browser_run prepared, [expected]
+          { result, elapsed: performance.now() - started, transcript: fake.transcript }
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "keeps checking for the declared duration without a general settle delay", (result: any) ->
+      result.result.pass should eq true
+      (result.elapsed >= 25 and result.elapsed < 200) should eq true
+      (result.transcript.filter((entry: any) -> entry.op is "read").length > 1) should eq true
+
+  context "the shared Settle deadline", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      event := event_observation<string> visitor.page, "slow event"
+      first := expectation event, predicate<string>("finishes slowly", async (value) ->
+        await new Promise (resolve) -> setTimeout resolve, 35
+        value is "ok"
+      )
+      title := state_observation<string> visitor.page, "page title"
+      second := expectation title, predicate<string>("Saved", -> true),
+        timeout: 5_000
+        driver_assertion: { kind: "title", expected: "Saved" }
+      fake := create_fake_browser_driver {
+        observers: { "slow event": { value: "ok", fire: "wait" } }
+        assertions: { title: [{ pass: true }] }
+      }
+      execution := create_case_execution 300
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 26, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, [])
+            [first, second], fake, attempt
+          )
+          result := await settle_browser_run prepared, [first, second]
+          { result, budgets: fake.budgets, deadline: execution.deadline.deadline_at }
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "gives the later expectation only the parent's remainder and caps its override", (result: any) ->
+      result.result.pass should eq true
+      wait_budget := result.budgets.find((entry: any) -> entry.op is "wait").budget
+      assert_budget := result.budgets.find((entry: any) -> entry.op is "assert").budget
+      (assert_budget.timeout_ms < wait_budget.timeout_ms - 20) should eq true
+      (assert_budget.deadline_at <= result.deadline) should eq true
+
+  context "several failing expectations", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      make := (name: string) ->
+        state := state_observation<boolean> visitor.page, name
+        expectation state, predicate<boolean>(name, -> true),
+          description: name
+          driver_assertion: { kind: "visible" }
+      expectations := [make("first"), make("second"), make("third")]
+      fake := create_fake_browser_driver {
+        assertions: { visible: [{ pass: false }, { pass: false }, { pass: false }] }
+        artifacts: [{ kind: "screenshot", path: "expectations-failed.png" }]
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 27, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, [])
+            expectations, fake, attempt
+          )
+          result := await settle_browser_run prepared, expectations
+          { result, reasons: fake.artifact_reasons }
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "aggregates every failure in source order", (result: any) ->
+      result.result.pass should eq false
+      result.result.failures.map((failure: any) -> failure.expectation.description) should eq [
+        "first", "second", "third"
+      ]
+      result.reasons should eq ["failed"]
+
+  context "Settle after an action failure", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      missing := target { kind: "role", role: "button", name: text_pattern("Missing") }
+      state := state_observation<boolean> missing, "missing button visibility"
+      expected := expectation state, predicate<boolean>("visible", -> true),
+        driver_assertion: { kind: "visible" }
+      fake := create_fake_browser_driver {
+        target_counts: { [missing.description]: 0 }
+        assertions: { visible: [{ pass: false }] }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 28, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, [atomic_action { kind: "click", target: missing }])
+            [expected], fake, attempt
+          )
+          result := await settle_browser_run prepared, [expected]
+          { result, transcript: fake.transcript, reasons: fake.artifact_reasons }
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "keeps the action as root cause and does not judge state", (result: any) ->
+      result.result.pass should eq false
+      result.result.failures should eq []
+      result.transcript.filter((entry: any) -> entry.op is "assert" or entry.op is "read").length should eq 0
+      result.reasons should eq ["failed"]
+
   context "Plan", ->
     it := subject async ->
       fake := create_fake_browser_driver()
