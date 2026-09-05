@@ -158,11 +158,15 @@ const types = async (out = DIST) => {
     // Listed explicitly rather than by wildcard: tsc skips dot-directories when expanding one.
     writeFileSync(join(work, "tsconfig.json"), JSON.stringify({
       compilerOptions: {
-        strict: true, target: "ES2023", module: "preserve", moduleResolution: "bundler",
+        strict: true, skipLibCheck: true, target: "ES2023", module: "preserve",
+        moduleResolution: "bundler",
         declaration: true, emitDeclarationOnly: true, outDir: out,
         // Named outright: the work happens outside the repository, where walking up from the
         // tsconfig would never reach the node_modules that holds them.
         types: ["node"], typeRoots: [join(ROOT, "node_modules/@types")], lib: ["ES2023"],
+        // The declarations are emitted outside the repository, so optional peers — playwright,
+        // which only the browser backend names — have to be pointed at from here.
+        baseUrl: work, paths: { "*": [join(ROOT, "node_modules/*")] },
       },
       files: [...CIVET.map((m) => `./${m}.ts`), "./vendor/equals.ts"],
     }, null, 2))

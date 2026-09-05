@@ -531,8 +531,17 @@ export settle_browser_run := async (
       target := observation_target observation
       expectation_deadline := bounded_deadline parent, expected.timeout
       assertion: typeof expected.driver_assertion .= expected.driver_assertion
+      # A backend negates by being told to. Where the complement is a different assertion
+      # rather than the same one denied — `show` complemented is `hidden`, not "not visible"
+      # — the policy names it, and that assertion is then asserted positively. Substituting it
+      # and still asking for the complement would negate the same thing twice, which reads as
+      # the original assertion and waits out the whole deadline for it.
+      assert_polarity: "positive" | "complement" .= polarity
       if polarity is "complement" and expected.negation.kind is "complement"
-        assertion = expected.negation.driver_assertion ?? assertion
+        named := expected.negation.driver_assertion
+        if named
+          assertion = named
+          assert_polarity = "positive"
       try
         if polarity is "complement" and expected.negation.kind is "refused"
           throw new BrowserExecutorDiagnostic "browser-negation-refused", expected.negation.reason
@@ -544,7 +553,7 @@ export settle_browser_run := async (
             else
               prepared.registry.get scope.ref
               scope.ref
-            result := await prepared.attempt.assert assertion, subject, polarity,
+            result := await prepared.attempt.assert assertion, subject, assert_polarity,
               time_left(expectation_deadline, expected.description)
             time_left(expectation_deadline, expected.description)
             unless result.pass

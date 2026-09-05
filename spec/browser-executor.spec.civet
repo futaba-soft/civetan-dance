@@ -45,6 +45,7 @@ import { create_case_execution, run_with_execution } from "../dist/execution.js"
 # S5 TDD list:
 # [x] state positive delegates to assert exactly once without executor polling
 # [x] state should_not uses complement polarity without result inversion
+# [x] a negation policy that names its own assertion asserts it positively, not twice negated
 # [x] event should_not is refused with an actionable alternative
 # [x] stream should_not is refused with a positive none-expectation alternative
 # [x] continuous observes for exactly its explicit duration
@@ -370,11 +371,14 @@ describe "browser executor", ->
         await execution.run.close()
         (completion.outcome as any).value
 
-      it "delegates to the complementary assertion and trusts its pass result", (result: any) ->
+      # The policy named `hidden` as what the complement asserts, so `hidden` is asserted —
+      # positively. Asking for it and for the complement would deny it twice and read as
+      # `visible` again, which a real backend then waits out for the whole deadline.
+      it "asserts the named complement positively rather than denying it twice", (result: any) ->
         result.result.pass should eq true
         call := result.transcript.find((entry: any) -> entry.op is "assert")
         call.assertion should eq "hidden"
-        call.polarity should eq "complement"
+        call.polarity should eq "positive"
 
   context "negation contracts", ->
     it := subject ->
