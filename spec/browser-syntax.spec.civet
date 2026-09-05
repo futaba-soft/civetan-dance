@@ -157,3 +157,49 @@ describe "browser syntax corpus", ->
     expected := 'fill(field("Email", {with: "alice"}))\n'
     it := subject -> await compiled source
     it "silently attaches the value to the target", (js) -> js should eq expected
+
+  context "the widened action grammar", ->
+    source := [
+      "visitor().does"
+      "  go_back"
+      '  press "Enter", in: searchbox "Search"'
+      '  upload "avatar.png", to: by_label "Avatar"'
+      '  drag from: card("A"), to: column "Done"'
+      '  click target: button("Menu"), mouse_button: "right"'
+      '  route "/api/save", fulfill: { status: 200 }'
+      "  go_offline"
+      ""
+    ].join "\n"
+    expected := [
+      "visitor().does("
+      "  go_back,"
+      '  press("Enter", {in: searchbox("Search")}),'
+      '  upload("avatar.png", {to: by_label("Avatar")}),'
+      '  drag({from: card("A"), to: column("Done")}),'
+      '  click({target: button("Menu"), mouse_button: "right"}),'
+      '  route("/api/save", {fulfill: { status: 200 }}),'
+      "  go_offline)"
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "keeps values bare and names uncommon options", (js) -> js should eq expected
+
+  context "the widened expectation grammar", ->
+    source := [
+      "it should have_url /dashboard/"
+      'it should have_count 3, in: rows'
+      'it should send_request method: "POST", url: "/api/save"'
+      "it should have_no_page_errors"
+      'it should have_status 200, in: saved'
+      ""
+    ].join "\n"
+    expected := [
+      "should(it, have_url(/dashboard/))"
+      "should(it, have_count(3, {in: rows}))"
+      'should(it, send_request({method: "POST", url: "/api/save"}))'
+      "should(it, have_no_page_errors)"
+      "should(it, have_status(200, {in: saved}))"
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "binds every named option to the expectation", (js) -> js should eq expected

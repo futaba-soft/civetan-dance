@@ -3,7 +3,10 @@ import {
   MATCH_WITH_CONTEXT,
 } from "#civetan"
 import {
-  all_of, browse, button, click, show, text, visit,
+  all_of, browse, button, by_alt_text, by_css, by_label, by_placeholder, by_role, by_test_id,
+  by_title, by_xpath, checkbox, click, combobox, dialog, go_back, go_forward, go_offline,
+  go_online, have_no_page_errors, have_status, heading, link, log_console, radio, reload,
+  response_ref, searchbox, send_request, show, text, textbox, visit,
 } from "../dist/browser-vocabulary.js"
 import { register_browser_driver } from "../dist/browser-composition.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
@@ -246,3 +249,82 @@ describe "S8a browser vocabulary", ->
     it "prints the words the user wrote in When and Then", (output) ->
       output should include 'When\n    ✓ visit "/dashboard"\n    ✓ click button "Save"'
       output should include 'Then\n    ✗ show text exactly: "Saved"\n        Saved was not visible'
+
+# S8b TDD list:
+# [x] every role word builds its role recipe and matches the accessible name exactly
+# [x] the by_* words carry the selector mechanism in their name
+# [x] words that take no argument are values, not calls
+# [x] state negation names its complementary assertion; event and stream negation is refused
+# [x] the refusal says what to write instead
+# [x] captured resources are read through the raw boundary and appear as raw steps
+
+describe "the canonical vocabulary", ->
+  context "role words", ->
+    it := subject ->
+      made := {
+        button: button("Save"), link: link("Account"), textbox: textbox("Email")
+        combobox: combobox("Role"), searchbox: searchbox("Search")
+        checkbox: checkbox("Subscribe"), radio: radio("Yes"), dialog: dialog("Settings")
+        heading: heading("Account")
+      }
+      Object.entries(made).map ([word, made_target]: [string, any]) ->
+        [word, made_target.recipe.kind, made_target.recipe.role, made_target.recipe.name.kind]
+
+    it "names its role and matches the name exactly", (rows: any[]) ->
+      for [word, kind, role, match] of rows
+        kind should eq "role"
+        role should eq word
+        match should eq "exact"
+
+  context "selector words", ->
+    it := subject ->
+      [
+        by_label("Avatar").recipe.kind, by_placeholder("Search").recipe.kind
+        by_alt_text("Logo").recipe.kind, by_title("Subscribe").recipe.kind
+        by_test_id("submit").recipe.kind, by_css("[data-x]").recipe.kind
+        by_xpath("//button").recipe.kind, by_role("switch", name: "Dark").recipe.kind
+      ]
+
+    it "keeps the mechanism it selects by", (kinds: string[]) ->
+      kinds should eq [
+        "label", "placeholder", "alt-text", "title", "test-id", "css", "xpath", "role"
+      ]
+
+  context "words that take no argument", ->
+    it := subject -> [go_back, go_forward, reload, go_offline, go_online, have_no_page_errors]
+
+    # Civet compiles a bare `go_back` to the identifier. A function here would be passed
+    # along unrun, and the action would never happen.
+    it "are values rather than functions", (words: any[]) ->
+      for word of words
+        (typeof word) should eq "object"
+        word.family should include "action" if word.family is not "expectation"
+
+  context "negation policy", ->
+    it := subject ->
+      {
+        state: show(button "Save").negation
+        request: send_request(method: "POST").negation
+        console: log_console(level: "error").negation
+        errors: have_no_page_errors.negation
+      }
+
+    it "complements a state and refuses an event or a stream", (policy: any) ->
+      policy.state.kind should eq "complement"
+      policy.state.driver_assertion.kind should eq "hidden"
+      policy.request.kind should eq "refused"
+      policy.console.kind should eq "refused"
+      policy.errors.kind should eq "refused"
+
+    it "says what to write instead of the refused negation", (policy: any) ->
+      policy.request.reason should include "write the positive expectation"
+      policy.console.reason should include "none-expectation"
+
+  context "reading a captured resource", ->
+    it := subject -> have_status(200, in: response_ref "saved")
+
+    # Backend objects with backend methods. A driver call per accessor would grow the
+    # contract for every property Playwright happens to expose.
+    it "goes through the raw boundary", (made: any) ->
+      made.family should eq "expectation"
+      made.description should include "have_status 200"
