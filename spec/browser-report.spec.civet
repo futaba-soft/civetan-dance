@@ -97,6 +97,23 @@ describe "browser failure documentation", ->
     it := subject -> lines_for(bare).join "\n"
     it "omits the entire Artifacts section", (text) -> text should_not include "Artifacts"
 
+  context "a raw Playwright expectation", ->
+    raw := { ...failed, failure: { ...failed.failure, browser: {
+      ...failed.failure.browser
+      steps: [{
+        id: "expectation-1", kind: "raw" as const, text: "inspect raw page"
+        status: "failed" as const
+        source: { file: "spec/save.spec.civet", line: 18, text: "raw expectation" }
+        detail: "raw verdict"
+      }]
+      attachments: []
+    } } } satisfies CaseEvent
+    it := subject -> lines_for(raw).join "\n"
+
+    it "keeps a raw expectation in Then rather than presenting it as an action", (text) ->
+      text should include "Then\n    ✗ inspect raw page"
+      text should_not include "When\n    ✗ inspect raw page"
+
 describe "browser artifact paths", ->
   identity := {
     file: "spec/account/save.spec.civet"

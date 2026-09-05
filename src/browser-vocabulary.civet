@@ -60,7 +60,8 @@ export click := (selected: Target<"strict-one">): ClickAction =>
   atomic_action({ kind: "click", target: selected }) as ClickAction
 
 export show := (selected: Target): Expectation<boolean> =>
-  observation := state_observation<boolean> selected, `visibility of ${selected.description}`
+  observation := state_observation<boolean> selected, { kind: "visible" },
+    `visibility of ${selected.description}`
   expectation(
     observation
     predicate<boolean>("visible", (visible) => visible)

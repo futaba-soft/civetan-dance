@@ -4,6 +4,7 @@ import {
   all_of, continuous_window,
   handler_action, predicate, raw_action, resource_ref, scenario, visitor_plan, target, text_pattern,
   runtime_mutation_action, state_observation, stream_observation,
+  raw_playwright_expectation,
 } from "../dist/browser-ir.js"
 import { identify_browser_resource } from "../dist/browser-driver.js"
 import {
@@ -82,7 +83,7 @@ describe "browser run coordinator", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       expected := expectation(
-        state_observation<boolean>(visitor.page, "ready")
+        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
         predicate<boolean>("ready", -> true)
         driver_assertion: { kind: "visible" }
       )
@@ -118,7 +119,7 @@ describe "browser run coordinator", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       expected := expectation(
-        state_observation<boolean>(visitor.page, "ready")
+        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
         predicate<boolean>("ready", -> true)
         driver_assertion: { kind: "visible" }
       )
@@ -141,6 +142,34 @@ describe "browser run coordinator", ->
       operations.filter((op) -> op is "close-run").length should eq 2
 
 describe "browser executor", ->
+  context "a raw Playwright expectation", ->
+    it := subject async ->
+      calls: any[] := []
+      expected := raw_playwright_expectation "inspect raw page", (runtime, polarity) ->
+        calls.push { page: runtime.page, polarity }
+        { pass: polarity is "complement", detail: "raw verdict" }
+      before := calls.length
+      visitor := visitor_plan "Alice"
+      fake := create_fake_browser_driver()
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          execute_browser_matcher(
+            (-> scenario [visitor], visitor.page, [])
+            expected, fake, attempt, "complement"
+          )
+      await execution.run.close()
+      { before, calls, result: (completion.outcome as any).value }
+
+    it "runs after the scenario with runtime and polarity and reports a raw step", (result: any) ->
+      result.before should eq 0
+      result.calls.length should eq 1
+      result.calls[0].polarity should eq "complement"
+      (result.calls[0].page is not undefined) should eq true
+      result.result.pass should eq true
+      result.result.steps.-1.kind should eq "raw"
+      result.result.steps.-1.text should eq "inspect raw page"
+
   context "two browser matchers in one case execution", ->
     it := subject async ->
       execution := create_case_execution 1_000
@@ -157,7 +186,7 @@ describe "browser executor", ->
           await gate if wait
           events.push `${label} end`
         expected := expectation(
-          state_observation<boolean>(visitor.page, `${label} ready`)
+          state_observation<boolean>(visitor.page, { kind: "url" }, `${label} ready`)
           predicate<boolean>("ready", -> true)
           driver_assertion: { kind: "visible" }
         )
@@ -187,16 +216,16 @@ describe "browser executor", ->
       visitor := visitor_plan "Alice"
       save := target { kind: "role", role: "button", name: text_pattern("Save") }
       state := expectation(
-        state_observation<boolean>(save, "save visible")
+        state_observation<boolean>(save, { kind: "visible" }, "save visible")
         predicate<boolean>("visible", -> true)
         driver_assertion: { kind: "visible" }
       )
       event := expectation(
-        event_observation<string>(visitor.page, "save request")
+        event_observation<string>(visitor.page, { kind: "request" }, "save request")
         predicate<string>("is POST", (value) -> value is "POST")
       )
       stream := expectation(
-        stream_observation<string[]>(visitor.page, "page errors")
+        stream_observation<string[]>(visitor.page, { kind: "page-error" }, "page errors")
         predicate<string[]>("has no errors", (values) -> values.length is 0)
       )
       combined := all_of state, event, stream
@@ -231,7 +260,7 @@ describe "browser executor", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
         make_state := (name: string) -> expectation(
-          state_observation<boolean>(visitor.page, name)
+          state_observation<boolean>(visitor.page, { kind: "url" }, name)
           predicate<boolean>(name, -> true)
           description: name
           driver_assertion: { kind: "visible" }
@@ -261,14 +290,14 @@ describe "browser executor", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
         slow := expectation(
-          state_observation<boolean>(visitor.page, "slow")
+          state_observation<boolean>(visitor.page, { kind: "url" }, "slow")
           predicate<boolean>("slow", async ->
             await new Promise<void> (resolve) -> setTimeout resolve, 60
             false)
           description: "slow"
         )
         later := expectation(
-          state_observation<boolean>(visitor.page, "later")
+          state_observation<boolean>(visitor.page, { kind: "url" }, "later")
           predicate<boolean>("later", -> true)
           description: "later"
           driver_assertion: { kind: "visible" }
@@ -298,7 +327,7 @@ describe "browser executor", ->
         run := async (wrapped: boolean) ->
           visitor := visitor_plan "Alice"
           state := expectation(
-            state_observation<boolean>(visitor.page, "ready")
+            state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
             predicate<boolean>("ready", -> true)
             driver_assertion: { kind: "visible" }
           )
@@ -323,7 +352,7 @@ describe "browser executor", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       save := target { kind: "role", role: "button", name: text_pattern("Save") }
-      visible := state_observation<boolean> save, "save button visibility"
+      visible := state_observation<boolean> save, { kind: "visible" }, "save button visibility"
       expected := expectation visible, predicate<boolean>("visible", -> true),
         driver_assertion: { kind: "visible" }
       fake := create_fake_browser_driver {
@@ -352,7 +381,7 @@ describe "browser executor", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
         save := target { kind: "role", role: "button", name: text_pattern("Save") }
-        visible := state_observation<boolean> save, "save button visibility"
+        visible := state_observation<boolean> save, { kind: "visible" }, "save button visibility"
         expected := expectation visible, predicate<boolean>("visible", -> true),
           driver_assertion: { kind: "visible" }
           negation: { kind: "complement", driver_assertion: { kind: "hidden" } }
@@ -384,11 +413,11 @@ describe "browser executor", ->
     it := subject ->
       visitor := visitor_plan "Alice"
       event := expectation(
-        event_observation<string>(visitor.page, "save request")
+        event_observation<string>(visitor.page, { kind: "request" }, "save request")
         predicate<string>("is POST /api/save", -> true)
       )
       stream := expectation(
-        stream_observation<string[]>(visitor.page, "page errors")
+        stream_observation<string[]>(visitor.page, { kind: "page-error" }, "page errors")
         predicate<string[]>("has no page errors", -> true)
       )
       { event: refuses_negation(event), stream: refuses_negation(stream) }
@@ -401,7 +430,7 @@ describe "browser executor", ->
   context "a positive event window", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
-      observed := event_observation<string> visitor.page, "save request"
+      observed := event_observation<string> visitor.page, { kind: "request" }, "save request"
       expected := expectation observed, predicate<string>("is POST", (value) -> value is "POST")
       fake := create_fake_browser_driver {
         observers: { "save request": { value: "POST", fire: "wait" } }
@@ -428,7 +457,7 @@ describe "browser executor", ->
     context "with a pending predicate", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
-        observed := event_observation<string> visitor.page, "pending event predicate"
+        observed := event_observation<string> visitor.page, { kind: "request" }, "pending event predicate"
         expected := expectation observed,
           predicate<string>("never returns", -> new Promise<boolean> => return),
           timeout: 20
@@ -448,7 +477,7 @@ describe "browser executor", ->
   context "a scenario stream window", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
-      observed := stream_observation<string[]> visitor.page, "console messages"
+      observed := stream_observation<string[]> visitor.page, { kind: "console" }, "console messages"
       expected := expectation observed,
         predicate<string[]>("has one saved message", (values) -> values should eq ["saved"]; true)
       fake := create_fake_browser_driver {
@@ -476,7 +505,7 @@ describe "browser executor", ->
     context "when freeze never settles", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
-        observed := stream_observation<string[]> visitor.page, "pending freeze"
+        observed := stream_observation<string[]> visitor.page, { kind: "console" }, "pending freeze"
         expected := expectation observed, predicate<string[]>("empty", -> true), timeout: 20
         fake := create_fake_browser_driver {
           observers: { "pending freeze": { value: [], fire: "never" } }
@@ -494,7 +523,7 @@ describe "browser executor", ->
     context "with a pending predicate", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
-        observed := stream_observation<string[]> visitor.page, "pending stream predicate"
+        observed := stream_observation<string[]> visitor.page, { kind: "console" }, "pending stream predicate"
         expected := expectation observed,
           predicate<string[]>("never returns", -> new Promise<boolean> => return),
           timeout: 20
@@ -515,7 +544,7 @@ describe "browser executor", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
         observed := stream_observation<string[]>(
-          visitor.page, "late console messages", continuous_window(30)
+          visitor.page, { kind: "console" }, "late console messages", continuous_window(30)
         )
         expected := expectation observed,
           predicate<string[]>("has one late message", (values) -> values should eq ["late"]; true)
@@ -544,7 +573,7 @@ describe "browser executor", ->
   context "a state without a web-first assertion", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
-      title := state_observation<string> visitor.page, "page title"
+      title := state_observation<string> visitor.page, { kind: "title" }, "page title"
       expected := expectation title, predicate<string>("equals Saved", (value) -> value is "Saved")
       fake := create_fake_browser_driver {
         reads: { "page title": ["Loading", "Saved"] }
@@ -569,7 +598,7 @@ describe "browser executor", ->
     context "with an unlimited case and a pending predicate", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
-        observed := state_observation<boolean> visitor.page, "pending predicate"
+        observed := state_observation<boolean> visitor.page, { kind: "url" }, "pending predicate"
         expected := expectation observed,
           predicate<boolean>("never returns", -> new Promise<boolean> => return),
           timeout: 20
@@ -599,7 +628,8 @@ describe "browser executor", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       hidden := state_observation<boolean>(
-        visitor.page, "banner hidden", { kind: "continuous", starts: "scenario-complete", for_ms: 30 }
+        visitor.page, { kind: "url" }, "banner hidden",
+        { kind: "continuous", starts: "scenario-complete", for_ms: 30 }
       )
       expected := expectation hidden, predicate<boolean>("remains hidden", (value) -> value)
       fake := create_fake_browser_driver {
@@ -626,12 +656,12 @@ describe "browser executor", ->
   context "the shared Settle deadline", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
-      event := event_observation<string> visitor.page, "slow event"
+      event := event_observation<string> visitor.page, { kind: "request" }, "slow event"
       first := expectation event, predicate<string>("finishes slowly", async (value) ->
         await new Promise (resolve) -> setTimeout resolve, 35
         value is "ok"
       )
-      title := state_observation<string> visitor.page, "page title"
+      title := state_observation<string> visitor.page, { kind: "title" }, "page title"
       second := expectation title, predicate<string>("Saved", -> true),
         timeout: 5_000
         driver_assertion: { kind: "title", expected: "Saved" }
@@ -662,7 +692,7 @@ describe "browser executor", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       make := (name: string) ->
-        state := state_observation<boolean> visitor.page, name
+        state := state_observation<boolean> visitor.page, { kind: "url" }, name
         expectation state, predicate<boolean>(name, -> true),
           description: name
           driver_assertion: { kind: "visible" }
@@ -694,7 +724,7 @@ describe "browser executor", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       missing := target { kind: "role", role: "button", name: text_pattern("Missing") }
-      state := state_observation<boolean> missing, "missing button visibility"
+      state := state_observation<boolean> missing, { kind: "visible" }, "missing button visibility"
       expected := expectation state, predicate<boolean>("visible", -> true),
         driver_assertion: { kind: "visible" }
       fake := create_fake_browser_driver {
@@ -726,7 +756,7 @@ describe "browser executor", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       expected := expectation(
-        state_observation<boolean>(visitor.page, "ready")
+        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
         predicate<boolean>("ready", -> true)
         driver_assertion: { kind: "visible" }
       )
@@ -793,8 +823,8 @@ describe "browser executor", ->
   context "Prepare ordering", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
-      first := event_observation<string> visitor.page, "first event"
-      second := event_observation<string> visitor.page, "second event"
+      first := event_observation<string> visitor.page, { kind: "request" }, "first event"
+      second := event_observation<string> visitor.page, { kind: "request" }, "second event"
       wanted := predicate<string> "anything", -> true
       expectations := [expectation(first, wanted), expectation(second, wanted)]
       fake := create_fake_browser_driver {
@@ -824,7 +854,7 @@ describe "browser executor", ->
     context "with a state observation", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
-        state := state_observation<string> visitor.page, "page title"
+        state := state_observation<string> visitor.page, { kind: "title" }, "page title"
         expected := expectation state, predicate<string>("Saved", -> true)
         fake := create_fake_browser_driver()
         execution := create_case_execution 1_000
@@ -863,18 +893,26 @@ describe "browser executor", ->
     context "with a runtime mutation", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
-        mutation := runtime_mutation_action "offline", enabled: true
+        mutations := [
+          runtime_mutation_action "route", url: "**/api", abort: true
+          runtime_mutation_action "permissions", permissions: ["geolocation"]
+          runtime_mutation_action "offline", enabled: true
+          runtime_mutation_action "clock", operation: "install"
+        ]
         fake := create_fake_browser_driver()
         execution := create_case_execution 1_000
         completion := await run_with_execution execution, ->
           execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
-            prepare_browser_run (-> scenario [visitor], visitor.page, [mutation]), [], fake, attempt
+            prepare_browser_run (-> scenario [visitor], visitor.page, mutations), [], fake, attempt
         await execution.run.close()
         { prepared: (completion.outcome as any).value, transcript: fake.transcript }
 
-      it "runs the mutation at its action position", (result: any) ->
-        result.prepared.steps[0].status should eq "passed"
-        result.transcript.filter((entry: any) -> entry.op is "mutate").length should eq 1
+      it "sends route, permissions, offline, and clock to the driver at their action positions", (result: any) ->
+        result.prepared.steps.map((step: any) -> step.status) should eq [
+          "passed", "passed", "passed", "passed"
+        ]
+        result.transcript.filter((entry: any) -> entry.op is "mutate")
+          .map((entry: any) -> entry.action) should eq ["route", "permissions", "offline", "clock"]
 
   context "an action failure", ->
     it := subject async ->
@@ -1020,7 +1058,7 @@ describe "browser executor", ->
   context "a Prepare failure", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
-      broken := event_observation<string> visitor.page, "broken observer"
+      broken := event_observation<string> visitor.page, { kind: "request" }, "broken observer"
       expected := expectation broken, predicate<string>("anything", -> true)
       fake := create_fake_browser_driver {
         observers: { "broken observer": { value: "unused", fail_arm: new Error("cannot arm") } }
@@ -1073,7 +1111,7 @@ describe "browser executor", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       response := resource_ref<object, "response"> "response", "save response"
-      observation := event_observation<string> response, "response status"
+      observation := event_observation<string> response, { kind: "response" }, "response status"
       expected := expectation observation, predicate<string>("ok", -> true)
       fake := create_fake_browser_driver {
         observers: { "response status": { value: "ok", fire: "binding" } }
@@ -1095,7 +1133,7 @@ describe "browser executor", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       request := resource_ref<object, "request"> "request", "save request"
-      observation := event_observation<string> request, "buffered request"
+      observation := event_observation<string> request, { kind: "request" }, "buffered request"
       expected := expectation observation, predicate<string>("ok", -> true)
       fake := create_fake_browser_driver {
         ancestor_observations: ["buffered request"]
@@ -1120,7 +1158,7 @@ describe "browser executor", ->
       observed_ref := resource_ref<object, "response"> "response", "observed response"
       other_ref := resource_ref<object, "response"> "response", "other response"
       observed := event_observation<string>(
-        observed_ref, "mismatched binding window",
+        observed_ref, { kind: "response" }, "mismatched binding window",
         from_binding_window(other_ref, { kind: "first-match-or-deadline" })
       )
       expected := expectation observed, predicate<string>("matches", -> true)
@@ -1144,7 +1182,7 @@ describe "browser executor", ->
       visitor := visitor_plan "Alice"
       response := resource_ref<object, "response"> "response", "save response"
       window := from_binding_window response, { kind: "first-match-or-deadline" }
-      observation := event_observation<string> response, "bound response", window
+      observation := event_observation<string> response, { kind: "response" }, "bound response", window
       expected := expectation observation, predicate<string>("ok", -> true)
       capture := capture_action "response", response, atomic_action({ kind: "reload" })
       fake := create_fake_browser_driver {
@@ -1167,7 +1205,7 @@ describe "browser executor", ->
         visitor := visitor_plan "Alice"
         response := resource_ref<object, "response"> "response", "late response"
         window := from_binding_window response, { kind: "first-match-or-deadline" }
-        observed := event_observation<string> response, "lying response", window
+        observed := event_observation<string> response, { kind: "response" }, "lying response", window
         expected := expectation observed, predicate<string>("ok", -> true)
         fake := create_fake_browser_driver {
           observers: {

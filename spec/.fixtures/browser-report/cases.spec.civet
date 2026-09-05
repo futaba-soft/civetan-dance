@@ -19,7 +19,7 @@ registration := register_browser_driver fake
 after_all -> registration.cancel()
 visitor := visitor_plan "Alice"
 ready := expectation(
-  state_observation<boolean>(visitor.page, "Saved")
+  state_observation<boolean>(visitor.page, { kind: "url" }, "Saved")
   predicate<boolean>("show Saved", -> true)
   description: "show Saved"
   driver_assertion: { kind: "visible" }

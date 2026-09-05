@@ -711,6 +711,28 @@ clone_window := (window: ObservationWindow): ObservationWindow =>
 
 export OBSERVATION_TYPE: unique symbol := Symbol "civetan.browser-observation-type"
 
+export type StateQuery =
+  | { readonly kind: "visible" | "text" | "value" | "count" | "url" | "title" |
+      "checked" | "enabled" | "aria-snapshot" }
+
+export type EventQuery =
+  | { readonly kind: "request", readonly method?: string, readonly url?: TextPattern }
+  | { readonly kind: "response", readonly status?: number, readonly url?: TextPattern }
+  | { readonly kind: "popup" }
+  | { readonly kind: "download", readonly filename?: TextPattern }
+  | { readonly kind: "dialog" }
+  | { readonly kind: "websocket", readonly url?: TextPattern }
+  | { readonly kind: "worker" }
+
+export type StreamQuery =
+  | { readonly kind: "console", readonly level?: string, readonly message?: TextPattern }
+  | { readonly kind: "page-error" }
+  | { readonly kind: "request", readonly method?: string, readonly url?: TextPattern }
+  | { readonly kind: "response", readonly status?: number, readonly url?: TextPattern }
+  | { readonly kind: "websocket-frame" }
+
+export type ObservationQuery = StateQuery | EventQuery | StreamQuery
+
 interface ObservationBase<T>
   readonly family: "observation"
   readonly scope: ObservationScope
@@ -721,12 +743,15 @@ interface ObservationBase<T>
 
 export interface StateObservation<T> extends ObservationBase<T>
   readonly temporal: "state"
+  readonly query: StateQuery
 
 export interface EventObservation<T> extends ObservationBase<T>
   readonly temporal: "event"
+  readonly query: EventQuery
 
 export interface StreamObservation<T> extends ObservationBase<T>
   readonly temporal: "stream"
+  readonly query: StreamQuery
 
 export type Observation<T> = StateObservation<T> | EventObservation<T> | StreamObservation<T>
 
@@ -741,9 +766,108 @@ observation_scope := (subject: StateObservationSubject): ObservationScope =>
     return Object.freeze { kind: "target" as const, target: subject }
   Object.freeze { kind: "resource" as const, ref: subject as ResourceRef<unknown> }
 
+clone_state_query := (query: StateQuery): StateQuery =>
+  kind := (query as { kind?: unknown })?.kind
+  unless kind is "visible" or kind is "text" or kind is "value" or kind is "count" or
+      kind is "url" or kind is "title" or kind is "checked" or kind is "enabled" or
+      kind is "aria-snapshot"
+    throw new Error `unsupported state observation query ${JSON.stringify kind ?? "unknown"}`
+  Object.freeze { kind }
+
+clone_observation_pattern := (pattern: TextPattern, label: string): TextPattern =>
+  kind := (pattern as { kind?: unknown })?.kind
+  if kind is "exact" or kind is "contains"
+    value := (pattern as { value?: unknown }).value
+    unless typeof value is "string"
+      throw new Error `${label} needs a string value`
+    return kind is "exact" ? text_pattern(value) : contains_pattern(value)
+  if kind is "regex"
+    value := (pattern as { value?: unknown }).value
+    unless value instanceof RegExp
+      throw new Error `${label} needs a RegExp value`
+    return regex_pattern value
+  throw new Error `${label} needs an exact, contains, or regex TextPattern`
+
+clone_event_query := (query: EventQuery): EventQuery =>
+  kind := (query as { kind?: unknown })?.kind
+  if kind is "request"
+    supplied := query as Extract<EventQuery, { readonly kind: "request" }>
+    method := supplied.method
+    if method is not undefined and typeof method is not "string"
+      throw new Error "a request event query method needs a string"
+    url := clone_observation_pattern(supplied.url, "a request event query url") if supplied.url
+    return Object.freeze { kind, method, url }
+  if kind is "response"
+    supplied := query as Extract<EventQuery, { readonly kind: "response" }>
+    status := supplied.status
+    if status is not undefined and (not Number.isInteger(status) or status < 100 or status > 999)
+      throw new Error "a response event query status needs an integer from 100 through 999"
+    url := clone_observation_pattern(supplied.url, "a response event query url") if supplied.url
+    return Object.freeze { kind, status, url }
+  if kind is "popup" or kind is "dialog" or kind is "worker"
+    return Object.freeze { kind }
+  if kind is "download"
+    supplied := query as Extract<EventQuery, { readonly kind: "download" }>
+    filename := clone_observation_pattern(supplied.filename, "a download event query filename") if supplied.filename
+    return Object.freeze { kind, filename }
+  if kind is "websocket"
+    supplied := query as Extract<EventQuery, { readonly kind: "websocket" }>
+    url := clone_observation_pattern(supplied.url, "a websocket event query url") if supplied.url
+    return Object.freeze { kind, url }
+  throw new Error `unsupported event observation query ${JSON.stringify kind ?? "unknown"}`
+
+clone_stream_query := (query: StreamQuery): StreamQuery =>
+  kind := (query as { kind?: unknown })?.kind
+  if kind is "console"
+    supplied := query as Extract<StreamQuery, { readonly kind: "console" }>
+    level := supplied.level
+    if level is not undefined and typeof level is not "string"
+      throw new Error "a console stream query level needs a string"
+    message := clone_observation_pattern(supplied.message, "a console stream query message") if supplied.message
+    return Object.freeze { kind, level, message }
+  if kind is "page-error" or kind is "websocket-frame"
+    return Object.freeze { kind }
+  if kind is "request"
+    supplied := query as Extract<StreamQuery, { readonly kind: "request" }>
+    method := supplied.method
+    if method is not undefined and typeof method is not "string"
+      throw new Error "a request stream query method needs a string"
+    url := clone_observation_pattern(supplied.url, "a request stream query url") if supplied.url
+    return Object.freeze { kind, method, url }
+  if kind is "response"
+    supplied := query as Extract<StreamQuery, { readonly kind: "response" }>
+    status := supplied.status
+    if status is not undefined and (not Number.isInteger(status) or status < 100 or status > 999)
+      throw new Error "a response stream query status needs an integer from 100 through 999"
+    url := clone_observation_pattern(supplied.url, "a response stream query url") if supplied.url
+    return Object.freeze { kind, status, url }
+  throw new Error `unsupported stream observation query ${JSON.stringify kind ?? "unknown"}`
+
+pattern_key := (pattern: TextPattern): string =>
+  return `exact:${JSON.stringify pattern.value}` if pattern.kind is "exact"
+  return `contains:${JSON.stringify pattern.value}` if pattern.kind is "contains"
+  `regex:${pattern.value.toString()}`
+
+export observation_query_key := (query: ObservationQuery): string =>
+  parts: string[] := [query.kind]
+  if query.kind is "request"
+    parts.push `method=${query.method}` if query.method is not undefined
+    parts.push `url=${pattern_key query.url}` if query.url
+  else if query.kind is "response"
+    parts.push `status=${query.status}` if query.status is not undefined
+    parts.push `url=${pattern_key query.url}` if query.url
+  else if query.kind is "download"
+    parts.push `filename=${pattern_key query.filename}` if query.filename
+  else if query.kind is "websocket"
+    parts.push `url=${pattern_key query.url}` if query.url
+  else if query.kind is "console"
+    parts.push `level=${query.level}` if query.level is not undefined
+    parts.push `message=${pattern_key query.message}` if query.message
+  parts.join "|"
+
 make_observation := <T>(
   temporal: "state" | "event" | "stream", scope: ObservationScope,
-  description: string, window: ObservationWindow
+  query: ObservationQuery, description: string, window: ObservationWindow
 ): Observation<T> =>
   stable_window := clone_window window
   invariant := (value: T): T => value
@@ -751,6 +875,7 @@ make_observation := <T>(
     family: "observation" as const
     temporal
     scope
+    query
     window: stable_window
     description
     [OBSERVATION_TYPE]: invariant
@@ -758,32 +883,45 @@ make_observation := <T>(
   with_source(base, new Error()) as Observation<T>
 
 export state_observation := <T>(
-  subject: StateObservationSubject, description: string,
+  subject: StateObservationSubject, query: StateQuery, description: string,
   window: StateObservationWindow = after_scenario_window()
 ): StateObservation<T> =>
   unless window.kind is "after-scenario" or window.kind is "continuous"
     throw new Error "a state observation needs an after-scenario or continuous window"
   scope := observation_scope subject
-  make_observation<T>("state", scope, description, window) as StateObservation<T>
+  stable_query := clone_state_query query
+  target_query := stable_query.kind is "visible" or stable_query.kind is "text" or
+    stable_query.kind is "value" or stable_query.kind is "count" or stable_query.kind is "checked" or
+    stable_query.kind is "enabled" or stable_query.kind is "aria-snapshot"
+  if target_query and scope.kind is not "target"
+    throw new Error `state observation query ${stable_query.kind} needs a target scope`
+  unless target_query
+    if scope.kind is not "resource"
+      throw new Error `state observation query ${stable_query.kind} needs a page resource scope`
+    if scope.ref.kind is not "page"
+      throw new Error `state observation query ${stable_query.kind} needs a page resource, but received ${scope.ref.kind}`
+  make_observation<T>("state", scope, stable_query, description, window) as StateObservation<T>
 
 export event_observation := <T>(
-  scope: ResourceRef<any>, description: string,
+  scope: ResourceRef<any>, query: EventQuery, description: string,
   window: EventObservationWindow = scenario_event_window()
 ): EventObservation<T> =>
   unless window.kind is "scenario-event" or window.kind is "from-binding"
     throw new Error "an event observation needs a scenario-event or from-binding window"
   stable_scope := observation_scope scope
-  make_observation<T>("event", stable_scope, description, window) as EventObservation<T>
+  stable_query := clone_event_query query
+  make_observation<T>("event", stable_scope, stable_query, description, window) as EventObservation<T>
 
 export stream_observation := <T>(
-  scope: ResourceRef<any>, description: string,
+  scope: ResourceRef<any>, query: StreamQuery, description: string,
   window: StreamObservationWindow = scenario_stream_window()
 ): StreamObservation<T> =>
   unless window.kind is "scenario-stream" or window.kind is "from-binding" or
       window.kind is "continuous"
     throw new Error "a stream observation needs a scenario-stream, from-binding, or continuous window"
   stable_scope := observation_scope scope
-  make_observation<T>("stream", stable_scope, description, window) as StreamObservation<T>
+  stable_query := clone_stream_query query
+  make_observation<T>("stream", stable_scope, stable_query, description, window) as StreamObservation<T>
 
 export interface Predicate<T>
   readonly description: string
@@ -796,8 +934,9 @@ export type NegationPolicy =
   { readonly kind: "complement", readonly driver_assertion?: DriverAssertion }
   | { readonly kind: "refused", readonly reason: string }
 
-export interface Expectation<T> extends ActionMatcher
+export interface ObservedExpectation<T> extends ActionMatcher
   readonly family: "expectation"
+  readonly expectation_kind: "observation"
   readonly observation: Observation<T>
   readonly predicate: Predicate<T>
   readonly driver_assertion?: DriverAssertion
@@ -808,6 +947,24 @@ export interface Expectation<T> extends ActionMatcher
   readonly [MATCH_WITH_CONTEXT]: (
     action: () => Awaitable<unknown>, context: ActionMatchContext
   ) => Awaitable<MatchResult>
+
+export type RawPlaywrightExpectationBody = (
+  runtime: RawBrowserRuntime, polarity: "positive" | "complement"
+) => Awaitable<MatchResult>
+
+export interface RawPlaywrightExpectation extends ActionMatcher
+  readonly family: "expectation"
+  readonly expectation_kind: "raw"
+  readonly run: RawPlaywrightExpectationBody
+  readonly timeout?: number
+  readonly negation: NegationPolicy
+  readonly description: string
+  readonly source: SourceSpan
+  readonly [MATCH_WITH_CONTEXT]: (
+    action: () => Awaitable<unknown>, context: ActionMatchContext
+  ) => Awaitable<MatchResult>
+
+export type Expectation<T> = ObservedExpectation<T> | RawPlaywrightExpectation
 
 export interface ExpectationOptions
   readonly timeout?: number
@@ -869,6 +1026,7 @@ export expectation := <T>(
   ): Awaitable<MatchResult> => match_registered_browser_expectation action, base as Expectation<T>, context
   base := {
     family: "expectation" as const
+    expectation_kind: "observation" as const
     observation
     predicate: wanted
     driver_assertion
@@ -882,6 +1040,37 @@ export expectation := <T>(
   }
   mark_refuses_negation base, negation.reason if negation.kind is "refused"
   with_source(base, new Error()) as Expectation<T>
+
+export raw_playwright_expectation := (
+  description: string, run: RawPlaywrightExpectationBody,
+  options: { readonly timeout?: number } = {}
+): Expectation<unknown> =>
+  unless description.trim()
+    throw new Error "raw_playwright_expectation needs a description"
+  timeout := options.timeout
+  if timeout is not undefined and (not Number.isFinite(timeout) or timeout < 0)
+    throw new Error "raw_playwright_expectation timeout needs a non-negative number"
+  result := (): MatchResult => ({ pass: false, detail: NO_EXECUTOR })
+  test := (_action: () => Awaitable<unknown>): Awaitable<MatchResult> => result()
+  contextual := (
+    action: () => Awaitable<unknown>, context: ActionMatchContext
+  ): Awaitable<MatchResult> => match_registered_browser_expectation(
+    action, base as RawPlaywrightExpectation, context
+  )
+  negation: NegationPolicy := Object.freeze { kind: "complement" as const }
+  base := {
+    family: "expectation" as const
+    expectation_kind: "raw" as const
+    run
+    timeout
+    negation
+    description
+    [MATCHER]: "action" as const
+    desc: description
+    test
+    [MATCH_WITH_CONTEXT]: contextual
+  }
+  with_source(base, new Error()) as RawPlaywrightExpectation
 
 export interface AllOfExpectation extends ActionMatcher
   readonly family: "all-of"

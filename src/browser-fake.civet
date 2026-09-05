@@ -3,7 +3,7 @@ import type {
   RuntimeMutationAction, ScopeRecipe, StateObservation, StreamObservation,
   Target, VisitorPlan,
 } from "./browser-ir.civet"
-import { capture_resource_kind } from "./browser-ir.civet"
+import { capture_resource_kind, observation_query_key } from "./browser-ir.civet"
 import { execution_if_any, type AttemptScope, type OperationBudget } from "./execution.civet"
 import {
   BROWSER_DRIVER_CONTRACT_VERSION, BrowserDriverDiagnostic, identify_browser_resource,
@@ -62,6 +62,8 @@ export type FakeCloseBehavior =
 
 export interface FakeObserverScript
   readonly value: unknown
+  /** Matching emissions in source order; events take the first and streams freeze the array. */
+  readonly values?: readonly unknown[]
   readonly fire?: "arm" | "wait" | "freeze" | "binding" | "never"
   readonly fail_arm?: unknown
   /** Contract-fault injection: report a mode different from the fake's actual timing. */
@@ -262,14 +264,17 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             ensure_attempt_open "read state"
             remember_budget "read", budget
             transcript.push { op: "read", observation: observation.description }
-            take(script.reads, read_positions, observation.description, "read") as T
+            query_key := observation_query_key observation.query
+            key := script.reads?.[query_key] ? query_key : observation.description
+            take(script.reads, read_positions, key, "read") as T
           arm: async <T>(observation: EventObservation<T> | StreamObservation<T>,
                          registry: ResourceRegistry,
                          budget: OperationBudget): Promise<ArmedObserver<T>> =>
             ensure_attempt_open "arm observer"
             remember_budget "arm", budget
             description := observation.description
-            scripted := script.observers?.[description]
+            query_key := observation_query_key observation.query
+            scripted := script.observers?.[query_key] ?? script.observers?.[description]
             unless scripted
               throw new BrowserDriverDiagnostic "browser-fake-script-missing",
                 `fake browser has no scripted observer result for ${JSON.stringify description}`
@@ -295,7 +300,11 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             fire := (): void =>
               return if fired or disposed
               fired = true
-              release! scripted.value as T
+              scripted_value := if scripted.values
+                observation.temporal is "event" ? scripted.values.0 : Object.freeze([...scripted.values])
+              else
+                scripted.value
+              release! scripted_value as T
               return
             unless ref
               throw new BrowserDriverDiagnostic "browser-observation-scope-invalid",

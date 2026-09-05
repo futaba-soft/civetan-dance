@@ -1,7 +1,7 @@
 import { describe, context, subject, should, eq, be, include } from "#civetan"
 import {
   atomic_action, capture_action, event_observation, from_binding_window, resource_ref,
-  state_observation, target, text_pattern,
+  state_observation, stream_observation, target, text_pattern,
 } from "../dist/browser-ir.js"
 import { create_case_execution } from "../dist/execution.js"
 import { visitor_plan } from "../dist/browser-ir.js"
@@ -55,24 +55,36 @@ describe "fake browser primary page", ->
 describe "fake capture resource kinds", ->
   it := subject async ->
     page := resource_ref<object, "page"> "page", "popup"
+    response := resource_ref<object, "response"> "response", "response"
+    download := resource_ref<object, "download"> "download", "download"
     wrong := resource_ref<object, "download"> "download", "wrong popup"
     valid := capture_action "popup", page, atomic_action({ kind: "reload" })
+    response_capture := capture_action "response", response, atomic_action({ kind: "reload" })
+    download_capture := capture_action "download", download, atomic_action({ kind: "reload" })
     dishonest := { ...valid, ref: wrong }
-    fake := create_fake_browser_driver { captures: { [valid.description]: {} } }
+    fake := create_fake_browser_driver { captures: {
+      [valid.description]: {}
+      [response_capture.description]: {}
+      [download_capture.description]: {}
+    } }
     execution := create_case_execution 1_000
     run := await fake.start_run {}, execution.run
     visitor := visitor_plan "Alice"
     completion := await execution.run_attempt { ordinal: 7, retry: 0 }, async (scope) ->
       allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
-      armed := await allocation.driver.arm_capture dishonest as any, scope.deadline.budget()
-      value := await armed.wait scope.deadline.budget()
+      kinds: any[] := []
+      for action of [dishonest as any, response_capture, download_capture]
+        armed := await allocation.driver.arm_capture action, scope.deadline.budget()
+        value := await armed.wait scope.deadline.budget()
+        kinds.push browser_resource_kind value
+        await armed.dispose()
       allocation.settled "passed"
-      browser_resource_kind value
+      kinds
     await execution.run.close()
     (completion.outcome as any).value
 
-  it "creates the kind dictated by the event even for dishonest IR", (kind) ->
-    kind should eq "page"
+  it "creates page, response, and download kinds dictated by the event", (kinds) ->
+    kinds should eq ["page", "response", "download"]
 
 describe "browser resource registry", ->
   context "binding diagnostics", ->
@@ -331,6 +343,70 @@ describe "browser driver lifecycle", ->
       result.artifactReasons should eq ["passed"]
 
 describe "scripted fake browser driver", ->
+  context "query-keyed scripts", ->
+    it := subject async ->
+      fake := create_fake_browser_driver {
+        reads: { title: ["Saved"], count: [3] }
+        observers: {
+          request: { value: "POST /save", fire: "wait" }
+          console: { value: ["error: failed"], fire: "freeze" }
+        }
+      }
+      execution := create_case_execution 500
+      run := await fake.start_run {}, execution.run
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        save := target { kind: "role", role: "button", name: text_pattern("Save") }
+        title := state_observation<string> visitor.page, { kind: "title" }, "same description"
+        count := state_observation<number> save, { kind: "count" }, "same description"
+        request := event_observation<string> visitor.page, { kind: "request" }, "renamed request"
+        console := stream_observation<string[]> visitor.page, { kind: "console" }, "renamed console"
+        armed_request := await allocation.driver.arm request, allocation.registry, scope.deadline.budget()
+        armed_console := await allocation.driver.arm console, allocation.registry, scope.deadline.budget()
+        result := {
+          title: await allocation.driver.read(title, scope.deadline.budget())
+          count: await allocation.driver.read(count, scope.deadline.budget())
+          request: await armed_request.wait(scope.deadline.budget())
+          console: await armed_console.freeze()
+        }
+        allocation.settled "passed"
+        result
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "selects reads and observers by closed query, not prose description", (result: any) ->
+      result should eq {
+        title: "Saved", count: 3, request: "POST /save", console: ["error: failed"]
+      }
+
+    context "multiple matching emissions", ->
+      it := subject async ->
+        fake := create_fake_browser_driver {
+          observers: {
+            request: { value: "unused", values: ["first", "second"], fire: "wait" }
+            console: { value: [], values: ["one", "two"], fire: "freeze" }
+          }
+        }
+        execution := create_case_execution 500
+        run := await fake.start_run {}, execution.run
+        visitor := visitor_plan "Alice"
+        completion := await execution.run_attempt { ordinal: 1, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          event := event_observation<string> visitor.page, { kind: "request" }, "event"
+          stream := stream_observation<string[]> visitor.page, { kind: "console" }, "stream"
+          armed_event := await allocation.driver.arm event, allocation.registry, scope.deadline.budget()
+          armed_stream := await allocation.driver.arm stream, allocation.registry, scope.deadline.budget()
+          value := await armed_event.wait scope.deadline.budget()
+          frozen := await armed_stream.freeze()
+          allocation.settled "passed"
+          { value, frozen }
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "resolves an event with the first match and freezes every collected stream item", (result: any) ->
+        result should eq { value: "first", frozen: ["one", "two"] }
+
   it := subject async ->
     button := target { kind: "role", role: "button", name: text_pattern("Save") }
     fake := create_fake_browser_driver {
@@ -348,14 +424,14 @@ describe "scripted fake browser driver", ->
     completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
       allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope, [], 5_000
       driver := allocation.driver
-      event := event_observation<string> visitor.page, "download ready"
+      event := event_observation<string> visitor.page, { kind: "download" }, "download ready"
       armed := await driver.arm event, allocation.registry, scope.deadline.budget(5_000)
       resolved := await driver.resolve button, scope.deadline.budget(5_000)
       action := atomic_action { kind: "click", target: button }
       await driver.act action.command, [resolved], scope.deadline.budget(5_000)
       assertion := await driver.assert { kind: "visible" }, resolved,
         "positive", scope.deadline.budget(5_000)
-      title := state_observation<string> visitor.page, "page title"
+      title := state_observation<string> visitor.page, { kind: "title" }, "page title"
       read := await driver.read title, scope.deadline.budget(5_000)
       event_value := await armed.wait scope.deadline.budget(5_000)
       frozen := await armed.freeze()
@@ -406,8 +482,8 @@ describe "scripted fake browser driver", ->
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
-        request_observation := event_observation<string> request, "request stream"
-        response_observation := event_observation<string> response, "response event"
+        request_observation := event_observation<string> request, { kind: "request" }, "request stream"
+        response_observation := event_observation<string> response, { kind: "response" }, "response event"
         buffered := await allocation.driver.arm request_observation, allocation.registry,
           scope.deadline.budget()
         after_binding := await allocation.driver.arm response_observation, allocation.registry,
@@ -434,7 +510,8 @@ describe "scripted fake browser driver", ->
       it := subject async ->
         response := resource_ref<object, "response"> "response", "captured response"
         window := from_binding_window response, { kind: "first-match-or-deadline" }
-        observed := event_observation<string> response, "captured response event", window
+        observed := event_observation<string> response, { kind: "response" },
+          "captured response event", window
         fake := create_fake_browser_driver {
           ancestor_observations: ["captured response event"]
           observers: { "captured response event": { value: "bound", fire: "arm" } }

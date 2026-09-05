@@ -1,0 +1,135 @@
+# Real-browser S9b conformance. Do not fold this into `spec/`:
+# `npm run test:browser -- spec-browser/s9b.spec.civet` launches Chromium.
+import { after_all, context, describe, eq, should, subject } from "#civetan"
+import { createServer } from "node:http"
+import type { Page } from "playwright"
+import { register_browser_driver } from "../dist/browser-composition.js"
+import { create_playwright_driver } from "../dist/browser-playwright.js"
+import {
+  all_of, atomic_action, capture_action, event_observation, expectation, handler_action,
+  predicate, raw_playwright_expectation, resource_ref, runtime_mutation_action, scenario,
+  state_observation, stream_observation, target, text_pattern, visitor_plan,
+} from "../dist/browser-ir.js"
+import { button, click, visit } from "../dist/browser-vocabulary.js"
+
+register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
+
+page_data := (body: string): string => "data:text/html," + encodeURIComponent body
+
+# A data: URL is not a network request, so nothing observing requests can ever match one.
+# These few cases need a real origin, which is what this server is for.
+PAGES: Record<string, string> := {
+  "/": """
+    <!doctype html><title>observed</title>
+    <script>console.error('first'); console.error('second')</script>
+  """
+  "/captures": """
+    <!doctype html><title>captures</title>
+    <button onclick="const p=window.open();p.document.write('&lt;title&gt;popup&lt;/title&gt;')">Popup</button>
+    <button onclick="const a=document.createElement('a');a.download='report.txt';a.href='data:text/plain,report';a.click()">Download</button>
+  """
+}
+server := createServer (request: any, response: any) =>
+  body := PAGES[(request.url ?? "/") as string] ?? PAGES["/"]
+  response.writeHead 200, "content-type": "text/html"
+  response.end body
+  return
+await new Promise<void> (resolve) => server.listen 0, "127.0.0.1", => resolve()
+SERVED := `http://127.0.0.1:${(server.address() as { port: number }).port}/`
+after_all -> server.close()
+
+describe "Playwright S9b", ->
+  visitor := visitor_plan "S9b"
+
+  context "state queries", ->
+    PAGE := page_data """
+      <!doctype html><title>state</title>
+      <label>Name <input value="Alice"></label>
+      <label>Ready <input type="checkbox" checked></label>
+      <button>One</button><button>Two</button>
+    """
+    name := target { kind: "label", text: text_pattern("Name") }
+    ready := target { kind: "label", text: text_pattern("Ready") }
+    buttons := target({ kind: "role", role: "button" }, cardinality: "many")
+    it := subject -> scenario [visitor], visitor.page, [visit PAGE]
+    it should all_of(
+      expectation(state_observation(name, { kind: "visible" }, "name visible"),
+        predicate("is visible", (value) -> value is true))
+      expectation(state_observation(name, { kind: "value" }, "name value"),
+        predicate("is Alice", (value) -> value is "Alice"))
+      expectation(state_observation(name, { kind: "text" }, "name text"),
+        predicate("is empty", (value) -> value is ""))
+      expectation(state_observation(buttons, { kind: "count" }, "button count"),
+        predicate("is two", (value) -> value is 2))
+      expectation(state_observation(ready, { kind: "checked" }, "ready checked"),
+        predicate("is checked", (value) -> value is true))
+      expectation(state_observation(name, { kind: "enabled" }, "name enabled"),
+        predicate("is enabled", (value) -> value is true))
+      expectation(state_observation(name, { kind: "aria-snapshot" }, "name aria"),
+        predicate("has a textbox", (value) -> String(value).includes("textbox")))
+      expectation(state_observation(visitor.page, { kind: "url" }, "page url"),
+        predicate("is the data page", (value) -> value is PAGE))
+      expectation(state_observation(visitor.page, { kind: "title" }, "page title"),
+        predicate("is state", (value) -> value is "state"))
+    )
+
+  context "event and stream observations", ->
+    PAGE := SERVED
+    it := subject -> scenario [visitor], visitor.page, [visit PAGE]
+    request := event_observation<any> visitor.page,
+      { kind: "request", url: text_pattern(PAGE) }, "document request"
+    console_messages := stream_observation<any[]> visitor.page,
+      { kind: "console", level: "error" }, "console errors"
+    title := state_observation<string> visitor.page, { kind: "title" }, "page title"
+
+    it should all_of(
+      expectation request, predicate("is the navigation", (value) -> value.url() is PAGE)
+      expectation console_messages,
+        predicate("keeps both messages", (values) -> values.map((item) -> item.text()) should eq ["first", "second"]; true)
+      expectation title, predicate("is observed", (value) -> value is "observed")
+    )
+
+  context "popup, response, and download captures", ->
+    popup := resource_ref<any, "page"> "page", "popup"
+    response := resource_ref<any, "response"> "response", "document response"
+    download := resource_ref<any, "download"> "download", "download"
+    # A response capture needs a real one, which a data: URL never produces.
+    PAGE := `${SERVED}captures`
+    it := subject -> scenario [visitor], visitor.page, [
+      capture_action("response", response, visit(PAGE), url: text_pattern(PAGE))
+      capture_action("popup", popup, click(button("Popup")))
+      capture_action("download", download, click(button("Download")))
+    ]
+    it should raw_playwright_expectation "captured resources have their native kinds", async (runtime) ->
+      { pass:
+        runtime.get(response).url() is PAGE and
+        await runtime.get(popup).title() is "popup" and
+        runtime.get(download).suggestedFilename() is "report.txt" }
+
+  context "bounded dialogs", ->
+    PAGE := page_data """
+      <!doctype html><title>dialog</title>
+      <button onclick="prompt('name?')">Ask</button>
+      <button onclick="alert('one'); alert('two')">Twice</button>
+    """
+    it := subject -> scenario [visitor], visitor.page, [
+      visit PAGE
+      handler_action("answer-dialog", click(button("Ask")), answer: "Alice")
+    ]
+    it should raw_playwright_expectation "dialog handler leaves the page usable", async (runtime) ->
+      page := runtime.page as Page
+      { pass: await page.title() is "dialog" }
+
+  context "route, permissions, offline, and clock mutations", ->
+    it := subject -> scenario [visitor], visitor.page, [
+      runtime_mutation_action("route", url: "https://example.test/s9b",
+        fulfill: { status: 200, contentType: "text/html", body: "<title>routed</title>" })
+      runtime_mutation_action("permissions", permissions: ["geolocation"], origin: "https://example.test")
+      visit "https://example.test/s9b"
+      runtime_mutation_action("clock", operation: "install", value: { time: "2030-01-02T00:00:00Z" })
+      runtime_mutation_action("offline", enabled: true)
+    ]
+    it should raw_playwright_expectation "mutations changed the live Playwright runtime", async (runtime) ->
+      page := runtime.page as Page
+      year := await page.evaluate "new Date().getUTCFullYear()"
+      { pass: await page.title() is "routed" and year is 2030 }
