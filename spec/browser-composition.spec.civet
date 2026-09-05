@@ -34,6 +34,7 @@ describe "browser matcher composition root", ->
       fake := create_fake_browser_driver {
         assertions: { visible: [{ pass: false, detail: "primary assertion failed" }] }
         close_attempts: { 0: { kind: "fail", error: new Error("context close failed") } }
+        artifacts: [{ kind: "screenshot", path: ".civetan/artifacts/failure.png" }]
       }
       registration := register_browser_driver fake
       execution := create_case_execution 1_000
@@ -52,6 +53,10 @@ describe "browser matcher composition root", ->
       result.cleanup_failures.length should eq 1
       result.cleanup_failures[0].label should include "fake-browser attempt"
       result.cleanup_failures[0].error.message should eq "context close failed"
+      result.browser.steps.map((step: any) -> step.kind) should eq ["expectation"]
+      result.browser.attachments should eq [
+        { kind: "screenshot", path: ".civetan/artifacts/failure.png" }
+      ]
 
   context "attempt cleanup failure after a passing assertion", ->
     it := subject async ->

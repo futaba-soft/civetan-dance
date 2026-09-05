@@ -4,6 +4,47 @@ import { workspace, once, cli, cli_with, cli_cut, cli_on_terminal, has_pty, memo
 import { symlinkSync, existsSync } from "node:fs"
 import { join } from "node:path"
 
+browser_reports := once ->
+  w := workspace "browser-report"
+  try
+    serial := await w.run "-j", "1"
+    parallel := await w.run "-j", "2"
+    { serial, parallel }
+  finally
+    w.dispose()
+
+describe "browser payload through reporters and workers", ->
+  reports := given -> await browser_reports()
+  failed := (run: any) -> run.lines.find (event: any) =>
+    event.type is "case" and event.path.includes "fails"
+  passed := (run: any) -> run.lines.find (event: any) =>
+    event.type is "case" and event.path.includes "passes"
+  stable := (run: any) -> failed(run).failure.browser.steps.map (step: any) ->
+    {
+      id: step.id, kind: step.kind, text: step.text, status: step.status
+      source: step.source, target: step.target, detail: step.detail
+    }
+
+  it := subject -> reports()
+
+  it "keeps schema 8 in serial and parallel", ({ serial, parallel }) ->
+    serial.lines.0.schema should eq 8
+    serial.summary.schema should eq 8
+    parallel.lines.0.schema should eq 8
+    parallel.summary.schema should eq 8
+
+  it "carries action and expectation records in source order", ({ serial }) ->
+    stable(serial).map((step: any) -> step.kind) should eq ["action", "expectation"]
+    stable(serial).map((step: any) -> step.status) should eq ["passed", "failed"]
+
+  it "carries the same browser payload through the worker validator", ({ serial, parallel }) ->
+    stable(parallel) should eq stable(serial)
+    failed(parallel).failure.browser.attachments should eq failed(serial).failure.browser.attachments
+
+  it "does not put a failure or browser payload on a passing case", ({ serial, parallel }) ->
+    passed(serial).failure should eq undefined
+    passed(parallel).failure should eq undefined
+
 # ── given interception keeps story output consistent across forms. ──────
 told := once ->
   w := workspace "story"

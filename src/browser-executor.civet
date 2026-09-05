@@ -6,7 +6,7 @@ import {
 import {
   acquire_browser_run, allocate_browser_attempt, DEFAULT_BROWSER_RUN_CONFIGURATION,
   type ArmedObserver, type BrowserAttemptDriver,
-  type BrowserDriver, type BrowserRunConfiguration, type ExpectedResourceBinding,
+  type BrowserAttachment, type BrowserDriver, type BrowserRunConfiguration, type ExpectedResourceBinding,
   type ResourceRegistry,
 } from "./browser-driver.civet"
 import {
@@ -30,6 +30,7 @@ export interface PreparedRun
   readonly frozen: ReadonlyMap<Observation<unknown>, Promise<unknown>>
   readonly scenario_completed_at: number
   readonly steps: readonly BrowserStepRecord[]
+  readonly attachments: readonly BrowserAttachment[]
   readonly failure?: { readonly step: BrowserStepRecord, readonly error: unknown }
   settled(outcome: "passed" | "failed"): void
 
@@ -174,6 +175,8 @@ export interface BrowserSettleResult
   readonly detail?: string
   readonly failures: readonly BrowserExpectationFailure[]
   readonly steps: readonly BrowserStepRecord[]
+  /** Populated during attempt cleanup, before run_attempt resolves. */
+  readonly attachments: readonly BrowserAttachment[]
 
 action_target := (action: Action, scenario: Scenario): string =>
   if action.kind is "capture" or action.kind is "handler"
@@ -476,7 +479,7 @@ export prepare_browser_run := async (
     return
   {
     attempt: allocation.driver, registry: allocation.registry, observers, frozen,
-    scenario_completed_at, steps, failure, settled
+    scenario_completed_at, steps, attachments: allocation.attachments, failure, settled
   }
 
 export settle_browser_run := async (
@@ -508,7 +511,7 @@ export settle_browser_run := async (
     detail := prepared.failure.error instanceof Error
       ? prepared.failure.error.message
       : String prepared.failure.error
-    return { pass: false, detail, failures, steps }
+    return { pass: false, detail, failures, steps, attachments: prepared.attachments }
   if parent.signal.aborted or parent.expired()
     skip_unjudged "execution was aborted before settle started"
     prepared.settled "failed"
@@ -517,6 +520,7 @@ export settle_browser_run := async (
       detail: "browser expectations were not judged because execution was aborted before settle started"
       failures
       steps
+      attachments: prepared.attachments
     }
   await execution.with_stage "settle", async =>
     outcomes := await Promise.all expectations.map async (candidate, index) =>
@@ -600,7 +604,7 @@ export settle_browser_run := async (
     return
   prepared.settled failures.length ? "failed" : "passed"
   detail := failures.length ? failures.map((failure) => failure.step.detail).join("\n") : undefined
-  { pass: failures.length is 0, detail, failures, steps }
+  { pass: failures.length is 0, detail, failures, steps, attachments: prepared.attachments }
 
 export execute_browser_matcher := async (
   subject: ScenarioThunk, matcher: BrowserExpectationMatcher, driver: BrowserDriver,

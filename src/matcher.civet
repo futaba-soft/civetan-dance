@@ -3,6 +3,7 @@ import {
   subsetEquality, type Tester,
 } from "./vendor/equals.js"
 import type { CaseExecution, CleanupFailure } from "./execution.civet"
+import type { BrowserFailurePayload } from "./reporter.civet"
 
 export type Awaitable<T> = T | Promise<T>
 
@@ -28,6 +29,8 @@ export interface MatchResult
   readonly detail?: string
   /** Attempt cleanup failures are secondary and never replace the primary detail. */
   readonly cleanup_failures?: readonly CleanupFailure[]
+  /** Structured browser diagnostics, emitted only when this result fails its case. */
+  readonly browser?: BrowserFailurePayload
 
 export interface ValueMatcher<in T>
   readonly [MATCHER]: "value"

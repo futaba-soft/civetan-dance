@@ -114,6 +114,41 @@ describe "worker transcripts", ->
       for e of all
         e should include "cannot render"
 
+  context "with a browser failure payload", ->
+    browser :=
+      steps: [{
+        id: "action-1", kind: "action", text: 'visit "/dashboard"', status: "passed"
+        source: { file: "a.spec.civet", line: 4, column: 3, text: 'visit "/dashboard"' }
+        target: "page", duration: 1
+      }, {
+        id: "expectation-1", kind: "expectation", text: "show Saved", status: "failed"
+        source: { file: "a.spec.civet", line: 5, text: "show Saved" }
+        detail: "not visible"
+      }]
+      attachments: [{ kind: "screenshot", path: ".civetan/artifacts/failure.png", mime: "image/png" }]
+    failed := {
+      type: "case", name: "c", full: "c", file: "a.spec.civet", path: ["c"]
+      depth: 0, status: "failed", duration: 1
+      failure: { kind: "assertion", message: "boom", extras: [], browser }
+    }
+    done := finish failures: [{ file: "a.spec.civet", path: ["c"] }],
+      totals: { ...blank(), failed: 1 }
+
+    it := subject -> [
+      why(start, failed, done)
+      why(start, { ...failed, failure: { ...failed.failure,
+        browser: { ...browser, steps: [{ ...browser.steps.0, status: "waiting" }] } } }, done)
+      why(start, { ...failed, failure: { ...failed.failure,
+        browser: { ...browser, attachments: [{ kind: "screenshot", path: 42 }] } } }, done)
+    ]
+
+    it "accepts the additive field and validates everything reporters read", (all) ->
+      all.0 should eq ""
+      all.1 should include "cannot render"
+      all.2 should include "cannot render"
+
+    it "does not change the public schema", -> SCHEMA should eq 8
+
   # A transcript tells the same run twice: totals accumulated during the run and individual events.
   # If they disagree, one is false and there is no way to know which one.
   context "when totals and events disagree", ->

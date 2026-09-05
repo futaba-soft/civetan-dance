@@ -40,6 +40,37 @@ Use `file` and `path` together to identify a case. `full` joins the path with
 spaces for display and `-g`, so different structures can produce the same value.
 `run-end.failures` and the state saved by `-f` use `{ file, path }` references.
 
+A failed browser case may add a `browser` field to `case.failure`. This is additive in schema 8:
+consumers that do not render browser diagnostics continue to ignore it like any other unknown field.
+
+```ts
+interface BrowserFailurePayload {
+  readonly steps: readonly BrowserStepRecord[]
+  readonly attachments: readonly BrowserAttachment[]
+}
+
+interface BrowserStepRecord {
+  readonly id: string
+  readonly kind: "action" | "observation" | "expectation" | "raw"
+  readonly text: string
+  readonly status: "armed" | "passed" | "failed" | "skipped"
+  readonly duration?: number
+  readonly source: { readonly file: string; readonly line: number;
+                     readonly column?: number; readonly text: string }
+  readonly target?: string
+  readonly detail?: string
+}
+
+interface BrowserAttachment {
+  readonly kind: "screenshot" | "trace" | "video" | "download" | "log"
+  readonly path: string
+  readonly mime?: string
+}
+```
+
+Step records preserve source order and describe actions, armed observations, and judged or skipped
+expectations. Attachment paths are relative to the working directory.
+
 `file` is the spec that ran. `location` is the declaration or failure source
 location. A shared helper imported by two specs therefore produces separate
 results owned by each spec.

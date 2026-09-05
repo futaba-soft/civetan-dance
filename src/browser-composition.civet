@@ -1,7 +1,9 @@
 import type { CleanupFailure } from "./execution.civet"
 import type { ActionMatchContext, Awaitable, MatchResult } from "./matcher.civet"
+import type { BrowserFailurePayload } from "./reporter.civet"
 import {
-  execute_browser_matcher, type BrowserExpectationMatcher, type ScenarioThunk,
+  execute_browser_matcher, type BrowserExpectationMatcher, type BrowserSettleResult,
+  type ScenarioThunk,
 } from "./browser-executor.civet"
 import {
   DEFAULT_BROWSER_RUN_CONFIGURATION, type BrowserDriver, type BrowserRunConfiguration,
@@ -49,6 +51,20 @@ with_cleanup_failures := (
     cleanup_failures: Object.freeze [...cleanup_failures]
   }
 
+with_browser_failure := (result: BrowserSettleResult): MatchResult =>
+  browser: BrowserFailurePayload := Object.freeze {
+    steps: Object.freeze result.steps.map (step) => Object.freeze {
+      ...step
+      source: Object.freeze { ...step.source }
+    }
+    attachments: Object.freeze result.attachments.map (attachment) =>
+      Object.freeze { ...attachment }
+  }
+  Object.freeze {
+    ...result
+    browser
+  }
+
 /** @internal Production composition root used by every browser ActionMatcher. */
 export match_registered_browser_expectation := async (
   subject: () => Awaitable<unknown>, matcher: BrowserExpectationMatcher,
@@ -69,6 +85,7 @@ export match_registered_browser_expectation := async (
         context.polarity, registration.configuration, "caller"
       )
     if completion.outcome.status is "fulfilled"
-      return with_cleanup_failures completion.outcome.value, completion.cleanup_failures
+      result := with_browser_failure completion.outcome.value
+      return with_cleanup_failures result, completion.cleanup_failures
     result: MatchResult := { pass: false, detail: describe_error completion.outcome.reason }
     with_cleanup_failures result, completion.cleanup_failures
