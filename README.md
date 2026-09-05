@@ -58,7 +58,7 @@ without replacing existing types or other settings.
 
 Create `spec/split.spec.civet`:
 
-```civet
+```coffee
 import { describe, context, param, subject, should, eq } from "civetan-dance"
 
 describe "splitting a comma-separated line", ->
