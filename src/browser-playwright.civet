@@ -1,0 +1,402 @@
+/**
+ * The Playwright backend for the browser driver contract.
+ *
+ * Playwright is an optional peer dependency: nothing here is imported until a browser
+ * expectation actually runs, so a project that never writes one does not need it installed.
+ * The types stay inside this module too — `civetan-dance` itself declares nothing from
+ * playwright, and only `civetan-dance/browser` reaches these names.
+ */
+import type {
+  AtomicCommand, CaptureAction, EventObservation, HandlerAction, ResourceRef,
+  RuntimeMutationAction, ScopeRecipe, StateObservation, StreamObservation, Target,
+  TargetRecipe, TextPattern, VisitorPlan,
+} from "./browser-ir.civet"
+import type {
+  Cleanup, CleanupMetadata, CleanupRegistration, Deadline, OperationBudget, AttemptScope,
+} from "./execution.civet"
+import {
+  BrowserDriverDiagnostic, BROWSER_DRIVER_CONTRACT_VERSION, browser_artifact_path,
+  identify_browser_resource,
+  type ArmedCapture, type ArmedDialog, type ArmedObserver, type AttemptArtifacts,
+  type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
+  type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
+  type DriverAssertionResult, type RawBrowserRuntime, type RawRuntimeOptions,
+  type ResolvedTarget, type ResourceRegistry, type RunScope,
+} from "./browser-driver.civet"
+
+/** Playwright's own names, referenced as types only. */
+type Playwright = typeof import("playwright")
+type Browser = Awaited<ReturnType<Playwright["chromium"]["launch"]>>
+type BrowserContext = Awaited<ReturnType<Browser["newContext"]>>
+type Page = Awaited<ReturnType<BrowserContext["newPage"]>>
+type Locator = ReturnType<Page["locator"]>
+type Expect = (typeof import("playwright/test"))["expect"]
+
+export type BrowserName = "chromium" | "firefox" | "webkit"
+
+export interface PlaywrightConfiguration extends BrowserRunConfiguration
+  readonly browser?: BrowserName
+  readonly headless?: boolean
+  readonly base_url?: string
+  /** Where screenshots and other attachments are written. */
+  readonly artifacts?: string
+
+INSTALL := "npm i -D playwright"
+DOWNLOAD := "npx playwright install"
+
+/**
+ * Two failures a reader must be able to tell apart: the package is not installed, and the
+ * package is installed but its browsers were never downloaded. Playwright reports the second
+ * one at launch, and its own message already names the command, so it is kept as the cause.
+ */
+load_playwright := async (): Promise<{ playwright: Playwright, expect: Expect }> =>
+  playwright: Playwright .= undefined as unknown as Playwright
+  expect: Expect .= undefined as unknown as Expect
+  try
+    playwright = await import "playwright"
+    expect = (await import("playwright/test")).expect
+  catch cause
+    throw new BrowserDriverDiagnostic "browser-playwright-missing",
+      `the Playwright backend needs the playwright package: ${INSTALL}`, { cause }
+  { playwright, expect }
+
+MISSING_EXECUTABLE := /Executable doesn't exist|please run the following command/i
+
+launched := async (playwright: Playwright, name: BrowserName, headless: boolean): Promise<Browser> =>
+  try
+    await playwright[name].launch { headless }
+  catch cause
+    message := cause instanceof Error ? cause.message : String cause
+    if MISSING_EXECUTABLE.test message
+      throw new BrowserDriverDiagnostic "browser-executable-missing",
+        `playwright has no ${name} to launch: ${DOWNLOAD} ${name}`, { cause }
+    throw new BrowserDriverDiagnostic "browser-launch-failed",
+      `playwright could not launch ${name}: ${message}`, { cause }
+
+# ═══ Targets ═════════════════════════════════════════════════════════════
+
+/** A text pattern as Playwright takes it, with exactness said rather than defaulted. */
+pattern_of := (pattern: TextPattern): { value: string | RegExp, exact: boolean } =>
+  return { value: pattern.value, exact: true } if pattern.kind is "exact"
+  return { value: pattern.value, exact: false } if pattern.kind is "contains"
+  { value: new RegExp(pattern.value.source, pattern.value.flags), exact: false }
+
+type Scope = Page | Locator
+
+unsupported := (what: string): never =>
+  throw new BrowserDriverDiagnostic "browser-playwright-unsupported",
+    `the Playwright driver does not carry ${what} yet; reach it through raw_playwright_action`
+
+locator_of := (scope: Scope, recipe: TargetRecipe): Locator =>
+  if recipe.kind is "role"
+    unless recipe.name
+      return scope.getByRole recipe.role as any
+    { value, exact } := pattern_of recipe.name
+    return scope.getByRole recipe.role as any, { name: value, exact }
+  if recipe.kind is "text" or recipe.kind is "label" or recipe.kind is "placeholder" or
+      recipe.kind is "alt-text" or recipe.kind is "title"
+    { value, exact } := pattern_of recipe.text
+    return scope.getByText value, { exact } if recipe.kind is "text"
+    return scope.getByLabel value, { exact } if recipe.kind is "label"
+    return scope.getByPlaceholder value, { exact } if recipe.kind is "placeholder"
+    return scope.getByAltText value, { exact } if recipe.kind is "alt-text"
+    return scope.getByTitle value, { exact }
+  if recipe.kind is "test-id"
+    return scope.getByTestId recipe.value
+  if recipe.kind is "css" or recipe.kind is "xpath"
+    return scope.locator recipe.selector
+  if recipe.kind is "filter"
+    base := locator_of scope, recipe.base
+    options: Record<string, unknown> := {}
+    options.has = locator_of scope, recipe.has if recipe.has
+    options.hasNot = locator_of scope, recipe.has_not if recipe.has_not
+    if recipe.has_text
+      { value } := pattern_of recipe.has_text
+      options.hasText = value
+    return base.filter options as any
+  if recipe.kind is "same-element"
+    combined .= locator_of scope, recipe.members.0
+    for member of recipe.members.slice 1
+      combined = combined.and locator_of(scope, member)
+    return combined
+  if recipe.kind is "one-of"
+    combined .= locator_of scope, recipe.alternatives.0
+    for alternative of recipe.alternatives.slice 1
+      combined = combined.or locator_of(scope, alternative)
+    return combined
+  if recipe.kind is "first"
+    return locator_of(scope, recipe.base).first()
+  if recipe.kind is "last"
+    return locator_of(scope, recipe.base).last()
+  # Named rather than left as the fall-through: the union is closed, and TypeScript narrows
+  # this last arm only when it is asked for by name.
+  if recipe.kind is "nth"
+    return locator_of(scope, recipe.base).nth recipe.index
+  unsupported `the target recipe ${JSON.stringify (recipe as { kind: string }).kind}`
+
+# ═══ Assertions ══════════════════════════════════════════════════════════
+
+/**
+ * One call into Playwright's web-first assertion, and no polling of our own around it.
+ * `expect` retries until the timeout it is given, which is the remaining budget.
+ */
+assert_with := async (
+  expect: Expect, assertion: DriverAssertion, subject: Locator | Page,
+  polarity: "positive" | "complement", timeout: number | undefined
+): Promise<void> =>
+  page_subject := subject as Page
+  locator := subject as Locator
+  wait := { timeout }
+  positive := polarity is "positive"
+  if assertion.kind is "visible" or assertion.kind is "hidden"
+    want_visible := (assertion.kind is "visible") is positive
+    return await expect(locator).toBeVisible wait if want_visible
+    return await expect(locator).toBeHidden wait
+  if assertion.kind is "text"
+    { value } := pattern_of assertion.expected
+    check := positive ? expect(locator) : expect(locator).not
+    return await check.toHaveText value, wait
+  if assertion.kind is "value"
+    check := positive ? expect(locator) : expect(locator).not
+    return await check.toHaveValue assertion.expected, wait
+  if assertion.kind is "count"
+    check := positive ? expect(locator) : expect(locator).not
+    return await check.toHaveCount assertion.expected, wait
+  if assertion.kind is "url"
+    check := positive ? expect(page_subject) : expect(page_subject).not
+    return await check.toHaveURL assertion.expected, wait
+  if assertion.kind is "title"
+    check := positive ? expect(page_subject) : expect(page_subject).not
+    return await check.toHaveTitle assertion.expected, wait
+  if assertion.kind is "checked"
+    check := (assertion.expected is positive) ? expect(locator) : expect(locator).not
+    return await check.toBeChecked wait
+  if assertion.kind is "enabled"
+    check := (assertion.expected is positive) ? expect(locator) : expect(locator).not
+    return await check.toBeEnabled wait
+  check := positive ? expect(locator) : expect(locator).not
+  await check.toMatchAriaSnapshot assertion.expected, wait
+
+# ═══ The driver ══════════════════════════════════════════════════════════
+
+export create_playwright_driver := (): BrowserDriver =>
+  contract_version: BROWSER_DRIVER_CONTRACT_VERSION
+  name: "playwright"
+  start_run: (configuration: BrowserRunConfiguration, scope: RunScope) =>
+    settings := configuration as PlaywrightConfiguration
+    { playwright, expect } := await load_playwright()
+    browser := await launched playwright, settings.browser ?? "chromium", settings.headless ?? true
+    closing: Promise<void> | undefined .= undefined
+    close := (): Promise<void> => closing ??= browser.close()
+    scope.defer (=> close()), label: `close ${settings.browser ?? "chromium"}`
+    run_driver(browser, expect, settings, close) as BrowserRunDriver
+
+run_driver := (
+  browser: Browser, expect: Expect, settings: PlaywrightConfiguration, close: () => Promise<void>
+): BrowserRunDriver =>
+  invalid .= false
+  start_attempt: async (
+    visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
+    attempt: AttemptScope, registry: ResourceRegistry, budget: OperationBudget
+  ) =>
+    if invalid
+      throw new BrowserDriverDiagnostic "browser-session-invalidated",
+        "this browser session was invalidated and cannot open another attempt"
+    void budget
+    pages := new Map<symbol, Page>
+    contexts := new Map<symbol, BrowserContext>
+    primary_page: Page | undefined .= undefined
+    # Every context and page is the attempt's, and closes with it.
+    for visitor of visitors
+      base_url := visitor.base_url ?? settings.base_url
+      context := await browser.newContext base_url ? { baseURL: base_url } : {}
+      page := await context.newPage()
+      contexts.set visitor.context.id, context
+      pages.set visitor.page.id, page
+      registry.bind visitor.context, identify_browser_resource(context, "context")
+      registry.bind visitor.page, identify_browser_resource(page, "page")
+      registry.bind visitor.ref, identify_browser_resource({ context, page }, "visitor")
+      primary_page = page if visitor.page.id is primary.id
+    unless primary_page
+      throw new BrowserDriverDiagnostic "browser-primary-page-missing",
+        "the scenario's primary page belongs to no visitor in this attempt"
+    attempt_driver browser, expect, settings, attempt, registry, primary_page!, contexts, pages
+  invalidate: (reason: unknown) =>
+    invalid = true
+    void reason
+    await close()
+    return
+  close: => await close()
+
+attempt_driver := (
+  browser: Browser, expect: Expect, settings: PlaywrightConfiguration, attempt: AttemptScope,
+  registry: ResourceRegistry, primary: Page, contexts: Map<symbol, BrowserContext>,
+  pages: Map<symbol, Page>
+): BrowserAttemptDriver =>
+  closed .= false
+  attachments: BrowserAttachment[] := []
+  ordinal .= 0
+  open := (what: string): void =>
+    if closed
+      throw new BrowserDriverDiagnostic "browser-attempt-closed",
+        `this browser attempt is closed; cannot ${what}`
+    return
+  page_for := (ref: ResourceRef<unknown, "page"> | undefined): Page =>
+    return primary unless ref
+    pages.get(ref.id) ?? registry.get(ref) as Page
+  scope_for := (scope: ScopeRecipe): Scope =>
+    return primary if scope.kind is "scenario-default"
+    if scope.kind is "resource"
+      held := registry.get scope.ref
+      return held as Scope
+    locator_of scope_for(scope.parent), scope.container
+  resolve := async (target: Target, budget: OperationBudget): Promise<ResolvedTarget> =>
+    open "resolve a target"
+    native := locator_of scope_for(target.scope), target.recipe
+    # Counting is what makes strictness reviewable: the failure says how many matched.
+    count .= 0
+    try
+      count = await native.count()
+    catch
+      count = 0
+    { target, native, count }
+  act := async (
+    command: AtomicCommand, operands: readonly ResolvedTarget[], budget: OperationBudget
+  ): Promise<void> =>
+    open "run an action"
+    timeout := budget.timeout_ms
+    wait := { timeout }
+    first := operands.0?.native as Locator | undefined
+    if command.kind is "visit"
+      await primary.goto command.url, { timeout }
+      return
+    if command.kind is "go-back"
+      await primary.goBack { timeout }
+      return
+    if command.kind is "go-forward"
+      await primary.goForward { timeout }
+      return
+    if command.kind is "reload"
+      await primary.reload { timeout }
+      return
+    if command.kind is "click"
+      await first!.click wait
+      return
+    if command.kind is "check"
+      await first!.check wait
+      return
+    if command.kind is "uncheck"
+      await first!.uncheck wait
+      return
+    if command.kind is "hover"
+      await first!.hover wait
+      return
+    if command.kind is "fill"
+      await first!.fill command.value, wait
+      return
+    if command.kind is "select"
+      await first!.selectOption command.values as any, wait
+      return
+    if command.kind is "press"
+      await first!.press command.key, wait
+      return
+    if command.kind is "upload"
+      await first!.setInputFiles command.files as any, wait
+      return
+    await first!.dragTo operands.1!.native as Locator, wait
+    return
+  assert := async (
+    assertion: DriverAssertion, subject: ResolvedTarget | ResourceRef<unknown>,
+    polarity: "positive" | "complement", budget: OperationBudget
+  ): Promise<DriverAssertionResult> =>
+    open "judge an assertion"
+    page_level := assertion.kind is "url" or assertion.kind is "title"
+    native: Locator | Page :=
+      if "native" in subject
+        page_level ? primary : (subject as ResolvedTarget).native as Locator
+      else
+        registry.get(subject as ResourceRef<unknown>) as Page
+    try
+      await assert_with expect, assertion, native, polarity, budget.timeout_ms
+      { pass: true }
+    catch error
+      # Playwright's own rendering names the locator, what was expected, and the timeout.
+      detail := error instanceof Error ? error.message.split("\n").find((l) => l.trim()) : String error
+      { pass: false, detail: detail ?? "the browser assertion failed" }
+  read := async <T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T> =>
+    open "read browser state"
+    void budget
+    scope := observation.scope
+    if scope.kind is "target"
+      locator := locator_of scope_for(scope.target.scope), scope.target.recipe
+      return (await locator.count()) as unknown as T
+    (registry.get(scope.ref) as Page).url() as unknown as T
+  arm := <T>(
+    observation: EventObservation<T> | StreamObservation<T>, registry_: ResourceRegistry,
+    budget: OperationBudget
+  ): Promise<ArmedObserver<T>> =>
+    void registry_
+    void budget
+    unsupported `the ${observation.temporal} observation ${JSON.stringify observation.description}`
+  arm_capture := <T>(action: CaptureAction, budget: OperationBudget): Promise<ArmedCapture<T>> =>
+    void budget
+    unsupported `the capture ${JSON.stringify action.description}`
+  arm_dialog := (action: HandlerAction, budget: OperationBudget): Promise<ArmedDialog> =>
+    void budget
+    unsupported `the dialog handler ${JSON.stringify action.description}`
+  mutate := (action: RuntimeMutationAction, budget: OperationBudget): Promise<void> =>
+    void budget
+    unsupported `the runtime mutation ${JSON.stringify action.description}`
+  raw_runtime := (registry_: ResourceRegistry, options?: RawRuntimeOptions): RawBrowserRuntime =>
+    open "hand out the raw runtime"
+    page := page_for options?.page
+    context := options?.context
+      ? registry_.get(options.context) as BrowserContext
+      : page.context()
+    outputs := options?.outputs ?? []
+    deadline := options?.deadline ?? attempt.deadline
+    {
+      browser, context, page
+      signal: deadline.signal
+      deadline
+      get: <T>(ref: ResourceRef<T>): T => registry_.get ref
+      bind: <T>(ref: ResourceRef<T>, value: T): void =>
+        unless outputs.some (declared) => declared.id is ref.id
+          throw new BrowserDriverDiagnostic "browser-raw-undeclared-output",
+            `raw action may only bind the references it declared as outputs`
+        registry_.bind ref, value
+        return
+      defer: (cleanup: Cleanup, metadata: CleanupMetadata): CleanupRegistration =>
+        attempt.defer cleanup, metadata
+      resolve: (target: Target): Promise<ResolvedTarget> => resolve target, deadline.budget()
+    }
+  collect_artifacts := async (
+    reason: "passed" | "failed" | "timed-out"
+  ): Promise<AttemptArtifacts> =>
+    # Before anything closes: a download does not survive its context, and neither does a page
+    # that could still be photographed.
+    return { attachments } if closed or reason is "passed"
+    root := settings.artifacts ?? "node_modules/.cache/civetan/browser"
+    try
+      path := browser_artifact_path root, {
+        file: "browser", path: ["attempt"], attempt: attempt.identity.ordinal
+        ordinal: ordinal++, project: attempt.identity.project
+      }, "failure.png"
+      await primary.screenshot { path }
+      attachments.push { kind: "screenshot", path, mime: "image/png" }
+    catch
+      # A screenshot that cannot be taken is not the failure being reported.
+    { attachments }
+  close := async (): Promise<void> =>
+    return if closed
+    closed = true
+    for context of contexts.values()
+      try
+        await context.close()
+      catch
+        # Closing what is already gone is not a cleanup failure.
+    return
+  {
+    resolve, act, mutate, assert, read, arm, arm_capture, arm_dialog, raw_runtime
+    collect_artifacts, close
+  }

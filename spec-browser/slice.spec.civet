@@ -1,0 +1,39 @@
+# Runs a real browser. Kept out of `spec/` so `npm test` needs no browser installed:
+# `npm run test:browser` is the one that asks for chromium.
+import { context, describe, given, should, should_not, subject } from "#civetan"
+import { register_browser_driver } from "../dist/browser-composition.js"
+import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { all_of, browse, button, click, show, text, visit } from "../dist/browser-vocabulary.js"
+
+register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
+
+# A page that says nothing until the button is pressed, so the click has to have happened
+# for the expectation to hold.
+PAGE := "data:text/html," + encodeURIComponent """
+<!doctype html>
+<title>Slice</title>
+<button onclick="document.getElementById('out').textContent = 'Saved'">Save</button>
+<p id="out"></p>
+"""
+
+describe "a browser scenario", ->
+  visitor := given -> browse ""
+
+  context "when the button is pressed", ->
+    it := subject ->
+      visitor().does
+        visit PAGE
+        click button "Save"
+
+    it should show text exactly: "Saved"
+
+    it should all_of
+      show text exactly: "Saved"
+      show button "Save"
+
+  context "when nothing is pressed", ->
+    it := subject ->
+      visitor().does
+        visit PAGE
+
+    it should_not show text exactly: "Saved"

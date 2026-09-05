@@ -43,6 +43,20 @@ jobs:
       # and whether declarations stand after source disappears.
       - run: npm run test:packed
 
+  browser:
+    # A separate job because it is the only one that needs a browser. `npm test` stays
+    # runnable without one, so a contributor who touches nothing browser-shaped installs
+    # nothing extra; this job is the gate that would otherwise pass in silence.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:browser
+
   unsupported-node:
     # Node below the lower bound should fail at startup, not on the first import.
     runs-on: ubuntu-latest

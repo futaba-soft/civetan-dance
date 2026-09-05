@@ -163,10 +163,13 @@ describe "S8a browser vocabulary", ->
 
     context "after the canonical complement assertion", ->
       it := subject -> fake.transcript
-      it "sends complement polarity and the hidden assertion to the driver", (transcript: any[]) ->
+      # `show` names `hidden` as what its complement asserts, so that is what is asserted.
+      # Denying it as well would read as `visible` again, and a real browser then waits the
+      # whole deadline for text that is never going to appear.
+      it "sends the hidden assertion, asserted positively", (transcript: any[]) ->
         call := transcript.find((entry) -> entry.op is "assert")
         call.assertion should eq "hidden"
-        call.polarity should eq "complement"
+        call.polarity should eq "positive"
 
   context "canonical it should all_of syntax", ->
     fake := create_fake_browser_driver {

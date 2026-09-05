@@ -51,6 +51,7 @@
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "playwright": "^1.63.0",
     "typescript": "^5.9.0",
     "vite": "^8.2.2",
     "vite5": "npm:vite@^5.4.21"
@@ -76,6 +77,8 @@
     "pretest:failed": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
     "pretest:watch": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
     "test": "node bin/civetan.mjs spec",
+    "pretest:browser": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
+    "test:browser": "node bin/civetan.mjs spec-browser -j 1",
     "test:failed": "node bin/civetan.mjs spec -f",
     "test:packed": "node --disable-warning=ExperimentalWarning scripts/packed.mjs",
     "test:watch": "node bin/civetan.mjs spec -w",
@@ -97,5 +100,13 @@
   ],
   "publishConfig": {
     "access": "public"
+  },
+  "peerDependencies": {
+    "playwright": ">=1.63.0 <2"
+  },
+  "peerDependenciesMeta": {
+    "playwright": {
+      "optional": true
+    }
   }
 }
