@@ -1,0 +1,237 @@
+import type { Awaitable } from "./matcher.civet"
+import {
+  type Action, type Expectation, type Observation, type Scenario, type ScopeRecipe,
+  type SourceSpan, type Target,
+} from "./browser-ir.civet"
+import {
+  allocate_browser_attempt, type ArmedObserver, type BrowserAttemptDriver,
+  type BrowserDriver, type BrowserRunConfiguration, type ExpectedResourceBinding,
+  type ResourceRegistry,
+} from "./browser-driver.civet"
+import {
+  current_execution, type AttemptScope, type Deadline, type OperationBudget,
+} from "./execution.civet"
+
+export interface BrowserStepRecord
+  readonly id: string
+  readonly kind: "action" | "observation" | "expectation" | "raw"
+  readonly text: string
+  readonly status: "armed" | "passed" | "failed" | "skipped"
+  readonly duration?: number
+  readonly source: SourceSpan
+  readonly target?: string
+  readonly detail?: string
+
+export interface PreparedRun
+  readonly attempt: BrowserAttemptDriver
+  readonly registry: ResourceRegistry
+  readonly observers: ReadonlyMap<Observation<unknown>, ArmedObserver<unknown>>
+  readonly steps: readonly BrowserStepRecord[]
+  readonly failure?: { readonly step: BrowserStepRecord, readonly error: unknown }
+
+export type ScenarioThunk = () => Awaitable<Scenario>
+
+bounded_deadline := (parent: Deadline, local_limit_ms?: number): Deadline =>
+  return parent if local_limit_ms is undefined or local_limit_ms <= 0
+  started_at := performance.now()
+  initial := parent.budget local_limit_ms
+  deadline_at := initial.deadline_at
+  signal := parent.signal
+  remaining_ms := (): number | undefined =>
+    return parent.remaining_ms() if deadline_at is undefined
+    Math.max 0, deadline_at - performance.now()
+  expired := (): boolean =>
+    remaining := remaining_ms()
+    remaining is not undefined and remaining <= 0
+  budget := (child_limit_ms?: number): OperationBudget =>
+    remaining := remaining_ms()
+    throw new Error "action deadline has expired" if remaining is not undefined and remaining <= 0
+    limit: number | undefined .= child_limit_ms
+    if remaining is not undefined and (limit is undefined or limit <= 0 or remaining < limit)
+      limit = remaining
+    parent.budget limit
+  { started_at, deadline_at, signal, remaining_ms, budget, expired }
+
+export class BrowserActionFailure extends Error
+  readonly code: "browser-action-failed"
+  @(message: string, options: ErrorOptions)
+    super message, options
+    @name = "BrowserActionFailure"
+    @code = "browser-action-failed"
+
+export class BrowserExecutorDiagnostic extends Error
+  readonly code: string
+  @(code: string, message: string, options?: ErrorOptions)
+    super message, options
+    @name = "BrowserExecutorDiagnostic"
+    @code = code
+
+action_target := (action: Action, scenario: Scenario): string =>
+  if action.kind is "capture" or action.kind is "handler"
+    return action_target action.trigger, scenario
+  if action.kind is "atomic"
+    command := action.command
+    if command.kind is "click" or command.kind is "check" or command.kind is "uncheck" or
+        command.kind is "hover" or command.kind is "fill" or command.kind is "select" or
+        command.kind is "press" or command.kind is "upload"
+      return command.target.description
+    if command.kind is "drag"
+      return `${command.from.description} -> ${command.to.description}`
+  scenario.primary.label
+
+export prepare_browser_run := async (
+  subject: ScenarioThunk, expectations: readonly Expectation<any>[], driver: BrowserDriver,
+  attempt: AttemptScope, configuration: BrowserRunConfiguration = {}
+): Promise<PreparedRun> =>
+  execution := current_execution "prepare a browser run"
+  planned := await execution.with_stage "plan", => subject()
+  unless planned?.family is "scenario"
+    throw new Error "browser subject must return a Scenario"
+  expected_bindings: ExpectedResourceBinding[] := []
+  collect_bindings := (action: Action): void =>
+    if action.kind is "capture"
+      expected_bindings.push { ref: action.ref, action: action.description }
+      collect_bindings action.trigger
+    else if action.kind is "handler"
+      collect_bindings action.trigger
+    else if action.kind is "raw"
+      for output of action.outputs
+        expected_bindings.push { ref: output, action: action.description }
+    return
+  for action of planned.actions
+    collect_bindings action
+  allocation := await execution.with_stage "allocate", async =>
+    run := await driver.start_run configuration, execution.run
+    allocate_browser_attempt run, planned.visitors, attempt, expected_bindings
+  steps: BrowserStepRecord[] := []
+  failure: PreparedRun["failure"] .= undefined
+  observers := new Map<Observation<unknown>, ArmedObserver<unknown>>
+  await execution.with_stage "prepare", async =>
+    observer_index .= 0
+    for expected of expectations
+      observation := expected.observation as Observation<unknown>
+      continue if observation.temporal is "state"
+      observer_index++
+      id := `observation-${observer_index}`
+      text := observation.description
+      source := observation.source
+      target := observation.scope.label
+      try
+        armed := await allocation.driver.arm observation, allocation.registry,
+          attempt.deadline.budget expected.timeout
+        if armed.arm.mode is "after-binding"
+          window := observation.window
+          valid_window := window.kind is "from-binding" and window.ref.id is observation.scope.id
+          unless valid_window
+            await armed.dispose()
+            throw new BrowserExecutorDiagnostic "browser-observation-window-unavailable",
+              `event observation ${JSON.stringify observation.description} uses unbound scope ` +
+              `${JSON.stringify observation.scope.label}; use from_binding for that resource ` +
+              "or a driver-supported ancestor buffer"
+        observers.set observation, armed
+        attempt.defer (=> armed.dispose()), label: `dispose observer ${observation.description}`
+        detail := `armed ${armed.arm.mode}`
+        steps.push { id, kind: "observation", text, status: "armed", source, target, detail }
+      catch error
+        detail := error instanceof Error ? error.message : String error
+        step: BrowserStepRecord := {
+          id, kind: "observation", text, status: "failed", source, target, detail
+        }
+        steps.push step
+        failure = { step, error }
+        break
+    return
+  perform_action := async (action: Action, parent_deadline: Deadline = attempt.deadline): Promise<void> =>
+    action_deadline := bounded_deadline parent_deadline, action.timeout_ms
+    budget := action_deadline.budget()
+    if action.kind is "capture"
+      armed := await allocation.driver.arm_capture<unknown> action, budget
+      try
+        await perform_action action.trigger, action_deadline
+        value := await armed.wait action_deadline.budget()
+        allocation.registry.bind action.ref, value
+      finally
+        await armed.dispose()
+      return
+    if action.kind is "handler"
+      armed := await allocation.driver.arm_dialog action, budget
+      try
+        await perform_action action.trigger, action_deadline
+        dialog := await armed.wait action_deadline.budget()
+        await armed.respond dialog, action, action_deadline.budget()
+        await armed.verify_single action_deadline.budget()
+      finally
+        await armed.dispose()
+      return
+    if action.kind is "raw"
+      primary_visitor := planned.visitors.find (visitor) => visitor.page.id is planned.primary.id
+      throw new Error "scenario primary page has no visitor context" unless primary_visitor
+      page := planned.primary
+      context := primary_visitor.context
+      outputs := action.outputs
+      deadline := action_deadline
+      runtime := allocation.driver.raw_runtime allocation.registry, { page, context, outputs, deadline }
+      await action.run runtime
+      return
+    if action.kind is "runtime-mutation"
+      allocation.registry.get planned.primary
+      await allocation.driver.mutate action, budget
+      return
+    command := action.command
+    ensure_scope := (scope: ScopeRecipe): void =>
+      if scope.kind is "scenario-default"
+        allocation.registry.get planned.primary
+      else if scope.kind is "resource"
+        allocation.registry.get scope.ref
+      else
+        ensure_scope scope.parent
+      return
+    ensure_target := (target: Target): void => ensure_scope target.scope
+    allocation.registry.get planned.primary
+    operands := []
+    if command.kind is "click" or command.kind is "check" or command.kind is "uncheck" or
+        command.kind is "hover" or command.kind is "fill" or command.kind is "select" or
+          command.kind is "press" or command.kind is "upload"
+      ensure_target command.target
+      operands.push await allocation.driver.resolve command.target, budget
+    else if command.kind is "drag"
+      ensure_target command.from
+      ensure_target command.to
+      operands.push await allocation.driver.resolve command.from, budget
+      operands.push await allocation.driver.resolve command.to, budget
+    await allocation.driver.act command, operands, budget
+    return
+  await execution.with_stage "run", async =>
+    index .= 0
+    for action of planned.actions
+      if failure
+        id := `action-${index + 1}`
+        kind := action.kind is "raw" ? "raw" as const : "action" as const
+        text := action.description
+        source := action.source
+        target := action_target action, planned
+        steps.push { id, kind, text, status: "skipped", source, target }
+        index++
+        continue
+      started := performance.now()
+      duration .= 0
+      id := `action-${index + 1}`
+      kind := action.kind is "raw" ? "raw" as const : "action" as const
+      text := action.description
+      source := action.source
+      target := action_target action, planned
+      try
+        await perform_action action
+        duration = performance.now() - started
+        steps.push { id, kind, text, status: "passed", duration, source, target }
+      catch cause
+        duration = performance.now() - started
+        detail := cause instanceof Error ? cause.message : String cause
+        step: BrowserStepRecord := { id, kind, text, status: "failed", duration, source, target, detail }
+        error := new BrowserActionFailure `browser action failed: ${text}`, { cause }
+        steps.push step
+        failure = { step, error }
+      index++
+    return
+  allocation.passed() unless failure
+  { attempt: allocation.driver, registry: allocation.registry, observers, steps, failure }
