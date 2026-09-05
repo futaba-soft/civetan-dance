@@ -1,0 +1,245 @@
+import {
+  after, before, context, describe, given, subject, should, should_not, eq, include,
+  MATCH_WITH_CONTEXT,
+} from "#civetan"
+import {
+  all_of, browse, button, click, show, text, visit,
+} from "../dist/browser-vocabulary.js"
+import { register_browser_driver } from "../dist/browser-composition.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { create_case_execution, run_with_execution } from "../dist/execution.js"
+import { documentation, type CaseEvent } from "../dist/reporter.js"
+
+# S8a TDD list:
+# [x] browse constructs a Visitor descriptor without allocating a browser
+# [x] Visitor.does constructs an ordered variadic Scenario
+# [x] button uses an exact accessible-name role target
+# [x] text exactly/containing/matching construct the three TextPattern variants
+# [x] show constructs a visible state expectation and a hidden complement
+# [x] canonical should/should_not/all_of syntax executes through the composition root
+# [x] wrapper-created descriptors retain the calling spec source
+# [x] real failed fake execution reaches reporter When/Then using canonical wording
+
+describe "S8a browser vocabulary", ->
+  context "pure descriptors", ->
+    it := subject ->
+      fake := create_fake_browser_driver()
+      visitor := browse "https://example.test"
+      { visitor, transcript: [...fake.transcript] }
+
+    it "does not allocate a browser while browse builds a visitor", ({ visitor, transcript }: any) ->
+      transcript should eq []
+      visitor.plan.base_url should eq "https://example.test"
+      visitor.plan.ref.kind should eq "visitor"
+
+    context "a variadic action block", ->
+      it := subject ->
+        visitor := browse "https://example.test"
+        visitor.does
+          visit "/dashboard"
+          click button "Save"
+
+      it "creates a Scenario with actions in source order", (scenario: any) ->
+        scenario.family should eq "scenario"
+        scenario.visitors.length should eq 1
+        scenario.visitors[0].base_url should eq "https://example.test"
+        scenario.actions.map((action: any) -> action.command.kind) should eq ["visit", "click"]
+        scenario.actions.map((action: any) -> action.description) should eq [
+          'visit "/dashboard"'
+          'click button "Save"'
+        ]
+
+    context "button", ->
+      it := subject -> button "Save"
+
+      it "is a strict role target whose accessible name is exact", (target: any) ->
+        target.family should eq "target"
+        target.cardinality should eq "strict-one"
+        target.recipe should eq {
+          kind: "role"
+          role: "button"
+          name: { kind: "exact", value: "Save" }
+        }
+        target.description should eq 'button "Save"'
+
+    context "text matching", ->
+      it := subject -> [
+        text exactly: "Saved"
+        text containing: "Sav"
+        text matching: /^Sav(?:ed)?$/i
+      ]
+
+      it "maps explicit modes to TextPattern without backend defaults", (targets: any[]) ->
+        targets.map((target) -> target.recipe.text.kind) should eq ["exact", "contains", "regex"]
+        targets[0].recipe.text.value should eq "Saved"
+        targets[1].recipe.text.value should eq "Sav"
+        targets[2].recipe.text.value.source should eq "^Sav(?:ed)?$"
+        targets[2].recipe.text.value.flags should eq "i"
+        targets.map((target) -> target.description) should eq [
+          'text exactly: "Saved"'
+          'text containing: "Sav"'
+          "text matching: /^Sav(?:ed)?$/i"
+        ]
+
+    context "show", ->
+      it := subject -> show button "Save"
+
+      it "is a state expectation delegated to visible/hidden driver assertions", (expected: any) ->
+        expected.family should eq "expectation"
+        expected.observation.temporal should eq "state"
+        expected.observation.scope.target.description should eq 'button "Save"'
+        expected.driver_assertion should eq { kind: "visible" }
+        expected.negation should eq {
+          kind: "complement"
+          driver_assertion: { kind: "hidden" }
+        }
+        expected.description should eq 'show button "Save"'
+
+    context "source attribution through vocabulary wrappers", ->
+      it := subject ->
+        visitor := browse "https://example.test"
+        first := visit "/dashboard"
+        second := click button "Save"
+        visible := show text exactly: "Saved"
+        plan := visitor.does first, second
+        { visitor, first, second, target: second.command.target, visible, plan }
+
+      it "points every descriptor at the calling spec", (made: any) ->
+        for descriptor of [
+          made.visitor.plan, made.first, made.second, made.target,
+          made.visible, made.visible.observation, made.plan,
+        ]
+          descriptor.source.file should eq "spec/browser-vocabulary.spec.civet"
+        made.first.source.text should include 'visit "/dashboard"'
+        made.second.source.text should include 'click button "Save"'
+        made.target.source.text should include 'click button "Save"'
+        made.visible.source.text should include 'show text exactly: "Saved"'
+        made.plan.source.text should include "visitor.does first, second"
+        return
+
+  context "canonical it should syntax", ->
+    fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
+    registration: { cancel(): void } | undefined .= undefined
+    before ->
+      registration = register_browser_driver fake
+      return
+    after ->
+      registration?.cancel()
+      registration = undefined
+      return
+    visitor := given -> browse "https://example.test"
+    it := subject ->
+      visitor().does
+        visit "/dashboard"
+        click button "Save"
+
+    it should show text exactly: "Saved"
+
+    context "after the canonical assertion", ->
+      it := subject -> fake.transcript
+      it "ran the scenario through the registered fake driver", (transcript: any[]) ->
+        transcript.filter((entry) -> entry.op is "start-attempt").length should eq 1
+        transcript.filter((entry) -> entry.op is "act").map((entry) -> entry.action) should eq [
+          "visit", "click"
+        ]
+        call := transcript.find((entry) -> entry.op is "assert")
+        call.assertion should eq "visible"
+        call.polarity should eq "positive"
+
+  context "canonical it should_not syntax", ->
+    fake := create_fake_browser_driver { assertions: { hidden: [{ pass: true }] } }
+    registration: { cancel(): void } | undefined .= undefined
+    before ->
+      registration = register_browser_driver fake
+      return
+    after ->
+      registration?.cancel()
+      registration = undefined
+      return
+    visitor := browse "https://example.test"
+    it := subject -> visitor.does visit "/dashboard"
+
+    it should_not show button "Busy"
+
+    context "after the canonical complement assertion", ->
+      it := subject -> fake.transcript
+      it "sends complement polarity and the hidden assertion to the driver", (transcript: any[]) ->
+        call := transcript.find((entry) -> entry.op is "assert")
+        call.assertion should eq "hidden"
+        call.polarity should eq "complement"
+
+  context "canonical it should all_of syntax", ->
+    fake := create_fake_browser_driver {
+      assertions: { visible: [{ pass: true }, { pass: true }] }
+    }
+    registration: { cancel(): void } | undefined .= undefined
+    before ->
+      registration = register_browser_driver fake
+      return
+    after ->
+      registration?.cancel()
+      registration = undefined
+      return
+    visitor := browse "https://example.test"
+    it := subject ->
+      visitor.does
+        visit "/dashboard"
+        click button "Save"
+
+    it should all_of
+      show text exactly: "Saved"
+      show button "Next"
+
+    context "after the grouped assertion", ->
+      it := subject -> fake.transcript
+      it "executes one scenario and judges both expectations", (transcript: any[]) ->
+        transcript.filter((entry) -> entry.op is "start-attempt").length should eq 1
+        transcript.filter((entry) -> entry.op is "act").length should eq 2
+        transcript.filter((entry) -> entry.op is "assert").length should eq 2
+
+  context "a failed canonical scenario rendered by the reporter", ->
+    it := subject async ->
+      fake := create_fake_browser_driver {
+        assertions: { visible: [{ pass: false, detail: "Saved was not visible" }] }
+      }
+      registration := register_browser_driver fake
+      execution := create_case_execution 1_000
+      visitor := browse "https://example.test"
+      expected := show text exactly: "Saved"
+      result := await run_with_execution execution, ->
+        expected[MATCH_WITH_CONTEXT]((->
+          visitor.does
+            visit "/dashboard"
+            click button "Save"
+        ), { polarity: "positive", execution })
+      registration.cancel()
+      await execution.run.close()
+      lines: string[] := []
+      reporter := documentation {
+        line: (line: string) -> lines.push line
+        write: (_chunk: string) ->
+      }, { color: false, detail: "all" }
+      event := {
+        type: "case" as const
+        name: "saves"
+        full: "saves"
+        file: "spec/browser-vocabulary.spec.civet"
+        path: ["saves"]
+        depth: 0
+        status: "failed" as const
+        duration: 1
+        then: 'it should show text exactly: "Saved"'
+        location: { file: "spec/browser-vocabulary.spec.civet", line: 1 }
+        failure: {
+          kind: "assertion" as const
+          message: result.detail ?? "browser assertion failed"
+          extras: []
+          browser: result.browser!
+        }
+      } satisfies CaseEvent
+      reporter.on event
+      lines.join "\n"
+
+    it "prints the words the user wrote in When and Then", (output) ->
+      output should include 'When\n    ✓ visit "/dashboard"\n    ✓ click button "Save"'
+      output should include 'Then\n    ✗ show text exactly: "Saved"\n        Saved was not visible'
