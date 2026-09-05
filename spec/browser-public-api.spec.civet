@@ -1,0 +1,58 @@
+# The browser entry point's exports, listed here as well as in `src/browser-public.civet`, so
+# that changing one and not the other fails. Removing an export is destructive; on failure,
+# ask whether it may go before fixing the list.
+#
+# Inspect the package name rather than a dist path: `../dist/…` bypasses `exports` and so
+# proves nothing about what the package hands a consumer.
+import { describe, context, subject, should, eq } from "#civetan"
+import * as browser from "civetan-dance/browser"
+import * as core from "civetan-dance"
+
+VALUES := [
+  "browse"
+  "page_ref", "frame_ref", "response_ref", "download_ref", "websocket_ref", "worker_ref"
+  "the_page"
+  "button", "link", "textbox", "combobox", "searchbox", "checkbox", "radio", "dialog"
+  "heading", "status"
+  "by_role", "by_label", "by_placeholder", "by_alt_text", "by_title", "by_test_id"
+  "by_css", "by_xpath", "text"
+  "within", "same_element", "one_of", "first", "last", "item_number", "at_index"
+  "visit", "go_back", "go_forward", "reload"
+  "click", "check", "uncheck", "hover", "fill", "select", "press", "upload", "drag"
+  "accept_dialog", "dismiss_dialog", "answer_dialog"
+  "capture_popup", "capture_response", "capture_download"
+  "route", "grant_permissions", "go_offline", "go_online", "set_clock"
+  "show", "remain_hidden", "have_url", "have_title", "have_text", "have_value", "have_count"
+  "be_checked", "be_enabled"
+  "send_request", "receive_response", "download", "open_popup", "log_console"
+  "have_no_page_errors"
+  "have_status", "have_json", "have_filename"
+  "all_of"
+  "raw_playwright_action", "raw_playwright_expectation"
+  "register_browser_driver", "create_playwright_driver"
+]
+
+# Named so that an accidental export fails with a reason rather than a diff.
+HIDDEN := [
+  "expectation", "predicate", "target", "scenario", "visitor_plan"   # IR constructors
+  "atomic_action", "capture_action", "handler_action", "runtime_mutation_action", "raw_action"
+  "state_observation", "event_observation", "stream_observation"
+  "text_pattern", "contains_pattern", "regex_pattern", "resource_ref"
+  "prepare_browser_run", "settle_browser_run", "execute_browser_matcher"   # the executor
+  "create_fake_browser_driver", "create_resource_registry"
+]
+
+describe "browser API", ->
+  context "when running", ->
+    it := subject -> Object.keys(browser).sort()
+    it "matches the list", (names) -> names should eq VALUES.slice().sort()
+
+  context "for hidden values", ->
+    it := subject -> HIDDEN.filter (n) => n in browser
+    it "exports none of them", (leaked) -> leaked should eq []
+
+  # The words behind this entry point are ordinary English — text, click, select, status — and
+  # a project that never writes a browser test should not have them taken.
+  context "against the core surface", ->
+    it := subject -> Object.keys(browser).filter (n) => n in core
+    it "shares no name with it", (shared) -> shared should eq []

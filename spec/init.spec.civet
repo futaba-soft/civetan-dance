@@ -69,6 +69,24 @@ describe "civetan --init", ->
       it "creates the global types setting", (c) ->
         c.compilerOptions.types should eq ["civetan-dance/globals"]
 
+  context "with --globals and --browser-globals together", ->
+    made := ran undefined, ["--globals", "--browser-globals"]
+
+    context "for the Civet config", ->
+      it := subject -> JSON.parse made().read()
+      it "enables both, separately named", (c) ->
+        c.civetan.globals should eq true
+        c.civetan.browserGlobals should eq true
+
+    # One update carrying both names. Two would each be computed from the file as it stands,
+    # and the second would be written over the first.
+    context "for TypeScript", ->
+      it := subject -> JSON.parse made().read_types()
+      it "adds both type entries", (c) ->
+        c.compilerOptions.types should eq [
+          "civetan-dance/globals", "civetan-dance/browser/globals"
+        ]
+
   context "when --globals follows an earlier --init", ->
     config := '{"parseOptions":{"operators":["should","should_not"]},"other":true}'
     tsconfig := '''

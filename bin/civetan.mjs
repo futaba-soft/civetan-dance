@@ -421,8 +421,12 @@ const USAGE = `civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [-j
                               path to a module runtime of your own
       --project <path>       Application root for the adapter (default: current directory)
       --setup <path>         Load a setup module before specs (repeatable)
+      --browser <name>       Run browser specs in chromium, firefox, or webkit. Needs the
+                              playwright package and its browsers
+      --headed               Show the browser rather than running it headless
       --init                 Add the required Civet settings without replacing existing ones
       --globals              With --init, enable globals and add their TypeScript types
+      --browser-globals      With --init, do the same for the browser words
   -h, --help                 Print this and stop
   -v, --version              Print the versions that decide how specs compile, and stop
       --                     Treat all remaining arguments as paths`
@@ -464,8 +468,9 @@ let failed_only = false, watching = false, update = false
 // change of behaviour, not an addition. Jest and Vitest draw the same line here.
 let new_snapshots = process.env.CI ? "fail" : "allow"
 let module_adapter, project = process.cwd(), project_given = false
+let browser_name, headed = false, browser_given = false
 const setups = []
-let init = false, init_globals = false
+let init = false, init_globals = false, init_browser_globals = false
 const REPORTERS = ["documentation", "dot", "json"]
 for (let i = 0; i < argv.length; i++) {
   const raw = argv[i]
@@ -539,13 +544,21 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--module-adapter") module_adapter = value()
   else if (a === "--project") { project = resolvePath(value()); project_given = true }
   else if (a === "--setup") setups.push(resolvePath(value()))
+  else if (a === "--browser") { browser_name = one_of(["chromium", "firefox", "webkit"]); browser_given = true }
+  else if (a === "--headed") { headed = alone(); browser_given = true }
   else if (a === "--color") color = one_of(["auto", "always", "never"])
   else if (a === "--init") init = alone()
   else if (a === "--globals") init_globals = alone()
+  else if (a === "--browser-globals") init_browser_globals = alone()
   else if (raw.startsWith("-")) bad(`unknown option: ${raw}`)
   else targets.push(raw)
 }
 if (init_globals && !init) bad("--globals can only be used with --init")
+if (init_browser_globals && !init) bad("--browser-globals can only be used with --init")
+// A browser case is not slow by mistake. The file timeout covers loading, every case in the
+// file, and every browser it starts, so the 60s that suits a unit suite kills a working
+// browser file instead of catching a stuck one.
+if (browser_given && !file_timeout_given) file_timeout = 0
 if (project_given && !module_adapter) bad("--project needs --module-adapter")
 // Adapter mode defaults to one shared graph; README.md records the benchmark behind it.
 const startup_notes = []
@@ -573,12 +586,31 @@ const colored = reporter === "json" || output ? false
   : !!process.stdout.isTTY
 
 /** Install package exports on globalThis when any selected spec enables civetan.globals. */
+/**
+ * The backend a browser spec runs in, registered before any spec loads.
+ *
+ * A spec says what it expects; which browser answers is the run's to decide, the same way the
+ * module adapter is. Nothing here imports playwright — the driver does that when it first has
+ * to start one — so a project with no browser flags pays nothing for this.
+ */
+const use_browser = async () => {
+  if (!browser_given) return
+  const { register_browser_driver, create_playwright_driver } =
+    await import("civetan-dance/browser")
+  register_browser_driver(create_playwright_driver(),
+    { browser: browser_name ?? "chromium", headless: !headed })
+}
+
 const spread_globals = async (dirs) => {
   const { settings_for } = await import("../dist/civet.js")
   // globalThis is process-wide, so enable globals when any selected config requests them.
   const asked = await Promise.all([...new Set(dirs)].map((d) => settings_for(d)))
-  if (!asked.some((s) => s.globals)) return
-  Object.assign(globalThis, await import("civetan-dance"))
+  if (asked.some((s) => s.globals)) Object.assign(globalThis, await import("civetan-dance"))
+  // Asked for separately: `text`, `click` and `select` are words a project may already use,
+  // so core globals never bring them along.
+  if (asked.some((s) => s.browserGlobals)) {
+    Object.assign(globalThis, await import("civetan-dance/browser"))
+  }
 }
 
 /** Read the previous run's file/path case IDs once before workers start. */
@@ -619,6 +651,7 @@ if (AM_WORKER) {
     for (const m of scanned.messages) send({ type: "file-error", ...m })
     const blocked = scanned.failures.length > 0
     await spread_globals([dirname(file)])
+    await use_browser()
     try {
       runtime = await create_runtime(file, scanned.targeted)
     } catch (e) {
@@ -660,12 +693,17 @@ if (AM_WORKER) {
 
 // Project config used by Civet, editors, and civet --typecheck as well as this runner.
 const CONFIG = "civetconfig.json"
-const starter = (globals = false) => JSON.stringify({
+const starter = (globals = false, browser_globals = false) => JSON.stringify({
   parseOptions: { coffeeComment: true, operators: ["should", "should_not"] },
-  ...(globals ? { civetan: { globals: true } } : {}),
+  ...(globals || browser_globals
+    ? { civetan: { ...(globals ? { globals: true } : {}),
+                   ...(browser_globals ? { browserGlobals: true } : {}) } }
+    : {}),
 }, null, 2) + "\n"
 const STARTER = starter()
 const GLOBAL_TYPES = "civetan-dance/globals"
+// The browser words are a separate entry point, so they are a separate declaration file too.
+const BROWSER_GLOBAL_TYPES = "civetan-dance/browser/globals"
 const TSCONFIG = "tsconfig.json"
 // Asked before the loader is registered. Civet's own config loader lives in node_modules,
 // and reading it once the loader is on means waiting for an interception plan nobody sent.
@@ -766,7 +804,9 @@ const inherited_types = async (file, seen = new Set()) => {
   return found
 }
 
-const global_types_update = async () => {
+// Every name in one update. Two updates would each be computed from the file as it is now,
+// and the second would be written over the first, leaving whichever was asked for last.
+const global_types_update = async (wanted = [GLOBAL_TYPES]) => {
   const file = await nearest(TSCONFIG)
   const held = await read_text(file)
   const text = held ?? "{}\n"
@@ -781,19 +821,20 @@ const global_types_update = async () => {
     bad(`cannot update ${TSCONFIG}: compilerOptions.types is not a string array`)
   }
   const types = own ?? (held ? await inherited_types(file) : undefined) ?? []
-  if (types.includes(GLOBAL_TYPES)) return undefined
+  const missing = wanted.filter((name) => !types.includes(name))
+  if (!missing.length) return undefined
   return {
     file,
     was: held,
-    text: changed_jsonc(text, ["compilerOptions", "types"], [...types, GLOBAL_TYPES]),
+    text: changed_jsonc(text, ["compilerOptions", "types"], [...types, ...missing]),
     verb: held === undefined ? "wrote" : "updated",
   }
 }
 
-const config_globals_update = async ({ at, nested }) => {
+const config_globals_update = async ({ at, nested }, key = "globals") => {
   if (!at?.endsWith(".json")) {
     bad(`cannot update ${relative(process.cwd(), at)} automatically; add`
-      + ' "civetan": { "globals": true } to its Civet settings')
+      + ` "civetan": { "${key}": true } to its Civet settings`)
   }
   const text = await read_text(at)
   const config = parsed_jsonc(at, text)
@@ -805,8 +846,8 @@ const config_globals_update = async ({ at, nested }) => {
       && (!parent.civetan || typeof parent.civetan !== "object" || Array.isArray(parent.civetan))) {
     bad(`cannot update ${relative(process.cwd(), at)}: civetan is not an object`)
   }
-  const path = nested ? ["civetConfig", "civetan", "globals"] : ["civetan", "globals"]
-  const current = nested ? config.civetConfig?.civetan?.globals : config.civetan?.globals
+  const path = nested ? ["civetConfig", "civetan", key] : ["civetan", key]
+  const current = nested ? config.civetConfig?.civetan?.[key] : config.civetan?.[key]
   if (current === true) return undefined
   return { file: at, was: text, text: changed_jsonc(text, path, true), verb: "updated" }
 }
@@ -861,15 +902,24 @@ const apply_updates = async (...updates) => {
   for (const update of written) console.log(`${update.verb} ${relative(process.cwd(), update.file)}`)
 }
 
-const write_config = async (globals = false) => {
+const write_config = async (globals = false, browser_globals = false) => {
   const { at, declared, writable, nested } = await config_state()
   if (declared) {
-    if (globals) {
-      // Validate both files before changing either one.
-      const config_update = await config_globals_update({ at, nested })
-      const types_update = await global_types_update()
-      await apply_updates(config_update, types_update)
-      if (!config_update && !types_update) console.log("globals are already configured")
+    if (globals || browser_globals) {
+      // Validate every file before changing any of them.
+      const updates = []
+      const wanted = []
+      if (globals) {
+        updates.push(await config_globals_update({ at, nested }, "globals"))
+        wanted.push(GLOBAL_TYPES)
+      }
+      if (browser_globals) {
+        updates.push(await config_globals_update({ at, nested }, "browserGlobals"))
+        wanted.push(BROWSER_GLOBAL_TYPES)
+      }
+      updates.push(await global_types_update(wanted))
+      await apply_updates(...updates)
+      if (!updates.some(Boolean)) console.log("globals are already configured")
     } else console.log(`${relative(process.cwd(), at)} already declares the operators`)
     process.exit(0)
   }
@@ -878,10 +928,15 @@ const write_config = async (globals = false) => {
   if (writable && !nested) {
     // Through apply_updates like every other write, so a starter config is not left behind
     // when the tsconfig beside it turns out to be unwritable.
-    const types_update = globals ? await global_types_update() : undefined
-    await apply_updates({ file: CONFIG, was: undefined, text: starter(globals), verb: "wrote" },
-      types_update)
-    if (!globals) console.log("  rerun with --init --globals to write specs without imports")
+    const wanted = []
+    if (globals) wanted.push(GLOBAL_TYPES)
+    if (browser_globals) wanted.push(BROWSER_GLOBAL_TYPES)
+    await apply_updates(
+      { file: CONFIG, was: undefined, text: starter(globals, browser_globals), verb: "wrote" },
+      wanted.length ? await global_types_update(wanted) : undefined)
+    if (!globals && !browser_globals) {
+      console.log("  rerun with --init --globals to write specs without imports")
+    }
     process.exit(0)
   }
   const where = nested ? '"civetConfig"."parseOptions"' : '"parseOptions"'
@@ -911,7 +966,7 @@ const offer_config = async () => {
   console.log(`\n  wrote ${CONFIG}\n`)
 }
 
-if (init) await write_config(init_globals)
+if (init) await write_config(init_globals, init_browser_globals)
 
 if (targets.length === 0) {
   err.line("give me a path to your specs (for example: civetan spec)")
@@ -1081,6 +1136,7 @@ const run_serially = async (files) => {
   // so. Serial has to say it too, or `-j 1` answers a broken config with a stack trace.
   try {
     await spread_globals(files.map((f) => dirname(f)))
+    await use_browser()
   } catch (e) {
     runtime_errors.push({ phase: "setup", message: await explain(String(e?.message ?? e)) })
   }
@@ -1299,6 +1355,8 @@ const flags_for_child = (file) => {
   out.push("--new-snapshots", new_snapshots)
   if (module_adapter) out.push("--module-adapter", module_adapter, "--project", project)
   for (const setup of setups) out.push("--setup", setup)
+  if (browser_name) out.push("--browser", browser_name)
+  if (headed) out.push("--headed")
   return out
 }
 

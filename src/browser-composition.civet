@@ -1,4 +1,4 @@
-import type { CleanupFailure } from "./execution.civet"
+import type { CaseExecution, CleanupFailure } from "./execution.civet"
 import type { ActionMatchContext, Awaitable, MatchResult } from "./matcher.civet"
 import type { BrowserFailurePayload } from "./reporter.civet"
 import {
@@ -77,7 +77,9 @@ export match_registered_browser_expectation := async (
       detail: "no browser driver is registered; call register_browser_driver(driver, configuration) " +
         "during browser setup (the Playwright driver will do this when it is installed)"
     }
-  execution := context.execution
+  # The matcher protocol carries this opaquely so the core declarations stay free of Node's
+  # types. Here is where it becomes the execution again.
+  execution := context.execution as CaseExecution
   execution.exclusive "browser matcher", async =>
     completion := await execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) =>
       execute_browser_matcher(

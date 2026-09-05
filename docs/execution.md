@@ -64,3 +64,15 @@ spec because civetan-dance compiles that source first.
 The loader starts in every worker. Suites with many short files may be faster
 under `-j 1`.
 
+## Browser mode
+
+Browser specs need the optional `playwright` peer dependency and its browsers:
+
+```sh
+npm i -D playwright
+npx playwright install chromium
+npx civetan spec --browser chromium
+```
+
+The browser is started once per run and a fresh context and page are made for each case, so
+nothing one case does is visible to the next. See [Browser testing](browser-testing.md).

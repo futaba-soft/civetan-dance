@@ -1,0 +1,57 @@
+# The browser vocabulary, listed rather than re-exported wholesale, for the same reason the
+# core surface is: a helper that leaks out of here becomes something a spec can depend on.
+#
+# These words are a separate entry point on purpose. `text`, `select`, `click`, `status` and
+# `within` collide with names a project is likely to have already, and core globals should not
+# take them from anyone who never writes a browser test.
+export {
+  # ── the visitor and the scenario ──────────────────────────────
+  browse
+
+  # ── named resources ───────────────────────────────────────────
+  page_ref, frame_ref, response_ref, download_ref, websocket_ref, worker_ref, the_page
+
+  # ── targets by role ───────────────────────────────────────────
+  button, link, textbox, combobox, searchbox, checkbox, radio, dialog, heading, status
+
+  # ── targets by selector ───────────────────────────────────────
+  by_role, by_label, by_placeholder, by_alt_text, by_title, by_test_id, by_css, by_xpath, text
+
+  # ── composing targets ─────────────────────────────────────────
+  within, same_element, one_of, first, last, item_number, at_index
+
+  # ── actions ───────────────────────────────────────────────────
+  visit, go_back, go_forward, reload
+  click, check, uncheck, hover, fill, select, press, upload, drag
+
+  # ── composite actions ─────────────────────────────────────────
+  accept_dialog, dismiss_dialog, answer_dialog
+  capture_popup, capture_response, capture_download
+
+  # ── runtime mutations ─────────────────────────────────────────
+  route, grant_permissions, go_offline, go_online, set_clock
+
+  # ── state expectations ────────────────────────────────────────
+  show, remain_hidden, have_url, have_title, have_text, have_value, have_count
+  be_checked, be_enabled
+
+  # ── event and stream expectations ─────────────────────────────
+  send_request, receive_response, download, open_popup, log_console, have_no_page_errors
+
+  # ── captured resources ────────────────────────────────────────
+  have_status, have_json, have_filename
+
+  # ── several observations of one run ───────────────────────────
+  all_of
+
+  # ── the raw boundary ──────────────────────────────────────────
+  raw_playwright_action, raw_playwright_expectation
+} from "./browser-vocabulary.civet"
+
+# Registering a backend is how a project says which browser its specs run in. The Playwright
+# one is the only backend that ships; a project may register another that meets the contract.
+export { register_browser_driver } from "./browser-composition.civet"
+export { create_playwright_driver } from "./browser-playwright.civet"
+
+export type { Visitor } from "./browser-vocabulary.civet"
+export type { PlaywrightConfiguration, BrowserName } from "./browser-playwright.civet"
