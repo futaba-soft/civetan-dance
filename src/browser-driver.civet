@@ -22,7 +22,8 @@ export interface BrowserDriver
   start_run(configuration: BrowserRunConfiguration, scope: RunScope): Promise<BrowserRunDriver>
 
 export interface BrowserRunDriver
-  start_attempt(visitors: readonly VisitorPlan[], attempt: AttemptScope,
+  start_attempt(visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
+                attempt: AttemptScope,
                 registry: ResourceRegistry, budget: OperationBudget): Promise<BrowserAttemptDriver>
   invalidate(reason: unknown): Awaitable<void>
   close(): Awaitable<void>
@@ -222,12 +223,13 @@ export create_resource_registry := (
   { bind, get, has, on_bind, [REGISTRY_DISPOSE]: dispose } as ManagedResourceRegistry
 
 export allocate_browser_attempt := async (
-  run: BrowserRunDriver, visitors: readonly VisitorPlan[], attempt: AttemptScope,
+  run: BrowserRunDriver, visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
+  attempt: AttemptScope,
   expected: readonly ExpectedResourceBinding[] = [], local_limit_ms?: number
 ): Promise<BrowserAttemptAllocation> =>
   registry := create_resource_registry(expected) as ManagedResourceRegistry
   budget := attempt.deadline.budget local_limit_ms
-  driver := await run.start_attempt visitors, attempt, registry, budget
+  driver := await run.start_attempt visitors, primary, attempt, registry, budget
   attempt.defer (=> registry[REGISTRY_DISPOSE]()), label: "release browser resource bindings"
   outcome: "passed" | "failed" .= "failed"
   attempt.defer (async =>

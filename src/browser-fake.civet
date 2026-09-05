@@ -3,6 +3,7 @@ import type {
   RuntimeMutationAction, ScopeRecipe, StateObservation, StreamObservation,
   Target, VisitorPlan,
 } from "./browser-ir.civet"
+import { capture_resource_kind } from "./browser-ir.civet"
 import { execution_if_any, type AttemptScope, type OperationBudget } from "./execution.civet"
 import {
   BROWSER_DRIVER_CONTRACT_VERSION, BrowserDriverDiagnostic, identify_browser_resource,
@@ -27,7 +28,7 @@ export type TranscriptEntry =
   | { readonly op: "capture-dispose", readonly action: string }
   | { readonly op: "dialog-arm" | "dialog-wait" | "dialog-respond" |
       "dialog-verify" | "dialog-dispose", readonly action: string }
-  | { readonly op: "resolve", readonly target: string }
+  | { readonly op: "resolve", readonly target: string, readonly page: string }
   | { readonly op: "act", readonly action: string }
   | { readonly op: "mutate", readonly action: string }
   | { readonly op: "assert", readonly assertion: string, readonly polarity: string }
@@ -63,12 +64,15 @@ export interface FakeObserverScript
   readonly value: unknown
   readonly fire?: "arm" | "wait" | "freeze" | "binding" | "never"
   readonly fail_arm?: unknown
+  /** Contract-fault injection: report a mode different from the fake's actual timing. */
+  readonly reported_mode?: ArmedObserver<unknown>["arm"]["mode"]
 
 export interface FakeCaptureScript
   readonly value?: unknown
   readonly fail_arm?: unknown
   readonly fail_wait?: unknown
   readonly fail_dispose?: unknown
+  readonly hang_dispose?: boolean
 
 export interface FakeDialogScript
   readonly count: number
@@ -159,7 +163,8 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
       throw script.fail_start_run
     run: BrowserRunDriver := {
       start_attempt: async (
-        visitors: readonly VisitorPlan[], attempt: AttemptScope,
+        visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
+        attempt: AttemptScope,
         registry: ResourceRegistry, _budget: OperationBudget
       ): Promise<BrowserAttemptDriver> =>
         ensure_run_open "start attempt"
@@ -223,7 +228,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           resolve: async (target: Target, budget: OperationBudget): Promise<ResolvedTarget> =>
             ensure_attempt_open "resolve target"
             remember_budget "resolve", budget
-            transcript.push { op: "resolve", target: target.description }
+            transcript.push { op: "resolve", target: target.description, page: primary.label }
             count := script.target_counts?.[target.description] ?? 1
             if target.cardinality is "strict-one" and count is 0
               throw new BrowserDriverDiagnostic "browser-target-no-match",
@@ -273,13 +278,18 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             ref := scope.kind is "resource" ? scope.ref : undefined
             if ref and registry.has ref
               mode = "direct-before-scenario"
+            else if observation.window.kind is "from-binding"
+              mode = "after-binding"
             else if script.ancestor_observations?.includes description
               mode = "ancestor-buffer-before-scenario"
-            arm := Object.freeze { observation: description, mode }
-            transcript.push { op: "arm", observation: description, mode }
+            actual_mode := mode
+            reported_mode := scripted.reported_mode ?? actual_mode
+            arm := Object.freeze { observation: description, mode: reported_mode }
+            transcript.push { op: "arm", observation: description, mode: reported_mode }
             throw scripted.fail_arm if scripted.fail_arm is not undefined
             fired .= false
             disposed .= false
+            binding_seen .= !!ref and registry.has ref
             release: ((value: T) => void) | undefined .= undefined
             result := new Promise<T> (resolve) => release = resolve
             fire := (): void =>
@@ -290,18 +300,25 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             unless ref
               throw new BrowserDriverDiagnostic "browser-observation-scope-invalid",
                 `event and stream observation ${JSON.stringify description} needs a resource scope`
-            binding := registry.on_bind ref, => fire() if scripted.fire is "binding"
-            fire() if scripted.fire is "arm"
+            binding := registry.on_bind ref, =>
+              binding_seen = true
+              fire() if scripted.fire is "binding" or
+                (scripted.fire is "arm" and actual_mode is "after-binding")
+              return
+            fire() if scripted.fire is "arm" and actual_mode is not "after-binding"
             wait := (wait_budget: OperationBudget): Promise<T> =>
               ensure_attempt_open "wait for observer"
               remember_budget "wait", wait_budget
-              fire() if (scripted.fire ?? "wait") is "wait"
+              can_fire := actual_mode is not "after-binding" or binding_seen
+              fire() if can_fire and (scripted.fire ?? "wait") is "wait"
               result
             freeze := (): Promise<T> =>
               ensure_attempt_open "freeze observer"
               transcript.push { op: "freeze", observation: description }
-              fire() if scripted.fire is "freeze" or
-                (scripted.fire is undefined and observation.temporal is "stream")
+              can_fire := actual_mode is not "after-binding" or binding_seen
+              if can_fire
+                fire() if scripted.fire is "freeze" or
+                  (scripted.fire is undefined and observation.temporal is "stream")
               result
             dispose := (): void =>
               return if disposed
@@ -326,12 +343,14 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               remember_budget "wait", wait_budget
               transcript.push { op: "capture-wait", action: description }
               throw scripted.fail_wait if scripted.fail_wait is not undefined
-              value := scripted.value ?? resource(action.ref.kind)
+              value := scripted.value ?? resource(capture_resource_kind action.event)
               value as T
             dispose := async (): Promise<void> =>
               return if disposed
               disposed = true
               transcript.push { op: "capture-dispose", action: description }
+              if scripted.hang_dispose
+                await new Promise<void> => return
               throw scripted.fail_dispose if scripted.fail_dispose is not undefined
               return
             { wait, dispose }
@@ -382,7 +401,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             ensure_attempt_open "read raw runtime"
             allowed := new Set((options.outputs ?? []).map (ref) => ref.id)
             context := options.context ? _registry.get(options.context) : contexts[0]
-            page := options.page ? _registry.get(options.page) : pages[0]
+            page := _registry.get(options.page ?? primary)
             get := <T>(ref: ResourceRef<T>): T => _registry.get ref
             bind := <T>(ref: ResourceRef<T>, value: T): void =>
               unless allowed.has ref.id

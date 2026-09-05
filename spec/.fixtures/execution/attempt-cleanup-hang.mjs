@@ -13,7 +13,7 @@ const scenario = subject(async () => {
   })
 })
 should(scenario, be(undefined))
-const summary = await run({ timeout: 50, cleanup_timeout: 20, reporter: collector })
+const summary = await run({ timeout: 0, cleanup_timeout: 20, reporter: collector })
 const failed = events.find((e) => e.type === "case" && e.status === "failed")
 process.stdout.write(JSON.stringify({
   returned: true,

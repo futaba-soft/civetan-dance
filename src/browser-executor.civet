@@ -35,33 +35,68 @@ export interface PreparedRun
 export type ScenarioThunk = () => Awaitable<Scenario>
 export type BrowserExpectationMatcher = Expectation<any> | AllOfExpectation
 
-bounded_deadline := (parent: Deadline, local_limit_ms?: number): Deadline =>
+interface BoundedDeadline extends Deadline
+  close(): void
+
+bounded_deadline := (parent: Deadline, local_limit_ms?: number): Deadline | BoundedDeadline =>
   return parent if local_limit_ms is undefined or local_limit_ms <= 0
   started_at := performance.now()
   initial := parent.budget local_limit_ms
   deadline_at := initial.deadline_at
-  signal := parent.signal
+  controller := new AbortController()
+  signal := controller.signal
+  parent_aborted := (): void =>
+    controller.abort parent.signal.reason unless signal.aborted
+    return
+  if parent.signal.aborted
+    parent_aborted()
+  else
+    parent.signal.addEventListener "abort", parent_aborted, once: true
+  timer: ReturnType<typeof setTimeout> | undefined .= undefined
+  if deadline_at is not undefined
+    timer = setTimeout (=> controller.abort() unless signal.aborted),
+      Math.ceil(Math.max(0, deadline_at - performance.now()))
   remaining_ms := (): number | undefined =>
-    return parent.remaining_ms() if deadline_at is undefined
-    Math.max 0, deadline_at - performance.now()
+    local := deadline_at is undefined ? undefined : Math.max(0, deadline_at - performance.now())
+    inherited := parent.remaining_ms()
+    return inherited if local is undefined
+    return local if inherited is undefined
+    Math.min local, inherited
   expired := (): boolean =>
     remaining := remaining_ms()
     remaining is not undefined and remaining <= 0
   budget := (child_limit_ms?: number): OperationBudget =>
+    now := performance.now()
     remaining := remaining_ms()
     throw new Error "action deadline has expired" if remaining is not undefined and remaining <= 0
-    limit: number | undefined .= child_limit_ms
-    if remaining is not undefined and (limit is undefined or limit <= 0 or remaining < limit)
-      limit = remaining
-    parent.budget limit
-  { started_at, deadline_at, signal, remaining_ms, budget, expired }
+    local := child_limit_ms is not undefined and child_limit_ms > 0 ? child_limit_ms : undefined
+    timeout_ms: number | undefined .= local
+    if remaining is not undefined and (timeout_ms is undefined or remaining < timeout_ms)
+      timeout_ms = remaining
+    child_deadline_at: number | undefined .= timeout_ms is undefined ? undefined : now + timeout_ms
+    if deadline_at is not undefined and child_deadline_at is not undefined and
+        deadline_at < child_deadline_at
+      child_deadline_at = deadline_at
+      timeout_ms = Math.max 0, deadline_at - now
+    { timeout_ms, deadline_at: child_deadline_at, signal }
+  close := (): void =>
+    clearTimeout timer if timer is not undefined
+    parent.signal.removeEventListener "abort", parent_aborted
+    return
+  { started_at, deadline_at, signal, remaining_ms, budget, expired, close }
+
+close_bounded_deadline := (deadline: Deadline): void =>
+  ;(deadline as Partial<BoundedDeadline>).close?.()
+  return
 
 export class BrowserActionFailure extends Error
   readonly code: "browser-action-failed"
-  @(message: string, options: ErrorOptions)
+  readonly cleanup_failures: readonly unknown[]
+  @(message: string, options: ErrorOptions, cleanup_failures: readonly unknown[] = [])
     super message, options
     @name = "BrowserActionFailure"
     @code = "browser-action-failed"
+    @cleanup_failures = Object.freeze [...cleanup_failures]
 
 export class BrowserExecutorDiagnostic extends Error
   readonly code: string
@@ -69,6 +104,61 @@ export class BrowserExecutorDiagnostic extends Error
     super message, options
     @name = "BrowserExecutorDiagnostic"
     @code = code
+
+await_owned := async <T>(
+  body: () => Awaitable<T>, deadline: Deadline, what: string,
+  code = "browser-expectation-timeout"
+): Promise<T> =>
+  if deadline.expired() or deadline.signal.aborted
+    throw new BrowserExecutorDiagnostic code, `${what} ran out of time`
+  work := Promise.resolve().then body
+  aborted := new Promise<never> (_resolve, reject) =>
+    on_abort := (): void =>
+      deadline.signal.removeEventListener "abort", on_abort
+      reject new BrowserExecutorDiagnostic(code, `${what} ran out of time`)
+      return
+    deadline.signal.addEventListener "abort", on_abort, once: true
+    work.finally(=> deadline.signal.removeEventListener "abort", on_abort).catch => undefined
+    return
+  remaining := deadline.remaining_ms()
+  timer: ReturnType<typeof setTimeout> | undefined .= undefined
+  timed := new Promise<never> (_resolve, reject) =>
+    if remaining is not undefined
+      timer = setTimeout (=> reject new BrowserExecutorDiagnostic(
+        code, `${what} ran out of time`)), Math.ceil(Math.max(0, remaining))
+    return
+  try
+    await Promise.race [work, aborted, timed]
+  finally
+    clearTimeout timer if timer is not undefined
+
+interface CompositeActionFailure
+  readonly primary: unknown
+  readonly cleanup_failures: readonly unknown[]
+
+dispose_after := async <T>(
+  body: () => Awaitable<T>, dispose: () => Awaitable<void>, deadline: Deadline, description: string
+): Promise<T> =>
+  failed .= false
+  primary: unknown .= undefined
+  value: T | undefined .= undefined
+  try
+    value = await body()
+  catch error
+    failed = true
+    primary = error
+  cleanup_failures: unknown[] := []
+  try
+    await await_owned dispose, deadline, `dispose ${description}`, "browser-action-timeout"
+  catch error
+    cleanup_failures.push error
+  if failed
+    if cleanup_failures.length
+      combined: CompositeActionFailure := { primary, cleanup_failures }
+      throw combined
+    throw primary
+  throw cleanup_failures[0] if cleanup_failures.length
+  value as T
 
 export interface BrowserExpectationFailure
   readonly expectation: Expectation<unknown>
@@ -152,7 +242,8 @@ poll_state := async (
     finishes_at := prepared.scenario_completed_at + window.for_ms
     while true
       value := await prepared.attempt.read observation, time_left(deadline, expected.description)
-      accepted .= await expected.predicate.test value
+      accepted .= await await_owned (=> expected.predicate.test value), deadline,
+        expected.description
       time_left deadline, expected.description
       accepted = not accepted if polarity is "complement"
       unless accepted
@@ -163,7 +254,8 @@ poll_state := async (
       await pause_before_retry deadline, Math.min(5, remaining_window)
   while true
     value := await prepared.attempt.read observation, time_left(deadline, expected.description)
-    accepted .= await expected.predicate.test value
+    accepted .= await await_owned (=> expected.predicate.test value), deadline,
+      expected.description
     time_left deadline, expected.description
     accepted = not accepted if polarity is "complement"
     return if accepted
@@ -192,7 +284,7 @@ export prepare_browser_run := async (
     collect_bindings action
   allocation := await execution.with_stage "allocate", async =>
     run := await driver.start_run configuration, execution.run
-    allocate_browser_attempt run, planned.visitors, attempt, expected_bindings
+    allocate_browser_attempt run, planned.visitors, planned.primary, attempt, expected_bindings
   steps: BrowserStepRecord[] := []
   failure: PreparedRun["failure"] .= undefined
   observers := new Map<Observation<unknown>, ArmedObserver<unknown>>
@@ -208,22 +300,41 @@ export prepare_browser_run := async (
       source := observation.source
       target := observation_target observation
       try
-        armed := await allocation.driver.arm observation, allocation.registry,
-          attempt.deadline.budget expected.timeout
-        if armed.arm.mode is "after-binding"
-          window := observation.window
-          scope := observation.scope
-          valid_window := scope.kind is "resource" and window.kind is "from-binding" and
-            window.ref.id is scope.ref.id
-          unless valid_window
-            await armed.dispose()
-            throw new BrowserExecutorDiagnostic "browser-observation-window-unavailable",
-              `event observation ${JSON.stringify observation.description} uses unbound scope ` +
-              `${JSON.stringify target}; use from_binding for that resource ` +
-              "or a driver-supported ancestor buffer"
-        observers.set observation, armed
-        attempt.defer (=> armed.dispose()), label: `dispose observer ${observation.description}`
-        detail := `armed ${armed.arm.mode}`
+        scope := observation.scope
+        unless scope.kind is "resource"
+          message := `event and stream observation ${JSON.stringify text} needs a resource scope`
+          throw new BrowserExecutorDiagnostic "browser-observation-scope-invalid", message
+        bound_before_arm := allocation.registry.has scope.ref
+        arm_deadline := bounded_deadline attempt.deadline, expected.timeout
+        armed: ArmedObserver<unknown> | undefined .= undefined
+        try
+          armed = await allocation.driver.arm observation, allocation.registry,
+            arm_deadline.budget()
+        finally
+          close_bounded_deadline arm_deadline if expected.timeout is not undefined and
+            expected.timeout > 0
+        window := observation.window
+        mode := armed!.arm.mode
+        valid_window .= false
+        if window.kind is "from-binding"
+          same_ref := window.ref.id is scope.ref.id
+          valid_window = same_ref and (
+            (bound_before_arm and mode is "direct-before-scenario") or
+            (not bound_before_arm and mode is "after-binding")
+          )
+        else
+          valid_window = (bound_before_arm and mode is "direct-before-scenario") or
+            (not bound_before_arm and mode is "ancestor-buffer-before-scenario")
+        unless valid_window
+          await await_owned (=> armed!.dispose()), attempt.deadline,
+            `dispose observer ${observation.description}`
+          throw new BrowserExecutorDiagnostic "browser-observation-window-unavailable",
+            `observation ${JSON.stringify observation.description} cannot honor its ` +
+            `${window.kind} window for ${JSON.stringify target} with arm mode ${mode}; ` +
+            "use from_binding for that same resource or a driver-supported ancestor buffer"
+        observers.set observation, armed!
+        attempt.defer (=> armed!.dispose()), label: `dispose observer ${observation.description}`
+        detail := `armed ${armed!.arm.mode}`
         steps.push { id, kind: "observation", text, status: "armed", source, target, detail }
       catch error
         detail := error instanceof Error ? error.message : String error
@@ -237,63 +348,68 @@ export prepare_browser_run := async (
   perform_action := async (action: Action, parent_deadline: Deadline = attempt.deadline): Promise<void> =>
     action_deadline := bounded_deadline parent_deadline, action.timeout_ms
     budget := action_deadline.budget()
-    if action.kind is "capture"
-      armed := await allocation.driver.arm_capture<unknown> action, budget
-      try
-        await perform_action action.trigger, action_deadline
-        value := await armed.wait action_deadline.budget()
-        allocation.registry.bind action.ref, value
-      finally
-        await armed.dispose()
-      return
-    if action.kind is "handler"
-      armed := await allocation.driver.arm_dialog action, budget
-      try
-        await perform_action action.trigger, action_deadline
-        dialog := await armed.wait action_deadline.budget()
-        await armed.respond dialog, action, action_deadline.budget()
-        await armed.verify_single action_deadline.budget()
-      finally
-        await armed.dispose()
-      return
-    if action.kind is "raw"
-      primary_visitor := planned.visitors.find (visitor) => visitor.page.id is planned.primary.id
-      throw new Error "scenario primary page has no visitor context" unless primary_visitor
-      page := planned.primary
-      context := primary_visitor.context
-      outputs := action.outputs
-      deadline := action_deadline
-      runtime := allocation.driver.raw_runtime allocation.registry, { page, context, outputs, deadline }
-      await action.run runtime
-      return
-    if action.kind is "runtime-mutation"
-      allocation.registry.get planned.primary
-      await allocation.driver.mutate action, budget
-      return
-    command := action.command
-    ensure_scope := (scope: ScopeRecipe): void =>
-      if scope.kind is "scenario-default"
+    try
+      if action.kind is "capture"
+        armed := await allocation.driver.arm_capture<unknown> action, budget
+        await dispose_after (async =>
+          await perform_action action.trigger, action_deadline
+          value := await armed.wait action_deadline.budget()
+          allocation.registry.bind action.ref, value
+          return
+        ), (=> armed.dispose()), action_deadline, action.description
+        return
+      if action.kind is "handler"
+        armed := await allocation.driver.arm_dialog action, budget
+        await dispose_after (async =>
+          await perform_action action.trigger, action_deadline
+          dialog := await armed.wait action_deadline.budget()
+          await armed.respond dialog, action, action_deadline.budget()
+          await armed.verify_single action_deadline.budget()
+          return
+        ), (=> armed.dispose()), action_deadline, action.description
+        return
+      if action.kind is "raw"
+        primary_visitor := planned.visitors.find (visitor) => visitor.page.id is planned.primary.id
+        throw new Error "scenario primary page has no visitor context" unless primary_visitor
+        page := planned.primary
+        context := primary_visitor.context
+        outputs := action.outputs
+        deadline := action_deadline
+        runtime := allocation.driver.raw_runtime allocation.registry, { page, context, outputs, deadline }
+        await await_owned (=> action.run runtime), action_deadline, action.description,
+          "browser-action-timeout"
+        return
+      if action.kind is "runtime-mutation"
         allocation.registry.get planned.primary
-      else if scope.kind is "resource"
-        allocation.registry.get scope.ref
-      else
-        ensure_scope scope.parent
+        await allocation.driver.mutate action, budget
+        return
+      command := action.command
+      ensure_scope := (scope: ScopeRecipe): void =>
+        if scope.kind is "scenario-default"
+          allocation.registry.get planned.primary
+        else if scope.kind is "resource"
+          allocation.registry.get scope.ref
+        else
+          ensure_scope scope.parent
+        return
+      ensure_target := (target: Target): void => ensure_scope target.scope
+      allocation.registry.get planned.primary
+      operands := []
+      if command.kind is "click" or command.kind is "check" or command.kind is "uncheck" or
+          command.kind is "hover" or command.kind is "fill" or command.kind is "select" or
+            command.kind is "press" or command.kind is "upload"
+        ensure_target command.target
+        operands.push await allocation.driver.resolve command.target, budget
+      else if command.kind is "drag"
+        ensure_target command.from
+        ensure_target command.to
+        operands.push await allocation.driver.resolve command.from, budget
+        operands.push await allocation.driver.resolve command.to, budget
+      await allocation.driver.act command, operands, budget
       return
-    ensure_target := (target: Target): void => ensure_scope target.scope
-    allocation.registry.get planned.primary
-    operands := []
-    if command.kind is "click" or command.kind is "check" or command.kind is "uncheck" or
-        command.kind is "hover" or command.kind is "fill" or command.kind is "select" or
-          command.kind is "press" or command.kind is "upload"
-      ensure_target command.target
-      operands.push await allocation.driver.resolve command.target, budget
-    else if command.kind is "drag"
-      ensure_target command.from
-      ensure_target command.to
-      operands.push await allocation.driver.resolve command.from, budget
-      operands.push await allocation.driver.resolve command.to, budget
-    await allocation.driver.act command, operands, budget
-    return
+    finally
+      close_bounded_deadline action_deadline if action.timeout_ms is not undefined and
+        action.timeout_ms > 0
   await execution.with_stage "run", async =>
     index .= 0
     for action of planned.actions
@@ -319,9 +435,15 @@ export prepare_browser_run := async (
         steps.push { id, kind, text, status: "passed", duration, source, target }
       catch cause
         duration = performance.now() - started
-        detail := cause instanceof Error ? cause.message : String cause
+        composite := cause as Partial<CompositeActionFailure>
+        primary := "primary" in Object(composite) ? composite.primary : cause
+        cleanup_failures := Array.isArray(composite.cleanup_failures)
+          ? composite.cleanup_failures
+          : []
+        detail := primary instanceof Error ? primary.message : String primary
         step: BrowserStepRecord := { id, kind, text, status: "failed", duration, source, target, detail }
-        error := new BrowserActionFailure `browser action failed: ${text}`, { cause }
+        error := new BrowserActionFailure `browser action failed: ${text}`, { cause: primary },
+          cleanup_failures
         steps.push step
         failure = { step, error }
       index++
@@ -335,7 +457,12 @@ export prepare_browser_run := async (
       (window.kind is "from-binding" and window.closes.kind is "scenario-complete")
     if closes_at_scenario
       observer := observers.get observation
-      frozen.set observation, Promise.resolve(observer!.freeze()) if observer
+      if observer
+        freeze_deadline := bounded_deadline attempt.deadline, expected.timeout
+        freeze := await_owned((=> observer.freeze()), freeze_deadline, expected.description)
+          .finally => close_bounded_deadline freeze_deadline
+        freeze.catch => undefined
+        frozen.set observation, freeze
   final_outcome: "passed" | "failed" | undefined .= undefined
   settled := (outcome: "passed" | "failed"): void =>
     if final_outcome and final_outcome is not outcome
@@ -354,6 +481,7 @@ export settle_browser_run := async (
 ): Promise<BrowserSettleResult> =>
   execution := current_execution "settle a browser run"
   parent := deadline ?? execution.deadline
+  parent_spent .= false
   failures: BrowserExpectationFailure[] := []
   steps := prepared.steps as BrowserStepRecord[]
   if prepared.failure
@@ -375,7 +503,7 @@ export settle_browser_run := async (
       # out the whole of it leaves the rest with no time. Reporting those as their own
       # timeouts would invent verdicts nothing measured: they were not judged, and after a
       # failure that is what the report says.
-      if failures.length and parent.expired()
+      if failures.length and (parent.expired() or parent_spent)
         text := expected.description
         detail := "not judged: the deadline was spent by an earlier expectation"
         steps.push { id, kind: "expectation", text, status: "skipped", source, target, detail }
@@ -408,7 +536,8 @@ export settle_browser_run := async (
           throw new BrowserExecutorDiagnostic("browser-observer-missing",
             `event observation ${JSON.stringify observation.description} was not armed`) unless observer
           value := await observer.wait time_left(expectation_deadline, expected.description)
-          pass := await expected.predicate.test value
+          pass := await await_owned (=> expected.predicate.test value), expectation_deadline,
+            expected.description
           time_left(expectation_deadline, expected.description)
           unless pass
             throw new BrowserExecutorDiagnostic "browser-expectation-failed",
@@ -428,8 +557,10 @@ export settle_browser_run := async (
               remaining_window := closes_at - performance.now()
               await pause_before_retry expectation_deadline, remaining_window if remaining_window > 0
               time_left(expectation_deadline, expected.description)
-            value = await observer.freeze()
-          pass := await expected.predicate.test value
+            value = await await_owned (=> observer.freeze()), expectation_deadline,
+              expected.description
+          pass := await await_owned (=> expected.predicate.test value), expectation_deadline,
+            expected.description
           time_left(expectation_deadline, expected.description)
           unless pass
             throw new BrowserExecutorDiagnostic "browser-expectation-failed",
@@ -437,11 +568,19 @@ export settle_browser_run := async (
         steps.push { id, kind: "expectation", text: expected.description,
           status: "passed", source, target }
       catch error
+        if error instanceof BrowserExecutorDiagnostic and
+            error.code is "browser-expectation-timeout" and
+            parent.deadline_at is not undefined and
+            expectation_deadline.deadline_at is parent.deadline_at
+          parent_spent = true
         detail := error instanceof Error ? error.message : String error
         step: BrowserStepRecord := { id, kind: "expectation", text: expected.description,
           status: "failed", source, target, detail }
         steps.push step
         failures.push { expectation: expected, error, step }
+      finally
+        close_bounded_deadline expectation_deadline if expected.timeout is not undefined and
+          expected.timeout > 0
     return
   prepared.settled failures.length ? "failed" : "passed"
   detail := failures.length ? failures.map((failure) => failure.step.detail).join("\n") : undefined
@@ -452,9 +591,11 @@ export execute_browser_matcher := async (
   attempt: AttemptScope, polarity: "positive" | "complement" = "positive",
   configuration: BrowserRunConfiguration = {}
 ): Promise<BrowserSettleResult> =>
-  expectations := matcher.family is "all-of" ? matcher.expectations : [matcher]
-  if matcher.family is "all-of" and polarity is "complement"
-    throw new BrowserExecutorDiagnostic "browser-negation-refused",
-      "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
-  prepared := await prepare_browser_run subject, expectations, driver, attempt, configuration
-  settle_browser_run prepared, expectations, polarity, attempt.deadline
+  execution := current_execution "execute a browser matcher"
+  execution.exclusive "browser matcher", async =>
+    expectations := matcher.family is "all-of" ? matcher.expectations : [matcher]
+    if matcher.family is "all-of" and polarity is "complement"
+      throw new BrowserExecutorDiagnostic "browser-negation-refused",
+        "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
+    prepared := await prepare_browser_run subject, expectations, driver, attempt, configuration
+    settle_browser_run prepared, expectations, polarity, attempt.deadline
