@@ -1,0 +1,312 @@
+import type {
+  AtomicCommand, EventObservation, ResourceKind, ResourceRef, StateObservation, StreamObservation,
+  Target, VisitorPlan,
+} from "./browser-ir.civet"
+import type { AttemptScope, OperationBudget } from "./execution.civet"
+import {
+  BROWSER_DRIVER_CONTRACT_VERSION, BrowserDriverDiagnostic, identify_browser_resource,
+  type ArmedObserver, type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
+  type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
+  type DriverAssertionResult, type ResolvedTarget, type ResourceRegistry, type RunScope,
+} from "./browser-driver.civet"
+
+interface FakeResource
+  readonly id: number
+  readonly kind: ResourceKind
+
+export type TranscriptEntry =
+  | { readonly op: "start-run" }
+  | { readonly op: "start-attempt", readonly attempt: number }
+  | { readonly op: "arm", readonly observation: string,
+      readonly mode: "direct-before-scenario" | "ancestor-buffer-before-scenario" | "after-binding" }
+  | { readonly op: "resolve", readonly target: string }
+  | { readonly op: "act", readonly action: string }
+  | { readonly op: "assert", readonly assertion: string, readonly polarity: string }
+  | { readonly op: "read", readonly observation: string }
+  | { readonly op: "bind", readonly resource: string }
+  | { readonly op: "artifact", readonly kind: string }
+  | { readonly op: "close-attempt" }
+  | { readonly op: "close-run" }
+
+export interface FakeBrowserScript
+  readonly artifacts?: readonly BrowserAttachment[]
+  readonly fail_start_run?: unknown
+  readonly target_counts?: Readonly<Record<string, number>>
+  readonly assertions?: Readonly<Record<string, readonly DriverAssertionResult[]>>
+  readonly reads?: Readonly<Record<string, readonly unknown[]>>
+  readonly observers?: Readonly<Record<string, FakeObserverScript>>
+  readonly ancestor_observations?: readonly string[]
+  readonly fail_start_attempt?: {
+    readonly attempt: number
+    readonly after: "context" | "page" | "binding"
+    readonly error?: unknown
+  }
+  readonly close_attempts?: Readonly<Record<number, FakeCloseBehavior>>
+  readonly close_run?: FakeCloseBehavior
+
+export type FakeCloseBehavior =
+  | { readonly kind: "fail", readonly error?: unknown }
+  | { readonly kind: "hang" }
+
+export interface FakeObserverScript
+  readonly value: unknown
+  readonly fire?: "arm" | "wait" | "freeze" | "binding" | "never"
+
+export interface FakeBudgetEntry
+  readonly op: "start-attempt" | "resolve" | "act" | "assert" | "read" | "arm" | "wait"
+  readonly budget: OperationBudget
+
+export interface FakeBrowserDriver extends BrowserDriver
+  readonly transcript: TranscriptEntry[]
+  readonly budgets: FakeBudgetEntry[]
+  readonly artifact_reasons: ("passed" | "failed" | "timed-out")[]
+
+export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrowserDriver =>
+  transcript: TranscriptEntry[] := []
+  budgets: FakeBudgetEntry[] := []
+  artifact_reasons: ("passed" | "failed" | "timed-out")[] := []
+  assertion_positions := new Map<string, number>
+  read_positions := new Map<string, number>
+  next_id .= 0
+  resource := (kind: ResourceKind): FakeResource =>
+    value := Object.freeze { id: next_id++, kind }
+    identify_browser_resource value, kind
+  remember_budget := (op: FakeBudgetEntry["op"], budget: OperationBudget): void =>
+    budgets.push { op, budget }
+    return
+  take := <T>(scripted: Readonly<Record<string, readonly T[]>> | undefined,
+              positions: Map<string, number>, key: string, operation: string): T =>
+    values := scripted?.[key]
+    at := positions.get(key) ?? 0
+    unless values and at < values.length
+      throw new BrowserDriverDiagnostic "browser-fake-script-missing",
+        `fake browser has no scripted ${operation} result for ${JSON.stringify key}`
+    positions.set key, at + 1
+    values[at]
+  assertion_description := (assertion: DriverAssertion): string =>
+    return assertion.kind if assertion.kind is "visible" or assertion.kind is "hidden"
+    if assertion.kind is "text"
+      expected := assertion.expected
+      if expected.kind is "regex"
+        return `text ${expected.value.toString()}`
+      return `text ${JSON.stringify expected.value}`
+    if assertion.kind is "value" or assertion.kind is "url" or assertion.kind is "title"
+      return `${assertion.kind} ${String assertion.expected}`
+    if assertion.kind is "count" or assertion.kind is "checked" or assertion.kind is "enabled"
+      return `${assertion.kind} ${String assertion.expected}`
+    `aria-snapshot ${JSON.stringify assertion.expected}`
+  start_run := async (
+    _configuration: BrowserRunConfiguration, scope: RunScope
+  ): Promise<BrowserRunDriver> =>
+    transcript.push { op: "start-run" }
+    browser: FakeResource .= resource "browser"
+    invalidated .= false
+    closed .= false
+    closing: Promise<void> | undefined .= undefined
+    close := (): Promise<void> =>
+      closing ??= Promise.resolve().then =>
+        return if closed
+        closed = true
+        transcript.push { op: "close-run" }
+        behavior := script.close_run
+        if behavior?.kind is "hang"
+          await new Promise<void> => return
+        if behavior?.kind is "fail"
+          throw behavior.error ?? new Error "fake run close failed"
+        return
+      closing
+    ensure_run_open := (operation: string): void =>
+      if closed
+        throw new BrowserDriverDiagnostic "browser-driver-closed",
+          `${name} run driver is closed; cannot ${operation}`
+      return
+    if script.fail_start_run is not undefined
+      try
+        await close()
+      catch cleanup_error
+        throw new AggregateError [script.fail_start_run, cleanup_error],
+          "fake browser run allocation and cleanup failed"
+      throw script.fail_start_run
+    run: BrowserRunDriver := {
+      start_attempt: async (
+        visitors: readonly VisitorPlan[], attempt: AttemptScope,
+        registry: ResourceRegistry, _budget: OperationBudget
+      ): Promise<BrowserAttemptDriver> =>
+        ensure_run_open "start attempt"
+        remember_budget "start-attempt", _budget
+        if invalidated
+          browser = resource "browser"
+          invalidated = false
+        transcript.push { op: "start-attempt", attempt: attempt.identity.ordinal }
+        contexts: FakeResource[] := []
+        pages: FakeResource[] := []
+        attempt_closed .= false
+        attempt_closing: Promise<void> | undefined .= undefined
+        close_attempt := (): Promise<void> =>
+          attempt_closing ??= Promise.resolve().then =>
+            return if attempt_closed
+            attempt_closed = true
+            transcript.push { op: "close-attempt" }
+            behavior := script.close_attempts?.[attempt.identity.ordinal]
+            if behavior?.kind is "hang"
+              await new Promise<void> => return
+            if behavior?.kind is "fail"
+              throw behavior.error ?? new Error "fake attempt close failed"
+            return
+          attempt_closing
+        ensure_attempt_open := (operation: string): void =>
+          if attempt_closed
+            throw new BrowserDriverDiagnostic "browser-driver-closed",
+              `${name} attempt driver is closed; cannot ${operation}`
+          return
+        failure := script.fail_start_attempt
+        fail_after := (stage: "context" | "page" | "binding"): void =>
+          return unless failure?.attempt is attempt.identity.ordinal and failure.after is stage
+          throw failure.error ?? new Error `fake attempt allocation failed after ${stage}`
+        try
+          for visitor of visitors
+            visitor_value := resource "visitor"
+            context_value := resource "context"
+            contexts.push context_value
+            fail_after "context"
+            page_value := resource "page"
+            pages.push page_value
+            fail_after "page"
+            registry.bind visitor.ref, visitor_value
+            transcript.push { op: "bind", resource: visitor.ref.label }
+            registry.bind visitor.context, context_value
+            transcript.push { op: "bind", resource: visitor.context.label }
+            registry.bind visitor.page, page_value
+            transcript.push { op: "bind", resource: visitor.page.label }
+            fail_after "binding"
+        catch error
+          try
+            await close_attempt()
+          catch cleanup_error
+            throw new AggregateError [error, cleanup_error],
+              "fake browser attempt allocation and cleanup failed"
+          throw error
+        attempt_driver: BrowserAttemptDriver := {
+          resolve: async (target: Target, budget: OperationBudget): Promise<ResolvedTarget> =>
+            ensure_attempt_open "resolve target"
+            remember_budget "resolve", budget
+            transcript.push { op: "resolve", target: target.description }
+            count := script.target_counts?.[target.description] ?? 1
+            if target.cardinality is "strict-one" and count is 0
+              throw new BrowserDriverDiagnostic "browser-target-no-match",
+                `target ${target.description} matched no elements`
+            if target.cardinality is "strict-one" and count > 1
+              throw new BrowserDriverDiagnostic "browser-target-strictness",
+                `target ${target.description} matched ${count} elements; expected exactly one`
+            native := Object.freeze { fake_target: target.description }
+            { target, native, count }
+          act: async (command: AtomicCommand, _operands: readonly ResolvedTarget[],
+                      budget: OperationBudget): Promise<void> =>
+            ensure_attempt_open "act"
+            remember_budget "act", budget
+            transcript.push { op: "act", action: command.kind }
+            return
+          assert: async (assertion: DriverAssertion,
+                         _subject: ResolvedTarget | ResourceRef<unknown>,
+                         polarity: "positive" | "complement",
+                         budget: OperationBudget): Promise<DriverAssertionResult> =>
+            ensure_attempt_open "assert"
+            remember_budget "assert", budget
+            description := assertion_description assertion
+            transcript.push { op: "assert", assertion: description, polarity }
+            take script.assertions, assertion_positions, assertion.kind, "assertion"
+          read: async <T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T> =>
+            ensure_attempt_open "read state"
+            remember_budget "read", budget
+            transcript.push { op: "read", observation: observation.description }
+            take(script.reads, read_positions, observation.description, "read") as T
+          arm: async <T>(observation: EventObservation<T> | StreamObservation<T>,
+                         registry: ResourceRegistry,
+                         budget: OperationBudget): Promise<ArmedObserver<T>> =>
+            ensure_attempt_open "arm observer"
+            remember_budget "arm", budget
+            description := observation.description
+            scripted := script.observers?.[description]
+            unless scripted
+              throw new BrowserDriverDiagnostic "browser-fake-script-missing",
+                `fake browser has no scripted observer result for ${JSON.stringify description}`
+            mode: ArmedObserver<T>["arm"]["mode"] .= "after-binding"
+            if registry.has observation.scope
+              mode = "direct-before-scenario"
+            else if script.ancestor_observations?.includes description
+              mode = "ancestor-buffer-before-scenario"
+            arm := Object.freeze { observation: description, mode }
+            transcript.push { op: "arm", observation: description, mode }
+            fired .= false
+            disposed .= false
+            release: ((value: T) => void) | undefined .= undefined
+            result := new Promise<T> (resolve) => release = resolve
+            fire := (): void =>
+              return if fired or disposed
+              fired = true
+              release! scripted.value as T
+              return
+            binding := registry.on_bind observation.scope, => fire() if scripted.fire is "binding"
+            fire() if scripted.fire is "arm"
+            wait := (wait_budget: OperationBudget): Promise<T> =>
+              ensure_attempt_open "wait for observer"
+              remember_budget "wait", wait_budget
+              fire() if (scripted.fire ?? "wait") is "wait"
+              result
+            freeze := (): Promise<T> =>
+              ensure_attempt_open "freeze observer"
+              fire() if scripted.fire is "freeze"
+              result
+            dispose := (): void =>
+              return if disposed
+              disposed = true
+              binding.cancel()
+              return
+            { arm, wait, freeze, dispose }
+          raw_runtime: =>
+            ensure_attempt_open "read raw runtime"
+            { browser, context: contexts[0], page: pages[0] }
+          collect_artifacts: async (reason: "passed" | "failed" | "timed-out") =>
+            ensure_attempt_open "collect artifacts"
+            artifact_reasons.push reason
+            attachments := Object.freeze([...(script.artifacts ?? [])])
+            for artifact of attachments
+              transcript.push { op: "artifact", kind: artifact.kind }
+            { attachments }
+          close: close_attempt
+        }
+        try
+          attempt.defer close_attempt, label: `close ${name} attempt`
+        catch error
+          try
+            await close_attempt()
+          catch cleanup_error
+            throw new AggregateError [error, cleanup_error],
+              "fake browser attempt registration and cleanup failed"
+          throw error
+        attempt_driver
+      invalidate: async =>
+        ensure_run_open "invalidate"
+        invalidated = true
+        return
+      close
+    }
+    try
+      scope.defer close, label: `close ${name} browser run`
+    catch error
+      try
+        await close()
+      catch cleanup_error
+        throw new AggregateError [error, cleanup_error],
+          "fake browser run registration and cleanup failed"
+      throw error
+    run
+  name := "fake-browser"
+  {
+    contract_version: BROWSER_DRIVER_CONTRACT_VERSION
+    name
+    start_run
+    transcript
+    budgets
+    artifact_reasons
+  }

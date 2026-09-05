@@ -1,0 +1,371 @@
+import { describe, context, subject, should, eq, be, include } from "#civetan"
+import {
+  atomic_action, event_observation, resource_ref, state_observation, target, text_pattern,
+} from "../dist/browser-ir.js"
+import { create_case_execution } from "../dist/execution.js"
+import { visitor_plan } from "../dist/browser-ir.js"
+import {
+  BrowserDriverDiagnostic, allocate_browser_attempt, create_resource_registry,
+  identify_browser_resource,
+} from "../dist/browser-driver.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { browser_driver_conformance } from "./browser-driver-conformance.civet"
+import { successful_node_script } from "./support.civet"
+
+# S3 TDD list:
+# [x] attempt ごとに新しい registry / context / page になる
+# [x] 未 bind、二重 bind、kind 違いにそれぞれ固有の診断が出る
+# [x] on_bind は bind の瞬間に呼ばれ、cancel() で外れる
+# [x] attempt をまたいで binding が漏れない
+# [x] run / attempt driver は対応する cleanup scope で閉じる
+# [x] allocate の途中で失敗しても取得済み資源が閉じる
+# [x] artifact は context close より前に収集される
+# [x] invalidate 後の attempt は新しい browser session を使う
+# [x] close 後の driver 呼び出しは固有の診断になる
+# [x] close failure は CleanupFailure に集まり、残りの cleanup は続く
+# [x] wedged close は S1 の attempt cleanup limit で打ち切られる
+# [x] fake transcript と scripted response/event の順序を固定する
+# [x] 全 driver 呼び出しの budget は case deadline を越えない
+
+browser_driver_conformance "fake", => create_fake_browser_driver()
+
+describe "browser resource registry", ->
+  context "binding diagnostics", ->
+    it := subject ->
+      report := resource_ref<object, "download"> "download", "monthly report"
+      registry := create_resource_registry [
+        { ref: report, action: 'capture_download monthly report from click button "Export"' }
+      ]
+      unbound := try
+        registry.get report
+        undefined
+      catch error
+        error as BrowserDriverDiagnostic
+      registry.bind report, identify_browser_resource({}, "download")
+      duplicate := try
+        registry.bind report, identify_browser_resource({}, "download")
+        undefined
+      catch error
+        error as BrowserDriverDiagnostic
+      page := resource_ref<object, "page"> "page", "receipt"
+      mismatch := try
+        registry.bind page, identify_browser_resource({}, "response")
+        undefined
+      catch error
+        error as BrowserDriverDiagnostic
+      { unbound, duplicate, mismatch }
+
+    it "distinguishes unbound, duplicate, and wrong-kind resources", (errors: any) ->
+      errors.unbound.code should eq "browser-resource-unbound"
+      errors.unbound.message should include "capture_download monthly report"
+      errors.duplicate.code should eq "browser-resource-already-bound"
+      errors.duplicate.message should include "monthly report"
+      errors.mismatch.code should eq "browser-resource-kind-mismatch"
+      errors.mismatch.message should include "expects kind page"
+      errors.mismatch.message should include "received response"
+
+  context "on_bind", ->
+    it := subject ->
+      page := resource_ref<object, "page"> "page", "popup"
+      ignored := resource_ref<object, "page"> "page", "ignored popup"
+      registry := create_resource_registry()
+      seen: object[] := []
+      registry.on_bind page, (value) -> seen.push value; return
+      cancelled := registry.on_bind ignored, (value) -> seen.push value; return
+      cancelled.cancel()
+      bound := identify_browser_resource {}, "page"
+      registry.bind page, bound
+      registry.bind ignored, identify_browser_resource({}, "page")
+      { bound, seen }
+
+    it "fires synchronously at bind and cancellation removes the reservation", (result) ->
+      result.seen should eq [result.bound]
+
+describe "browser driver lifecycle", ->
+  context "normal cleanup", ->
+    it := subject async ->
+      fake := create_fake_browser_driver {
+        artifacts: [{ kind: "screenshot", path: "attempt.png" }]
+      }
+      execution := create_case_execution 1_000
+      run := await fake.start_run {}, execution.run
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 3, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], scope
+        allocation.passed()
+        return
+      after_attempt := [...fake.transcript]
+      await execution.run.close()
+      { completion, after_attempt, after_run: fake.transcript,
+        artifact_reasons: fake.artifact_reasons }
+
+    it "collects artifacts before attempt close and closes the run in its own scope", (result: any) ->
+      result.completion.cleanup_failures should eq []
+      result.after_attempt.map((entry: any) -> entry.op).slice(-2) should eq ["artifact", "close-attempt"]
+      result.after_run.-1.op should eq "close-run"
+      result.artifact_reasons should eq ["passed"]
+
+  context "attempt allocation failure", ->
+    it := subject async ->
+      fake := create_fake_browser_driver {
+        fail_start_attempt: { attempt: 4, after: "context", error: new Error("page failed") }
+      }
+      execution := create_case_execution 1_000
+      run := await fake.start_run {}, execution.run
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 4, retry: 0 }, async (scope) ->
+        await allocate_browser_attempt run, [visitor], scope
+        return
+      after_attempt := [...fake.transcript]
+      await execution.run.close()
+      { completion, after_attempt, after_run: fake.transcript }
+
+    it "closes the context acquired before page creation failed", (result: any) ->
+      result.completion.outcome.status should eq "rejected"
+      result.completion.outcome.reason.message should eq "page failed"
+      result.completion.cleanup_failures should eq []
+      result.after_attempt.map((entry: any) -> entry.op).slice(-2) should eq ["start-attempt", "close-attempt"]
+      result.after_run.-1.op should eq "close-run"
+
+  context "run allocation failure", ->
+    it := subject async ->
+      fake := create_fake_browser_driver {
+        fail_start_run: new Error("instrumentation failed")
+      }
+      execution := create_case_execution 1_000
+      error := try
+        await fake.start_run {}, execution.run
+        undefined
+      catch reason
+        reason as Error
+      failures := await execution.run.close()
+      { error, failures, transcript: fake.transcript }
+
+    it "closes the session acquired before instrumentation failed", (result) ->
+      (result.error as Error).message should eq "instrumentation failed"
+      result.failures should eq []
+      result.transcript.map((entry) -> entry.op) should eq ["start-run", "close-run"]
+
+  context "use after close", ->
+    it := subject async ->
+      fake := create_fake_browser_driver()
+      execution := create_case_execution 1_000
+      run := await fake.start_run {}, execution.run
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], scope
+        allocation.passed()
+        allocation
+      allocation := (completion.outcome as any).value
+      button := target { kind: "role", role: "button", name: text_pattern("Save") }
+      attempt_error := try
+        await allocation.driver.resolve button, execution.deadline.budget()
+        undefined
+      catch error
+        error as BrowserDriverDiagnostic
+      runtime_error := try
+        allocation.driver.raw_runtime allocation.registry
+        undefined
+      catch error
+        error as BrowserDriverDiagnostic
+      await execution.run.close()
+      later := create_case_execution 1_000
+      run_error := await later.run_attempt({ ordinal: 1, retry: 0 }, async (scope) ->
+        try
+          await run.start_attempt [visitor], scope, create_resource_registry(), scope.deadline.budget()
+          undefined
+        catch error
+          error as BrowserDriverDiagnostic
+      )
+      { attempt_error, runtime_error, run_error }
+
+    it "rejects attempt operations and new attempts with a stable diagnostic", (result: any) ->
+      result.attempt_error.code should eq "browser-driver-closed"
+      result.runtime_error.code should eq "browser-driver-closed"
+      result.run_error.outcome.value.code should eq "browser-driver-closed"
+
+  context "close failure", ->
+    it := subject async ->
+      fake := create_fake_browser_driver {
+        close_attempts: { 2: { kind: "fail", error: new Error("context close failed") } }
+      }
+      execution := create_case_execution 1_000
+      continued .= false
+      run := await fake.start_run {}, execution.run
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 2, retry: 0 }, async (scope) ->
+        scope.defer (=> continued = true; return), label: "later attempt cleanup"
+        allocation := await allocate_browser_attempt run, [visitor], scope
+        allocation.passed()
+        return
+      await execution.run.close()
+      { completion, continued }
+
+    it "continues cleanup and records the labelled failure", (result) ->
+      result.continued should be true
+      result.completion.cleanup_failures.length should eq 1
+      result.completion.cleanup_failures[0].label should include "fake-browser attempt"
+      (result.completion.cleanup_failures[0].error as Error).message should eq "context close failed"
+
+  context "run close failure", ->
+    it := subject async ->
+      fake := create_fake_browser_driver {
+        close_run: { kind: "fail", error: new Error("browser close failed") }
+      }
+      execution := create_case_execution 1_000
+      continued .= false
+      execution.run.defer (=> continued = true; return), label: "remaining run cleanup"
+      await fake.start_run {}, execution.run
+      failures := await execution.run.close()
+      { failures, continued }
+
+    it "is a CleanupFailure and does not stop the remaining run cleanup", (result) ->
+      result.continued should be true
+      result.failures.length should eq 1
+      result.failures[0].label should include "fake-browser browser run"
+      (result.failures[0].error as Error).message should eq "browser close failed"
+
+  context "a close that never settles", ->
+    it := subject async ->
+      run := await successful_node_script "spec/.fixtures/browser-driver/attempt-close-hang.mjs", 5_000
+      JSON.parse run.stdout
+
+    it "is cut off by the S1 attempt cleanup limit", (result) ->
+      result.returned should be true
+      result.timedOut should be true
+      result.extras.join("\n") should include "cleanup did not finish within 20ms"
+      result.operations should include "close-attempt"
+      # The scenario passed before close wedged; collection necessarily precedes that close.
+      result.artifactReasons should eq ["passed"]
+
+describe "scripted fake browser driver", ->
+  it := subject async ->
+    button := target { kind: "role", role: "button", name: text_pattern("Save") }
+    fake := create_fake_browser_driver {
+      target_counts: { [button.description]: 1 }
+      assertions: { visible: [{ pass: true, actual: "visible" }] }
+      reads: { "page title": ["Saved"] }
+      observers: {
+        "download ready": { value: "report.csv", fire: "wait" }
+      }
+      artifacts: [{ kind: "log", path: "browser.log" }]
+    }
+    execution := create_case_execution 500
+    run := await fake.start_run {}, execution.run
+    visitor := visitor_plan "Alice"
+    completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+      allocation := await allocate_browser_attempt run, [visitor], scope, [], 5_000
+      driver := allocation.driver
+      event := event_observation<string> visitor.page, "download ready"
+      armed := await driver.arm event, allocation.registry, scope.deadline.budget(5_000)
+      resolved := await driver.resolve button, scope.deadline.budget(5_000)
+      action := atomic_action { kind: "click", target: button }
+      await driver.act action.command, [resolved], scope.deadline.budget(5_000)
+      assertion := await driver.assert { kind: "visible" }, resolved,
+        "positive", scope.deadline.budget(5_000)
+      title := state_observation<string> visitor.page, "page title"
+      read := await driver.read title, scope.deadline.budget(5_000)
+      event_value := await armed.wait scope.deadline.budget(5_000)
+      frozen := await armed.freeze()
+      await armed.dispose()
+      allocation.passed()
+      { assertion, read, event_value, frozen, arm: armed.arm }
+    await execution.run.close()
+    { completion, transcript: fake.transcript, budgets: fake.budgets,
+      artifact_reasons: fake.artifact_reasons,
+      deadline_at: execution.deadline.deadline_at }
+
+  it "returns scripted values and records calls in their exact order", (result: any) ->
+    value := result.completion.outcome.value
+    value.assertion should eq { pass: true, actual: "visible" }
+    value.read should eq "Saved"
+    value.event_value should eq "report.csv"
+    value.frozen should eq "report.csv"
+    value.arm should eq { observation: "download ready", mode: "direct-before-scenario" }
+    result.transcript.map((entry: any) -> entry.op) should eq [
+      "start-run", "start-attempt", "bind", "bind", "bind", "arm", "resolve", "act",
+      "assert", "read", "artifact", "close-attempt", "close-run"
+    ]
+    result.transcript.find((entry: any) -> entry.op is "assert") should eq {
+      op: "assert", assertion: "visible", polarity: "positive"
+    }
+    result.artifact_reasons should eq ["passed"]
+
+  it "records only budgets capped by the case deadline", (result: any) ->
+    result.budgets.map((entry: any) -> entry.op) should eq [
+      "start-attempt", "arm", "resolve", "act", "assert", "read", "wait"
+    ]
+    result.budgets.every((entry: any) -> entry.budget.deadline_at <= result.deadline_at) should be true
+    result.budgets.every((entry: any) -> entry.budget.timeout_ms > 0 and entry.budget.timeout_ms <= 500) should be true
+
+  context "observer arming modes", ->
+    it := subject async ->
+      response := resource_ref<object, "response"> "response", "save response"
+      request := resource_ref<object, "request"> "request", "save request"
+      fake := create_fake_browser_driver {
+        ancestor_observations: ["request stream"]
+        observers: {
+          "request stream": { value: "buffered request", fire: "arm" }
+          "response event": { value: "bound response", fire: "binding" }
+        }
+      }
+      execution := create_case_execution 500
+      run := await fake.start_run {}, execution.run
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], scope
+        request_observation := event_observation<string> request, "request stream"
+        response_observation := event_observation<string> response, "response event"
+        buffered := await allocation.driver.arm request_observation, allocation.registry,
+          scope.deadline.budget()
+        after_binding := await allocation.driver.arm response_observation, allocation.registry,
+          scope.deadline.budget()
+        allocation.registry.bind response, identify_browser_resource({}, "response")
+        first_value := await buffered.wait scope.deadline.budget()
+        second_value := await after_binding.wait scope.deadline.budget()
+        await buffered.dispose()
+        await after_binding.dispose()
+        allocation.passed()
+        { first: buffered.arm, second: after_binding.arm, first_value, second_value }
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "reports the point at which each observer was actually armed", (result: any) ->
+      result.first should eq {
+        observation: "request stream", mode: "ancestor-buffer-before-scenario"
+      }
+      result.second should eq { observation: "response event", mode: "after-binding" }
+      result.first_value should eq "buffered request"
+      result.second_value should eq "bound response"
+
+  context "target cardinality", ->
+    it := subject async ->
+      missing := target { kind: "role", role: "button", name: text_pattern("Missing") }
+      duplicate := target { kind: "role", role: "button", name: text_pattern("Duplicate") }
+      fake := create_fake_browser_driver {
+        target_counts: { [missing.description]: 0, [duplicate.description]: 2 }
+      }
+      execution := create_case_execution 500
+      run := await fake.start_run {}, execution.run
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], scope
+        no_match := try
+          await allocation.driver.resolve missing, scope.deadline.budget()
+          undefined
+        catch error
+          error as BrowserDriverDiagnostic
+        too_many := try
+          await allocation.driver.resolve duplicate, scope.deadline.budget()
+          undefined
+        catch error
+          error as BrowserDriverDiagnostic
+        allocation.passed()
+        { no_match, too_many }
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "can script zero and multiple matches with distinct diagnostics", (result: any) ->
+      result.no_match.code should eq "browser-target-no-match"
+      result.too_many.code should eq "browser-target-strictness"
+      result.too_many.message should include "matched 2 elements"

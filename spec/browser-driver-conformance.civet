@@ -1,0 +1,98 @@
+import { describe, context, subject, should, eq, be } from "#civetan"
+import { create_case_execution } from "../dist/execution.js"
+import { visitor_plan } from "../dist/browser-ir.js"
+import { allocate_browser_attempt, type BrowserDriver } from "../dist/browser-driver.js"
+
+export type BrowserDriverFactory = () => BrowserDriver
+
+/** Shared contract corpus. S9 applies this same function to the Playwright driver. */
+export browser_driver_conformance := (implementation: string, make: BrowserDriverFactory): void =>
+  describe `browser driver conformance: ${implementation}`, ->
+    context "identity", ->
+      it := subject -> make()
+
+      it "uses contract version 1 and has a diagnostic name", (driver) ->
+        driver.contract_version should eq 1
+        (driver.name.length > 0) should be true
+
+    context "attempt isolation", ->
+      it := subject async ->
+        execution := create_case_execution 1_000
+        visitor := visitor_plan "Alice"
+        run := await make().start_run {}, execution.run
+        first := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], scope
+          context_value := allocation.registry.get visitor.context
+          page_value := allocation.registry.get visitor.page
+          allocation.passed()
+          { registry: allocation.registry, context_value, page_value }
+        escaped := try
+          (first.outcome as any).value.registry.get visitor.page
+          undefined
+        catch error
+          error as any
+        second := await execution.run_attempt { ordinal: 1, retry: 1 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], scope
+          context_value := allocation.registry.get visitor.context
+          page_value := allocation.registry.get visitor.page
+          allocation.passed()
+          { registry: allocation.registry, context_value, page_value }
+        await execution.run.close()
+        { first, second, escaped }
+
+      it "creates a new registry, context, and page for every attempt", (result: any) ->
+        first := result.first.outcome.value
+        second := result.second.outcome.value
+        (first.registry is second.registry) should be false
+        (first.context_value is second.context_value) should be false
+        (first.page_value is second.page_value) should be false
+        result.escaped.code should eq "browser-resource-registry-closed"
+
+    context "run invalidation", ->
+      it := subject async ->
+        execution := create_case_execution 1_000
+        visitor := visitor_plan "Alice"
+        run := await make().start_run {}, execution.run
+        first := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], scope
+          browser := allocation.driver.raw_runtime(allocation.registry).browser
+          allocation.passed()
+          browser
+        await run.invalidate new Error "browser crashed"
+        second := await execution.run_attempt { ordinal: 1, retry: 1 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], scope
+          browser := allocation.driver.raw_runtime(allocation.registry).browser
+          allocation.passed()
+          browser
+        await execution.run.close()
+        { first, second }
+
+      it "uses a new browser session for the next attempt", (result: any) ->
+        (result.first.outcome.value is result.second.outcome.value) should be false
+
+    context "scope ownership", ->
+      it := subject async ->
+        execution := create_case_execution 1_000
+        visitor := visitor_plan "Alice"
+        run := await make().start_run {}, execution.run
+        completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], scope
+          allocation.passed()
+          allocation
+        allocation := (completion.outcome as any).value
+        attempt_error := try
+          allocation.driver.raw_runtime allocation.registry
+          undefined
+        catch error
+          error as any
+        await execution.run.close()
+        run_error := try
+          await run.invalidate new Error "too late"
+          undefined
+        catch error
+          error as any
+        { attempt_error, run_error }
+
+      it "closes attempt and run drivers with their corresponding scopes", (result: any) ->
+        result.attempt_error.code should eq "browser-driver-closed"
+        result.run_error.code should eq "browser-driver-closed"
