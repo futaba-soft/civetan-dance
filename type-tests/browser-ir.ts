@@ -11,6 +11,9 @@ import {
   type ResourceRef,
   type Target,
   type AtomicCommand,
+  type EventQuery,
+  type StreamQuery,
+  type StateQuery,
 } from '../dist/browser-ir.js';
 
 interface PageValue { readonly page: unique symbol }
@@ -45,7 +48,23 @@ plan.actions.push(atomic_action({ kind: 'reload' }));
 // @ts-expect-error Scenario visitors are readonly
 plan.visitors.pop();
 
-const title = state_observation<string>(page, 'title');
+const title = state_observation<string>(page, { kind: 'title' }, 'title');
 expectation(title, predicate<string>('is title', value => value.length > 0));
 // @ts-expect-error the predicate value type must match the observation
 expectation(title, predicate<number>('is number', value => value > 0));
+
+const stateQuery: StateQuery = { kind: 'aria-snapshot' };
+const eventQuery: EventQuery = { kind: 'request', method: 'POST' };
+const streamQuery: StreamQuery = { kind: 'console', level: 'error' };
+void stateQuery;
+void eventQuery;
+void streamQuery;
+// @ts-expect-error state observation query is a closed union
+const unknownStateQuery: StateQuery = { kind: 'html' };
+// @ts-expect-error event observation query is a closed union
+const unknownEventQuery: EventQuery = { kind: 'navigation' };
+// @ts-expect-error stream observation query is a closed union
+const unknownStreamQuery: StreamQuery = { kind: 'trace' };
+void unknownStateQuery;
+void unknownEventQuery;
+void unknownStreamQuery;
