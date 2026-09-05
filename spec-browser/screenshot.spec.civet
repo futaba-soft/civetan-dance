@@ -1,0 +1,20 @@
+# Records baselines beside this spec, in __screenshots__, the way text snapshots are recorded
+# beside theirs. Run with `npm run test:browser`.
+import { context, describe, given, should, subject } from "#civetan"
+import { register_browser_driver } from "../dist/browser-composition.js"
+import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { browse, by_css, match_screenshot, visit } from "../dist/browser-vocabulary.js"
+
+register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
+
+STILL := "data:text/html," + encodeURIComponent """
+<!doctype html><body style="margin:0">
+<div style="width:60px;height:30px;background:#0a0"></div>
+"""
+
+describe "a recorded picture", ->
+  visitor := given -> browse ""
+
+  context "of a page that has settled", ->
+    it := subject -> visitor().does visit STILL
+    it should match_screenshot "settled", in: by_css "div"

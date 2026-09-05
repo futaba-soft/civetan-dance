@@ -33,6 +33,7 @@ export type TranscriptEntry =
   | { readonly op: "mutate", readonly action: string }
   | { readonly op: "assert", readonly assertion: string, readonly polarity: string }
   | { readonly op: "read", readonly observation: string }
+  | { readonly op: "screenshot", readonly target: string }
   | { readonly op: "bind", readonly resource: string }
   | { readonly op: "artifact", readonly kind: string }
   | { readonly op: "close-attempt" }
@@ -44,6 +45,8 @@ export interface FakeBrowserScript
   readonly target_counts?: Readonly<Record<string, number>>
   readonly assertions?: Readonly<Record<string, readonly DriverAssertionResult[]>>
   readonly reads?: Readonly<Record<string, readonly unknown[]>>
+  /** One entry per capture, so a spec can make two shots differ or agree. */
+  readonly screenshots?: Readonly<Record<string, readonly (readonly number[])[]>>
   readonly observers?: Readonly<Record<string, FakeObserverScript>>
   readonly captures?: Readonly<Record<string, FakeCaptureScript>>
   readonly dialogs?: Readonly<Record<string, FakeDialogScript>>
@@ -83,7 +86,7 @@ export interface FakeDialogScript
   readonly fail_dispose?: unknown
 
 export interface FakeBudgetEntry
-  readonly op: "start-attempt" | "resolve" | "act" | "assert" | "read" | "arm" | "wait"
+  readonly op: "start-attempt" | "resolve" | "act" | "assert" | "read" | "screenshot" | "arm" | "wait"
   readonly budget: OperationBudget
 
 export interface FakeBrowserDriver extends BrowserDriver
@@ -97,6 +100,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
   artifact_reasons: ("passed" | "failed" | "timed-out")[] := []
   assertion_positions := new Map<string, number>
   read_positions := new Map<string, number>
+  shots := new Map<string, number>
   next_id .= 0
   resource := (kind: ResourceKind): FakeResource =>
     value := Object.freeze { id: next_id++, kind }
@@ -267,6 +271,20 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             query_key := observation_query_key observation.query
             key := script.reads?.[query_key] ? query_key : observation.description
             take(script.reads, read_positions, key, "read") as T
+          screenshot: async (
+            selected: ResolvedTarget | undefined, budget: OperationBudget
+          ): Promise<Uint8Array> =>
+            ensure_attempt_open "take a screenshot"
+            remember_budget "screenshot", budget
+            described := selected ? selected.target.description : "page"
+            transcript.push { op: "screenshot", target: described }
+            scripted := script.screenshots?.[described] ?? script.screenshots?.page
+            unless scripted
+              throw new BrowserDriverDiagnostic "browser-fake-script-missing",
+                `fake browser has no scripted screenshot for ${JSON.stringify described}`
+            taken := shots.get(described) ?? 0
+            shots.set described, taken + 1
+            Uint8Array.from scripted[Math.min taken, scripted.length - 1]
           arm: async <T>(observation: EventObservation<T> | StreamObservation<T>,
                          registry: ResourceRegistry,
                          budget: OperationBudget): Promise<ArmedObserver<T>> =>
@@ -431,8 +449,10 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             resolve := (target: Target): Promise<ResolvedTarget> =>
               ensure_scope target.scope
               attempt_driver.resolve target, deadline.budget()
+            screenshot := (selected?: ResolvedTarget): Promise<Uint8Array> =>
+              attempt_driver.screenshot selected, deadline.budget()
             signal := deadline.signal
-            { browser, context, page, signal, deadline, get, bind, defer, resolve }
+            { browser, context, page, signal, deadline, get, bind, defer, resolve, screenshot }
           collect_artifacts: async (reason: "passed" | "failed" | "timed-out") =>
             ensure_attempt_open "collect artifacts"
             artifact_reasons.push reason

@@ -27,6 +27,7 @@ VALUES := [
   "send_request", "receive_response", "download", "open_popup", "log_console"
   "have_no_page_errors"
   "have_status", "have_json", "have_filename"
+  "match_screenshot"
   "all_of"
   "raw_playwright_action", "raw_playwright_expectation"
   "register_browser_driver", "create_playwright_driver"

@@ -41,6 +41,9 @@ export {
   # ── captured resources ────────────────────────────────────────
   have_status, have_json, have_filename
 
+  # ── recorded pictures ─────────────────────────────────────────
+  match_screenshot
+
   # ── several observations of one run ───────────────────────────
   all_of
 

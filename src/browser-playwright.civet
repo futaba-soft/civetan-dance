@@ -410,6 +410,13 @@ attempt_driver := (
     page := registry.get(scope.ref) as Page
     return page.url() as unknown as T if query.kind is "url"
     (await page.title()) as unknown as T
+  screenshot := async (
+    selected: ResolvedTarget | undefined, budget: OperationBudget
+  ): Promise<Uint8Array> =>
+    open "take a screenshot"
+    timeout := budget.timeout_ms
+    return await (selected.native as Locator).screenshot { timeout } if selected
+    await primary.screenshot { timeout }
   arm := async <T>(
     observation: EventObservation<T> | StreamObservation<T>, registry_: ResourceRegistry,
     budget: OperationBudget
@@ -722,6 +729,8 @@ attempt_driver := (
       defer: (cleanup: Cleanup, metadata: CleanupMetadata): CleanupRegistration =>
         attempt.defer cleanup, metadata
       resolve: (target: Target): Promise<ResolvedTarget> => resolve target, deadline.budget()
+      screenshot: (selected?: ResolvedTarget): Promise<Uint8Array> =>
+        screenshot selected, deadline.budget()
     }
   collect_artifacts := async (
     reason: "passed" | "failed" | "timed-out"
@@ -750,6 +759,6 @@ attempt_driver := (
         # Closing what is already gone is not a cleanup failure.
     return
   {
-    resolve, act, mutate, assert, read, arm, arm_capture, arm_dialog, raw_runtime
+    resolve, act, mutate, assert, read, screenshot, arm, arm_capture, arm_dialog, raw_runtime
     collect_artifacts, close
   }
