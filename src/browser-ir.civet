@@ -5,6 +5,7 @@ import {
   MATCHER, MATCH_WITH_CONTEXT, EXECUTION_PLAN, type ActionMatcher, type ActionMatchContext,
   type Awaitable, type MatchResult,
 } from "./matcher.civet"
+import type { RawBrowserRuntime } from "./browser-driver.civet"
 
 /** Pure browser-test descriptors. This module deliberately has no driver dependency. */
 
@@ -378,6 +379,7 @@ export interface AtomicAction
   readonly family: "action"
   readonly kind: "atomic"
   readonly command: AtomicCommand
+  readonly timeout_ms?: number
   readonly description: string
   readonly source: SourceSpan
 
@@ -390,6 +392,7 @@ export interface CaptureAction
   readonly ref: ResourceRef<unknown>
   readonly trigger: Action
   readonly options: Readonly<Record<string, unknown>>
+  readonly timeout_ms?: number
   readonly description: string
   readonly source: SourceSpan
 
@@ -401,6 +404,7 @@ export interface HandlerAction
   readonly handler: HandlerKind
   readonly trigger: Action
   readonly options: Readonly<Record<string, unknown>>
+  readonly timeout_ms?: number
   readonly description: string
   readonly source: SourceSpan
 
@@ -409,15 +413,22 @@ export interface RuntimeMutationAction
   readonly kind: "runtime-mutation"
   readonly mutation: string
   readonly options: Readonly<Record<string, unknown>>
+  readonly timeout_ms?: number
   readonly description: string
   readonly source: SourceSpan
 
-export type RawActionBody = (runtime: unknown) => unknown | Promise<unknown>
+export type RawActionBody = (runtime: RawBrowserRuntime) => unknown | Promise<unknown>
+
+export interface RawActionOptions
+  readonly outputs?: readonly ResourceRef<any>[]
+  readonly timeout_ms?: number
 
 export interface RawAction
   readonly family: "action"
   readonly kind: "raw"
   readonly run: RawActionBody
+  readonly outputs: readonly ResourceRef<unknown>[]
+  readonly timeout_ms?: number
   readonly description: string
   readonly source: SourceSpan
 
@@ -457,6 +468,15 @@ strict_target := (target: Target, operation: string): Target<"strict-one"> =>
   unless target?.family is "target" and target.cardinality is "strict-one"
     throw new Error `${operation} needs a strict-one target; select one element first`
   target as Target<"strict-one">
+
+export interface ActionOptions
+  readonly timeout_ms?: number
+
+action_timeout := (value: unknown, label: string): number | undefined =>
+  if value is not undefined and (typeof value is not "number" or
+      not Number.isFinite(value) or value < 0)
+    throw new Error `${label} timeout_ms needs a non-negative number`
+  value as number | undefined
 
 clone_command := (command: AtomicCommand): AtomicCommand =>
   if command.kind is "visit"
@@ -516,10 +536,13 @@ command_description := (command: AtomicCommand): string =>
     return `drag from ${command.from.description} to ${command.to.description}`
   `unsupported atomic command ${(command as { kind?: unknown }).kind ?? "unknown"}`
 
-export atomic_action := (command: AtomicCommand): AtomicAction =>
+export atomic_action := (command: AtomicCommand, options: ActionOptions = {}): AtomicAction =>
   copied := clone_command command
   description := command_description copied
-  base := { family: "action" as const, kind: "atomic" as const, command: copied, description }
+  timeout_ms := action_timeout options.timeout_ms, "atomic action"
+  base := {
+    family: "action" as const, kind: "atomic" as const, command: copied, timeout_ms, description
+  }
   with_source base, new Error()
 
 export capture_action := <K extends ResourceKind>(
@@ -527,6 +550,7 @@ export capture_action := <K extends ResourceKind>(
   options: Record<string, unknown> = {}
 ): CaptureAction =>
   stable_options := snapshot_options options
+  timeout_ms := action_timeout options.timeout_ms, "capture action"
   description := `capture ${event} as ${ref.label} from ${trigger.description}`
   base := {
     family: "action" as const
@@ -535,6 +559,7 @@ export capture_action := <K extends ResourceKind>(
     ref: ref as ResourceRef<unknown>
     trigger
     options: stable_options
+    timeout_ms
     description
   }
   with_source base, new Error()
@@ -543,6 +568,7 @@ export handler_action := (
   handler: HandlerKind, trigger: Action, options: Record<string, unknown> = {}
 ): HandlerAction =>
   stable_options := snapshot_options options
+  timeout_ms := action_timeout options.timeout_ms, "handler action"
   description := `${handler} from ${trigger.description}`
   base := {
     family: "action" as const
@@ -550,6 +576,7 @@ export handler_action := (
     handler
     trigger
     options: stable_options
+    timeout_ms
     description
   }
   with_source base, new Error()
@@ -558,20 +585,26 @@ export runtime_mutation_action := (
   mutation: string, options: Record<string, unknown> = {}
 ): RuntimeMutationAction =>
   stable_options := snapshot_options options
+  timeout_ms := action_timeout options.timeout_ms, "runtime mutation action"
   description := `runtime mutation ${mutation}`
   base := {
     family: "action" as const
     kind: "runtime-mutation" as const
     mutation
     options: stable_options
+    timeout_ms
     description
   }
   with_source base, new Error()
 
-export raw_action := (description: string, run: RawActionBody): RawAction =>
+export raw_action := (
+  description: string, run: RawActionBody, options: RawActionOptions = {}
+): RawAction =>
   unless description.trim()
     throw new Error "raw_action needs a description"
-  base := { family: "action" as const, kind: "raw" as const, run, description }
+  timeout_ms := action_timeout options.timeout_ms, "raw action"
+  outputs := Object.freeze([...(options.outputs ?? [])]) as readonly ResourceRef<unknown>[]
+  base := { family: "action" as const, kind: "raw" as const, run, outputs, timeout_ms, description }
   with_source base, new Error()
 
 export type ObservationWindow =

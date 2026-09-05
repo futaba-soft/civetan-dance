@@ -1,10 +1,11 @@
 import type { Awaitable } from "./matcher.civet"
 import type {
-  AtomicCommand, EventObservation, ResourceKind, ResourceRef, StateObservation,
-  StreamObservation, Target, TextPattern, VisitorPlan,
+  AtomicCommand, CaptureAction, EventObservation, HandlerAction, ResourceKind, ResourceRef, StateObservation,
+  RuntimeMutationAction, StreamObservation, Target, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
 import type {
-  AttemptScope, CleanupRegistration, CleanupScope, OperationBudget,
+  AttemptScope, Cleanup, CleanupMetadata, CleanupRegistration, CleanupScope, Deadline,
+  OperationBudget,
 } from "./execution.civet"
 
 /** Internal browser backend contract. It is versioned even though it is not a package export. */
@@ -61,10 +62,32 @@ export interface ArmedObserver<T>
   freeze(): Awaitable<T>
   dispose(): Awaitable<void>
 
+export interface ArmedCapture<T>
+  wait(budget: OperationBudget): Promise<T>
+  dispose(): Awaitable<void>
+
+export interface ArmedDialog
+  wait(budget: OperationBudget): Promise<unknown>
+  respond(dialog: unknown, action: HandlerAction, budget: OperationBudget): Promise<void>
+  verify_single(budget: OperationBudget): Promise<void>
+  dispose(): Awaitable<void>
+
 export interface RawBrowserRuntime
   readonly browser: unknown
   readonly context: unknown
   readonly page: unknown
+  readonly signal: AbortSignal
+  readonly deadline: Deadline
+  get<T>(ref: ResourceRef<T>): T
+  bind<T>(ref: ResourceRef<T>, value: T): void
+  defer(cleanup: Cleanup, metadata: CleanupMetadata): CleanupRegistration
+  resolve(target: Target): Promise<ResolvedTarget>
+
+export interface RawRuntimeOptions
+  readonly page?: ResourceRef<unknown, "page">
+  readonly context?: ResourceRef<unknown, "context">
+  readonly outputs?: readonly ResourceRef<unknown>[]
+  readonly deadline?: Deadline
 
 export interface BrowserAttachment
   readonly kind: "screenshot" | "trace" | "video" | "download" | "log"
@@ -77,12 +100,15 @@ export interface AttemptArtifacts
 export interface BrowserAttemptDriver
   resolve(target: Target, budget: OperationBudget): Promise<ResolvedTarget>
   act(command: AtomicCommand, operands: readonly ResolvedTarget[], budget: OperationBudget): Promise<void>
+  mutate(action: RuntimeMutationAction, budget: OperationBudget): Promise<void>
   assert(assertion: DriverAssertion, subject: ResolvedTarget | ResourceRef<unknown>,
          polarity: "positive" | "complement", budget: OperationBudget): Promise<DriverAssertionResult>
   read<T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T>
   arm<T>(observation: EventObservation<T> | StreamObservation<T>,
          registry: ResourceRegistry, budget: OperationBudget): Promise<ArmedObserver<T>>
-  raw_runtime(registry: ResourceRegistry): RawBrowserRuntime
+  arm_capture<T>(action: CaptureAction, budget: OperationBudget): Promise<ArmedCapture<T>>
+  arm_dialog(action: HandlerAction, budget: OperationBudget): Promise<ArmedDialog>
+  raw_runtime(registry: ResourceRegistry, options?: RawRuntimeOptions): RawBrowserRuntime
   collect_artifacts(reason: "passed" | "failed" | "timed-out"): Promise<AttemptArtifacts>
   close(): Awaitable<void>
 

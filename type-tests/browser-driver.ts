@@ -4,6 +4,7 @@ import type {
   DriverAssertion,
   RawBrowserRuntime,
 } from '../dist/browser-driver.js';
+import type { ResourceRef, Target } from '../dist/browser-ir.js';
 
 const assertions: DriverAssertion[] = [
   { kind: 'visible' },
@@ -35,6 +36,17 @@ declare const attempt: BrowserAttemptDriver;
 declare const runtime: RawBrowserRuntime;
 const opaquePage: unknown = runtime.page;
 void opaquePage;
+declare const pageRef: ResourceRef<unknown, 'page'>;
+declare const target: Target;
+const rawSignal: AbortSignal = runtime.signal;
+const rawRemaining: number | undefined = runtime.deadline.remaining_ms();
+const rawPage: unknown = runtime.get(pageRef);
+runtime.bind(pageRef, rawPage);
+runtime.defer(() => undefined, { label: 'raw cleanup' });
+const rawResolved = runtime.resolve(target);
+void rawSignal;
+void rawRemaining;
+void rawResolved;
 
 // @ts-expect-error core declarations deliberately expose no Playwright page methods
 runtime.page.goto('/');

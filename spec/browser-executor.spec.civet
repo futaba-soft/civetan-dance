@@ -1,0 +1,463 @@
+import { describe, context, subject, should, eq } from "#civetan"
+import {
+  atomic_action, capture_action, event_observation, expectation, from_binding_window,
+  handler_action, predicate, raw_action, resource_ref, scenario, visitor_plan, target, text_pattern,
+  runtime_mutation_action, state_observation,
+} from "../dist/browser-ir.js"
+import { identify_browser_resource } from "../dist/browser-driver.js"
+import { prepare_browser_run } from "../dist/browser-executor.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { create_case_execution, run_with_execution } from "../dist/execution.js"
+
+# S4 TDD list:
+# [x] plan の間に driver が 1 回も呼ばれない
+# [x] observer が全部、最初の action より前に arm される
+# [x] state observation は Prepare / Run では読まない
+# [x] action が source order に 1 回ずつ実行される
+# [x] action failure 後の action は skipped になり、実行されない
+# [x] capture は arm → trigger 1 回 → wait → bind → dispose の順になる
+# [x] capture trigger は 2 回実行されない
+# [x] dialog handler は成功時も失敗時も必ず外れる
+# [x] dialog 0 件は action failure、2 件目は unexpected dialog failure になる
+# [x] Prepare 途中の失敗では action が 1 つも走らない
+# [x] 未 bind ref の action は bind するはずだった capture を診断に出す
+# [x] from_binding も ancestor buffer もない未 bind scope を Prepare が拒否する
+# [x] ancestor buffer の ArmRecord.mode が正しい
+# [x] bind 後 observer は after-binding になり record に理由を残す
+# [x] raw action は宣言外 ref を bind できない
+# [x] raw action の例外は action failure の cause になる
+# [x] action timeout override は case deadline を越えない
+# [x] 全 step record が source、target、status を持ち、raw は kind: raw になる
+# [x] raw runtime が page/context/registry/signal/deadline/defer/resolve を渡す
+
+describe "browser executor", ->
+  context "Plan", ->
+    it := subject async ->
+      fake := create_fake_browser_driver()
+      execution := create_case_execution 1_000
+      visitor := visitor_plan "Alice"
+      planned_transcript: unknown[] .= []
+      make_scenario := ->
+        planned_transcript = [...fake.transcript]
+        scenario [visitor], visitor.page, [atomic_action { kind: "reload" }]
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run make_scenario, [], fake, attempt
+      await execution.run.close()
+      reason := (completion.outcome as any).reason
+      { planned_transcript, completion, reason }
+
+    it "does not call the driver while forcing the scenario thunk", (result: any) ->
+      result.planned_transcript should eq []
+      throw result.reason if result.reason
+      result.completion.outcome.status should eq "fulfilled"
+
+    context "when the thunk tries to allocate a driver", ->
+      it := subject async ->
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 1_000
+        visitor := visitor_plan "Alice"
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+            prepare_browser_run (async ->
+              await fake.start_run {}, execution.run
+              scenario [visitor], visitor.page, []
+            ), [], fake, attempt
+        await execution.run.close()
+        { completion, transcript: fake.transcript }
+
+      it "uses the stage guard and leaves the driver untouched", (result: any) ->
+        result.completion.outcome.status should eq "rejected"
+        result.completion.outcome.reason.message.includes("stage plan") should eq true
+        result.transcript should eq []
+
+  context "Prepare ordering", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      first := event_observation<string> visitor.page, "first event"
+      second := event_observation<string> visitor.page, "second event"
+      wanted := predicate<string> "anything", -> true
+      expectations := [expectation(first, wanted), expectation(second, wanted)]
+      fake := create_fake_browser_driver {
+        observers: {
+          "first event": { value: "one" }
+          "second event": { value: "two" }
+        }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page,
+            [atomic_action { kind: "reload" }]), expectations, fake, attempt
+      await execution.run.close()
+      { completion, transcript: fake.transcript }
+
+    it "arms every event observer before the first action", (result: any) ->
+      throw result.completion.outcome.reason if result.completion.outcome.reason
+      operations := result.transcript.map((entry: any) -> entry.op)
+      operations.filter((op: string) -> op is "arm").length should eq 2
+      (operations.lastIndexOf("arm") < operations.indexOf("act")) should eq true
+      steps := result.completion.outcome.value.steps
+      steps.every((step: any) -> step.source.file is "spec/browser-executor.spec.civet") should eq true
+      steps.every((step: any) -> typeof step.target is "string" and step.target.length > 0) should eq true
+      steps.map((step: any) -> step.status) should eq ["armed", "armed", "passed"]
+
+    context "with a state observation", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        state := state_observation<string> visitor.page, "page title"
+        expected := expectation state, predicate<string>("Saved", -> true)
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page,
+              [atomic_action { kind: "reload" }]), [expected], fake, attempt
+        await execution.run.close()
+        { completion, transcript: fake.transcript }
+
+      it "leaves state reading for Settle", (result: any) ->
+        throw result.completion.outcome.reason if result.completion.outcome.reason
+        result.transcript.filter((entry: any) -> entry.op is "read").length should eq 0
+
+  context "Run ordering", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      actions := [
+        atomic_action { kind: "reload" }
+        atomic_action { kind: "go-back" }
+        atomic_action { kind: "go-forward" }
+      ]
+      fake := create_fake_browser_driver()
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page, actions), [], fake, attempt
+      await execution.run.close()
+      { completion, transcript: fake.transcript }
+
+    it "executes each action once in source order", (result: any) ->
+      throw result.completion.outcome.reason if result.completion.outcome.reason
+      calls := result.transcript.filter((entry: any) -> entry.op is "act")
+      calls.map((entry: any) -> entry.action) should eq ["reload", "go-back", "go-forward"]
+
+    context "with a runtime mutation", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        mutation := runtime_mutation_action "offline", enabled: true
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, [mutation]), [], fake, attempt
+        await execution.run.close()
+        { prepared: (completion.outcome as any).value, transcript: fake.transcript }
+
+      it "runs the mutation at its action position", (result: any) ->
+        result.prepared.steps[0].status should eq "passed"
+        result.transcript.filter((entry: any) -> entry.op is "mutate").length should eq 1
+
+  context "an action failure", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      missing := target { kind: "role", role: "button", name: text_pattern("Missing") }
+      actions := [atomic_action({ kind: "click", target: missing }),
+        atomic_action({ kind: "reload" })]
+      fake := create_fake_browser_driver {
+        target_counts: { [missing.description]: 0 }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page, actions), [], fake, attempt
+      await execution.run.close()
+      { completion, transcript: fake.transcript }
+
+    it "records the failed action and skips every later action", (result: any) ->
+      result.completion.outcome.status should eq "fulfilled"
+      prepared := result.completion.outcome.value
+      prepared.steps.map((step: any) -> step.status) should eq ["failed", "skipped"]
+      prepared.failure.step.id should eq prepared.steps[0].id
+      result.transcript.filter((entry: any) -> entry.op is "act").length should eq 0
+
+  context "a capture action", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      popup := resource_ref<object, "page"> "page", "receipt popup"
+      trigger := atomic_action { kind: "reload" }
+      capture := capture_action "popup", popup, trigger
+      fake := create_fake_browser_driver {
+        captures: {
+          [capture.description]: { value: identify_browser_resource({}, "page") }
+        }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page, [capture]), [], fake, attempt
+      await execution.run.close()
+      { completion, transcript: fake.transcript }
+
+    it "arms, triggers once, waits, binds, and disposes in that order", (result: any) ->
+      throw result.completion.outcome.reason if result.completion.outcome.reason
+      prepared := result.completion.outcome.value
+      throw prepared.failure.error if prepared.failure
+      at := result.transcript.findIndex((entry: any) -> entry.op is "capture-arm")
+      relevant := result.transcript.slice(at).map((entry: any) -> entry.op)
+      relevant.slice(0, 5) should eq ["capture-arm", "act", "capture-wait", "bind", "capture-dispose"]
+      relevant.filter((op: string) -> op is "act").length should eq 1
+
+  context "a dialog handler", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      handler := handler_action "accept-dialog", atomic_action({ kind: "reload" })
+      fake := create_fake_browser_driver {
+        dialogs: { [handler.description]: { count: 1 } }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page, [handler]), [], fake, attempt
+      await execution.run.close()
+      { completion, transcript: fake.transcript }
+
+    it "arms one handler, responds to one dialog, and always disposes it", (result: any) ->
+      throw result.completion.outcome.reason if result.completion.outcome.reason
+      prepared := result.completion.outcome.value
+      throw prepared.failure.error if prepared.failure
+      at := result.transcript.findIndex((entry: any) -> entry.op is "dialog-arm")
+      result.transcript.slice(at).map((entry: any) -> entry.op).slice(0, 6) should eq [
+        "dialog-arm", "act", "dialog-wait", "dialog-respond", "dialog-verify", "dialog-dispose"
+      ]
+
+    context "with zero or two dialogs", ->
+      it := subject async ->
+        run_count := async (count: number) ->
+          visitor := visitor_plan `visitor ${count}`
+          handler := handler_action "accept-dialog", atomic_action({ kind: "reload" })
+          fake := create_fake_browser_driver {
+            dialogs: { [handler.description]: { count } }
+          }
+          execution := create_case_execution 1_000
+          completion := await run_with_execution execution, ->
+            execution.run_attempt { ordinal: count, retry: 0 }, (attempt) ->
+              prepare_browser_run (-> scenario [visitor], visitor.page, [handler]), [], fake, attempt
+          await execution.run.close()
+          prepared := (completion.outcome as any).value
+          { cause: prepared.failure.error.cause, operations: fake.transcript.map((entry) -> entry.op) }
+        [await run_count(0), await run_count(2)]
+
+      it "fails zero as missing and the second as unexpected, disposing both", ([zero, two]: any[]) ->
+        zero.cause.code should eq "browser-dialog-missing"
+        two.cause.code should eq "browser-dialog-unexpected"
+        zero.operations.filter((op: string) -> op is "dialog-dispose").length should eq 1
+        two.operations.filter((op: string) -> op is "dialog-dispose").length should eq 1
+
+  context "a Prepare failure", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      broken := event_observation<string> visitor.page, "broken observer"
+      expected := expectation broken, predicate<string>("anything", -> true)
+      fake := create_fake_browser_driver {
+        observers: { "broken observer": { value: "unused", fail_arm: new Error("cannot arm") } }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page,
+            [atomic_action { kind: "reload" }]), [expected], fake, attempt
+      await execution.run.close()
+      { completion, transcript: fake.transcript }
+
+    it "returns the Prepare root cause without running any scenario action", (result: any) ->
+      result.completion.outcome.status should eq "fulfilled"
+      prepared := result.completion.outcome.value
+      prepared.failure.step.kind should eq "observation"
+      prepared.steps.-1.status should eq "skipped"
+      result.transcript.filter((entry: any) -> entry.op is "act").length should eq 0
+
+  context "an action scoped to an unbound resource", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      popup := resource_ref<unknown, "page"> "page", "late popup"
+      inside := target { kind: "role", role: "button", name: text_pattern("Print") },
+        scope: { kind: "resource", ref: popup }
+      use_early := atomic_action { kind: "click", target: inside }
+      capture := capture_action "popup", popup, atomic_action({ kind: "reload" })
+      fake := create_fake_browser_driver {
+        captures: { [capture.description]: {} }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page, [use_early, capture]), [], fake, attempt
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "names the capture that was expected to bind the resource", (prepared: any) ->
+      prepared.steps.map((step: any) -> step.status) should eq ["failed", "skipped"]
+      prepared.failure.error.cause.message.includes("late popup") should eq true
+      prepared.failure.error.cause.message.includes("capture popup") should eq true
+
+  context "an unbound event observation without a valid opening window", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      response := resource_ref<object, "response"> "response", "save response"
+      observation := event_observation<string> response, "response status"
+      expected := expectation observation, predicate<string>("ok", -> true)
+      fake := create_fake_browser_driver {
+        observers: { "response status": { value: "ok", fire: "binding" } }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page,
+            [atomic_action { kind: "reload" }]), [expected], fake, attempt
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "refuses to claim it observed from before the scenario", (prepared: any) ->
+      prepared.failure.step.kind should eq "observation"
+      prepared.failure.error.message.includes("from_binding") should eq true
+      prepared.steps.-1.status should eq "skipped"
+
+  context "an ancestor-buffered observation", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      request := resource_ref<object, "request"> "request", "save request"
+      observation := event_observation<string> request, "buffered request"
+      expected := expectation observation, predicate<string>("ok", -> true)
+      fake := create_fake_browser_driver {
+        ancestor_observations: ["buffered request"]
+        observers: { "buffered request": { value: "ok", fire: "arm" } }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page,
+            [atomic_action { kind: "reload" }]), [expected], fake, attempt
+      await execution.run.close()
+      { prepared: (completion.outcome as any).value, observation }
+
+    it "records ancestor-buffer-before-scenario honestly", (result: any) ->
+      armed := result.prepared.observers.get result.observation
+      armed.arm.mode should eq "ancestor-buffer-before-scenario"
+      result.prepared.steps[0].detail.includes("ancestor-buffer-before-scenario") should eq true
+
+  context "an observation that starts when its scope is bound", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      response := resource_ref<object, "response"> "response", "save response"
+      window := from_binding_window response, { kind: "first-match-or-deadline" }
+      observation := event_observation<string> response, "bound response", window
+      expected := expectation observation, predicate<string>("ok", -> true)
+      capture := capture_action "response", response, atomic_action({ kind: "reload" })
+      fake := create_fake_browser_driver {
+        observers: { "bound response": { value: "ok", fire: "binding" } }
+        captures: { [capture.description]: {} }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page, [capture]), [expected], fake, attempt
+      await execution.run.close()
+      { prepared: (completion.outcome as any).value, observation }
+
+    it "records after-binding and explains that boundary in the step", (result: any) ->
+      result.prepared.observers.get(result.observation).arm.mode should eq "after-binding"
+      result.prepared.steps[0].detail.includes("after-binding") should eq true
+
+  context "a raw action output boundary", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      report := resource_ref<object, "download"> "download", "undeclared report"
+      action := raw_action "bind an undeclared report", ((runtime: any) ->
+        runtime.bind report, identify_browser_resource({}, "download")
+      ), outputs: []
+      fake := create_fake_browser_driver()
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page, [action]), [], fake, attempt
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "rejects binding a reference not declared in outputs", (prepared: any) ->
+      prepared.steps[0].kind should eq "raw"
+      prepared.steps[0].status should eq "failed"
+      prepared.failure.error.cause.code should eq "browser-raw-output-not-declared"
+
+    context "when the callback throws", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        original := new Error "raw library failed"
+        action := raw_action "call a raw library", -> throw original
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, [action]), [], fake, attempt
+        await execution.run.close()
+        { prepared: (completion.outcome as any).value, original }
+
+      it "preserves the thrown value as the action failure cause", (result: any) ->
+        (result.prepared.failure.error.cause is result.original) should eq true
+        result.prepared.failure.error.cause.message should eq "raw library failed"
+
+  context "an action timeout override", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      action := atomic_action { kind: "reload" }, timeout_ms: 25
+      fake := create_fake_browser_driver()
+      execution := create_case_execution 500
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page, [action]), [], fake, attempt
+      await execution.run.close()
+      { completion, budgets: fake.budgets, case_deadline: execution.deadline.deadline_at }
+
+    it "caps the driver budget by both the override and case deadline", (result: any) ->
+      throw result.completion.outcome.reason if result.completion.outcome.reason
+      act_budget := result.budgets.find((entry: any) -> entry.op is "act").budget
+      (act_budget.timeout_ms > 0 and act_budget.timeout_ms <= 25) should eq true
+      (act_budget.deadline_at <= result.case_deadline) should eq true
+
+  context "the raw runtime", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      report := resource_ref<object, "download"> "download", "declared report"
+      button := target { kind: "role", role: "button", name: text_pattern("Inspect") }
+      seen: any := { cleaned: false }
+      action := raw_action "inspect the complete raw boundary", (async (runtime) ->
+        seen.page = runtime.page is runtime.get visitor.page
+        seen.context = runtime.context is runtime.get visitor.context
+        seen.signal = runtime.signal is runtime.deadline.signal
+        seen.remaining = runtime.deadline.remaining_ms()
+        runtime.defer (-> seen.cleaned = true; return), label: "raw cleanup"
+        resolved := await runtime.resolve button
+        seen.resolved = resolved.target.description
+        value := identify_browser_resource {}, "download"
+        runtime.bind report, value
+        seen.bound = runtime.get(report) is value
+      ), outputs: [report], timeout_ms: 25
+      fake := create_fake_browser_driver()
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page, [action]), [], fake, attempt
+      await execution.run.close()
+      { prepared: (completion.outcome as any).value, seen }
+
+    it "provides resources, cancellation, deadline, cleanup, binding, and resolution", (result: any) ->
+      result.seen.cleaned should eq true
+      result.seen.page should eq true
+      result.seen.context should eq true
+      result.seen.signal should eq true
+      result.seen.resolved should eq 'role "button" named "Inspect"'
+      result.seen.bound should eq true
+      (result.seen.remaining > 0 and result.seen.remaining <= 25) should eq true
+      step := result.prepared.steps[0]
+      step.kind should eq "raw"
+      step.status should eq "passed"
+      step.source.file should eq "spec/browser-executor.spec.civet"
+      step.target should eq "Alice page"
