@@ -1,0 +1,295 @@
+import { describe, context, subject, should, eq, be, MATCH_WITH_CONTEXT } from "#civetan"
+import { cli } from "./support.civet"
+import {
+  resource_ref, text_pattern, regex_pattern, target,
+  within, same_element, one_of, first, last, item_number, at_index,
+  atomic_action, capture_action, handler_action, runtime_mutation_action, raw_action,
+  scenario_event_window, scenario_stream_window, from_binding_window,
+  after_scenario_window, continuous_window,
+  state_observation, event_observation, stream_observation, predicate, expectation,
+  visitor_plan, scenario, does,
+} from "../dist/browser-ir.js"
+
+# S2 TDD list:
+# [x] ResourceRef identity, kind, source capture, and construction purity
+# [x] Text patterns and targets defensively copy and freeze every input
+# [x] within/same_element/one_of/indexing normalize scope and cardinality
+# [x] The five Action variants are immutable and AtomicCommand is closed
+# [x] Observation windows, observations, and expectations preserve temporal policy
+# [x] VisitorPlan and Scenario own immutable snapshots of their inputs
+# [x] A Scenario used with a value matcher explains that plans need an executor
+# [x] Type tests enforce invariant ResourceRef and strict-one action targets
+
+describe "browser IR", ->
+  context "a resource reference", ->
+    it := subject ->
+      first := resource_ref<unknown, "page"> "page", "main page"
+      second := resource_ref<unknown, "page"> "page", "main page"
+      { first, second }
+
+    it "is an immutable, identity-bearing descriptor", ({ first, second }) ->
+      first.family should eq "resource-ref"
+      first.kind should eq "page"
+      first.label should eq "main page"
+      (typeof first.id) should eq "symbol"
+      (first.id is second.id) should be false
+      Object.isFrozen(first) should be true
+
+  context "a target", ->
+    it := subject ->
+      supplied := /Welcome/gi
+      supplied.lastIndex = 3
+      recipe: any := { kind: "role", role: "button", name: regex_pattern supplied }
+      made := target recipe, cardinality: "many"
+      supplied_source: any := { file: "original.spec.civet", line: 7, text: "original target" }
+      sourced := target { kind: "text", text: text_pattern("Saved") }, source: supplied_source
+      recipe.role = "link"
+      supplied.compile "Changed", "g"
+      supplied_source.file = "changed.spec.civet"
+      supplied_source.text = "changed target"
+      { made, sourced, short: text_pattern("Welcome") }
+
+    it "owns a deeply frozen copy and gives strings exact semantics", ({ made, sourced, short }: any) ->
+      made.recipe.kind should eq "role"
+      made.recipe.role should eq "button"
+      made.recipe.name.value.source should eq "Welcome"
+      made.recipe.name.value.flags should eq "gi"
+      made.recipe.name.value.lastIndex should eq 3
+      made.scope should eq { kind: "scenario-default" }
+      made.cardinality should eq "many"
+      Object.isFrozen(made) should be true
+      Object.isFrozen(made.recipe) should be true
+      Object.isFrozen(made.recipe.name.value) should be true
+      try
+        made.recipe.name.value.compile "Mutated", "g"
+      catch
+        undefined
+      made.recipe.name.value.source should eq "Welcome"
+      made.recipe.name.value.flags should eq "gi"
+      short should eq { kind: "exact", value: "Welcome" }
+      made.description should eq 'role "button" named matching /Welcome/gi'
+      made.source.file should eq "spec/browser-ir.spec.civet"
+      made.source.text.includes("target recipe") should be true
+      Object.isFrozen(made.source) should be true
+      sourced.source should eq {
+        file: "original.spec.civet", line: 7, column: undefined, text: "original target"
+      }
+
+  context "target composition", ->
+    it := subject ->
+      parent := target { kind: "role", role: "dialog", name: text_pattern("Settings") }
+      child := target { kind: "role", role: "button" }, cardinality: "many"
+      nested := within parent, child
+      combined := same_element nested, within(parent, child)
+      choice := one_of parent, target({ kind: "text", text: text_pattern("Settings") })
+      page := resource_ref<unknown, "page"> "page", "other page"
+      elsewhere := target { kind: "role", role: "button" },
+        scope: { kind: "resource", ref: page }
+      mismatch := try
+        same_element child, elsewhere
+        "accepted"
+      catch error
+        (error as Error).message
+      filtered_a := target {
+        kind: "filter"
+        base: parent.recipe
+        has_text: text_pattern("A")
+      }
+      filtered_b := target {
+        kind: "filter"
+        base: parent.recipe
+        has_text: text_pattern("B")
+      }
+      nested_mismatch := try
+        same_element within(filtered_a, child), within(filtered_b, child)
+        "accepted"
+      catch error
+        (error as Error).message
+      {
+        nested, combined, choice, mismatch, nested_mismatch
+        first: first(child), last: last(child)
+        third: item_number(3, in: child), zero: at_index(0, in: child)
+      }
+
+    it "normalizes relative scope and makes selection cardinality explicit", (result: any) ->
+      result.nested.scope should eq {
+        kind: "within"
+        parent: { kind: "scenario-default" }
+        container: result.nested.scope.container
+      }
+      result.nested.scope.container.kind should eq "role"
+      result.nested.scope.container.role should eq "dialog"
+      result.nested.recipe.kind should eq "role"
+      result.nested.recipe.role should eq "button"
+      result.nested.cardinality should eq "many"
+      result.combined.recipe.kind should eq "same-element"
+      result.combined.cardinality should eq "strict-one"
+      result.choice.recipe.kind should eq "one-of"
+      result.choice.description.includes("exactly one of") should be true
+      result.choice.cardinality should eq "strict-one"
+      result.first.recipe.kind should eq "first"
+      result.last.recipe.kind should eq "last"
+      result.third.recipe should eq {
+        kind: "nth", base: result.third.recipe.base, index: 2
+      }
+      result.third.description.includes("item number 3") should be true
+      result.zero.recipe.index should eq 0
+      result.zero.description.includes("at index 0") should be true
+      result.first.cardinality should eq "strict-one"
+      result.last.cardinality should eq "strict-one"
+      result.mismatch.includes("same_element") should be true
+      result.nested_mismatch.includes("same_element") should be true
+
+  context "actions", ->
+    it := subject ->
+      rows := target { kind: "css", selector: "tr" }, cardinality: "many"
+      row := first rows
+      selected := ["Admin", "Owner"]
+      atomic := atomic_action { kind: "select", target: row, values: selected }
+      selected.push "Changed"
+      capture_options: any := { url: /receipt/g, tags: ["network"] }
+      popup := resource_ref<unknown, "page"> "page", "popup"
+      capture := capture_action "popup", popup, atomic, capture_options
+      capture_options.url.compile "changed", "g"
+      capture_options.tags.push "changed"
+      handler := handler_action "accept-dialog", atomic, answer: "yes"
+      mutation := runtime_mutation_action "offline", enabled: true
+      calls .= 0
+      raw := raw_action "inspect the page", => calls++; return
+      rejected := try
+        atomic_action { kind: "click", target: rows as any }
+        "accepted"
+      catch error
+        (error as Error).message
+      unsupported := try
+        atomic_action { kind: "double-click", target: row } as any
+        "accepted"
+      catch error
+        (error as Error).message
+      { atomic, capture, handler, mutation, raw, calls, rejected, unsupported }
+
+    it "stores all five immutable variants without executing anything", (result: any) ->
+      result.atomic.kind should eq "atomic"
+      result.atomic.command.kind should eq "select"
+      result.atomic.command.values should eq ["Admin", "Owner"]
+      Object.isFrozen(result.atomic.command.values) should be true
+      result.capture.kind should eq "capture"
+      result.capture.options.url.source should eq "receipt"
+      result.capture.options.tags should eq ["network"]
+      Object.isFrozen(result.capture.options) should be true
+      result.handler.kind should eq "handler"
+      result.mutation.kind should eq "runtime-mutation"
+      result.raw.kind should eq "raw"
+      result.calls should eq 0
+      result.rejected.includes("strict-one") should be true
+      result.unsupported.includes("unsupported atomic command") should be true
+      for action of [result.atomic, result.capture, result.handler, result.mutation, result.raw]
+        action.family should eq "action"
+        Object.isFrozen(action) should be true
+        (action.description.length > 0) should be true
+        action.source.file should eq "spec/browser-ir.spec.civet"
+      return
+
+  context "observations and expectations", ->
+    it := subject async ->
+      page := resource_ref<unknown, "page"> "page", "main"
+      response := resource_ref<unknown, "response"> "response", "save response"
+      closes: any := { kind: "duration", for_ms: 250 }
+      binding := from_binding_window response, closes
+      closes.for_ms = 999
+      state := state_observation<string> page, "page title", after_scenario_window()
+      event := event_observation<unknown> page, "a download", scenario_event_window()
+      stream := stream_observation<unknown[]> page, "console messages", scenario_stream_window()
+      continuous := continuous_window 500
+      tested .= 0
+      wanted := predicate<string> "equal Saved", (value) => tested++; value is "Saved"
+      state_expectation := expectation state, wanted, timeout: 300
+      event_expectation := expectation event, predicate("matches download", => true)
+      stream_expectation := expectation stream, predicate("has no errors", => true)
+      invalid_window := try
+        state_observation page, "invalid state", scenario_event_window() as any
+        "accepted"
+      catch error
+        (error as Error).message
+      ordinary := await state_expectation.test => tested++; "scenario"
+      contextual := await state_expectation[MATCH_WITH_CONTEXT](
+        (=> tested++; "scenario")
+        { polarity: "positive", execution: {} as any }
+      )
+      {
+        binding, state, event, stream, continuous, state_expectation,
+        event_expectation, stream_expectation, ordinary, contextual, tested, invalid_window
+      }
+
+    it "freezes timing and negation policy without running predicates or scenarios", (result: any) ->
+      result.binding should eq {
+        kind: "from-binding"
+        ref: result.binding.ref
+        closes: { kind: "duration", for_ms: 250 }
+      }
+      result.state.temporal should eq "state"
+      result.state.window should eq {
+        kind: "after-scenario", closes: "predicate-match-or-deadline"
+      }
+      result.event.temporal should eq "event"
+      result.stream.temporal should eq "stream"
+      result.continuous should eq {
+        kind: "continuous", starts: "scenario-complete", for_ms: 500
+      }
+      result.state_expectation.negation should eq { kind: "complement" }
+      result.event_expectation.negation.kind should eq "refused"
+      result.stream_expectation.negation.kind should eq "refused"
+      result.state_expectation.timeout should eq 300
+      result.state_expectation.family should eq "expectation"
+      result.state_expectation.desc should eq result.state_expectation.description
+      result.ordinary.pass should be false
+      result.contextual.pass should be false
+      result.ordinary.detail.includes("executor") should be true
+      result.tested should eq 0
+      result.invalid_window.includes("state observation") should be true
+      for value of [
+        result.binding, result.state, result.event, result.stream, result.continuous,
+        result.state_expectation, result.state_expectation.predicate
+      ]
+        Object.isFrozen(value) should be true
+      return
+
+  context "visitor and scenario plans", ->
+    it := subject ->
+      alice := visitor_plan "alice", base_url: "https://example.test"
+      bob := visitor_plan "bob"
+      actions := [atomic_action({ kind: "visit", url: "/dashboard" })]
+      visitors := [alice, bob]
+      plan := scenario visitors, alice.page, actions
+      actions.push atomic_action({ kind: "reload" })
+      visitors.pop()
+      shorthand_actions := [atomic_action({ kind: "go-back" })]
+      shorthand := does bob, ...shorthand_actions
+      shorthand_actions.push atomic_action({ kind: "go-forward" })
+      { alice, plan, shorthand }
+
+    it "owns readonly visitor and action snapshots", ({ alice, plan, shorthand }) ->
+      alice.ref.kind should eq "visitor"
+      alice.context.kind should eq "context"
+      alice.page.kind should eq "page"
+      alice.base_url should eq "https://example.test"
+      Object.isFrozen(alice) should be true
+      plan.family should eq "scenario"
+      plan.visitors.map((visitor) -> visitor.ref.label) should eq ["alice", "bob"]
+      plan.actions.map((action) -> action.kind) should eq ["atomic"]
+      plan.primary.id should eq alice.page.id
+      Object.isFrozen(plan) should be true
+      Object.isFrozen(plan.visitors) should be true
+      Object.isFrozen(plan.actions) should be true
+      plan.source.file should eq "spec/browser-ir.spec.civet"
+      shorthand.visitors.map((visitor) -> visitor.ref.label) should eq ["bob"]
+      shorthand.primary.id should eq shorthand.visitors[0].page.id
+
+  context "a scenario passed to a value matcher", ->
+    it := subject -> cli "-r", "json", "spec/.fixtures/browser-ir/plan-as-value.spec.civet"
+
+    it "explains that execution plans need a browser matcher", (run) ->
+      failure := run.lines.find (line) => line.type is "case" and line.status is "failed"
+      run.code should eq 1
+      failure.failure.message.includes("execution plan") should be true
+      failure.failure.message.includes("browser matcher") should be true

@@ -1,0 +1,9 @@
+import { describe, subject, should, eq } from "#civetan"
+import { visitor_plan, does, atomic_action } from "../../../dist/browser-ir.js"
+
+describe "plan as value", ->
+  it := subject ->
+    visitor := visitor_plan "alice"
+    does visitor, atomic_action({ kind: "visit", url: "/" })
+
+  it should eq("an ordinary value") as any

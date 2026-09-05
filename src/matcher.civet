@@ -42,12 +42,18 @@ export interface ActionMatchContext
 
 export MATCH_WITH_CONTEXT: unique symbol := Symbol "civetan.match-with-context"
 
+/** @internal Marks a delayed execution plan that value matchers must not inspect as data. */
+export EXECUTION_PLAN: unique symbol := Symbol "civetan.execution-plan"
+
 export interface ContextualActionMatcher extends ActionMatcher
   readonly [MATCH_WITH_CONTEXT]: (
     action: () => Awaitable<unknown>, context: ActionMatchContext
   ) => Awaitable<MatchResult>
 
 export type Matcher<T> = ValueMatcher<T> | ActionMatcher
+
+export is_execution_plan := (value: unknown): boolean =>
+  !!value and typeof value is "object" and EXECUTION_PLAN in value
 
 THROWS: unique symbol := Symbol "civetan.throws"
 /** …and asks the caught error something of its own */

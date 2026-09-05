@@ -23,7 +23,7 @@ import {
 SELF := fileURLToPath import.meta.url
 
 import {
-  detailed, diff, is_action, is_contextual_action, is_soft, is_throw_error, show,
+  detailed, diff, is_action, is_contextual_action, is_execution_plan, is_soft, is_throw_error, show,
   MATCH_WITH_CONTEXT, type ActionMatcher, type Applicable,
   type Awaitable, type Matcher, type MatchResult, type ValueMatcher,
   is_matcher, inspects, refuses_negation } from "./matcher.civet"
@@ -632,9 +632,15 @@ assert_with := (actual: any, m: Matcher<any>, negated: boolean, at: Site): void 
     # Applying a matcher to a subject defines a case.
     return register name, (=>
       contextual := is_action(m) and is_contextual_action(m)
-      r := is_action(m)
-        ? await action_match(m, (() => actual.force()), negated, m.desc)
-        : await (m as ValueMatcher<any>).test(await actual.force())
+      r := if is_action m
+        await action_match m, (() => actual.force()), negated, m.desc
+      else
+        value := await actual.force()
+        # Diagnose at the matcher boundary: every value matcher is wrong for a delayed plan,
+        # and putting this in `eq` alone would leave the same mistake obscure for the others.
+        if is_execution_plan value
+          throw new Error "a browser scenario is an execution plan, not a value; use a browser matcher"
+        await (m as ValueMatcher<any>).test value
       verdict m.desc, r, negated, where, is_soft(m), contextual ? false : negated
       return
     ), where
@@ -648,6 +654,8 @@ assert_with := (actual: any, m: Matcher<any>, negated: boolean, at: Site): void 
     ), located at
   # The one hot path: one assertion in a case body. It hands the Error along unread.
   contextual := is_action(m) and is_contextual_action(m)
+  if not is_action(m) and is_execution_plan(actual)
+    throw new Error "a browser scenario is an execution plan, not a value; use a browser matcher"
   judge(
     m.desc
     is_action(m)

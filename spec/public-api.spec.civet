@@ -31,6 +31,7 @@ HIDDEN := [
   "MATCHER", "EXPECTS", "SOFT", "SPY"                    # Brands that distinguish value kinds.
   "is_matcher", "is_action", "is_soft", "is_throw_error"
   "inspects", "refuses_negation", "MATCH_WITH_CONTEXT", "is_contextual_action"
+  "EXECUTION_PLAN", "is_execution_plan"
   "deep_equal", "show", "pretty", "detailed", "diff", "value_matcher"
   "ExpectationError", "TimeoutError"
   "begin_file", "cases_registered", "mark", "restore_spies"
