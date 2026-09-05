@@ -1114,6 +1114,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
       # Rendered once each: these are the two most expensive things in a failure
       want := compared ? detailed compared.expected : undefined
       got := compared ? detailed compared.actual : undefined
+      browser := e instanceof ExpectationError ? e.result?.browser : undefined
       emit {
         ...base, status: "failed", duration, story
         location: place where
@@ -1131,6 +1132,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
                   : l.tag is "+" ? "insert" as const : "equal" as const
                 text: l.text
             : undefined
+          browser
           extras: ordered.slice(1).map (x) =>
             phase: PHASE_LABEL[x.phase]
             message: describe_error x.error

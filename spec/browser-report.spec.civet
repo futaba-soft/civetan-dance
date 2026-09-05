@@ -1,0 +1,108 @@
+import { describe, context, subject, should, should_not, eq, include, throw_error } from "#civetan"
+import { browser_artifact_path } from "../dist/browser-driver.js"
+import { documentation, type CaseEvent } from "../dist/reporter.js"
+
+lines_for := (event: CaseEvent): string[] ->
+  lines: string[] := []
+  reporter := documentation {
+    line: (line: string) -> lines.push line
+    write: (_text: string) ->
+  }, { color: false, detail: "all" }
+  reporter.on event
+  lines
+
+failed := {
+  type: "case" as const
+  name: "saves", full: "saves", file: "spec/save.spec.civet", path: ["saves"]
+  depth: 0, status: "failed" as const, duration: 1
+  then: "it should show Saved"
+  location: { file: "spec/save.spec.civet", line: 18 }
+  failure: {
+    kind: "assertion" as const
+    message: "expected to show Saved  (strict target matched 2 elements)"
+    extras: [{ phase: "after", message: "context close failed" }]
+    browser: {
+      steps: [{
+        id: "action-1", kind: "action" as const, text: 'visit "/dashboard"'
+        status: "passed" as const
+        source: { file: "spec/save.spec.civet", line: 14, text: 'visit "/dashboard"' }
+      }, {
+        id: "observation-1", kind: "observation" as const, text: "request POST /api/save"
+        status: "armed" as const
+        source: { file: "spec/save.spec.civet", line: 15, text: "request POST /api/save" }
+        detail: "armed direct-before-scenario"
+      }, {
+        id: "action-2", kind: "action" as const, text: 'click button "Save"'
+        status: "failed" as const
+        source: { file: "spec/save.spec.civet", line: 16, text: 'click button "Save"' }
+        detail: "strict target matched 2 elements"
+      }, {
+        id: "expectation-1", kind: "expectation" as const, text: "show Saved"
+        status: "skipped" as const
+        source: { file: "spec/save.spec.civet", line: 18, text: "show Saved" }
+        detail: "not judged: Action failed"
+      }]
+      attachments: [{ kind: "screenshot" as const, path: ".civetan/artifacts/save.png" }]
+    }
+  }
+} satisfies CaseEvent
+
+describe "browser failure documentation", ->
+  it := subject -> lines_for(failed).join "\n"
+
+  it "renders the minimal When / Then story and artifacts", (text) ->
+    text should include "When\n    ✓ visit \"/dashboard\""
+    text should include "✗ click button \"Save\"\n        strict target matched 2 elements"
+    text should include "Then\n    ○ request POST /api/save"
+    text should include "- remaining expectations were not judged"
+    text should include "Artifacts\n    screenshot  .civetan/artifacts/save.png"
+
+  it "keeps arm mode out of normal output", (text) ->
+    text should_not include "direct-before-scenario"
+
+  it "keeps the primary failure before cleanup detail", (text) ->
+    (text.indexOf("expected to show Saved") < text.indexOf("…and after: context close failed")) should eq true
+
+  context "a successful case", ->
+    passed := { ...failed, status: "passed" as const, failure: undefined } satisfies CaseEvent
+    it := subject -> lines_for(passed).join "\n"
+    it "adds no browser sections", (text) ->
+      text should_not include "When"
+      text should_not include "Artifacts"
+
+  context "a browser failure without attachments", ->
+    bare := { ...failed, failure: { ...failed.failure,
+      browser: { ...failed.failure.browser, attachments: [] } } } satisfies CaseEvent
+    it := subject -> lines_for(bare).join "\n"
+    it "omits the entire Artifacts section", (text) -> text should_not include "Artifacts"
+
+describe "browser artifact paths", ->
+  identity := {
+    file: "spec/account/save.spec.civet"
+    path: ["account", "saving"]
+    attempt: 1
+    ordinal: 2
+  }
+
+  it := subject -> browser_artifact_path ".civetan/artifacts", identity, "failure.png"
+
+  it "stays below the root and contains case and attempt identity", (path) ->
+    path.startsWith(".civetan/artifacts/") should eq true
+    path should include "spec-account-save.spec.civet"
+    path should include "account-saving"
+    path should include "attempt-1"
+    path should include "2-failure.png"
+
+  it "rejects traversal and either path separator in a supplied name", ->
+    (-> browser_artifact_path ".civetan/artifacts", identity, "../outside.png") should throw_error Error
+    (-> browser_artifact_path ".civetan/artifacts", identity, "nested/out.png") should throw_error Error
+    (-> browser_artifact_path ".civetan/artifacts", identity, "nested\\out.png") should throw_error Error
+
+  context "another worker's case", ->
+    other := { ...identity, file: "spec/admin/save.spec.civet" }
+    it := subject -> [
+      browser_artifact_path(".civetan/artifacts", identity, "failure.png")
+      browser_artifact_path(".civetan/artifacts", other, "failure.png")
+    ]
+    it "cannot collide at the same attempt and ordinal", (paths) ->
+      (paths.0 === paths.1) should eq false

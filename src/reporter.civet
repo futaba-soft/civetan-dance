@@ -25,6 +25,28 @@ export interface Failure
   actual_truncated?: boolean
   diff?: DiffLine[]
   extras: { phase: string, message: string }[]
+  /** Additive browser diagnostics. Consumers of schema 8 may ignore this field. */
+  browser?: BrowserFailurePayload
+
+export interface BrowserStepRecord
+  readonly id: string
+  readonly kind: "action" | "observation" | "expectation" | "raw"
+  readonly text: string
+  readonly status: "armed" | "passed" | "failed" | "skipped"
+  readonly duration?: number
+  readonly source: Location & { readonly column?: number, readonly text: string }
+  readonly target?: string
+  readonly detail?: string
+
+export interface BrowserAttachment
+  readonly kind: "screenshot" | "trace" | "video" | "download" | "log"
+  /** Relative to the working directory. */
+  readonly path: string
+  readonly mime?: string
+
+export interface BrowserFailurePayload
+  readonly steps: readonly BrowserStepRecord[]
+  readonly attachments: readonly BrowserAttachment[]
 
 export interface Step
   kind: string
@@ -182,8 +204,36 @@ failure_ok := (v: unknown): boolean =>
       !!d and typeof d is "object"
         and one_of(["equal", "delete", "insert"])(d.op) and str d.text)
     return false
-  Array.isArray(f.extras) and f.extras.every (x) =>
+  extras_ok := Array.isArray(f.extras) and f.extras.every (x) =>
     !!x and typeof x is "object" and str(x.phase) and str(x.message)
+  extras_ok and browser_ok f.browser
+
+browser_source_ok := (v: unknown): boolean =>
+  return false unless v and typeof v is "object"
+  source := v as BrowserStepRecord["source"]
+  str(source.file) and count(source.line) and str(source.text) and
+    (source.column is undefined or count source.column)
+
+browser_step_ok := (v: unknown): boolean =>
+  return false unless v and typeof v is "object"
+  step := v as BrowserStepRecord
+  str(step.id) and one_of(["action", "observation", "expectation", "raw"])(step.kind) and
+    str(step.text) and one_of(["armed", "passed", "failed", "skipped"])(step.status) and
+    (step.duration is undefined or finite step.duration) and browser_source_ok(step.source) and
+    (step.target is undefined or str step.target) and (step.detail is undefined or str step.detail)
+
+browser_attachment_ok := (v: unknown): boolean =>
+  return false unless v and typeof v is "object"
+  attachment := v as BrowserAttachment
+  one_of(["screenshot", "trace", "video", "download", "log"])(attachment.kind) and
+    str(attachment.path) and (attachment.mime is undefined or str attachment.mime)
+
+browser_ok := (v: unknown): boolean =>
+  return true if v is undefined
+  return false unless v and typeof v is "object"
+  browser := v as BrowserFailurePayload
+  Array.isArray(browser.steps) and browser.steps.every(browser_step_ok) and
+    Array.isArray(browser.attachments) and browser.attachments.every(browser_attachment_ok)
 
 story_ok := (v: unknown): boolean =>
   v is undefined or (Array.isArray(v) and v.every (s) =>
@@ -321,6 +371,34 @@ export documentation := (out: Out, style: Style): Reporter =>
     else
       for s of story
         out.line `${p}  ${dim s.kind.padEnd(7)} ${s.text}`
+    browser := f?.browser
+    if browser
+      actions := browser.steps.filter (step) => step.kind is "action" or step.kind is "raw"
+      observations := browser.steps.filter (step) =>
+        step.kind is "observation" or step.kind is "expectation"
+      symbol := (step: BrowserStepRecord): string =>
+        step.status is "passed" ? "✓" : step.status is "failed" ? "✗" :
+          step.status is "armed" ? "○" : "-"
+      render_browser_steps := (heading: string, steps: BrowserStepRecord[]): void =>
+        return unless steps.length
+        out.line `${p}  ${heading}`
+        for step of steps
+          text := if step.kind is "expectation" and step.status is "skipped"
+            "remaining expectations were not judged"
+          else
+            step.text
+          out.line `${p}    ${symbol step} ${text}`
+          # Arm mechanics stay in the record. Only the detail explaining a failed step is useful
+          # in normal documentation output.
+          if step.status is "failed" and step.detail
+            out.line `${p}        ${step.detail}`
+        return
+      render_browser_steps "When", actions
+      render_browser_steps "Then", observations
+      if browser.attachments.length
+        out.line `${p}  Artifacts`
+        for attachment of browser.attachments
+          out.line `${p}    ${attachment.kind.padEnd 10}  ${attachment.path}`
     out.line `${p}  ${dim "Then   "} ${e.then ?? e.name}`
     if f?.diff
       out.line `${p}     ${c "31", "- expected"}  ${c "32", "+ actual"}`

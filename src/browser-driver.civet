@@ -1,4 +1,6 @@
 import type { Awaitable } from "./matcher.civet"
+import { createHash } from "node:crypto"
+import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import type {
   AtomicCommand, CaptureAction, EventObservation, HandlerAction, ResourceKind, ResourceRef, StateObservation,
   RuntimeMutationAction, StreamObservation, Target, TextPattern, VisitorPlan,
@@ -131,6 +133,55 @@ export interface BrowserAttachment
   readonly path: string
   readonly mime?: string
 
+export interface BrowserArtifactIdentity
+  /** Owning spec, relative to cwd. */
+  readonly file: string
+  /** Unjoined case path. */
+  readonly path: readonly string[]
+  /** Retry/attempt number. */
+  readonly attempt: number
+  /** Attachment sequence within this attempt. */
+  readonly ordinal: number
+  readonly project?: string
+
+safe_artifact_part := (value: string): string =>
+  readable .= value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
+  readable ||= "unnamed"
+  readable.slice 0, 100
+
+artifact_hash := (value: string): string =>
+  createHash("sha256").update(value).digest("hex").slice 0, 10
+
+/**
+ * Reserve a deterministic, collision-resistant artifact name without touching the filesystem.
+ * Backends use this before writing so an untrusted download name can never select a directory.
+ */
+export browser_artifact_path := (
+  root: string, identity: BrowserArtifactIdentity, name: string
+): string =>
+  unless root
+    throw new Error "browser artifact root must not be empty"
+  if not Number.isSafeInteger(identity.attempt) or identity.attempt < 0 or
+      not Number.isSafeInteger(identity.ordinal) or identity.ordinal < 0
+    throw new Error "browser artifact attempt and ordinal must be non-negative integers"
+  if not name or name is "." or name is ".." or name.includes("/") or name.includes("\\") or
+      name.includes("\0")
+    throw new Error `browser artifact name must be one path segment: ${JSON.stringify name}`
+  root_path := resolve root
+  file_key := `${safe_artifact_part identity.file}-${artifact_hash identity.file}`
+  joined_path := identity.path.join "-"
+  path_key := `${safe_artifact_part joined_path}-${artifact_hash JSON.stringify identity.path}`
+  project_key := identity.project
+    ? `project-${safe_artifact_part(identity.project)}-${artifact_hash(identity.project)}`
+    : "project-default"
+  candidate := join root_path, file_key, path_key, project_key,
+    `attempt-${identity.attempt}`, `${identity.ordinal}-${name}`
+  below := relative root_path, candidate
+  if not below or below is ".." or below.startsWith(`..${sep}`) or isAbsolute below
+    throw new Error "browser artifact path escaped its artifact root"
+  # Reporter paths are stable, publishable cwd-relative paths on every platform.
+  relative(process.cwd(), candidate).split(sep).join "/"
+
 export interface AttemptArtifacts
   readonly attachments: readonly BrowserAttachment[]
 
@@ -162,6 +213,8 @@ export interface ExpectedResourceBinding
 export interface BrowserAttemptAllocation
   readonly driver: BrowserAttemptDriver
   readonly registry: ResourceRegistry
+  /** Filled by attempt cleanup before run_attempt resolves. */
+  readonly attachments: readonly BrowserAttachment[]
   settled(outcome: "passed" | "failed"): void
 
 REGISTRY_DISPOSE: unique symbol := Symbol "civetan.browser-registry-dispose"
@@ -266,14 +319,16 @@ export allocate_browser_attempt := async (
   registry := create_resource_registry(expected) as ManagedResourceRegistry
   budget := attempt.deadline.budget local_limit_ms
   driver := await run.start_attempt visitors, primary, attempt, registry, budget
+  attachments: BrowserAttachment[] := []
   attempt.defer (=> registry[REGISTRY_DISPOSE]()), label: "release browser resource bindings"
   outcome: "passed" | "failed" .= "failed"
   attempt.defer (async =>
     reason := attempt.deadline.signal.aborted ? "timed-out" as const : outcome
-    await driver.collect_artifacts reason
+    collected := await driver.collect_artifacts reason
+    attachments.push ...collected.attachments
     return
   ), label: "collect browser attempt artifacts"
   settled := (final_outcome: "passed" | "failed"): void =>
     outcome = final_outcome
     return
-  { driver, registry, settled }
+  { driver, registry, attachments, settled }
