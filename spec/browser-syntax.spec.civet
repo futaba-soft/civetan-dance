@@ -1,0 +1,159 @@
+import { compile } from "@danielx/civet"
+import { describe, context, subject, should, eq } from "#civetan"
+
+OPTIONS := {
+  filename: "browser-syntax-corpus.civet"
+  parseOptions: {
+    coffeeComment: true
+    operators: ["should", "should_not"]
+    rewriteTsImports: false
+  }
+}
+
+compiled := async (source: string): Promise<string> =>
+  await compile source, OPTIONS
+
+describe "browser syntax corpus", ->
+  context "nested text options", ->
+    it := subject -> await compiled 'show text exactly: "Saved"\n'
+    it "compiles to a nested target option", (js) ->
+      js should eq 'show(text({exactly: "Saved"}))\n'
+
+  context "a scenario action block", ->
+    source := [
+      "visitor().does"
+      '  visit "/dashboard"'
+      '  fill "x", in: textbox "Email"'
+      '  select "Admin", in: combobox "Role"'
+      '  check checkbox "Subscribe"'
+      '  click button "Save"'
+      ""
+    ].join "\n"
+    expected := [
+      "visitor().does("
+      '  visit("/dashboard"),'
+      '  fill("x", {in: textbox("Email")}),'
+      '  select("Admin", {in: combobox("Role")}),'
+      '  check(checkbox("Subscribe")),'
+      '  click(button("Save")))'
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "becomes variadic ordered actions", (js) -> js should eq expected
+
+  context "an all_of expectation block", ->
+    source := [
+      "it should all_of"
+      '  show text exactly: "Saved"'
+      '  have_text "Submitted", in: status'
+      "  have_no_page_errors"
+      ""
+    ].join "\n"
+    expected := [
+      "should(it, all_of("
+      '  show(text({exactly: "Saved"})),'
+      '  have_text("Submitted", {in: status}),'
+      "  have_no_page_errors))"
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "becomes variadic expectations", (js) -> js should eq expected
+
+  context "zero-argument words without parentheses", ->
+    source := "go_back\nreload\nhave_no_page_errors\n"
+    it := subject -> await compiled source
+    it "keeps them as bare values", (js) -> js should eq source
+
+  context "target composition", ->
+    source := [
+      'within dialog("Settings"), button "Save"'
+      'same_element button("Subscribe"), by_title "Subscribe"'
+      'one_of button("Continue"), dialog("Security settings")'
+      'first link "Result"'
+      'last link "Result"'
+      ""
+    ].join "\n"
+    expected := [
+      'within(dialog("Settings"), button("Save"))'
+      'same_element(button("Subscribe"), by_title("Subscribe"))'
+      'one_of(button("Continue"), dialog("Security settings"))'
+      'first(link("Result"))'
+      'last(link("Result"))'
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "preserves each target boundary", (js) -> js should eq expected
+
+  context "one-based and zero-based target indexing", ->
+    source := "item_number 3, in: rows\nat_index 2, in: rows\n"
+    expected := "item_number(3, {in: rows})\nat_index(2, {in: rows})\n"
+    it := subject -> await compiled source
+    it "keeps the index separate from the target", (js) -> js should eq expected
+
+  context "popup capture", ->
+    source := 'capture_popup receipt, from: click link "Receipt"\n'
+    expected := 'capture_popup(receipt, {from: click(link("Receipt"))})\n'
+    it := subject -> await compiled source
+    it "nests the trigger under from", (js) -> js should eq expected
+
+  context "multiline response capture options", ->
+    source := [
+      "capture_response saved,"
+      '  method: "POST"'
+      '  url: "/api/print"'
+      '  from: click button "Confirm"'
+      ""
+    ].join "\n"
+    expected := [
+      "capture_response(saved, {"
+      '  method: "POST",'
+      '  url: "/api/print",'
+      '  from: click(button("Confirm")),'
+      "})"
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "forms one named-argument object", (js) -> js should eq expected
+
+  context "dialog actions inside a scenario", ->
+    source := [
+      "visitor().does"
+      '  accept_dialog from: click button "Delete"'
+      '  answer_dialog "Alice", from: click button "Ask name"'
+      ""
+    ].join "\n"
+    expected := [
+      "visitor().does("
+      '  accept_dialog({from: click(button("Delete"))}),'
+      '  answer_dialog("Alice", {from: click(button("Ask name"))}))'
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "keeps the bounded trigger with each dialog action", (js) -> js should eq expected
+
+  context "a raw Playwright action", ->
+    source := [
+      'raw_playwright_action "desc", (runtime) ->'
+      "  await runtime.page.mouse.move 400, 200"
+      ""
+    ].join "\n"
+    expected := [
+      'raw_playwright_action("desc", async function(runtime) {'
+      "  return await runtime.page.mouse.move(400, 200)"
+      "})"
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "preserves the delayed async callback", (js) -> js should eq expected
+
+  context "uncommon click options", ->
+    source := 'click target: button("Menu"), mouse_button: "right"\n'
+    expected := 'click({target: button("Menu"), mouse_button: "right"})\n'
+    it := subject -> await compiled source
+    it "forms one explicit options object", (js) -> js should eq expected
+
+  context "the rejected target-first fill form", ->
+    source := 'fill field "Email", with: "alice"\n'
+    expected := 'fill(field("Email", {with: "alice"}))\n'
+    it := subject -> await compiled source
+    it "silently attaches the value to the target", (js) -> js should eq expected

@@ -1,0 +1,40 @@
+import { describe, context, subject, should, should_not, eq } from "#civetan"
+import { MATCHER, MATCH_WITH_CONTEXT } from "../dist/matcher.js"
+import type { ActionMatcher, ContextualActionMatcher } from "../dist/matcher.js"
+
+contextual := (expected: "positive" | "complement"): ContextualActionMatcher => ({
+  [MATCHER]: "action"
+  desc: `use ${expected} polarity`
+  test: => throw new Error "legacy test() must not be called"
+  [MATCH_WITH_CONTEXT]: async (action, match_context) =>
+    value := await action()
+    pass := match_context.polarity is expected
+    { pass, actual: match_context.polarity, expected, detail: String value }
+})
+
+legacy: ActionMatcher := {
+  [MATCHER]: "action"
+  desc: "fail its positive check"
+  test: async (action) =>
+    await action()
+    { pass: false }
+}
+
+describe "contextual action matchers", ->
+  context "on a positive subject assertion", ->
+    it := subject -> "forced"
+    it should contextual "positive"
+
+  context "on a negated subject assertion", ->
+    it := subject -> "forced"
+    it should_not contextual "complement"
+
+  context "inside a case body", ->
+    it := subject ->
+      (-> "inner action") should_not contextual "complement"
+      "done"
+    it should eq "done"
+
+  context "without the contextual protocol", ->
+    it := subject -> "forced"
+    it should_not legacy

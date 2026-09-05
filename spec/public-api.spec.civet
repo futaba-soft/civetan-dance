@@ -30,10 +30,12 @@ HIDDEN := [
   "run", "reset"                                        # After designing an API that includes the loader.
   "MATCHER", "EXPECTS", "SOFT", "SPY"                    # Brands that distinguish value kinds.
   "is_matcher", "is_action", "is_soft", "is_throw_error"
-  "inspects", "refuses_negation"
+  "inspects", "refuses_negation", "MATCH_WITH_CONTEXT", "is_contextual_action"
   "deep_equal", "show", "pretty", "detailed", "diff", "value_matcher"
   "ExpectationError", "TimeoutError"
   "begin_file", "cases_registered", "mark", "restore_spies"
+  "create_deadline", "create_cleanup_scope", "create_run_scope", "create_case_execution"
+  "current_execution", "execution_if_any", "run_with_execution"
 ]
 
 describe "public API", ->

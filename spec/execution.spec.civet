@@ -1,0 +1,296 @@
+import { describe, context, subject, should, eq, be_greater_than, be, include } from "#civetan"
+import {
+  create_deadline, create_cleanup_scope, create_case_execution,
+  current_execution, run_with_execution,
+} from "../dist/execution.js"
+import { successful_node_script, once } from "./support.civet"
+
+describe "core execution capsule", ->
+  context "a finite deadline", ->
+    it := subject async ->
+      deadline := create_deadline 100
+      first := deadline.remaining_ms()!
+      await new Promise (resolve) -> setTimeout resolve, 10
+      [first, deadline.remaining_ms()!]
+
+    it "decreases its remaining time monotonically", ([first, second]) ->
+      first should be_greater_than second
+
+    context "with a longer local limit", ->
+      it := subject ->
+        deadline := create_deadline 50
+        child := deadline.budget 500
+        [deadline.deadline_at!, child.deadline_at!, child.timeout_ms!]
+
+      it "caps the child at the parent deadline", ([parent, child, timeout]) ->
+        (child <= parent) should be true
+        (timeout > 0 and timeout <= 50) should be true
+
+  context "an unlimited parent deadline", ->
+    it := subject -> create_deadline(undefined).budget 75
+    it "keeps a finite local limit", (budget) ->
+      budget.timeout_ms should eq 75
+      budget.deadline_at! should be_greater_than 0
+
+    context "with a zero local limit", ->
+      it := subject -> create_deadline(undefined).budget 0
+      it "represents unlimited with undefined rather than zero", (budget) ->
+        budget.timeout_ms should be undefined
+
+  context "an expired parent deadline", ->
+    it := subject async ->
+      deadline := create_deadline 1
+      await new Promise (resolve) -> setTimeout resolve, 10
+      try
+        deadline.budget()
+        "returned a budget"
+      catch error
+        (error as Error).message
+
+    it "is treated as expired instead of returning timeout zero", (message) ->
+      message should include "expired"
+
+  context "a cleanup scope", ->
+    it := subject async ->
+      scope := create_cleanup_scope()
+      order: string[] := []
+      scope.defer (=> order.push "first"; return), label: "first"
+      scope.defer (=> order.push "second"; return), label: "second"
+      await scope.close()
+      order
+
+    it "runs cleanup in LIFO order", (order) -> order should eq ["second", "first"]
+
+    context "when one cleanup fails", ->
+      it := subject async ->
+        scope := create_cleanup_scope()
+        order: string[] := []
+        scope.defer (=> order.push "after failure"; return), label: "after failure"
+        scope.defer (=> throw new Error "broken"), label: "broken cleanup"
+        scope.defer (=> order.push "before failure"; return), label: "before failure"
+        failures := await scope.close()
+        { order, labels: failures.map (failure) -> failure.label }
+
+      it "continues and collects labelled failures", (result) ->
+        result should eq {
+          order: ["before failure", "after failure"]
+          labels: ["broken cleanup"]
+        }
+
+    context "when close is called twice", ->
+      it := subject async ->
+        scope := create_cleanup_scope()
+        calls .= 0
+        scope.defer (=> calls++; return), label: "once"
+        await scope.close()
+        await scope.close()
+        calls
+
+      it "runs each registration exactly once", (calls) -> calls should eq 1
+
+    context "when a registration is cancelled", ->
+      it := subject async ->
+        scope := create_cleanup_scope()
+        calls .= 0
+        registration := scope.defer (=> calls++; return), label: "cancelled"
+        registration.cancel()
+        await scope.close()
+        calls
+
+      it "does not run that cleanup", (calls) -> calls should eq 0
+
+  context "an attempt and its run", ->
+    it := subject async ->
+      execution := create_case_execution 0
+      order: string[] := []
+      execution.run.defer (=> order.push "run"; return), label: "run"
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+        attempt.defer (=> order.push "attempt"; return), label: "attempt"
+        "done"
+      after_attempt := [...order]
+      await execution.run.close()
+      { after_attempt, after_run: order, completion }
+
+    it "keeps attempt cleanup separate from run cleanup", (result) ->
+      result.after_attempt should eq ["attempt"]
+      result.after_run should eq ["attempt", "run"]
+
+    context "when the attempt body rejects", ->
+      it := subject async ->
+        execution := create_case_execution 0
+        cleaned .= false
+        completion := await execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          attempt.defer (=> cleaned = true; return), label: "attempt"
+          throw new Error "body failed"
+        { cleaned, completion }
+
+      it "still closes the attempt scope", (result) ->
+        result.cleaned should be true
+        result.completion.outcome.status should eq "rejected"
+
+    context "when cleanup fails after quiescence is confirmed", ->
+      it := subject async ->
+        execution := create_case_execution 0
+        execution.run_attempt { ordinal: 2, project: "chromium", retry: 1 }, (attempt) ->
+          attempt.defer (=> throw new Error "close failed"), label: "context"
+          attempt.confirm_quiescent()
+          42
+
+      it "returns the outcome, cleanup failure, and quiescent state", (completion) ->
+        completion.outcome should eq { status: "fulfilled", value: 42 }
+        completion.cleanup_failures.map((failure) -> failure.label) should eq ["context"]
+        completion.quiescent should be true
+
+  context "stage guards", ->
+    it := subject ->
+      execution := create_case_execution 0
+      try
+        execution.require_stage "click", ["run"]
+        "did not throw"
+      catch error
+        (error as Error).message
+
+    it "names the operation and current stage on mismatch", (message) ->
+      message should include "click"
+      message should include "case"
+
+    context "when a staged body throws", ->
+      it := subject async ->
+        execution := create_case_execution 0
+        inside .= ""
+        try
+          await execution.with_stage "prepare", ->
+            inside = execution.stage
+            throw new Error "stop"
+        catch
+          undefined
+        [inside, execution.stage]
+
+      it "restores the previous stage on exit", (stages) ->
+        stages should eq ["prepare", "case"]
+
+  context "exclusive work in one case", ->
+    it := subject async ->
+      execution := create_case_execution 0
+      events: string[] := []
+      release: (() => void) | undefined .= undefined
+      gate := new Promise<void> (resolve) -> release = resolve
+      first := execution.exclusive "first", async ->
+        events.push "first start"
+        await gate
+        events.push "first end"
+      second := execution.exclusive "second", async ->
+        events.push "second start"
+        events.push "second end"
+      await Promise.resolve()
+      before_release := [...events]
+      release!()
+      await Promise.all [first, second]
+      { before_release, events }
+
+    it "serializes a second body behind the first", (result) ->
+      result.before_release should eq ["first start"]
+      result.events should eq ["first start", "first end", "second start", "second end"]
+
+    context "when earlier exclusive work rejects", ->
+      it := subject async ->
+        execution := create_case_execution 0
+        first := execution.exclusive "broken", -> throw new Error "broken"
+        second := execution.exclusive "next", -> "ran"
+        await first.catch => undefined
+        second
+
+      it "still runs the next queued body", (value) -> value should eq "ran"
+
+  context "outside a case execution", ->
+    it := subject async ->
+      run := await successful_node_script "spec/.fixtures/execution/outside.mjs"
+      JSON.parse run.stdout
+
+    it "diagnoses the operation and reports no optional execution", (result) ->
+      result.message should include "click"
+      result.any should be false
+
+  context "inside an execution context", ->
+    it := subject async ->
+      execution := create_case_execution 0
+      run_with_execution execution, -> current_execution "visit"
+
+    it "returns that case execution", (seen) -> seen.stage should eq "case"
+
+    context "when old asynchronous work resumes under a newer case", ->
+      it := subject async ->
+        old_execution := create_case_execution 0
+        next_execution := create_case_execution 0
+        release: (() => void) | undefined .= undefined
+        gate := new Promise<void> (resolve) -> release = resolve
+        old_work := run_with_execution old_execution, async ->
+          await gate
+          current_execution "late work"
+        next_seen := await run_with_execution next_execution, -> current_execution "next case"
+        release!()
+        old_seen := await old_work
+        { distinct: old_seen is not next_seen, old: old_seen is old_execution,
+          next: next_seen is next_execution }
+
+      it "keeps the old execution instead of exposing the next one", (result) ->
+        result should eq { distinct: true, old: true, next: true }
+
+  context "case completion signals", ->
+    result := once async ->
+      run := await successful_node_script "spec/.fixtures/execution/signals.mjs"
+      JSON.parse run.stdout
+    it := subject -> result()
+
+    it "aborts both timed-out and normally completed cases", (signals) ->
+      signals should eq {
+        timedAborted: true
+        normalAborted: true
+        timedOut: true
+        normalPassed: 1
+      }
+
+    context "with a live attempt at timeout", ->
+      it := subject async ->
+        run := await successful_node_script "spec/.fixtures/execution/attempt-timeout.mjs"
+        JSON.parse run.stdout
+
+      it "closes the attempt before the runner returns", (result) ->
+        result should eq { cleaned: true, abortedDuringCleanup: true, timedOut: true }
+
+    context "when attempt cleanup never finishes", ->
+      it := subject async ->
+        run := await successful_node_script "spec/.fixtures/execution/attempt-cleanup-hang.mjs"
+        JSON.parse run.stdout
+
+      it "gives it up at the cleanup limit rather than hanging the run", (result) ->
+        result.returned should be true
+        result.timedOut should be true
+        result.extras.join("\n") should include "cleanup did not finish within 20ms"
+
+    context "when timed-out work overlaps the next run", ->
+      it := subject async ->
+        run := await successful_node_script "spec/.fixtures/execution/stray-context.mjs"
+        JSON.parse run.stdout
+
+      it "retains its old execution and never observes the next case", (result) ->
+        result should eq { lateSawOld: true, lateSawNext: false }
+
+  context "run-scope cleanup", ->
+    it := subject async ->
+      run := await successful_node_script "spec/.fixtures/execution/run-scope-order.mjs"
+      JSON.parse run.stdout
+
+    it "runs after all case cleanup and before finalize", (order) ->
+      order should eq ["after", "run cleanup", "finalize"]
+
+    context "when run cleanup fails", ->
+      it := subject async ->
+        run := await successful_node_script "spec/.fixtures/execution/run-scope-failure.mjs"
+        JSON.parse run.stdout
+
+      it "reports a close runtime error and increments its total", (result) ->
+        result.runtimeErrors should eq 1
+        result.phase should eq "close"
+        result.message should include "browser session"
+        result.message should include "close failed"

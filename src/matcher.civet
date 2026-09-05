@@ -2,6 +2,7 @@ import {
   equals, iterableEquality, typeEquality, sparseArrayEquality, arrayBufferEquality,
   subsetEquality, type Tester,
 } from "./vendor/equals.js"
+import type { CaseExecution } from "./execution.civet"
 
 export type Awaitable<T> = T | Promise<T>
 
@@ -34,6 +35,18 @@ export interface ActionMatcher
   readonly [MATCHER]: "action"
   readonly desc: string
   test(action: () => Awaitable<unknown>): Awaitable<MatchResult>
+
+export interface ActionMatchContext
+  readonly polarity: "positive" | "complement"
+  readonly execution: CaseExecution
+
+export MATCH_WITH_CONTEXT: unique symbol := Symbol "civetan.match-with-context"
+
+export interface ContextualActionMatcher extends ActionMatcher
+  readonly [MATCH_WITH_CONTEXT]: (
+    action: () => Awaitable<unknown>, context: ActionMatchContext
+  ) => Awaitable<MatchResult>
+
 export type Matcher<T> = ValueMatcher<T> | ActionMatcher
 
 THROWS: unique symbol := Symbol "civetan.throws"
@@ -70,6 +83,9 @@ export is_matcher := (x: unknown): x is Matcher<any> =>
 /** @internal Whether a matcher wants the action rather than its result. */
 export is_action := (x: unknown): x is ActionMatcher =>
   is_matcher(x) and x[MATCHER] is "action"
+/** @internal Whether an action matcher judges the requested polarity itself. */
+export is_contextual_action := (x: unknown): x is ContextualActionMatcher =>
+  is_action(x) and MATCH_WITH_CONTEXT in x
 
 value := <T>(desc: string, test: (a: T) => Awaitable<MatchResult>): ValueMatcher<T> =>
   ({ [MATCHER]: "value", desc, test })

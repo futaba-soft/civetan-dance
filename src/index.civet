@@ -11,6 +11,9 @@ import {
   type Interception,
 } from "./intercept.civet"
 import { current_phase, inside_execution, set_phase } from "./context.civet"
+import {
+  create_case_execution, create_run_scope, current_execution, run_with_execution,
+} from "./execution.civet"
 import { flush_snapshots, set_case, set_new_snapshots, set_update_mode } from "./snapshot.civet"
 import {
   reporters, blank, case_id, SCHEMA, stdout, type CaseRef, type Event, type Out,
@@ -20,7 +23,8 @@ import {
 SELF := fileURLToPath import.meta.url
 
 import {
-  detailed, diff, is_action, is_soft, is_throw_error, show, type ActionMatcher, type Applicable,
+  detailed, diff, is_action, is_contextual_action, is_soft, is_throw_error, show,
+  MATCH_WITH_CONTEXT, type ActionMatcher, type Applicable,
   type Awaitable, type Matcher, type MatchResult, type ValueMatcher,
   is_matcher, inspects, refuses_negation } from "./matcher.civet"
 export * from "./matcher.civet"
@@ -536,8 +540,9 @@ complain := (desc: string, r: MatchResult, negated: boolean): string =>
 pending: Promise<void>[] .= []
 soft_failures: unknown[] .= []
 
-verdict := (desc: string, r: MatchResult, negated: boolean, at?: Site, soft = false) =>
-  return if r.pass !== negated
+verdict := (desc: string, r: MatchResult, negated: boolean, at?: Site, soft = false,
+            invert = negated) =>
+  return if r.pass !== invert
   e := new ExpectationError complain(desc, r, negated), r, negated, located at
   if soft
     soft_failures.push e
@@ -545,12 +550,21 @@ verdict := (desc: string, r: MatchResult, negated: boolean, at?: Site, soft = fa
   throw e
 
 judge := (desc: string, result: Awaitable<MatchResult>, negated: boolean,
-          at: Site, soft: boolean): void =>
+          at: Site, soft: boolean, invert = negated): void =>
   if is_thenable result
-    pending.push (result as Promise<MatchResult>).then (r) => verdict desc, r, negated, at, soft
+    pending.push (result as Promise<MatchResult>).then (r) =>
+      verdict desc, r, negated, at, soft, invert
     return
-  verdict desc, result as MatchResult, negated, at, soft
+  verdict desc, result as MatchResult, negated, at, soft, invert
   return
+
+action_match := (m: ActionMatcher, action: () => Awaitable<unknown>, negated: boolean,
+                 operation: string): Awaitable<MatchResult> =>
+  return m.test action unless is_contextual_action m
+  polarity := negated ? "complement" as const : "positive" as const
+  execution := current_execution operation
+  match_context := { polarity, execution }
+  m[MATCH_WITH_CONTEXT] action, match_context
 
 /** it should eq X — applied to a subject, this registers one case */
 export function should<T>(s: Subject<T>, m: NoInfer<Applicable<T>>): void
@@ -617,10 +631,11 @@ assert_with := (actual: any, m: Matcher<any>, negated: boolean, at: Site): void 
     current.expects_error.add where?.path ?? "" if not negated and is_throw_error m
     # Applying a matcher to a subject defines a case.
     return register name, (=>
+      contextual := is_action(m) and is_contextual_action(m)
       r := is_action(m)
-        ? await m.test(() => actual.force())
+        ? await action_match(m, (() => actual.force()), negated, m.desc)
         : await (m as ValueMatcher<any>).test(await actual.force())
-      verdict m.desc, r, negated, where, is_soft m
+      verdict m.desc, r, negated, where, is_soft(m), contextual ? false : negated
       return
     ), where
   unless inside_execution()
@@ -632,10 +647,13 @@ assert_with := (actual: any, m: Matcher<any>, negated: boolean, at: Site): void 
         + 'Move it inside `it "…", -> …`, or apply it to a subject')
     ), located at
   # The one hot path: one assertion in a case body. It hands the Error along unread.
+  contextual := is_action(m) and is_contextual_action(m)
   judge(
     m.desc
-    is_action(m) ? m.test(actual as () => unknown) : (m as ValueMatcher<any>).test(actual)
-    negated, at, is_soft m
+    is_action(m)
+      ? action_match(m, actual as () => unknown, negated, m.desc)
+      : (m as ValueMatcher<any>).test(actual)
+    negated, at, is_soft(m), contextual ? false : negated
   )
 
 # ═══ The runner ═════════════════════════════════════════════════════════
@@ -747,6 +765,7 @@ export interface Summary extends Totals
   duration: number
 
 run_body := (options: RunOptions): Promise<Summary> =>
+  run_scope := create_run_scope()
   # Partial runs update reached snapshots without deleting untouched entries.
   set_update_mode !!options.update_snapshots,
     not options.grep and not options.only and not options.failed_only and not has_only
@@ -947,8 +966,23 @@ run_body := (options: RunOptions): Promise<Summary> =>
       soft_failures = []
       set_phase "case"
       started := performance.now()
+      execution := create_case_execution limit, run_scope
       errors: PhaseError[] := []
       fail := (phase: Phase, error: unknown) => errors.push { phase, error }
+      execution_stopped .= false
+      stop_execution := async (): Promise<void> =>
+        return if execution_stopped
+        execution_stopped = true
+        execution.abort()
+        # Bounded like every other cleanup the runner performs. A browser context that will
+        # not close is exactly the case this runs in, and waiting for it would hang the run.
+        try
+          for failure of await deadline(execution.close_attempts(), cleanup_limit, "cleanup")
+            fail "cleanup", new Error `${failure.label}: ${describe_error failure.error}`
+        catch e
+          fail "cleanup", e
+          timed_out = true if e instanceof TimeoutError
+        return
       settle := (phase: Phase) =>
         rest := pending
         pending = []
@@ -983,37 +1017,47 @@ run_body := (options: RunOptions): Promise<Summary> =>
         return
       # Always restore the definition phase after a case.
       try
-        try
-          wrapped := ar.reduceRight<() => Promise<void>>(
-            (next, wrap) => () =>
-              await wrap next
-              return
-            core
-          )
-          await deadline wrapped(), limit, "case"
-          unless ran is 1
-            fail "around", new Error(
-              `around called run() ${ran} times (it must call it exactly once)`)
-        catch e
-          fail(e instanceof TimeoutError ? "body" : "around", e)
-          timed_out = true if e instanceof TimeoutError
-        await settle "assertion"
-        # Validate interceptions after case-local imports have had a chance to run.
-        left := unreached()
-        if left.length
-          fail "assertion", new Error `no call reached ${left.join ", "};`
-            + " the declared interception was not used"
-        for fn of af
+        await run_with_execution execution, async =>
           try
-            await deadline Promise.resolve(fn()), cleanup_limit, "after"
-          catch e
-            fail "cleanup", e
-            timed_out = true if e instanceof TimeoutError
+            try
+              wrapped := ar.reduceRight<() => Promise<void>>(
+                (next, wrap) => () =>
+                  await wrap next
+                  return
+                core
+              )
+              # remaining_ms rather than budget(): an expired budget throws, and the case
+              # deadline is what decides that, not the reading of it.
+              case_limit := execution.deadline.remaining_ms() ?? 0
+              await deadline wrapped(), case_limit, "case"
+              unless ran is 1
+                fail "around", new Error(
+                  `around called run() ${ran} times (it must call it exactly once)`)
+            catch e
+              fail(e instanceof TimeoutError ? "body" : "around", e)
+              if e instanceof TimeoutError
+                timed_out = true
+                await stop_execution()
+            await settle "assertion"
+            # Validate interceptions after case-local imports have had a chance to run.
+            left := unreached()
+            if left.length
+              fail "assertion", new Error `no call reached ${left.join ", "};`
+                + " the declared interception was not used"
           finally
-            await settle "cleanup"
-        // The tool's cleanup wraps the user's: spies stay until every after has run.
-        for e of restore_spies()
-          fail "cleanup", e
+            # Abort first so managed operations can stop, then close any attempt still alive.
+            await stop_execution()
+          for fn of af
+            try
+              await deadline Promise.resolve(fn()), cleanup_limit, "after"
+            catch e
+              fail "cleanup", e
+              timed_out = true if e instanceof TimeoutError
+            finally
+              await settle "cleanup"
+          // The tool's cleanup wraps the user's: spies stay until every after has run.
+          for e of restore_spies()
+            fail "cleanup", e
       finally
         set_phase "definition"
         # Prevent late callbacks from using this case's interception state.
@@ -1101,6 +1145,18 @@ run_body := (options: RunOptions): Promise<Summary> =>
     emit { type: "file-error", path: b.path, message: b.message }
   survey root, [], "", false
   await walk root, [], [], [], [], [], -1, "", false, false
+  # Run-owned resources outlive every case, but close before the module runtime does.
+  try
+    for failure of await deadline(run_scope.close(), cleanup_limit, "close")
+      totals.runtime_errors++
+      emit {
+        type: "runtime-error", phase: "close"
+        message: `${failure.label}: ${describe_error failure.error}`
+      }
+  catch error
+    totals.runtime_errors++
+    timed_out = true if error instanceof TimeoutError
+    emit { type: "runtime-error", phase: "close", message: describe_error error }
   # The spec files this run reached, so a snapshot file no case opened can be recognised.
   ran: string[] := []
   for c of root.children

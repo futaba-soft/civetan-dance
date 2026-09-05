@@ -1,0 +1,226 @@
+import { AsyncLocalStorage } from "node:async_hooks"
+import type { Awaitable } from "./matcher.civet"
+import type { Src } from "./source.civet"
+
+export type Cleanup = () => Awaitable<void>
+
+export interface OperationBudget
+  /** undefined is unlimited. Never pass zero to a backend to mean unlimited. */
+  readonly timeout_ms: number | undefined
+  readonly deadline_at: number | undefined
+  readonly signal: AbortSignal
+
+export interface Deadline
+  readonly started_at: number
+  readonly deadline_at: number | undefined
+  readonly signal: AbortSignal
+  remaining_ms(): number | undefined
+  budget(local_limit_ms?: number): OperationBudget
+  expired(): boolean
+
+export interface CleanupMetadata
+  readonly label: string
+  readonly source?: Src
+
+export interface CleanupRegistration
+  cancel(): void
+
+export interface CleanupFailure
+  readonly label: string
+  readonly error: unknown
+
+export interface CleanupScope
+  readonly id: symbol
+  defer(cleanup: Cleanup, metadata: CleanupMetadata): CleanupRegistration
+  close(): Promise<CleanupFailure[]>
+
+interface CleanupEntry
+  cleanup: Cleanup
+  metadata: CleanupMetadata
+  active: boolean
+
+/** @internal Construct an independent LIFO cleanup registry. */
+export create_cleanup_scope := (): CleanupScope =>
+  id := Symbol "civetan.cleanup-scope"
+  entries: CleanupEntry[] := []
+  closing: Promise<CleanupFailure[]> | undefined .= undefined
+  defer := (cleanup: Cleanup, metadata: CleanupMetadata): CleanupRegistration =>
+    throw new Error `cleanup scope is already closed; cannot defer ${metadata.label}` if closing
+    entry: CleanupEntry := { cleanup, metadata, active: true }
+    entries.push entry
+    cancel := (): void =>
+      entry.active = false
+      return
+    { cancel }
+  perform := async (): Promise<CleanupFailure[]> =>
+    failures: CleanupFailure[] := []
+    while entries.length
+      entry := entries.pop()!
+      continue unless entry.active
+      entry.active = false
+      try
+        await entry.cleanup()
+      catch error
+        label := entry.metadata.label
+        failures.push { label, error }
+    failures
+  close := (): Promise<CleanupFailure[]> =>
+    closing ??= perform()
+    closing
+  { id, defer, close }
+
+export type ExecutionStage =
+  "case" | "plan" | "allocate" | "prepare" | "run" | "settle" | "cleanup"
+
+export interface AttemptIdentity
+  readonly ordinal: number
+  readonly project?: string
+  readonly retry: number
+
+export interface AttemptScope extends CleanupScope
+  readonly kind: "attempt"
+  readonly identity: AttemptIdentity
+  readonly deadline: Deadline
+  confirm_quiescent(): void
+  readonly quiescent: boolean
+
+export interface AttemptCompletion<T>
+  readonly outcome:
+    | { status: "fulfilled", value: T }
+    | { status: "rejected", reason: unknown }
+  readonly cleanup_failures: readonly CleanupFailure[]
+  readonly quiescent: boolean
+
+export interface CaseExecution
+  readonly run: CleanupScope & { readonly kind: "run" }
+  readonly deadline: Deadline
+  readonly stage: ExecutionStage
+  with_stage<T>(stage: ExecutionStage, body: () => Awaitable<T>): Promise<T>
+  require_stage(operation: string, allowed: readonly ExecutionStage[], source?: Src): void
+  exclusive<T>(label: string, body: () => Awaitable<T>): Promise<T>
+  run_attempt<T>(identity: AttemptIdentity,
+                 body: (attempt: AttemptScope) => Awaitable<T>): Promise<AttemptCompletion<T>>
+
+export interface ManagedCaseExecution extends CaseExecution
+  abort(): void
+  close_attempts(): Promise<CleanupFailure[]>
+
+execution_storage := new AsyncLocalStorage<CaseExecution>
+
+/** Case execution when the caller is inside one, otherwise undefined. */
+export execution_if_any := (): CaseExecution | undefined => execution_storage.getStore()
+
+/** Require a case execution for an operation that cannot run during collection or hooks. */
+export current_execution := (operation: string): CaseExecution =>
+  execution := execution_if_any()
+  return execution if execution
+  throw new Error `${operation} needs an active case execution`
+
+/** @internal Run one case while preserving its identity across asynchronous work. */
+export run_with_execution := async <T>(execution: CaseExecution,
+                                        body: () => Awaitable<T>): Promise<T> =>
+  execution_storage.run execution, async => await body()
+
+type RunScope = CleanupScope & { readonly kind: "run" }
+
+/** @internal Construct the cleanup scope shared by every case in one run. */
+export create_run_scope := (): RunScope =>
+  scope := create_cleanup_scope()
+  Object.assign scope, { kind: "run" as const }
+
+create_attempt_scope := (identity: AttemptIdentity, deadline: Deadline): AttemptScope =>
+  scope := create_cleanup_scope()
+  frozen_identity := Object.freeze { ...identity }
+  quiescent .= false
+  confirm_quiescent := (): void =>
+    quiescent = true
+    return
+  attempt := Object.assign scope, {
+    kind: "attempt" as const
+    identity: frozen_identity
+    deadline
+    confirm_quiescent
+  }
+  Object.defineProperty attempt, "quiescent", { enumerable: true, get: => quiescent }
+  attempt as AttemptScope
+
+/** @internal Construct the state shared by one case and its attempts. */
+export create_case_execution := (limit_ms: number, run: RunScope = create_run_scope()): ManagedCaseExecution =>
+  controller := new AbortController()
+  deadline := create_deadline limit_ms, controller
+  active: AttemptScope[] := []
+  stage: ExecutionStage .= "case"
+  exclusive_tail: Promise<void> .= Promise.resolve()
+
+  with_stage := async <T>(next: ExecutionStage, body: () => Awaitable<T>): Promise<T> =>
+    previous := stage
+    stage = next
+    try
+      await body()
+    finally
+      stage = previous
+  require_stage := (operation: string, allowed: readonly ExecutionStage[], source?: Src): void =>
+    return if allowed.includes stage
+    location := source?.at ? ` at ${source.at}` : ""
+    throw new Error `${operation} cannot run during execution stage ${stage}${location};`
+      + ` allowed stages: ${allowed.join ", "}`
+  exclusive := <T>(_label: string, body: () => Awaitable<T>): Promise<T> =>
+    result := exclusive_tail.then => body()
+    exclusive_tail = result.then (=> undefined), (=> undefined)
+    result
+  run_attempt := async <T>(identity: AttemptIdentity,
+                            body: (attempt: AttemptScope) => Awaitable<T>): Promise<AttemptCompletion<T>> =>
+    attempt := create_attempt_scope identity, deadline
+    active.push attempt
+    settle_body := async (): Promise<AttemptCompletion<T>["outcome"]> =>
+      try
+        value := await body attempt
+        return { status: "fulfilled", value }
+      catch reason
+        return { status: "rejected", reason }
+    outcome := await settle_body()
+    cleanup_failures := await attempt.close()
+    at := active.indexOf attempt
+    active.splice at, 1 if at >= 0
+    quiescent := attempt.quiescent
+    { outcome, cleanup_failures, quiescent }
+  abort := (): void =>
+    controller.abort() unless controller.signal.aborted
+    return
+  close_attempts := async (): Promise<CleanupFailure[]> =>
+    failures: CleanupFailure[] := []
+    for attempt of [...active].reverse()
+      failures.push ...await attempt.close()
+    failures
+  execution := {
+    run, deadline, with_stage, require_stage, exclusive, run_attempt, abort, close_attempts
+  }
+  Object.defineProperty execution, "stage", { enumerable: true, get: => stage }
+  execution as ManagedCaseExecution
+
+/** @internal Construct one absolute deadline for a case. */
+export create_deadline := (limit_ms: number | undefined,
+                           controller: AbortController = new AbortController): Deadline =>
+  started_at := performance.now()
+  deadline_at: number | undefined .= undefined
+  deadline_at = started_at + limit_ms if limit_ms is not undefined and limit_ms > 0
+  signal := controller.signal
+  remaining_ms := (): number | undefined =>
+    return undefined if deadline_at is undefined
+    Math.max 0, deadline_at - performance.now()
+  expired := (): boolean =>
+    remaining := remaining_ms()
+    remaining is not undefined and remaining <= 0
+  budget := (local_limit_ms?: number): OperationBudget =>
+    now := performance.now()
+    parent := deadline_at is undefined ? undefined : Math.max(0, deadline_at - now)
+    throw new Error "execution deadline has expired" if parent is not undefined and parent <= 0
+    local := local_limit_ms is not undefined and local_limit_ms > 0 ? local_limit_ms : undefined
+    timeout_ms: number | undefined .= local
+    timeout_ms = parent if parent is not undefined and (timeout_ms is undefined or parent < timeout_ms)
+    child_deadline_at: number | undefined .= undefined
+    if timeout_ms is not undefined
+      child_deadline_at = now + timeout_ms
+      child_deadline_at = deadline_at if deadline_at is not undefined and deadline_at < child_deadline_at
+    { timeout_ms, deadline_at: child_deadline_at, signal }
+  { started_at, deadline_at, signal, remaining_ms, budget, expired }
