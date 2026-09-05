@@ -1,4 +1,6 @@
-import { describe, context, subject, should, eq, be, MATCH_WITH_CONTEXT } from "#civetan"
+import {
+  describe, context, subject, should, eq, be, MATCH_WITH_CONTEXT, refuses_negation,
+} from "#civetan"
 import { cli } from "./support.civet"
 import {
   resource_ref, text_pattern, regex_pattern, target,
@@ -6,7 +8,7 @@ import {
   atomic_action, capture_action, handler_action, runtime_mutation_action, raw_action,
   scenario_event_window, scenario_stream_window, from_binding_window,
   after_scenario_window, continuous_window,
-  state_observation, event_observation, stream_observation, predicate, expectation,
+  state_observation, event_observation, stream_observation, predicate, expectation, all_of,
   visitor_plan, scenario, does,
 } from "../dist/browser-ir.js"
 
@@ -19,6 +21,12 @@ import {
 # [x] VisitorPlan and Scenario own immutable snapshots of their inputs
 # [x] A Scenario used with a value matcher explains that plans need an executor
 # [x] Type tests enforce invariant ResourceRef and strict-one action targets
+# S5 prerequisites:
+# [x] A state Observation can scope either a Target or a ResourceRef
+# [x] An Expectation snapshots its positive and complementary DriverAssertion
+# S6 TDD list:
+# [x] all_of is a contextual ActionMatcher and refuses should_not
+# [x] empty, nested, and non-browser members have stable diagnostics
 
 describe "browser IR", ->
   context "a resource reference", ->
@@ -198,12 +206,17 @@ describe "browser IR", ->
       binding := from_binding_window response, closes
       closes.for_ms = 999
       state := state_observation<string> page, "page title", after_scenario_window()
+      save := target { kind: "role", role: "button", name: text_pattern("Save") }
+      target_state := state_observation<boolean> save, "save button is visible"
       event := event_observation<unknown> page, "a download", scenario_event_window()
       stream := stream_observation<unknown[]> page, "console messages", scenario_stream_window()
       continuous := continuous_window 500
       tested .= 0
       wanted := predicate<string> "equal Saved", (value) => tested++; value is "Saved"
-      state_expectation := expectation state, wanted, timeout: 300
+      state_expectation := expectation state, wanted,
+        timeout: 300
+        driver_assertion: { kind: "title", expected: "Saved" }
+        negation: { kind: "complement", driver_assertion: { kind: "title", expected: /Draft/g } }
       event_expectation := expectation event, predicate("matches download", => true)
       stream_expectation := expectation stream, predicate("has no errors", => true)
       invalid_window := try
@@ -217,7 +230,7 @@ describe "browser IR", ->
         { polarity: "positive", execution: {} as any }
       )
       {
-        binding, state, event, stream, continuous, state_expectation,
+        binding, state, target_state, event, stream, continuous, state_expectation,
         event_expectation, stream_expectation, ordinary, contextual, tested, invalid_window
       }
 
@@ -228,6 +241,9 @@ describe "browser IR", ->
         closes: { kind: "duration", for_ms: 250 }
       }
       result.state.temporal should eq "state"
+      result.state.scope should eq { kind: "resource", ref: result.state.scope.ref }
+      result.target_state.scope should eq { kind: "target", target: result.target_state.scope.target }
+      result.target_state.scope.target.description should eq 'role "button" named "Save"'
       result.state.window should eq {
         kind: "after-scenario", closes: "predicate-match-or-deadline"
       }
@@ -236,7 +252,9 @@ describe "browser IR", ->
       result.continuous should eq {
         kind: "continuous", starts: "scenario-complete", for_ms: 500
       }
-      result.state_expectation.negation should eq { kind: "complement" }
+      result.state_expectation.driver_assertion should eq { kind: "title", expected: "Saved" }
+      result.state_expectation.negation.kind should eq "complement"
+      result.state_expectation.negation.driver_assertion.expected.source should eq "Draft"
       result.event_expectation.negation.kind should eq "refused"
       result.stream_expectation.negation.kind should eq "refused"
       result.state_expectation.timeout should eq 300
@@ -293,3 +311,30 @@ describe "browser IR", ->
       run.code should eq 1
       failure.failure.message.includes("execution plan") should be true
       failure.failure.message.includes("browser matcher") should be true
+
+  context "all_of diagnostics", ->
+    it := subject ->
+      page := resource_ref<unknown, "page"> "page", "main"
+      one := expectation state_observation(page, "title"), predicate("is Saved", -> true)
+      combined := all_of one
+      diagnose := (make: () -> unknown) ->
+        try
+          make()
+          "accepted"
+        catch error
+          (error as Error).message
+      {
+        combined
+        refusal: refuses_negation combined
+        empty: diagnose -> all_of()
+        nested: diagnose -> all_of combined
+        ordinary: diagnose -> all_of(eq("Saved") as any)
+      }
+
+    it "is contextual and explains every unsupported composition", (result: any) ->
+      result.combined.family should eq "all-of"
+      (MATCH_WITH_CONTEXT in result.combined) should eq true
+      result.refusal.includes("write separate positive expectations") should eq true
+      result.empty.includes("at least one") should eq true
+      result.nested.includes("nested all_of") should eq true
+      result.ordinary.includes("browser Expectation") should eq true

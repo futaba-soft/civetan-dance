@@ -125,7 +125,7 @@ export interface ExpectedResourceBinding
 export interface BrowserAttemptAllocation
   readonly driver: BrowserAttemptDriver
   readonly registry: ResourceRegistry
-  passed(): void
+  settled(outcome: "passed" | "failed"): void
 
 REGISTRY_DISPOSE: unique symbol := Symbol "civetan.browser-registry-dispose"
 
@@ -235,7 +235,7 @@ export allocate_browser_attempt := async (
     await driver.collect_artifacts reason
     return
   ), label: "collect browser attempt artifacts"
-  passed := (): void =>
-    outcome = "passed"
+  settled := (final_outcome: "passed" | "failed"): void =>
+    outcome = final_outcome
     return
-  { driver, registry, passed }
+  { driver, registry, settled }
