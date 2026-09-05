@@ -1,5 +1,0 @@
-import { target, text_pattern, type Target } from "./browser-ir.civet"
-
-/** @internal A separate package module standing in for S8's canonical target wrappers. */
-export canonical_button := (name: string): Target<"strict-one"> =>
-  target { kind: "role", role: "button", name: text_pattern name }

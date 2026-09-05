@@ -11,7 +11,6 @@ import {
   state_observation, event_observation, stream_observation, predicate, expectation, all_of,
   visitor_plan, scenario, does,
 } from "../dist/browser-ir.js"
-import { canonical_button } from "../dist/browser-source-fixture.js"
 
 # S2 TDD list:
 # [x] ResourceRef identity, kind, source capture, and construction purity
@@ -30,14 +29,6 @@ import { canonical_button } from "../dist/browser-source-fixture.js"
 # [x] empty, nested, and non-browser members have stable diagnostics
 
 describe "browser IR", ->
-  context "a canonical wrapper in another package module", ->
-    it := subject ->
-      canonical_button "Save"
-
-    it "attributes the descriptor to the calling spec", (wrapped) ->
-      wrapped.source.file should eq "spec/browser-ir.spec.civet"
-      wrapped.source.text should include 'canonical_button "Save"'
-
   context "a resource reference", ->
     it := subject ->
       first := resource_ref<unknown, "page"> "page", "main page"

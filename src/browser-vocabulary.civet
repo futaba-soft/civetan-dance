@@ -1,0 +1,70 @@
+import {
+  atomic_action, contains_pattern, expectation, predicate, regex_pattern, scenario,
+  state_observation, target, text_pattern,
+  type Action, type AtomicAction, type AtomicCommand, type Expectation, type Scenario,
+  type Target, type VisitorPlan,
+  visitor_plan,
+} from "./browser-ir.civet"
+
+export { all_of } from "./browser-ir.civet"
+
+/** The user-facing visitor is a pure plan plus the canonical Scenario constructor. */
+export interface Visitor
+  readonly family: "visitor"
+  readonly plan: VisitorPlan
+  does(...actions: Action[]): Scenario
+
+export browse := (url: string): Visitor =>
+  plan := visitor_plan "primary", { base_url: url }
+  does := (...actions: Action[]): Scenario => scenario [plan], plan.page, actions
+  Object.freeze { family: "visitor" as const, plan, does }
+
+export button := (name: string): Target<"strict-one"> =>
+  target(
+    { kind: "role", role: "button", name: text_pattern(name) }
+    { description: `button ${JSON.stringify name}` }
+  )
+
+export type TextTargetOptions =
+  | { readonly exactly: string, readonly containing?: never, readonly matching?: never }
+  | { readonly exactly?: never, readonly containing: string, readonly matching?: never }
+  | { readonly exactly?: never, readonly containing?: never, readonly matching: RegExp }
+
+export text := (options: TextTargetOptions): Target<"strict-one"> =>
+  if options.exactly is not undefined
+    pattern := text_pattern options.exactly
+    description := `text exactly: ${JSON.stringify options.exactly}`
+    return target { kind: "text", text: pattern }, { description }
+  if options.containing is not undefined
+    pattern := contains_pattern options.containing
+    description := `text containing: ${JSON.stringify options.containing}`
+    return target { kind: "text", text: pattern }, { description }
+  if options.matching instanceof RegExp
+    pattern := regex_pattern options.matching
+    description := `text matching: ${options.matching.toString()}`
+    return target { kind: "text", text: pattern }, { description }
+  throw new Error "text needs exactly one of exactly:, containing:, or matching:"
+
+export type VisitAction = AtomicAction & {
+  readonly command: Extract<AtomicCommand, { readonly kind: "visit" }>
+}
+
+export type ClickAction = AtomicAction & {
+  readonly command: { readonly kind: "click", readonly target: Target<"strict-one"> }
+}
+
+export visit := (url: string): VisitAction =>
+  atomic_action({ kind: "visit", url }) as VisitAction
+
+export click := (selected: Target<"strict-one">): ClickAction =>
+  atomic_action({ kind: "click", target: selected }) as ClickAction
+
+export show := (selected: Target): Expectation<boolean> =>
+  observation := state_observation<boolean> selected, `visibility of ${selected.description}`
+  expectation(
+    observation
+    predicate<boolean>("visible", (visible) => visible)
+    description: `show ${selected.description}`
+    driver_assertion: { kind: "visible" }
+    negation: { kind: "complement", driver_assertion: { kind: "hidden" } }
+  )
