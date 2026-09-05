@@ -12,7 +12,7 @@ import {
 } from "./intercept.civet"
 import { current_phase, inside_execution, set_phase } from "./context.civet"
 import {
-  create_case_execution, create_run_scope, current_execution, run_with_execution,
+  CleanupTimeoutError, create_case_execution, create_run_scope, current_execution, run_with_execution,
 } from "./execution.civet"
 import { flush_snapshots, set_case, set_new_snapshots, set_update_mode } from "./snapshot.civet"
 import {
@@ -773,7 +773,6 @@ export interface Summary extends Totals
   duration: number
 
 run_body := (options: RunOptions): Promise<Summary> =>
-  run_scope := create_run_scope()
   # Partial runs update reached snapshots without deleting untouched entries.
   set_update_mode !!options.update_snapshots,
     not options.grep and not options.only and not options.failed_only and not has_only
@@ -790,6 +789,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
     return
   limit := options.timeout ?? 5000
   cleanup_limit := options.cleanup_timeout ?? 2000
+  run_scope := create_run_scope cleanup_limit
   totals := blank()
   timed_out .= false
   failures: CaseRef[] := []
@@ -974,7 +974,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
       soft_failures = []
       set_phase "case"
       started := performance.now()
-      execution := create_case_execution limit, run_scope
+      execution := create_case_execution limit, run_scope, cleanup_limit
       errors: PhaseError[] := []
       fail := (phase: Phase, error: unknown) => errors.push { phase, error }
       execution_stopped .= false
@@ -987,6 +987,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
         try
           for failure of await deadline(execution.close_attempts(), cleanup_limit, "cleanup")
             fail "cleanup", new Error `${failure.label}: ${describe_error failure.error}`
+            timed_out = true if failure.error instanceof CleanupTimeoutError
         catch e
           fail "cleanup", e
           timed_out = true if e instanceof TimeoutError
@@ -1157,6 +1158,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
   try
     for failure of await deadline(run_scope.close(), cleanup_limit, "close")
       totals.runtime_errors++
+      timed_out = true if failure.error instanceof CleanupTimeoutError
       emit {
         type: "runtime-error", phase: "close"
         message: `${failure.label}: ${describe_error failure.error}`

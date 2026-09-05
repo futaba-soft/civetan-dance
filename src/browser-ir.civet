@@ -386,11 +386,21 @@ export interface AtomicAction
 
 export type CaptureEvent = "popup" | "response" | "download"
 
-export interface CaptureAction
+export interface CaptureResourceKinds
+  readonly popup: "page"
+  readonly response: "response"
+  readonly download: "download"
+
+export capture_resource_kind := <E extends CaptureEvent>(event: E): CaptureResourceKinds[E] =>
+  return "page" as CaptureResourceKinds[E] if event is "popup"
+  return "response" as CaptureResourceKinds[E] if event is "response"
+  "download" as CaptureResourceKinds[E]
+
+export interface CaptureAction<E extends CaptureEvent = CaptureEvent>
   readonly family: "action"
   readonly kind: "capture"
-  readonly event: CaptureEvent
-  readonly ref: ResourceRef<unknown>
+  readonly event: E
+  readonly ref: ResourceRef<unknown, CaptureResourceKinds[E]>
   readonly trigger: Action
   readonly options: Readonly<Record<string, unknown>>
   readonly timeout_ms?: number
@@ -546,10 +556,13 @@ export atomic_action := (command: AtomicCommand, options: ActionOptions = {}): A
   }
   with_source base, new Error()
 
-export capture_action := <K extends ResourceKind>(
-  event: CaptureEvent, ref: ResourceRef<any, K>, trigger: Action,
+export capture_action := <E extends CaptureEvent>(
+  event: E, ref: ResourceRef<any, CaptureResourceKinds[E]>, trigger: Action,
   options: Record<string, unknown> = {}
-): CaptureAction =>
+): CaptureAction<E> =>
+  expected_kind := capture_resource_kind event
+  unless ref.kind is expected_kind
+    throw new Error `capture ${event} needs a ${expected_kind} resource ref, but received ${ref.kind}`
   stable_options := snapshot_options options
   timeout_ms := action_timeout options.timeout_ms, "capture action"
   description := `capture ${event} as ${ref.label} from ${trigger.description}`
@@ -557,13 +570,13 @@ export capture_action := <K extends ResourceKind>(
     family: "action" as const
     kind: "capture" as const
     event
-    ref: ref as ResourceRef<unknown>
+    ref: ref as ResourceRef<unknown, CaptureResourceKinds[E]>
     trigger
     options: stable_options
     timeout_ms
     description
   }
-  with_source base, new Error()
+  with_source(base, new Error()) as CaptureAction<E>
 
 export handler_action := (
   handler: HandlerKind, trigger: Action, options: Record<string, unknown> = {}
@@ -841,6 +854,8 @@ export expectation := <T>(
   timeout := options.timeout
   if timeout is not undefined and (not Number.isFinite(timeout) or timeout < 0)
     throw new Error "expectation timeout needs a non-negative number"
+  if observation.temporal is not "state" and options.negation?.kind is "complement"
+    throw new Error `${observation.temporal} expectations cannot use a complement negation policy`
   description := options.description ?? `${observation.description} ${wanted.description}`
   negation := clone_negation(options.negation ?? default_negation(observation.temporal))
   driver_assertion := clone_driver_assertion options.driver_assertion

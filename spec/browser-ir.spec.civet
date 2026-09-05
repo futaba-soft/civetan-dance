@@ -1,5 +1,5 @@
 import {
-  describe, context, subject, should, eq, be, MATCH_WITH_CONTEXT, refuses_negation,
+  describe, context, subject, should, eq, be, include, MATCH_WITH_CONTEXT, refuses_negation,
 } from "#civetan"
 import { cli } from "./support.civet"
 import {
@@ -198,6 +198,21 @@ describe "browser IR", ->
         action.source.file should eq "spec/browser-ir.spec.civet"
       return
 
+    context "a capture event and resource-kind mismatch", ->
+      it := subject ->
+        report := resource_ref<unknown, "download"> "download", "report"
+        trigger := atomic_action { kind: "reload" }
+        try
+          capture_action "popup", report as any, trigger
+          "accepted"
+        catch error
+          (error as Error).message
+
+      it "rejects the action during IR construction", (message) ->
+        message should include "popup"
+        message should include "page"
+        message should include "download"
+
   context "observations and expectations", ->
     it := subject async ->
       page := resource_ref<unknown, "page"> "page", "main"
@@ -257,6 +272,7 @@ describe "browser IR", ->
       result.state_expectation.negation.driver_assertion.expected.source should eq "Draft"
       result.event_expectation.negation.kind should eq "refused"
       result.stream_expectation.negation.kind should eq "refused"
+
       result.state_expectation.timeout should eq 300
       result.state_expectation.family should eq "expectation"
       result.state_expectation.desc should eq result.state_expectation.description
@@ -271,6 +287,28 @@ describe "browser IR", ->
       ]
         Object.isFrozen(value) should be true
       return
+
+    context "an explicit complement override for temporal observations", ->
+      it := subject ->
+        page := resource_ref<unknown, "page"> "page", "main"
+        diagnose := (temporal: "event" | "stream") ->
+          observed := if temporal is "event"
+            event_observation<string> page, "request"
+          else
+            stream_observation<string[]> page, "requests"
+          try
+            expectation observed as any, predicate<any>("matches", -> true),
+              negation: { kind: "complement" }
+            "accepted"
+          catch error
+            (error as Error).message
+        { event: diagnose("event"), stream: diagnose("stream") }
+
+      it "rejects both policies while constructing the expectation", (messages: any) ->
+        messages.event should include "event"
+        messages.event should include "complement"
+        messages.stream should include "stream"
+        messages.stream should include "complement"
 
   context "visitor and scenario plans", ->
     it := subject ->

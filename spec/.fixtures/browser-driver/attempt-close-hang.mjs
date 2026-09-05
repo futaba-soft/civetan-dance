@@ -10,7 +10,7 @@ const scenario = subject(async () => {
   const execution = current_execution("browser scenario")
   const browser = await fake.start_run({}, execution.run)
   return execution.run_attempt({ ordinal: 0, retry: 0 }, async (attempt) => {
-    const allocation = await allocate_browser_attempt(browser, [visitor], attempt)
+    const allocation = await allocate_browser_attempt(browser, [visitor], visitor.page, attempt)
     allocation.settled("passed")
     return true
   })

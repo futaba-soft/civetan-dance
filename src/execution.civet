@@ -29,6 +29,13 @@ export interface CleanupFailure
   readonly label: string
   readonly error: unknown
 
+export class CleanupTimeoutError extends Error
+  readonly code: "cleanup-timeout"
+  @(label: string, limit_ms: number)
+    super `${label} cleanup did not finish within ${limit_ms}ms`
+    @name = "CleanupTimeoutError"
+    @code = "cleanup-timeout"
+
 export interface CleanupScope
   readonly id: symbol
   defer(cleanup: Cleanup, metadata: CleanupMetadata): CleanupRegistration
@@ -40,7 +47,7 @@ interface CleanupEntry
   active: boolean
 
 /** @internal Construct an independent LIFO cleanup registry. */
-export create_cleanup_scope := (): CleanupScope =>
+export create_cleanup_scope := (entry_limit_ms?: number): CleanupScope =>
   id := Symbol "civetan.cleanup-scope"
   entries: CleanupEntry[] := []
   closing: Promise<CleanupFailure[]> | undefined .= undefined
@@ -59,7 +66,16 @@ export create_cleanup_scope := (): CleanupScope =>
       continue unless entry.active
       entry.active = false
       try
-        await entry.cleanup()
+        work := Promise.resolve().then => entry.cleanup()
+        if entry_limit_ms is not undefined and entry_limit_ms > 0
+          timed := new Promise<never> (_resolve, reject) =>
+            timer := setTimeout (=> reject new CleanupTimeoutError(
+              entry.metadata.label, entry_limit_ms)), entry_limit_ms
+            work.finally(=> clearTimeout timer).catch => undefined
+            return
+          await Promise.race [work, timed]
+        else
+          await work
       catch error
         label := entry.metadata.label
         failures.push { label, error }
@@ -124,12 +140,14 @@ export run_with_execution := async <T>(execution: CaseExecution,
 type RunScope = CleanupScope & { readonly kind: "run" }
 
 /** @internal Construct the cleanup scope shared by every case in one run. */
-export create_run_scope := (): RunScope =>
-  scope := create_cleanup_scope()
+export create_run_scope := (cleanup_limit_ms?: number): RunScope =>
+  scope := create_cleanup_scope cleanup_limit_ms
   Object.assign scope, { kind: "run" as const }
 
-create_attempt_scope := (identity: AttemptIdentity, deadline: Deadline): AttemptScope =>
-  scope := create_cleanup_scope()
+create_attempt_scope := (
+  identity: AttemptIdentity, deadline: Deadline, cleanup_limit_ms?: number
+): AttemptScope =>
+  scope := create_cleanup_scope cleanup_limit_ms
   frozen_identity := Object.freeze { ...identity }
   quiescent .= false
   confirm_quiescent := (): void =>
@@ -145,10 +163,13 @@ create_attempt_scope := (identity: AttemptIdentity, deadline: Deadline): Attempt
   attempt as AttemptScope
 
 /** @internal Construct the state shared by one case and its attempts. */
-export create_case_execution := (limit_ms: number, run: RunScope = create_run_scope()): ManagedCaseExecution =>
+export create_case_execution := (
+  limit_ms: number, run: RunScope = create_run_scope(), cleanup_limit_ms?: number
+): ManagedCaseExecution =>
   controller := new AbortController()
   deadline := create_deadline limit_ms, controller
   active: AttemptScope[] := []
+  completed_cleanup_failures: CleanupFailure[] := []
   stage: ExecutionStage .= "case"
   exclusive_tail: Promise<void> .= Promise.resolve()
 
@@ -170,7 +191,7 @@ export create_case_execution := (limit_ms: number, run: RunScope = create_run_sc
     result
   run_attempt := async <T>(identity: AttemptIdentity,
                             body: (attempt: AttemptScope) => Awaitable<T>): Promise<AttemptCompletion<T>> =>
-    attempt := create_attempt_scope identity, deadline
+    attempt := create_attempt_scope identity, deadline, cleanup_limit_ms
     active.push attempt
     settle_body := async (): Promise<AttemptCompletion<T>["outcome"]> =>
       try
@@ -180,6 +201,7 @@ export create_case_execution := (limit_ms: number, run: RunScope = create_run_sc
         return { status: "rejected", reason }
     outcome := await settle_body()
     cleanup_failures := await attempt.close()
+    completed_cleanup_failures.push ...cleanup_failures
     at := active.indexOf attempt
     active.splice at, 1 if at >= 0
     quiescent := attempt.quiescent
@@ -188,7 +210,7 @@ export create_case_execution := (limit_ms: number, run: RunScope = create_run_sc
     controller.abort() unless controller.signal.aborted
     return
   close_attempts := async (): Promise<CleanupFailure[]> =>
-    failures: CleanupFailure[] := []
+    failures := completed_cleanup_failures.splice 0
     for attempt of [...active].reverse()
       failures.push ...await attempt.close()
     failures

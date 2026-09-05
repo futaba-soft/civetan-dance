@@ -21,7 +21,7 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
         visitor := visitor_plan "Alice"
         run := await make().start_run {}, execution.run
         first := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
-          allocation := await allocate_browser_attempt run, [visitor], scope
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
           context_value := allocation.registry.get visitor.context
           page_value := allocation.registry.get visitor.page
           allocation.settled "passed"
@@ -32,7 +32,7 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
         catch error
           error as any
         second := await execution.run_attempt { ordinal: 1, retry: 1 }, async (scope) ->
-          allocation := await allocate_browser_attempt run, [visitor], scope
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
           context_value := allocation.registry.get visitor.context
           page_value := allocation.registry.get visitor.page
           allocation.settled "passed"
@@ -48,19 +48,37 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
         (first.page_value is second.page_value) should be false
         result.escaped.code should eq "browser-resource-registry-closed"
 
+    context "a multi-visitor primary page", ->
+      it := subject async ->
+        execution := create_case_execution 1_000
+        alice := visitor_plan "Alice"
+        bob := visitor_plan "Bob"
+        run := await make().start_run {}, execution.run
+        completion := await execution.run_attempt { ordinal: 2, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [alice, bob], bob.page, scope
+          selected := allocation.driver.raw_runtime(allocation.registry).page
+          expected := allocation.registry.get bob.page
+          allocation.settled "passed"
+          { selected, expected }
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "uses the declared primary for scenario-default operations", (result: any) ->
+        (result.selected is result.expected) should be true
+
     context "run invalidation", ->
       it := subject async ->
         execution := create_case_execution 1_000
         visitor := visitor_plan "Alice"
         run := await make().start_run {}, execution.run
         first := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
-          allocation := await allocate_browser_attempt run, [visitor], scope
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
           browser := allocation.driver.raw_runtime(allocation.registry).browser
           allocation.settled "passed"
           browser
         await run.invalidate new Error "browser crashed"
         second := await execution.run_attempt { ordinal: 1, retry: 1 }, async (scope) ->
-          allocation := await allocate_browser_attempt run, [visitor], scope
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
           browser := allocation.driver.raw_runtime(allocation.registry).browser
           allocation.settled "passed"
           browser
@@ -76,7 +94,7 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
         visitor := visitor_plan "Alice"
         run := await make().start_run {}, execution.run
         completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
-          allocation := await allocate_browser_attempt run, [visitor], scope
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
           allocation.settled "passed"
           allocation
         allocation := (completion.outcome as any).value

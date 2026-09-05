@@ -12,6 +12,16 @@ import {
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
 
+# Browser execution-contract review regression list:
+# [x] 1. multi-visitor primary reaches the driver and scenario-default resolution
+# [x] 2. each cleanup entry is bounded and a wedged close cannot block older cleanup
+# [x] 3. raw/predicate/freeze/dispose awaits race their local deadline and abort signal
+# [x] 4. composite disposal failure remains secondary to the trigger/capture failure
+# [x] 5. browser matchers in one CaseExecution run through exclusive()
+# [x] 6. from_binding ref, binding state, and ArmRecord.mode agree; fake timing is honest
+# [x] 7. event/stream complement overrides are rejected during construction
+# [x] 8. capture event and ResourceRef kind agree in IR and fake resources
+
 # S4 TDD list:
 # [x] plan の間に driver が 1 回も呼ばれない
 # [x] observer が全部、最初の action より前に arm される
@@ -57,6 +67,47 @@ import { create_case_execution, run_with_execution } from "../dist/execution.js"
 # [x] nested/empty/non-browser all_of diagnostics are fixed in browser-ir.spec.civet
 
 describe "browser executor", ->
+  context "two browser matchers in one case execution", ->
+    it := subject async ->
+      execution := create_case_execution 1_000
+      events: string[] := []
+      started: (() => void) | undefined .= undefined
+      release: (() => void) | undefined .= undefined
+      first_started := new Promise<void> (resolve) -> started = resolve
+      gate := new Promise<void> (resolve) -> release = resolve
+      run_one := (ordinal: number, label: string, wait: boolean) ->
+        visitor := visitor_plan label
+        action := raw_action `${label} action`, async ->
+          events.push `${label} start`
+          started!() if wait
+          await gate if wait
+          events.push `${label} end`
+        expected := expectation(
+          state_observation<boolean>(visitor.page, `${label} ready`)
+          predicate<boolean>("ready", -> true)
+          driver_assertion: { kind: "visible" }
+        )
+        fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
+        run_with_execution execution, ->
+          execution.run_attempt { ordinal, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, [action])
+              expected, fake, attempt
+            )
+      first := run_one 50, "first", true
+      await first_started
+      second := run_one 51, "second", false
+      await new Promise<void> (resolve) -> setTimeout resolve, 20
+      before_release := [...events]
+      release!()
+      await Promise.all [first, second]
+      await execution.run.close()
+      { before_release, events }
+
+    it "serializes the second scenario behind the first", (result: any) ->
+      result.before_release should eq ["first start"]
+      result.events should eq ["first start", "first end", "second start", "second end"]
+
   context "all_of execution", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
@@ -295,6 +346,26 @@ describe "browser executor", ->
       budgets := result.budgets.map((entry: any) -> entry.op)
       (budgets.indexOf("act") < budgets.lastIndexOf("wait")) should eq true
 
+    context "with a pending predicate", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        observed := event_observation<string> visitor.page, "pending event predicate"
+        expected := expectation observed,
+          predicate<string>("never returns", -> new Promise<boolean> => return),
+          timeout: 20
+        fake := create_fake_browser_driver {
+          observers: { "pending event predicate": { value: "seen", fire: "wait" } }
+        }
+        execution := create_case_execution 0
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 46, retry: 0 }, (attempt) ->
+            execute_browser_matcher (-> scenario [visitor], visitor.page, []), expected, fake, attempt
+        execution.abort()
+        (completion.outcome as any).value
+
+      it "stops at its local deadline", (result: any) ->
+        result.failures[0].error.code should eq "browser-expectation-timeout"
+
   context "a scenario stream window", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
@@ -322,6 +393,44 @@ describe "browser executor", ->
       result.frozen_before_settle should eq true
       operations := result.transcript.map((entry: any) -> entry.op)
       (operations.indexOf("act") < operations.indexOf("freeze")) should eq true
+
+    context "when freeze never settles", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        observed := stream_observation<string[]> visitor.page, "pending freeze"
+        expected := expectation observed, predicate<string[]>("empty", -> true), timeout: 20
+        fake := create_fake_browser_driver {
+          observers: { "pending freeze": { value: [], fire: "never" } }
+        }
+        execution := create_case_execution 0
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 47, retry: 0 }, (attempt) ->
+            execute_browser_matcher (-> scenario [visitor], visitor.page, []), expected, fake, attempt
+        execution.abort()
+        (completion.outcome as any).value
+
+      it "stops the freeze await at its local deadline", (result: any) ->
+        result.failures[0].error.code should eq "browser-expectation-timeout"
+
+    context "with a pending predicate", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        observed := stream_observation<string[]> visitor.page, "pending stream predicate"
+        expected := expectation observed,
+          predicate<string[]>("never returns", -> new Promise<boolean> => return),
+          timeout: 20
+        fake := create_fake_browser_driver {
+          observers: { "pending stream predicate": { value: [], fire: "freeze" } }
+        }
+        execution := create_case_execution 0
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 48, retry: 0 }, (attempt) ->
+            execute_browser_matcher (-> scenario [visitor], visitor.page, []), expected, fake, attempt
+        execution.abort()
+        (completion.outcome as any).value
+
+      it "stops at its local deadline", (result: any) ->
+        result.failures[0].error.code should eq "browser-expectation-timeout"
 
     context "with an explicit duration", ->
       it := subject async ->
@@ -377,6 +486,35 @@ describe "browser executor", ->
       result.result.pass should eq true
       result.transcript.filter((entry: any) -> entry.op is "read").length should eq 2
       result.transcript.filter((entry: any) -> entry.op is "assert").length should eq 0
+
+    context "with an unlimited case and a pending predicate", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        observed := state_observation<boolean> visitor.page, "pending predicate"
+        expected := expectation observed,
+          predicate<boolean>("never returns", -> new Promise<boolean> => return),
+          timeout: 20
+        fake := create_fake_browser_driver { reads: { "pending predicate": [true] } }
+        execution := create_case_execution 0
+        work := run_with_execution execution, ->
+          execution.run_attempt { ordinal: 42, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, [])
+              expected, fake, attempt
+            )
+        completed := work.then (completion) =>
+          result := (completion.outcome as any).value
+          { kind: "completed", result }
+        guard := new Promise<any> (resolve) ->
+          setTimeout (-> resolve { kind: "guard" }), 80
+        winner := await Promise.race [completed, guard]
+        execution.abort()
+        winner
+
+      it "fails at the 20ms expectation deadline", (winner: any) ->
+        winner.kind should eq "completed"
+        winner.result.pass should eq false
+        winner.result.failures[0].error.code should eq "browser-expectation-timeout"
 
   context "a continuous state window", ->
     it := subject async ->
@@ -678,6 +816,51 @@ describe "browser executor", ->
       relevant.slice(0, 5) should eq ["capture-arm", "act", "capture-wait", "bind", "capture-dispose"]
       relevant.filter((op: string) -> op is "act").length should eq 1
 
+    context "when capture and disposal both fail", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        popup := resource_ref<object, "page"> "page", "receipt"
+        wait_error := new Error "popup capture failed"
+        dispose_error := new Error "popup disposal failed"
+        capture := capture_action "popup", popup, atomic_action({ kind: "reload" })
+        fake := create_fake_browser_driver {
+          captures: {
+            [capture.description]: { fail_wait: wait_error, fail_dispose: dispose_error }
+          }
+        }
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 43, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, [capture]), [], fake, attempt
+        await execution.run.close()
+        prepared := (completion.outcome as any).value
+        prepared.failure.error
+
+      it "keeps the capture error primary and disposal secondary", (failure: any) ->
+        failure.cause.message should eq "popup capture failed"
+        failure.cleanup_failures.map((error: Error) -> error.message) should eq [
+          "popup disposal failed"
+        ]
+
+    context "when disposal never settles", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        popup := resource_ref<object, "page"> "page", "slow disposal"
+        capture := capture_action "popup", popup, atomic_action({ kind: "reload" }),
+          timeout_ms: 20
+        fake := create_fake_browser_driver {
+          captures: { [capture.description]: { hang_dispose: true } }
+        }
+        execution := create_case_execution 0
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 49, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, [capture]), [], fake, attempt
+        execution.abort()
+        (completion.outcome as any).value
+
+      it "fails the action at its local deadline", (prepared: any) ->
+        prepared.failure.error.cause.code should eq "browser-action-timeout"
+
   context "a dialog handler", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
@@ -815,6 +998,31 @@ describe "browser executor", ->
       armed.arm.mode should eq "ancestor-buffer-before-scenario"
       result.prepared.steps[0].detail.includes("ancestor-buffer-before-scenario") should eq true
 
+  context "a from_binding window for a different reference", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      observed_ref := resource_ref<object, "response"> "response", "observed response"
+      other_ref := resource_ref<object, "response"> "response", "other response"
+      observed := event_observation<string>(
+        observed_ref, "mismatched binding window",
+        from_binding_window(other_ref, { kind: "first-match-or-deadline" })
+      )
+      expected := expectation observed, predicate<string>("matches", -> true)
+      fake := create_fake_browser_driver {
+        ancestor_observations: ["mismatched binding window"]
+        observers: { "mismatched binding window": { value: "early", fire: "arm" } }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 44, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page, []), [expected], fake, attempt
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "rejects the window regardless of the reported before-scenario mode", (prepared: any) ->
+      prepared.failure.error.code should eq "browser-observation-window-unavailable"
+      prepared.failure.error.message should include "from_binding"
+
   context "an observation that starts when its scope is bound", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
@@ -837,6 +1045,30 @@ describe "browser executor", ->
     it "records after-binding and explains that boundary in the step", (result: any) ->
       result.prepared.observers.get(result.observation).arm.mode should eq "after-binding"
       result.prepared.steps[0].detail.includes("after-binding") should eq true
+
+    context "when a driver falsely reports an early arm", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        response := resource_ref<object, "response"> "response", "late response"
+        window := from_binding_window response, { kind: "first-match-or-deadline" }
+        observed := event_observation<string> response, "lying response", window
+        expected := expectation observed, predicate<string>("ok", -> true)
+        fake := create_fake_browser_driver {
+          observers: {
+            "lying response": {
+              value: "ok", fire: "binding", reported_mode: "direct-before-scenario"
+            }
+          }
+        }
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 45, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, []), [expected], fake, attempt
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "rejects the impossible transcript", (prepared: any) ->
+        prepared.failure.error.code should eq "browser-observation-window-unavailable"
 
   context "a raw action output boundary", ->
     it := subject async ->
@@ -874,6 +1106,26 @@ describe "browser executor", ->
       it "preserves the thrown value as the action failure cause", (result: any) ->
         (result.prepared.failure.error.cause is result.original) should eq true
         result.prepared.failure.error.cause.message should eq "raw library failed"
+
+    context "when the callback never settles", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        local_aborted .= false
+        action := raw_action "pending raw callback", ((runtime) ->
+          runtime.signal.addEventListener "abort", (-> local_aborted = true), once: true
+          new Promise<void> => return
+        ), timeout_ms: 20
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 0
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 52, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, [action]), [], fake, attempt
+        execution.abort()
+        { prepared: (completion.outcome as any).value, local_aborted }
+
+      it "aborts the local signal and fails the action at its deadline", (result: any) ->
+        result.local_aborted should eq true
+        result.prepared.failure.error.cause.code should eq "browser-action-timeout"
 
   context "an action timeout override", ->
     it := subject async ->

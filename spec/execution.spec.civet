@@ -99,6 +99,25 @@ describe "core execution capsule", ->
 
       it "does not run that cleanup", (calls) -> calls should eq 0
 
+    context "when the first LIFO entry never settles", ->
+      it := subject async ->
+        scope := create_cleanup_scope 20
+        order: string[] := []
+        scope.defer (=> order.push "older"; return), label: "older artifact cleanup"
+        scope.defer (=> new Promise<void> => return), label: "wedged context close"
+        closed := scope.close().then (failures) => ({ kind: "closed", failures })
+        guard := new Promise<any> (resolve) ->
+          setTimeout (-> resolve { kind: "guard", failures: [] }), 80
+        result := await Promise.race [closed, guard]
+        { result, order }
+
+      it "times out that entry and continues with older cleanup", ({ result, order }: any) ->
+        result.kind should eq "closed"
+        order should eq ["older"]
+        result.failures.length should eq 1
+        result.failures[0].label should eq "wedged context close"
+        result.failures[0].error.code should eq "cleanup-timeout"
+
   context "an attempt and its run", ->
     it := subject async ->
       execution := create_case_execution 0
