@@ -9,6 +9,7 @@ import {
   scenario_event_window, scenario_stream_window, from_binding_window,
   after_scenario_window, continuous_window,
   state_observation, event_observation, stream_observation, predicate, expectation, all_of,
+  observation_query_key,
   visitor_plan, scenario, does,
 } from "../dist/browser-ir.js"
 
@@ -214,17 +215,46 @@ describe "browser IR", ->
         message should include "download"
 
   context "observations and expectations", ->
+    context "closed observation queries", ->
+      it := subject ->
+        page := resource_ref<unknown, "page"> "page", "main"
+        save := target { kind: "role", role: "button", name: text_pattern("Save") }
+        diagnose := (make: () -> unknown) ->
+          try
+            make()
+            "accepted"
+          catch error
+            (error as Error).message
+        {
+          state: diagnose -> state_observation save, { kind: "mystery" } as any, "unknown state"
+          event: diagnose -> event_observation page, { kind: "navigation" } as any, "unknown event"
+          stream: diagnose -> stream_observation page, { kind: "trace" } as any, "unknown stream"
+          wrong_scope: diagnose -> state_observation page, { kind: "visible" }, "page visibility"
+          bad_filter: diagnose -> event_observation page,
+            { kind: "request", method: 42 } as any, "bad request"
+        }
+
+      it "rejects unknown query kinds and impossible state scopes at construction", (messages: any) ->
+        messages.state should include "state observation query"
+        messages.event should include "event observation query"
+        messages.stream should include "stream observation query"
+        messages.wrong_scope should include "target"
+        messages.bad_filter should include "method"
+
     it := subject async ->
       page := resource_ref<unknown, "page"> "page", "main"
       response := resource_ref<unknown, "response"> "response", "save response"
       closes: any := { kind: "duration", for_ms: 250 }
       binding := from_binding_window response, closes
       closes.for_ms = 999
-      state := state_observation<string> page, "page title", after_scenario_window()
+      state := state_observation<string> page, { kind: "title" }, "page title", after_scenario_window()
       save := target { kind: "role", role: "button", name: text_pattern("Save") }
-      target_state := state_observation<boolean> save, "save button is visible"
-      event := event_observation<unknown> page, "a download", scenario_event_window()
-      stream := stream_observation<unknown[]> page, "console messages", scenario_stream_window()
+      target_state := state_observation<boolean> save, { kind: "visible" }, "save button is visible"
+      event := event_observation<unknown> page, { kind: "download", filename: text_pattern("report.csv") },
+        "a download", scenario_event_window()
+      stream := stream_observation<unknown[]> page,
+        { kind: "console", level: "error", message: regex_pattern(/failed/gi) },
+        "console messages", scenario_stream_window()
       continuous := continuous_window 500
       tested .= 0
       wanted := predicate<string> "equal Saved", (value) => tested++; value is "Saved"
@@ -235,7 +265,7 @@ describe "browser IR", ->
       event_expectation := expectation event, predicate("matches download", => true)
       stream_expectation := expectation stream, predicate("has no errors", => true)
       invalid_window := try
-        state_observation page, "invalid state", scenario_event_window() as any
+        state_observation page, { kind: "title" }, "invalid state", scenario_event_window() as any
         "accepted"
       catch error
         (error as Error).message
@@ -264,6 +294,14 @@ describe "browser IR", ->
       }
       result.event.temporal should eq "event"
       result.stream.temporal should eq "stream"
+      result.state.query should eq { kind: "title" }
+      result.target_state.query should eq { kind: "visible" }
+      result.event.query.kind should eq "download"
+      result.event.query.filename should eq { kind: "exact", value: "report.csv" }
+      result.stream.query.kind should eq "console"
+      result.stream.query.message.value.source should eq "failed"
+      Object.isFrozen(result.event.query.filename) should be true
+      observation_query_key(result.stream.query) should eq "console|level=error|message=regex:/failed/gi"
       result.continuous should eq {
         kind: "continuous", starts: "scenario-complete", for_ms: 500
       }
@@ -294,9 +332,9 @@ describe "browser IR", ->
         page := resource_ref<unknown, "page"> "page", "main"
         diagnose := (temporal: "event" | "stream") ->
           observed := if temporal is "event"
-            event_observation<string> page, "request"
+            event_observation<string> page, { kind: "request" }, "request"
           else
-            stream_observation<string[]> page, "requests"
+            stream_observation<string[]> page, { kind: "request" }, "requests"
           try
             expectation observed as any, predicate<any>("matches", -> true),
               negation: { kind: "complement" }
@@ -354,7 +392,7 @@ describe "browser IR", ->
   context "all_of diagnostics", ->
     it := subject ->
       page := resource_ref<unknown, "page"> "page", "main"
-      one := expectation state_observation(page, "title"), predicate("is Saved", -> true)
+      one := expectation state_observation(page, { kind: "title" }, "title"), predicate("is Saved", -> true)
       combined := all_of one
       diagnose := (make: () -> unknown) ->
         try

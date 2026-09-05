@@ -374,9 +374,11 @@ export documentation := (out: Out, style: Style): Reporter =>
     browser := f?.browser
     told_then .= false
     if browser
-      actions := browser.steps.filter (step) => step.kind is "action" or step.kind is "raw"
+      actions := browser.steps.filter (step) => step.kind is "action" or
+        (step.kind is "raw" and step.id.startsWith("action-"))
       observations := browser.steps.filter (step) =>
-        step.kind is "observation" or step.kind is "expectation"
+        step.kind is "observation" or step.kind is "expectation" or
+          (step.kind is "raw" and step.id.startsWith("expectation-"))
       symbol := (step: BrowserStepRecord): string =>
         step.status is "passed" ? "✓" : step.status is "failed" ? "✗" :
           step.status is "armed" ? "○" : "-"
@@ -390,7 +392,7 @@ export documentation := (out: Out, style: Style): Reporter =>
         return false unless steps.length
         out.line `${p}  ${heading}`
         for step of steps
-          text := if step.kind is "expectation" and step.status is "skipped"
+          text := if step.id.startsWith("expectation-") and step.status is "skipped"
             "remaining expectations were not judged"
           else
             step.text

@@ -31,6 +31,8 @@ type BrowserContext = Awaited<ReturnType<Browser["newContext"]>>
 type Page = Awaited<ReturnType<BrowserContext["newPage"]>>
 type Locator = ReturnType<Page["locator"]>
 type Expect = (typeof import("playwright/test"))["expect"]
+type Emitter = { on(event: string, listener: (...args: any[]) => void): unknown,
+  off(event: string, listener: (...args: any[]) => void): unknown }
 
 export type BrowserName = "chromium" | "firefox" | "webkit"
 
@@ -80,6 +82,75 @@ pattern_of := (pattern: TextPattern): { value: string | RegExp, exact: boolean }
   return { value: pattern.value, exact: true } if pattern.kind is "exact"
   return { value: pattern.value, exact: false } if pattern.kind is "contains"
   { value: new RegExp(pattern.value.source, pattern.value.flags), exact: false }
+
+matches_text := (pattern: TextPattern | undefined, actual: string): boolean =>
+  return true unless pattern
+  return actual is pattern.value if pattern.kind is "exact"
+  return actual.includes(pattern.value) if pattern.kind is "contains"
+  new RegExp(pattern.value.source, pattern.value.flags).test actual
+
+method_value := (value: any, method: string): any =>
+  member := value?.[method]
+  typeof member is "function" ? member.call(value) : member
+
+query_event_name := (kind: string): string =>
+  return "pageerror" if kind is "page-error"
+  return "framereceived" if kind is "websocket-frame"
+  kind
+
+query_matches := (query: EventObservation<unknown>["query"] |
+                  StreamObservation<unknown>["query"], value: any): boolean =>
+  if query.kind is "request"
+    method := String method_value(value, "method")
+    url := String method_value(value, "url")
+    return false if query.method is not undefined and method.toUpperCase() is not query.method.toUpperCase()
+    return matches_text query.url, url
+  if query.kind is "response"
+    status := Number method_value(value, "status")
+    url := String method_value(value, "url")
+    return false if query.status is not undefined and status is not query.status
+    return matches_text query.url, url
+  if query.kind is "download"
+    return matches_text query.filename, String method_value(value, "suggestedFilename")
+  if query.kind is "websocket"
+    return matches_text query.url, String method_value(value, "url")
+  if query.kind is "console"
+    return false if query.level is not undefined and String(method_value(value, "type")) is not query.level
+    return matches_text query.message, String method_value(value, "text")
+  true
+
+matches_option := (wanted: unknown, actual: string): boolean =>
+  return true if wanted is undefined
+  return actual.includes(wanted) if typeof wanted is "string"
+  if wanted instanceof RegExp
+    return new RegExp(wanted.source, wanted.flags).test actual
+  matches_text wanted as TextPattern, actual
+
+capture_matches := (action: CaptureAction, value: any): boolean =>
+  options := action.options as Record<string, unknown>
+  if action.event is "response"
+    request := method_value value, "request"
+    method := String method_value(request, "method")
+    status := Number method_value(value, "status")
+    return false if options.method is not undefined and
+      method.toUpperCase() is not String(options.method).toUpperCase()
+    return false if options.status is not undefined and status is not Number(options.status)
+    return matches_option options.url, String method_value(value, "url")
+  if action.event is "download"
+    return matches_option options.filename, String method_value(value, "suggestedFilename")
+  matches_option options.url, String method_value(value, "url")
+
+with_budget_timeout := <T>(promise: Promise<T>, budget: OperationBudget,
+                            failure: () => Error): Promise<T> =>
+  timeout := budget.timeout_ms
+  return promise unless timeout is not undefined
+  new Promise<T> (resolve, reject) =>
+    timer := setTimeout (=> reject failure()), Math.max(0, timeout)
+    promise.then(
+      (value) => clearTimeout(timer); resolve value
+      (error) => clearTimeout(timer); reject error
+    )
+    return
 
 type Scope = Page | Locator
 
@@ -325,28 +396,310 @@ attempt_driver := (
       { pass: false, detail: detail ?? "the browser assertion failed" }
   read := async <T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T> =>
     open "read browser state"
-    void budget
     scope := observation.scope
+    query := observation.query
     if scope.kind is "target"
       locator := locator_of scope_for(scope.target.scope), scope.target.recipe
-      return (await locator.count()) as unknown as T
-    (registry.get(scope.ref) as Page).url() as unknown as T
-  arm := <T>(
+      return (await locator.isVisible()) as unknown as T if query.kind is "visible"
+      return (await locator.textContent({ timeout: budget.timeout_ms })) as unknown as T if query.kind is "text"
+      return (await locator.inputValue({ timeout: budget.timeout_ms })) as unknown as T if query.kind is "value"
+      return (await locator.count()) as unknown as T if query.kind is "count"
+      return (await locator.isChecked({ timeout: budget.timeout_ms })) as unknown as T if query.kind is "checked"
+      return (await locator.isEnabled({ timeout: budget.timeout_ms })) as unknown as T if query.kind is "enabled"
+      return (await locator.ariaSnapshot({ timeout: budget.timeout_ms })) as unknown as T
+    page := registry.get(scope.ref) as Page
+    return page.url() as unknown as T if query.kind is "url"
+    (await page.title()) as unknown as T
+  arm := async <T>(
     observation: EventObservation<T> | StreamObservation<T>, registry_: ResourceRegistry,
     budget: OperationBudget
   ): Promise<ArmedObserver<T>> =>
-    void registry_
     void budget
-    unsupported `the ${observation.temporal} observation ${JSON.stringify observation.description}`
-  arm_capture := <T>(action: CaptureAction, budget: OperationBudget): Promise<ArmedCapture<T>> =>
+    open "arm an observation"
+    scope := observation.scope
+    unless scope.kind is "resource"
+      throw new BrowserDriverDiagnostic "browser-observation-scope-invalid",
+        `event and stream observation ${JSON.stringify observation.description} needs a resource scope`
+    query := observation.query
+    ref := scope.ref
+    direct := registry_.has ref
+    mode: ArmedObserver<T>["arm"]["mode"] .= "after-binding"
+    if direct
+      mode = "direct-before-scenario"
+    else if observation.window.kind is not "from-binding"
+      mode = "ancestor-buffer-before-scenario"
+    disposed .= false
+    frozen .= false
+    listeners: { source: Emitter, event: string, listener: (...args: any[]) => void }[] := []
+    candidates: { value: unknown, owner: unknown }[] := []
+    values: unknown[] := []
+    scope_native: unknown .= direct ? registry_.get(ref) : undefined
+    release: ((value: T) => void) | undefined .= undefined
+    result := new Promise<T> (resolve) => release = resolve
+    settled .= false
+    finish := (value: unknown): void =>
+      return if settled or disposed
+      settled = true
+      release! value as T
+      return
+    belongs := (value: unknown, owner: unknown): boolean =>
+      scope_native is undefined or value is scope_native or owner is scope_native
+    accept := (value: unknown, owner: unknown): void =>
+      return if disposed or frozen or not query_matches(query, value)
+      if scope_native is undefined
+        candidates.push { value, owner }
+        return
+      return unless belongs value, owner
+      if observation.temporal is "event"
+        finish value
+      else
+        values.push value
+      return
+    owner_of := (value: any, fallback: unknown): unknown =>
+      try
+        return value if query.kind is "popup"
+        return method_value(method_value(value, "frame"), "page") if query.kind is "request"
+        if query.kind is "response"
+          request := method_value value, "request"
+          return method_value method_value(request, "frame"), "page"
+        page := method_value value, "page"
+        return page ?? fallback
+      catch
+        fallback
+    listen := (source: unknown, event: string, owner: unknown = source): boolean =>
+      emitter := source as Emitter
+      return false unless emitter and typeof (emitter as any).on is "function" and
+        typeof (emitter as any).off is "function"
+      listener := (value: unknown): void => accept value, owner_of(value, owner)
+      emitter.on event, listener
+      listeners.push { source: emitter, event, listener }
+      true
+    attach_direct := (native: unknown): boolean =>
+      if query.kind is "websocket-frame"
+        return listen(native, "framereceived", native) if ref.kind is "websocket"
+        emitter := native as Emitter
+        return false unless emitter and typeof (emitter as any).on is "function" and
+          typeof (emitter as any).off is "function"
+        socket_listener := (socket: unknown): void => listen socket, "framereceived", native
+        emitter.on "websocket", socket_listener
+        listeners.push { source: emitter, event: "websocket", listener: socket_listener }
+        return true
+      event := if ref.kind is "context" and query.kind is "popup"
+        "page"
+      else if ref.kind is "context" and query.kind is "page-error"
+        "weberror"
+      else
+        query_event_name query.kind
+      listen native, event, native
+    attach_page := (page: Page): void =>
+      if query.kind is "request" or query.kind is "response" or query.kind is "websocket"
+        return
+      if query.kind is "websocket-frame"
+        socket_listener := (socket: unknown): void =>
+          owner := ref.kind is "websocket" ? socket : page
+          listen socket, "framereceived", owner
+          return
+        ;(page as unknown as Emitter).on "websocket", socket_listener
+        listeners.push { source: page as unknown as Emitter, event: "websocket", listener: socket_listener }
+        return
+      listen page, query_event_name(query.kind), page
+      return
+    attach_ancestors := (): void =>
+      if query.kind is "request" or query.kind is "response" or query.kind is "websocket"
+        for context of contexts.values()
+          listen context, query_event_name(query.kind), context
+        return
+      for page of pages.values()
+        attach_page page
+      for context of contexts.values()
+        on_page := (page: Page): void =>
+          if query.kind is "popup"
+            accept page, page
+          else
+            attach_page page
+          return
+        ;(context as unknown as Emitter).on "page", on_page
+        listeners.push { source: context as unknown as Emitter, event: "page", listener: on_page }
+      return
+    if direct
+      unless attach_direct scope_native
+        throw new BrowserDriverDiagnostic "browser-observation-scope-invalid",
+          `observation ${JSON.stringify observation.description} cannot listen on a bound ${ref.kind} resource`
+    else if mode is "ancestor-buffer-before-scenario"
+      attach_ancestors()
+    binding := registry_.on_bind ref, (native) =>
+      scope_native = native
+      attach_direct native if mode is "after-binding"
+      accept native, native if query.kind is ref.kind
+      buffered := [...candidates]
+      candidates.length = 0
+      for candidate of buffered
+        accept candidate.value, candidate.owner
+      return
+    # The contract hands `wait` a budget because only the backend knows how to stop waiting.
+    # Returning the bare promise let an event that never arrives run out the whole case.
+    wait := (wait_budget: OperationBudget): Promise<T> =>
+      timeout := wait_budget.timeout_ms
+      signal := wait_budget.signal
+      return result if timeout is undefined and not signal
+      new Promise<T> (resolve, reject) =>
+        done .= false
+        timer: ReturnType<typeof setTimeout> | undefined .= undefined
+        give_up := (why: string): void =>
+          return if done
+          done = true
+          clearTimeout timer if timer is not undefined
+          signal?.removeEventListener "abort", aborted
+          reject new BrowserDriverDiagnostic("browser-observation-timeout",
+            `${observation.description} ${why}`)
+          return
+        aborted := (): void => give_up "was abandoned before it matched"
+        timer = setTimeout (=> give_up "did not match in time"), timeout if timeout is not undefined
+        signal?.addEventListener "abort", aborted, once: true
+        result.then (value) =>
+          return if done
+          done = true
+          clearTimeout timer if timer is not undefined
+          signal?.removeEventListener "abort", aborted
+          resolve value
+          return
+        return
+    freeze := (): T =>
+      if observation.temporal is "event"
+        return result as unknown as T
+      frozen = true
+      stable := Object.freeze [...values]
+      finish stable
+      stable as T
+    dispose := (): void =>
+      return if disposed
+      disposed = true
+      binding.cancel()
+      for item of listeners
+        item.source.off item.event, item.listener
+      listeners.length = 0
+      return
+    arm := Object.freeze { observation: observation.description, mode }
+    { arm, wait, freeze, dispose }
+  arm_capture := async <T>(action: CaptureAction, budget: OperationBudget): Promise<ArmedCapture<T>> =>
+    open "arm a capture"
+    event := action.event
+    emitter := primary as unknown as Emitter
+    disposed .= false
+    release: ((value: T) => void) | undefined .= undefined
+    pending := new Promise<T> (resolve) => release = resolve
+    listener := (value: any): void =>
+      return unless capture_matches action, value
+      emitter.off event, listener
+      kind := event is "popup" ? "page" as const : event
+      release! identify_browser_resource(value, kind) as T
+      return
+    # Creating the promise and installing the listener is the waitForEvent-equivalent arm;
+    # no await occurs before the executor runs the trigger.
+    emitter.on event, listener
+    wait := (wait_budget: OperationBudget): Promise<T> => with_budget_timeout pending, wait_budget, =>
+      new BrowserDriverDiagnostic "browser-capture-missing",
+        `capture ${JSON.stringify action.description} observed no matching ${event}`
+    dispose := (): void =>
+      return if disposed
+      disposed = true
+      emitter.off event, listener
+      return
     void budget
-    unsupported `the capture ${JSON.stringify action.description}`
-  arm_dialog := (action: HandlerAction, budget: OperationBudget): Promise<ArmedDialog> =>
+    { wait, dispose }
+  arm_dialog := async (action: HandlerAction, budget: OperationBudget): Promise<ArmedDialog> =>
+    open "arm a dialog handler"
+    emitter := primary as unknown as Emitter
+    disposed .= false
+    count .= 0
+    first: unknown .= undefined
+    unexpected: unknown .= undefined
+    release: ((dialog: unknown) => void) | undefined .= undefined
+    seen := new Promise<unknown> (resolve) => release = resolve
+    responses: Promise<void>[] := []
+    listener := (dialog: any): void =>
+      count++
+      if count is 1
+        first = dialog
+        release! dialog
+        response := if action.handler is "dismiss-dialog"
+          Promise.resolve dialog.dismiss()
+        else if action.handler is "answer-dialog"
+          Promise.resolve dialog.accept(action.options.answer as string)
+        else
+          Promise.resolve dialog.accept()
+        responses.push response
+      else
+        unexpected = dialog
+        # Never leave an unexpected modal blocking the page while its diagnostic is retained.
+        responses.push Promise.resolve(dialog.dismiss()).catch => return
+      return
+    emitter.on "dialog", listener
+    wait := (wait_budget: OperationBudget): Promise<unknown> => with_budget_timeout seen, wait_budget, =>
+      new BrowserDriverDiagnostic "browser-dialog-missing",
+        `dialog handler ${action.description} observed no dialog`
+    respond := async (_dialog: unknown, _action: HandlerAction,
+                      _respond_budget: OperationBudget): Promise<void> =>
+      await Promise.all responses
+      return
+    verify_single := async (_verify_budget: OperationBudget): Promise<void> =>
+      await Promise.resolve()
+      if unexpected
+        throw new BrowserDriverDiagnostic "browser-dialog-unexpected",
+          `dialog handler ${action.description} observed an unexpected second dialog`
+      return
+    dispose := (): void =>
+      return if disposed
+      disposed = true
+      emitter.off "dialog", listener
+      return
     void budget
-    unsupported `the dialog handler ${JSON.stringify action.description}`
-  mutate := (action: RuntimeMutationAction, budget: OperationBudget): Promise<void> =>
+    { wait, respond, verify_single, dispose }
+  mutate := async (action: RuntimeMutationAction, budget: OperationBudget): Promise<void> =>
+    open "mutate browser runtime"
+    context := primary.context()
+    options := action.options as Record<string, any>
+    if action.mutation is "route"
+      url := options.url ?? "**/*"
+      handler := if typeof options.handler is "function"
+        options.handler
+      else
+        async (route: any): Promise<void> =>
+          if options.abort
+            await route.abort options.abort is true ? undefined : options.abort
+          else if options.fulfill
+            await route.fulfill options.fulfill
+          else
+            await route.continue options.continue ?? {}
+          return
+      await context.route url, handler
+      attempt.defer (=> context.unroute(url, handler)), label: `remove route ${action.description}`
+      return
+    if action.mutation is "permissions"
+      await context.grantPermissions options.permissions ?? [], { origin: options.origin }
+      attempt.defer (=> context.clearPermissions()), label: `clear permissions ${action.description}`
+      return
+    if action.mutation is "offline"
+      await context.setOffline !!options.enabled
+      return
+    if action.mutation is "clock"
+      page := primary
+      clock := page.clock
+      operation := options.operation ?? "install"
+      await clock.install(options.value ?? {}) if operation is "install"
+      await clock.setFixedTime(options.value) if operation is "set-fixed-time"
+      await clock.setSystemTime(options.value) if operation is "set-system-time"
+      await clock.pauseAt(options.value) if operation is "pause-at"
+      await clock.fastForward(options.value) if operation is "fast-forward"
+      await clock.runFor(options.value) if operation is "run-for"
+      await clock.resume() if operation is "resume"
+      unless ["install", "set-fixed-time", "set-system-time", "pause-at", "fast-forward", "run-for", "resume"].includes operation
+        throw new BrowserDriverDiagnostic "browser-clock-operation-unsupported",
+          `unsupported clock operation ${JSON.stringify operation}`
+      return
     void budget
-    unsupported `the runtime mutation ${JSON.stringify action.description}`
+    throw new BrowserDriverDiagnostic "browser-mutation-unsupported",
+      `unsupported runtime mutation ${JSON.stringify action.mutation}`
   raw_runtime := (registry_: ResourceRegistry, options?: RawRuntimeOptions): RawBrowserRuntime =>
     open "hand out the raw runtime"
     page := page_for options?.page

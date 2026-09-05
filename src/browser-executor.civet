@@ -1,13 +1,14 @@
 import type { Awaitable } from "./matcher.civet"
 import {
-  type Action, type AllOfExpectation, type Expectation, type Observation, type Scenario, type ScopeRecipe,
+  type Action, type AllOfExpectation, type Expectation, type Observation, type ObservedExpectation,
+  type Scenario, type ScopeRecipe,
   type SourceSpan, type Target,
 } from "./browser-ir.civet"
 import {
   acquire_browser_run, allocate_browser_attempt, DEFAULT_BROWSER_RUN_CONFIGURATION,
   type ArmedObserver, type BrowserAttemptDriver,
   type BrowserAttachment, type BrowserDriver, type BrowserRunConfiguration, type ExpectedResourceBinding,
-  type ResourceRegistry,
+  type DriverAssertion, type ResourceRegistry,
 } from "./browser-driver.civet"
 import {
   current_execution, type AttemptScope, type Deadline, type OperationBudget,
@@ -24,6 +25,7 @@ export interface BrowserStepRecord
   readonly detail?: string
 
 export interface PreparedRun
+  readonly scenario: Scenario
   readonly attempt: BrowserAttemptDriver
   readonly registry: ResourceRegistry
   readonly observers: ReadonlyMap<Observation<unknown>, ArmedObserver<unknown>>
@@ -249,7 +251,7 @@ time_left := (deadline: Deadline, what: string): OperationBudget =>
   deadline.budget()
 
 poll_state := async (
-  prepared: PreparedRun, expected: Expectation<unknown>, polarity: "positive" | "complement",
+  prepared: PreparedRun, expected: ObservedExpectation<unknown>, polarity: "positive" | "complement",
   deadline: Deadline
 ): Promise<void> =>
   observation := expected.observation
@@ -312,6 +314,7 @@ export prepare_browser_run := async (
   await execution.with_stage "prepare", async =>
     observer_index .= 0
     for expected of expectations
+      continue if expected.expectation_kind is "raw"
       observation := expected.observation as Observation<unknown>
       continue if observation.temporal is "state"
       observer_index++
@@ -470,6 +473,7 @@ export prepare_browser_run := async (
     return
   scenario_completed_at := performance.now()
   for expected of expectations
+    continue if expected.expectation_kind is "raw"
     observation := expected.observation as Observation<unknown>
     continue unless observation.temporal is "stream"
     window := observation.window
@@ -491,7 +495,7 @@ export prepare_browser_run := async (
     allocation.settled outcome
     return
   {
-    attempt: allocation.driver, registry: allocation.registry, observers, frozen,
+    scenario: planned, attempt: allocation.driver, registry: allocation.registry, observers, frozen,
     scenario_completed_at, steps, attachments: allocation.attachments, failure, settled
   }
 
@@ -506,14 +510,17 @@ export settle_browser_run := async (
   skip_unjudged := (reason: string): void =>
     expectations.forEach (candidate, index) =>
       expected := candidate as Expectation<unknown>
-      observation := expected.observation
+      target := if expected.expectation_kind is "raw"
+        prepared.scenario.primary.label
+      else
+        observation_target expected.observation
       steps.push {
         id: `expectation-${index + 1}`
-        kind: "expectation"
+        kind: expected.expectation_kind is "raw" ? "raw" : "expectation"
         text: expected.description
         status: "skipped"
         source: expected.source
-        target: observation_target observation
+        target
         detail: `not judged: ${reason}`
       }
     return
@@ -539,12 +546,16 @@ export settle_browser_run := async (
   await execution.with_stage "settle", async =>
     outcomes := await Promise.all expectations.map async (candidate, index) =>
       expected := candidate as Expectation<unknown>
-      observation := expected.observation
       id := `expectation-${index + 1}`
       source := expected.source
-      target := observation_target observation
+      target := if expected.expectation_kind is "raw"
+        prepared.scenario.primary.label
+      else
+        observation_target expected.observation
       expectation_deadline := bounded_deadline parent, expected.timeout
-      assertion: typeof expected.driver_assertion .= expected.driver_assertion
+      assertion: DriverAssertion | undefined .= expected.expectation_kind is "observation"
+        ? expected.driver_assertion
+        : undefined
       # A backend negates by being told to. Where the complement is a different assertion
       # rather than the same one denied — `show` complemented is `hidden`, not "not visible"
       # — the policy names it, and that assertion is then asserted positively. Substituting it
@@ -557,6 +568,22 @@ export settle_browser_run := async (
           assertion = named
           assert_polarity = "positive"
       try
+        if expected.expectation_kind is "raw"
+          scenario := prepared.scenario
+          primary_visitor := scenario.visitors.find (visitor) => visitor.page.id is scenario.primary.id
+          throw new Error "scenario primary page has no visitor context" unless primary_visitor
+          runtime := prepared.attempt.raw_runtime prepared.registry, {
+            page: scenario.primary, context: primary_visitor.context, deadline: expectation_deadline
+          }
+          result := await await_owned (=> expected.run(runtime, polarity)), expectation_deadline,
+            expected.description
+          unless result.pass
+            throw new BrowserExecutorDiagnostic "browser-expectation-failed",
+              result.detail ?? `raw Playwright expectation did not satisfy ${expected.description}`
+          step: BrowserStepRecord := { id, kind: "raw", text: expected.description,
+            status: "passed", source, target }
+          return { step }
+        observation := expected.observation
         if polarity is "complement" and expected.negation.kind is "refused"
           throw new BrowserExecutorDiagnostic "browser-negation-refused", expected.negation.reason
         if observation.temporal is "state"
@@ -579,7 +606,13 @@ export settle_browser_run := async (
           observer := prepared.observers.get observation
           throw new BrowserExecutorDiagnostic("browser-observer-missing",
             `event observation ${JSON.stringify observation.description} was not armed`) unless observer
-          value := await observer.wait time_left(expectation_deadline, expected.description)
+          # Bounded here as well as in the backend: a driver that forgets its budget would
+          # otherwise hold the case open until the case deadline, which is the one failure
+          # that tells a reader nothing about what it was waiting for.
+          value := await await_owned(
+            => observer.wait time_left(expectation_deadline, expected.description)
+            expectation_deadline, expected.description
+          )
           pass := await await_owned (=> expected.predicate.test value), expectation_deadline,
             expected.description
           time_left(expectation_deadline, expected.description)
@@ -614,7 +647,8 @@ export settle_browser_run := async (
         return { step }
       catch error
         detail := plain_text error
-        step: BrowserStepRecord := { id, kind: "expectation", text: expected.description,
+        kind := expected.expectation_kind is "raw" ? "raw" as const : "expectation" as const
+        step: BrowserStepRecord := { id, kind, text: expected.description,
           status: "failed", source, target, detail }
         failure: BrowserExpectationFailure := { expectation: expected, error, step }
         return { step, failure }
