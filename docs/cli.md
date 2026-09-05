@@ -28,8 +28,12 @@ civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [-j <count>]
                               path to a module runtime of your own
       --project <path>       Application root for the adapter (default: current directory)
       --setup <path>         Load a setup module before specs (repeatable)
+      --browser <name>       Run browser specs in chromium, firefox, or webkit. Needs the
+                              playwright package and its browsers
+      --headed               Show the browser rather than running it headless
       --init                 Add the required Civet settings without replacing existing ones
       --globals              With --init, enable globals and add their TypeScript types
+      --browser-globals      With --init, do the same for the browser words
   -h, --help                 Print this and stop
   -v, --version              Print the versions that decide how specs compile, and stop
       --                     Treat all remaining arguments as paths

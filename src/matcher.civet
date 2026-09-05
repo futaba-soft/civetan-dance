@@ -2,7 +2,10 @@ import {
   equals, iterableEquality, typeEquality, sparseArrayEquality, arrayBufferEquality,
   subsetEquality, type Tester,
 } from "./vendor/equals.js"
-import type { CaseExecution, CleanupFailure } from "./execution.civet"
+# Deliberately no import from ./execution.civet. These declarations are published, and the
+# execution capsule's types name AbortSignal, which a consumer without @types/node cannot
+# resolve. What crosses this boundary is described structurally instead, and the browser side
+# — which reaches Node and Playwright types anyway — narrows it back.
 import type { BrowserFailurePayload } from "./reporter.civet"
 
 export type Awaitable<T> = T | Promise<T>
@@ -28,7 +31,7 @@ export interface MatchResult
   readonly expected?: unknown
   readonly detail?: string
   /** Attempt cleanup failures are secondary and never replace the primary detail. */
-  readonly cleanup_failures?: readonly CleanupFailure[]
+  readonly cleanup_failures?: readonly { readonly label: string, readonly error: unknown }[]
   /** Structured browser diagnostics, emitted only when this result fails its case. */
   readonly browser?: BrowserFailurePayload
 
@@ -43,7 +46,8 @@ export interface ActionMatcher
 
 export interface ActionMatchContext
   readonly polarity: "positive" | "complement"
-  readonly execution: CaseExecution
+  /** The running case, as `CaseExecution`. Narrowed by whoever knows that type. */
+  readonly execution: unknown
 
 export MATCH_WITH_CONTEXT: unique symbol := Symbol "civetan.match-with-context"
 

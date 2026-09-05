@@ -130,9 +130,26 @@ npx civetan --help     # show every option
 See the [CLI reference](docs/cli.md) for all options, reporters, timeouts, and
 concurrency settings.
 
+## Browser testing
+
+Specs that drive a browser are written the same way, with Playwright behind them:
+
+```coffee
+it := subject ->
+  visitor().does
+    visit "/profile"
+    click button "Save"
+
+it should show text exactly: "Saved"
+```
+
+The words come from `civetan-dance/browser`, `playwright` is an optional peer dependency, and
+`--browser chromium` picks what runs them. See [Browser testing](docs/browser-testing.md).
+
 ## Documentation
 
 - [Writing specs](docs/writing-specs.md)
+- [Browser testing](docs/browser-testing.md)
 - [Execution modes](docs/execution.md)
 - [CLI reference](docs/cli.md)
 - [JSON reporter contract](docs/json-reporter.md)

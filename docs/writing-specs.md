@@ -102,3 +102,7 @@ it should include_properties name: "Alice"
 Declare an asynchronous prerequisite before any `param`, `given`, or `subject`
 that reads it. Declaring it later causes a runtime error.
 
+## Browser specs
+
+A spec that drives a browser uses the same structure with its own vocabulary. See
+[Browser testing](browser-testing.md).

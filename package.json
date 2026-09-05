@@ -35,6 +35,13 @@
     },
     "./globals": {
       "types": "./dist/globals.d.ts"
+    },
+    "./browser": {
+      "types": "./dist/browser-public.d.ts",
+      "default": "./dist/browser-public.js"
+    },
+    "./browser/globals": {
+      "types": "./dist/browser-globals.d.ts"
     }
   },
   "types": "./dist/public.d.ts",
@@ -42,6 +49,12 @@
     "*": {
       "globals": [
         "./dist/globals.d.ts"
+      ],
+      "browser": [
+        "./dist/browser-public.d.ts"
+      ],
+      "browser/globals": [
+        "./dist/browser-globals.d.ts"
       ]
     }
   },
@@ -92,6 +105,7 @@
     "docs/json-reporter.md",
     "docs/module-runtime.md",
     "docs/writing-specs.md",
+    "docs/browser-testing.md",
     "civetconfig.json",
     "README.md",
     "CHANGELOG.md",
