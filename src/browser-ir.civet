@@ -368,7 +368,9 @@ export at_index := (index: number, options: IndexedTargetOptions): Target<"stric
 export type AtomicCommand =
   { readonly kind: "visit", readonly url: string }
   | { readonly kind: "go-back" | "go-forward" | "reload" }
-  | { readonly kind: "click" | "check" | "uncheck" | "hover",
+  | { readonly kind: "click", readonly target: Target<"strict-one">,
+      readonly mouse_button?: "left" | "right" | "middle" }
+  | { readonly kind: "check" | "uncheck" | "hover",
       readonly target: Target<"strict-one"> }
   | { readonly kind: "fill", readonly target: Target<"strict-one">, readonly value: string }
   | { readonly kind: "select", readonly target: Target<"strict-one">,
@@ -499,8 +501,12 @@ clone_command := (command: AtomicCommand): AtomicCommand =>
   if command.kind is "go-back" or command.kind is "go-forward" or command.kind is "reload"
     kind := command.kind
     return Object.freeze { kind }
-  if command.kind is "click" or command.kind is "check" or command.kind is "uncheck" or
-      command.kind is "hover"
+  if command.kind is "click"
+    target := strict_target command.target, "click"
+    mouse_button := command.mouse_button
+    return Object.freeze { kind: "click" as const, target } unless mouse_button
+    return Object.freeze { kind: "click" as const, target, mouse_button }
+  if command.kind is "check" or command.kind is "uncheck" or command.kind is "hover"
     kind := command.kind
     target := strict_target command.target, kind
     return Object.freeze { kind, target }
@@ -535,8 +541,10 @@ command_description := (command: AtomicCommand): string =>
     return `visit ${JSON.stringify command.url}`
   if command.kind is "go-back" or command.kind is "go-forward" or command.kind is "reload"
     return command.kind
-  if command.kind is "click" or command.kind is "check" or command.kind is "uncheck" or
-      command.kind is "hover"
+  if command.kind is "click"
+    return `click ${command.target.description}` unless command.mouse_button
+    return `${command.mouse_button}-click ${command.target.description}`
+  if command.kind is "check" or command.kind is "uncheck" or command.kind is "hover"
     return `${command.kind} ${command.target.description}`
   if command.kind is "fill"
     return `fill ${JSON.stringify command.value} in ${command.target.description}`
