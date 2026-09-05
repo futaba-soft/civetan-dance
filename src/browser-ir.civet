@@ -1,0 +1,857 @@
+import { fileURLToPath } from "node:url"
+import { relative } from "node:path"
+import { source_lines } from "./source.civet"
+import {
+  MATCHER, MATCH_WITH_CONTEXT, EXECUTION_PLAN, type ActionMatcher, type ActionMatchContext,
+  type Awaitable, type MatchResult,
+} from "./matcher.civet"
+
+/** Pure browser-test descriptors. This module deliberately has no driver dependency. */
+
+export interface SourceSpan
+  readonly file: string
+  readonly line: number
+  readonly column?: number
+  readonly text: string
+
+export type ResourceKind =
+  "visitor" | "browser" | "context" | "page" | "frame"
+  | "download" | "request" | "response" | "websocket" | "worker" | "api-response"
+
+export RESOURCE_REF_TYPE: unique symbol := Symbol "civetan.browser-resource-type"
+
+export interface ResourceRef<T, K extends ResourceKind = ResourceKind>
+  readonly family: "resource-ref"
+  readonly id: symbol
+  readonly label: string
+  readonly kind: K
+  /** T occurs in both positions so references to different resources are invariant. */
+  readonly [RESOURCE_REF_TYPE]: (value: T) => T
+
+export resource_ref := <T = unknown, K extends ResourceKind = ResourceKind>(
+  kind: K, label: string
+): ResourceRef<T, K> =>
+  invariant := (value: T): T => value
+  Object.freeze {
+    family: "resource-ref" as const
+    id: Symbol label
+    label
+    kind
+    [RESOURCE_REF_TYPE]: invariant
+  }
+
+export type Cardinality = "strict-one" | "many"
+
+export type TextPattern =
+  { readonly kind: "exact", readonly value: string }
+  | { readonly kind: "contains", readonly value: string }
+  | { readonly kind: "regex", readonly value: RegExp }
+
+export type TargetRecipe =
+  { readonly kind: "role", readonly role: string, readonly name?: TextPattern }
+  | { readonly kind: "label" | "placeholder" | "alt-text" | "title" | "text",
+      readonly text: TextPattern }
+  | { readonly kind: "test-id", readonly value: string }
+  | { readonly kind: "css" | "xpath", readonly selector: string }
+  | { readonly kind: "filter", readonly base: TargetRecipe, readonly has?: TargetRecipe,
+      readonly has_not?: TargetRecipe, readonly has_text?: TextPattern }
+  | { readonly kind: "same-element",
+      readonly members: readonly [TargetRecipe, TargetRecipe, ...TargetRecipe[]] }
+  | { readonly kind: "one-of",
+      readonly alternatives: readonly [TargetRecipe, TargetRecipe, ...TargetRecipe[]] }
+  | { readonly kind: "first" | "last", readonly base: TargetRecipe }
+  | { readonly kind: "nth", readonly base: TargetRecipe, readonly index: number }
+
+export type ScopeRecipe =
+  { readonly kind: "scenario-default" }
+  | { readonly kind: "resource", readonly ref: ResourceRef<unknown, "page" | "frame"> }
+  | { readonly kind: "within", readonly parent: ScopeRecipe, readonly container: TargetRecipe }
+
+export interface Target<C extends Cardinality = Cardinality>
+  readonly family: "target"
+  readonly recipe: TargetRecipe
+  readonly scope: ScopeRecipe
+  readonly cardinality: C
+  readonly description: string
+  readonly source: SourceSpan
+
+export interface TargetOptions<C extends Cardinality = "strict-one">
+  readonly scope?: ScopeRecipe
+  readonly cardinality?: C
+  readonly description?: string
+  readonly source?: SourceSpan
+
+SELF := fileURLToPath import.meta.url
+
+source_at := (frame: string | undefined): SourceSpan | undefined =>
+  bare := (frame ?? "").trim()
+    .replace(/^at\s+/, "")
+    .replace(/^.*?\((.*)\)$/, "$1")
+  match := /^(.*):(\d+):(\d+)$/.exec bare
+  return undefined unless match
+  path .= match[1]
+  try
+    path = fileURLToPath path if path.startsWith "file:"
+  catch
+    return undefined
+  line := Number match[2]
+  column := Number match[3]
+  try
+    text := (source_lines(path)[line - 1] ?? "").trim()
+    file := relative process.cwd(), path
+    return Object.freeze { file, line, column, text }
+  catch
+    return undefined
+
+copied_source := (source: SourceSpan): SourceSpan =>
+  file := source.file
+  line := source.line
+  column := source.column
+  text := source.text
+  Object.freeze { file, line, column, text }
+
+lazy_source := (site: SourceSpan | Error): (() => SourceSpan) =>
+  unless site instanceof Error
+    stable := copied_source site
+    return => stable
+  found: SourceSpan | undefined .= undefined
+  =>
+    return found if found
+    frames := site.stack?.split("\n").slice(1) ?? []
+    found = source_at frames.find (frame) => not frame.includes SELF
+    found ??= Object.freeze { file: "unknown", line: 0, text: "" }
+    found
+
+with_source := <T extends object>(value: T, site: SourceSpan | Error): T & { readonly source: SourceSpan } =>
+  read := lazy_source site
+  Object.defineProperty value, "source", { enumerable: true, get: read }
+  Object.freeze(value) as T & { readonly source: SourceSpan }
+
+clone_regex := (value: RegExp): RegExp =>
+  copy := new RegExp value.source, value.flags
+  copy.lastIndex = value.lastIndex
+  # Object.freeze does not freeze RegExp's internal source/flags slots: the legacy `compile`
+  # method mutates them before it notices frozen lastIndex. Shadow it so the descriptor really
+  # remains immutable. Executors clone the stored expression before matching.
+  refuse_compile := (): never => throw new TypeError "an IR RegExp is immutable"
+  Object.defineProperty copy, "compile", { value: refuse_compile }
+  Object.freeze copy
+
+export text_pattern := (value: string): TextPattern =>
+  Object.freeze { kind: "exact" as const, value }
+
+export contains_pattern := (value: string): TextPattern =>
+  Object.freeze { kind: "contains" as const, value }
+
+export regex_pattern := (value: RegExp): TextPattern =>
+  copy := clone_regex value
+  Object.freeze { kind: "regex" as const, value: copy }
+
+clone_pattern := (pattern: TextPattern): TextPattern =>
+  if pattern.kind is "exact"
+    return text_pattern pattern.value
+  if pattern.kind is "contains"
+    return contains_pattern pattern.value
+  regex_pattern pattern.value
+
+clone_recipe := (recipe: TargetRecipe): TargetRecipe =>
+  if recipe.kind is "role"
+    role := recipe.role
+    name := clone_pattern(recipe.name) if recipe.name
+    return Object.freeze { kind: "role" as const, role, name }
+  if recipe.kind is "label" or recipe.kind is "placeholder" or
+      recipe.kind is "alt-text" or recipe.kind is "title" or recipe.kind is "text"
+    kind := recipe.kind
+    text := clone_pattern recipe.text
+    return Object.freeze { kind, text }
+  if recipe.kind is "test-id"
+    value := recipe.value
+    return Object.freeze { kind: "test-id" as const, value }
+  if recipe.kind is "css" or recipe.kind is "xpath"
+    kind := recipe.kind
+    selector := recipe.selector
+    return Object.freeze { kind, selector }
+  if recipe.kind is "filter"
+    base := clone_recipe recipe.base
+    has := clone_recipe(recipe.has) if recipe.has
+    has_not := clone_recipe(recipe.has_not) if recipe.has_not
+    has_text := clone_pattern(recipe.has_text) if recipe.has_text
+    return Object.freeze { kind: "filter" as const, base, has, has_not, has_text }
+  if recipe.kind is "same-element"
+    members := Object.freeze(recipe.members.map clone_recipe) as unknown as
+      readonly [TargetRecipe, TargetRecipe, ...TargetRecipe[]]
+    return Object.freeze { kind: "same-element" as const, members }
+  if recipe.kind is "one-of"
+    alternatives := Object.freeze(recipe.alternatives.map clone_recipe) as unknown as
+      readonly [TargetRecipe, TargetRecipe, ...TargetRecipe[]]
+    return Object.freeze { kind: "one-of" as const, alternatives }
+  if recipe.kind is "first" or recipe.kind is "last"
+    kind := recipe.kind
+    base := clone_recipe recipe.base
+    return Object.freeze { kind, base }
+  nth := recipe as Extract<TargetRecipe, { readonly kind: "nth" }>
+  base := clone_recipe nth.base
+  index := nth.index
+  Object.freeze { kind: "nth" as const, base, index }
+
+clone_scope := (scope: ScopeRecipe): ScopeRecipe =>
+  if scope.kind is "scenario-default"
+    return Object.freeze { kind: "scenario-default" as const }
+  if scope.kind is "resource"
+    ref := scope.ref
+    return Object.freeze { kind: "resource" as const, ref }
+  parent := clone_scope scope.parent
+  container := clone_recipe scope.container
+  Object.freeze { kind: "within" as const, parent, container }
+
+pattern_description := (pattern: TextPattern): string =>
+  if pattern.kind is "exact"
+    return JSON.stringify pattern.value
+  if pattern.kind is "contains"
+    return `containing ${JSON.stringify pattern.value}`
+  `matching ${pattern.value.toString()}`
+
+recipe_description := (recipe: TargetRecipe): string =>
+  if recipe.kind is "role"
+    suffix := recipe.name ? ` named ${pattern_description recipe.name}` : ""
+    return `role ${JSON.stringify recipe.role}${suffix}`
+  if recipe.kind is "label" or recipe.kind is "placeholder" or
+      recipe.kind is "alt-text" or recipe.kind is "title" or recipe.kind is "text"
+    return `${recipe.kind} ${pattern_description recipe.text}`
+  if recipe.kind is "test-id"
+    return `test-id ${JSON.stringify recipe.value}`
+  if recipe.kind is "css" or recipe.kind is "xpath"
+    return `${recipe.kind} ${JSON.stringify recipe.selector}`
+  if recipe.kind is "filter"
+    parts := [`filter ${recipe_description recipe.base}`]
+    parts.push `has ${recipe_description recipe.has}` if recipe.has
+    parts.push `has not ${recipe_description recipe.has_not}` if recipe.has_not
+    parts.push `has text ${pattern_description recipe.has_text}` if recipe.has_text
+    return parts.join ", "
+  if recipe.kind is "same-element"
+    return `same element (${recipe.members.map(recipe_description).join ", "})`
+  if recipe.kind is "one-of"
+    return `exactly one of (${recipe.alternatives.map(recipe_description).join ", "})`
+  if recipe.kind is "first" or recipe.kind is "last"
+    return `${recipe.kind} ${recipe_description recipe.base}`
+  nth := recipe as Extract<TargetRecipe, { readonly kind: "nth" }>
+  `at index ${nth.index} in ${recipe_description nth.base}`
+
+export target := <C extends Cardinality = "strict-one">(
+  recipe: TargetRecipe, options: TargetOptions<C> = {}, site: Error = new Error()
+): Target<C> =>
+  copied_recipe := clone_recipe recipe
+  supplied_scope := options.scope ?? { kind: "scenario-default" as const }
+  scope := clone_scope supplied_scope
+  cardinality := (options.cardinality ?? "strict-one") as C
+  description := options.description ?? recipe_description copied_recipe
+  source := options.source
+  base := { family: "target" as const, recipe: copied_recipe, scope, cardinality, description }
+  with_source base, source ?? site
+
+recipe_equal := (left: TargetRecipe, right: TargetRecipe): boolean =>
+  return false unless left.kind is right.kind
+  if left.kind is "role" and right.kind is "role"
+    return false unless left.role is right.role
+    return true if not left.name and not right.name
+    return false unless left.name and right.name
+    return pattern_description(left.name) is pattern_description(right.name)
+  if (left.kind is "label" or left.kind is "placeholder" or left.kind is "alt-text" or
+      left.kind is "title" or left.kind is "text") and right.kind is left.kind
+    return pattern_description(left.text) is pattern_description(right.text)
+  if left.kind is "test-id" and right.kind is "test-id"
+    return left.value is right.value
+  if (left.kind is "css" or left.kind is "xpath") and right.kind is left.kind
+    return left.selector is right.selector
+  if left.kind is "filter" and right.kind is "filter"
+    return false unless recipe_equal left.base, right.base
+    return false unless (!!left.has) is (!!right.has)
+    return false unless (!!left.has_not) is (!!right.has_not)
+    return false unless (!!left.has_text) is (!!right.has_text)
+    return false if left.has and right.has and not recipe_equal(left.has, right.has)
+    return false if left.has_not and right.has_not and not recipe_equal(left.has_not, right.has_not)
+    return false if left.has_text and right.has_text and
+      pattern_description(left.has_text) is not pattern_description(right.has_text)
+    return true
+  if left.kind is "same-element" and right.kind is "same-element"
+    return false unless left.members.length is right.members.length
+    return left.members.every (member, index) => recipe_equal member, right.members[index]
+  if left.kind is "one-of" and right.kind is "one-of"
+    return false unless left.alternatives.length is right.alternatives.length
+    return left.alternatives.every (alternative, index) =>
+      recipe_equal alternative, right.alternatives[index]
+  if (left.kind is "first" or left.kind is "last") and right.kind is left.kind
+    return recipe_equal left.base, right.base
+  if left.kind is "nth" and right.kind is "nth"
+    left_nth := left as Extract<TargetRecipe, { readonly kind: "nth" }>
+    right_nth := right as Extract<TargetRecipe, { readonly kind: "nth" }>
+    return left_nth.index is right_nth.index and recipe_equal(left_nth.base, right_nth.base)
+  false
+
+scope_equal := (left: ScopeRecipe, right: ScopeRecipe): boolean =>
+  return false unless left.kind is right.kind
+  return true if left.kind is "scenario-default" and right.kind is "scenario-default"
+  if left.kind is "resource" and right.kind is "resource"
+    return left.ref.id is right.ref.id
+  if left.kind is "within" and right.kind is "within"
+    return scope_equal(left.parent, right.parent) and recipe_equal(left.container, right.container)
+  false
+
+export within := <C extends Cardinality>(parent: Target, child: Target<C>): Target<C> =>
+  parent_scope := clone_scope parent.scope
+  container := clone_recipe parent.recipe
+  scope := Object.freeze { kind: "within" as const, parent: parent_scope, container }
+  description := `${child.description} within ${parent.description}`
+  target child.recipe, { scope, cardinality: child.cardinality, description }, new Error()
+
+export same_element := (...members: [Target, Target, ...Target[]]): Target<"strict-one"> =>
+  throw new Error "same_element needs at least two targets" if members.length < 2
+  scope := members[0].scope
+  for member of members.slice 1
+    unless scope_equal scope, member.scope
+      throw new Error "same_element can only combine target recipes in the same scope"
+  recipes := Object.freeze(members.map((member) => clone_recipe member.recipe)) as unknown as
+    readonly [TargetRecipe, TargetRecipe, ...TargetRecipe[]]
+  recipe := Object.freeze { kind: "same-element" as const, members: recipes }
+  description := `same element (${members.map((member) => member.description).join ", "})`
+  target recipe, { scope, cardinality: "strict-one", description }, new Error()
+
+export one_of := (...alternatives: [Target, Target, ...Target[]]): Target<"strict-one"> =>
+  throw new Error "one_of needs at least two alternatives" if alternatives.length < 2
+  scope := alternatives[0].scope
+  for alternative of alternatives.slice 1
+    unless scope_equal scope, alternative.scope
+      throw new Error "one_of can only combine target recipes in the same scope"
+  recipes := Object.freeze(alternatives.map((alternative) => clone_recipe alternative.recipe)) as unknown as
+    readonly [TargetRecipe, TargetRecipe, ...TargetRecipe[]]
+  recipe := Object.freeze { kind: "one-of" as const, alternatives: recipes }
+  description := `exactly one of (${alternatives.map((alternative) => alternative.description).join ", "})`
+  target recipe, { scope, cardinality: "strict-one", description }, new Error()
+
+export first := (base: Target): Target<"strict-one"> =>
+  recipe := Object.freeze { kind: "first" as const, base: clone_recipe(base.recipe) }
+  description := `first ${base.description}`
+  target recipe, { scope: base.scope, cardinality: "strict-one", description }, new Error()
+
+export last := (base: Target): Target<"strict-one"> =>
+  recipe := Object.freeze { kind: "last" as const, base: clone_recipe(base.recipe) }
+  description := `last ${base.description}`
+  target recipe, { scope: base.scope, cardinality: "strict-one", description }, new Error()
+
+export interface IndexedTargetOptions
+  readonly "in": Target
+
+export item_number := (number: number, options: IndexedTargetOptions): Target<"strict-one"> =>
+  unless Number.isInteger(number) and number >= 1
+    throw new Error "item_number is one-based and needs a positive integer"
+  base_target := options["in"]
+  base := clone_recipe base_target.recipe
+  index := number - 1
+  recipe := Object.freeze { kind: "nth" as const, base, index }
+  description := `item number ${number} in ${base_target.description}`
+  target recipe, { scope: base_target.scope, cardinality: "strict-one", description }, new Error()
+
+export at_index := (index: number, options: IndexedTargetOptions): Target<"strict-one"> =>
+  unless Number.isInteger(index) and index >= 0
+    throw new Error "at_index is zero-based and needs a non-negative integer"
+  base_target := options["in"]
+  base := clone_recipe base_target.recipe
+  recipe := Object.freeze { kind: "nth" as const, base, index }
+  description := `at index ${index} in ${base_target.description}`
+  target recipe, { scope: base_target.scope, cardinality: "strict-one", description }, new Error()
+
+export type AtomicCommand =
+  { readonly kind: "visit", readonly url: string }
+  | { readonly kind: "go-back" | "go-forward" | "reload" }
+  | { readonly kind: "click" | "check" | "uncheck" | "hover",
+      readonly target: Target<"strict-one"> }
+  | { readonly kind: "fill", readonly target: Target<"strict-one">, readonly value: string }
+  | { readonly kind: "select", readonly target: Target<"strict-one">,
+      readonly values: string | readonly string[] }
+  | { readonly kind: "press", readonly target: Target<"strict-one">, readonly key: string }
+  | { readonly kind: "upload", readonly target: Target<"strict-one">,
+      readonly files: string | readonly string[] }
+  | { readonly kind: "drag", readonly from: Target<"strict-one">,
+      readonly to: Target<"strict-one"> }
+
+export interface AtomicAction
+  readonly family: "action"
+  readonly kind: "atomic"
+  readonly command: AtomicCommand
+  readonly description: string
+  readonly source: SourceSpan
+
+export type CaptureEvent = "popup" | "response" | "download"
+
+export interface CaptureAction
+  readonly family: "action"
+  readonly kind: "capture"
+  readonly event: CaptureEvent
+  readonly ref: ResourceRef<unknown>
+  readonly trigger: Action
+  readonly options: Readonly<Record<string, unknown>>
+  readonly description: string
+  readonly source: SourceSpan
+
+export type HandlerKind = "accept-dialog" | "dismiss-dialog" | "answer-dialog"
+
+export interface HandlerAction
+  readonly family: "action"
+  readonly kind: "handler"
+  readonly handler: HandlerKind
+  readonly trigger: Action
+  readonly options: Readonly<Record<string, unknown>>
+  readonly description: string
+  readonly source: SourceSpan
+
+export interface RuntimeMutationAction
+  readonly family: "action"
+  readonly kind: "runtime-mutation"
+  readonly mutation: string
+  readonly options: Readonly<Record<string, unknown>>
+  readonly description: string
+  readonly source: SourceSpan
+
+export type RawActionBody = (runtime: unknown) => unknown | Promise<unknown>
+
+export interface RawAction
+  readonly family: "action"
+  readonly kind: "raw"
+  readonly run: RawActionBody
+  readonly description: string
+  readonly source: SourceSpan
+
+export type Action = AtomicAction | CaptureAction | HandlerAction | RuntimeMutationAction | RawAction
+
+is_descriptor := (value: object): boolean =>
+  family := (value as { family?: unknown }).family
+  family is "resource-ref" or family is "target" or family is "action" or
+    family is "observation" or family is "expectation" or family is "scenario"
+
+snapshot_value := (value: unknown, seen: Map<object, unknown> = new Map): unknown =>
+  if value instanceof RegExp
+    return clone_regex value
+  return value unless value and typeof value is "object"
+  object := value as object
+  return object if Object.isFrozen(object) and is_descriptor object
+  known := seen.get object
+  return known if known
+  if Array.isArray value
+    copy: unknown[] := []
+    seen.set object, copy
+    for member of value
+      copy.push snapshot_value(member, seen)
+    return Object.freeze copy
+  if Object.getPrototypeOf(object) is not Object.prototype and Object.getPrototypeOf(object) is not null
+    throw new Error "browser IR options only accept plain data, arrays, RegExp, and descriptors"
+  copy: Record<string, unknown> := {}
+  seen.set object, copy
+  for [key, member] of Object.entries object
+    copy[key] = snapshot_value(member, seen)
+  Object.freeze copy
+
+snapshot_options := (options: Record<string, unknown>): Readonly<Record<string, unknown>> =>
+  snapshot_value(options) as Readonly<Record<string, unknown>>
+
+strict_target := (target: Target, operation: string): Target<"strict-one"> =>
+  unless target?.family is "target" and target.cardinality is "strict-one"
+    throw new Error `${operation} needs a strict-one target; select one element first`
+  target as Target<"strict-one">
+
+clone_command := (command: AtomicCommand): AtomicCommand =>
+  if command.kind is "visit"
+    url := command.url
+    return Object.freeze { kind: "visit" as const, url }
+  if command.kind is "go-back" or command.kind is "go-forward" or command.kind is "reload"
+    kind := command.kind
+    return Object.freeze { kind }
+  if command.kind is "click" or command.kind is "check" or command.kind is "uncheck" or
+      command.kind is "hover"
+    kind := command.kind
+    target := strict_target command.target, kind
+    return Object.freeze { kind, target }
+  if command.kind is "fill"
+    target := strict_target command.target, command.kind
+    value := command.value
+    return Object.freeze { kind: "fill" as const, target, value }
+  if command.kind is "select"
+    target := strict_target command.target, command.kind
+    values := command.values
+    copied := Object.freeze([...values]) if Array.isArray values
+    stable_values := copied ?? values as string
+    return Object.freeze { kind: "select" as const, target, values: stable_values }
+  if command.kind is "press"
+    target := strict_target command.target, command.kind
+    key := command.key
+    return Object.freeze { kind: "press" as const, target, key }
+  if command.kind is "upload"
+    target := strict_target command.target, command.kind
+    files := command.files
+    copied := Object.freeze([...files]) if Array.isArray files
+    stable_files := copied ?? files as string
+    return Object.freeze { kind: "upload" as const, target, files: stable_files }
+  if command.kind is "drag"
+    from := strict_target command.from, command.kind
+    to := strict_target command.to, command.kind
+    return Object.freeze { kind: "drag" as const, from, to }
+  throw new Error `unsupported atomic command ${(command as { kind?: unknown }).kind ?? "unknown"}`
+
+command_description := (command: AtomicCommand): string =>
+  if command.kind is "visit"
+    return `visit ${JSON.stringify command.url}`
+  if command.kind is "go-back" or command.kind is "go-forward" or command.kind is "reload"
+    return command.kind
+  if command.kind is "click" or command.kind is "check" or command.kind is "uncheck" or
+      command.kind is "hover"
+    return `${command.kind} ${command.target.description}`
+  if command.kind is "fill"
+    return `fill ${JSON.stringify command.value} in ${command.target.description}`
+  if command.kind is "select"
+    return `select ${JSON.stringify command.values} in ${command.target.description}`
+  if command.kind is "press"
+    return `press ${JSON.stringify command.key} in ${command.target.description}`
+  if command.kind is "upload"
+    return `upload ${JSON.stringify command.files} to ${command.target.description}`
+  if command.kind is "drag"
+    return `drag from ${command.from.description} to ${command.to.description}`
+  `unsupported atomic command ${(command as { kind?: unknown }).kind ?? "unknown"}`
+
+export atomic_action := (command: AtomicCommand): AtomicAction =>
+  copied := clone_command command
+  description := command_description copied
+  base := { family: "action" as const, kind: "atomic" as const, command: copied, description }
+  with_source base, new Error()
+
+export capture_action := <K extends ResourceKind>(
+  event: CaptureEvent, ref: ResourceRef<any, K>, trigger: Action,
+  options: Record<string, unknown> = {}
+): CaptureAction =>
+  stable_options := snapshot_options options
+  description := `capture ${event} as ${ref.label} from ${trigger.description}`
+  base := {
+    family: "action" as const
+    kind: "capture" as const
+    event
+    ref: ref as ResourceRef<unknown>
+    trigger
+    options: stable_options
+    description
+  }
+  with_source base, new Error()
+
+export handler_action := (
+  handler: HandlerKind, trigger: Action, options: Record<string, unknown> = {}
+): HandlerAction =>
+  stable_options := snapshot_options options
+  description := `${handler} from ${trigger.description}`
+  base := {
+    family: "action" as const
+    kind: "handler" as const
+    handler
+    trigger
+    options: stable_options
+    description
+  }
+  with_source base, new Error()
+
+export runtime_mutation_action := (
+  mutation: string, options: Record<string, unknown> = {}
+): RuntimeMutationAction =>
+  stable_options := snapshot_options options
+  description := `runtime mutation ${mutation}`
+  base := {
+    family: "action" as const
+    kind: "runtime-mutation" as const
+    mutation
+    options: stable_options
+    description
+  }
+  with_source base, new Error()
+
+export raw_action := (description: string, run: RawActionBody): RawAction =>
+  unless description.trim()
+    throw new Error "raw_action needs a description"
+  base := { family: "action" as const, kind: "raw" as const, run, description }
+  with_source base, new Error()
+
+export type ObservationWindow =
+  { readonly kind: "scenario-event", readonly opens: "before-scenario",
+    readonly closes: "first-match-or-deadline" }
+  | { readonly kind: "scenario-stream", readonly opens: "before-scenario",
+      readonly closes: "scenario-complete" }
+  | { readonly kind: "from-binding", readonly ref: ResourceRef<unknown>,
+      readonly closes: { readonly kind: "first-match-or-deadline" }
+        | { readonly kind: "scenario-complete" }
+        | { readonly kind: "duration", readonly for_ms: number } }
+  | { readonly kind: "after-scenario", readonly closes: "predicate-match-or-deadline" }
+  | { readonly kind: "continuous", readonly starts: "scenario-complete",
+      readonly for_ms: number }
+
+export type StateObservationWindow =
+  Extract<ObservationWindow, { readonly kind: "after-scenario" | "continuous" }>
+export type EventObservationWindow =
+  Extract<ObservationWindow, { readonly kind: "scenario-event" | "from-binding" }>
+export type StreamObservationWindow =
+  Extract<ObservationWindow, { readonly kind: "scenario-stream" | "from-binding" | "continuous" }>
+
+export type ScenarioEventWindow = Extract<ObservationWindow, { readonly kind: "scenario-event" }>
+export type ScenarioStreamWindow = Extract<ObservationWindow, { readonly kind: "scenario-stream" }>
+export type FromBindingWindow = Extract<ObservationWindow, { readonly kind: "from-binding" }>
+export type AfterScenarioWindow = Extract<ObservationWindow, { readonly kind: "after-scenario" }>
+export type ContinuousWindow = Extract<ObservationWindow, { readonly kind: "continuous" }>
+
+export scenario_event_window := (): ScenarioEventWindow =>
+  Object.freeze {
+    kind: "scenario-event" as const
+    opens: "before-scenario" as const
+    closes: "first-match-or-deadline" as const
+  }
+
+export scenario_stream_window := (): ScenarioStreamWindow =>
+  Object.freeze {
+    kind: "scenario-stream" as const
+    opens: "before-scenario" as const
+    closes: "scenario-complete" as const
+  }
+
+export type BindingClose =
+  { readonly kind: "first-match-or-deadline" }
+  | { readonly kind: "scenario-complete" }
+  | { readonly kind: "duration", readonly for_ms: number }
+
+export from_binding_window := (
+  ref: ResourceRef<any>, closes: BindingClose
+): FromBindingWindow =>
+  stable_ref := ref as ResourceRef<unknown>
+  if closes.kind is "duration"
+    unless Number.isFinite(closes.for_ms) and closes.for_ms >= 0
+      throw new Error "a from-binding duration needs a non-negative for_ms"
+    for_ms := closes.for_ms
+    stable_closes := Object.freeze { kind: "duration" as const, for_ms }
+    return Object.freeze { kind: "from-binding" as const, ref: stable_ref, closes: stable_closes }
+  kind := closes.kind
+  stable_closes := Object.freeze { kind }
+  Object.freeze { kind: "from-binding" as const, ref: stable_ref, closes: stable_closes }
+
+export after_scenario_window := (): AfterScenarioWindow =>
+  Object.freeze {
+    kind: "after-scenario" as const
+    closes: "predicate-match-or-deadline" as const
+  }
+
+export continuous_window := (for_ms: number): ContinuousWindow =>
+  unless Number.isFinite(for_ms) and for_ms >= 0
+    throw new Error "a continuous window needs a non-negative for_ms"
+  Object.freeze {
+    kind: "continuous" as const
+    starts: "scenario-complete" as const
+    for_ms
+  }
+
+clone_window := (window: ObservationWindow): ObservationWindow =>
+  if window.kind is "scenario-event"
+    return scenario_event_window()
+  if window.kind is "scenario-stream"
+    return scenario_stream_window()
+  if window.kind is "from-binding"
+    return from_binding_window window.ref, window.closes
+  if window.kind is "after-scenario"
+    return after_scenario_window()
+  continuous_window window.for_ms
+
+export OBSERVATION_TYPE: unique symbol := Symbol "civetan.browser-observation-type"
+
+interface ObservationBase<T>
+  readonly family: "observation"
+  readonly scope: ResourceRef<unknown>
+  readonly window: ObservationWindow
+  readonly description: string
+  readonly source: SourceSpan
+  readonly [OBSERVATION_TYPE]: (value: T) => T
+
+export interface StateObservation<T> extends ObservationBase<T>
+  readonly temporal: "state"
+
+export interface EventObservation<T> extends ObservationBase<T>
+  readonly temporal: "event"
+
+export interface StreamObservation<T> extends ObservationBase<T>
+  readonly temporal: "stream"
+
+export type Observation<T> = StateObservation<T> | EventObservation<T> | StreamObservation<T>
+
+make_observation := <T>(
+  temporal: "state" | "event" | "stream", scope: ResourceRef<any>,
+  description: string, window: ObservationWindow
+): Observation<T> =>
+  stable_window := clone_window window
+  invariant := (value: T): T => value
+  base := {
+    family: "observation" as const
+    temporal
+    scope
+    window: stable_window
+    description
+    [OBSERVATION_TYPE]: invariant
+  }
+  with_source(base, new Error()) as Observation<T>
+
+export state_observation := <T>(
+  scope: ResourceRef<any>, description: string,
+  window: StateObservationWindow = after_scenario_window()
+): StateObservation<T> =>
+  unless window.kind is "after-scenario" or window.kind is "continuous"
+    throw new Error "a state observation needs an after-scenario or continuous window"
+  make_observation<T>("state", scope, description, window) as StateObservation<T>
+
+export event_observation := <T>(
+  scope: ResourceRef<any>, description: string,
+  window: EventObservationWindow = scenario_event_window()
+): EventObservation<T> =>
+  unless window.kind is "scenario-event" or window.kind is "from-binding"
+    throw new Error "an event observation needs a scenario-event or from-binding window"
+  make_observation<T>("event", scope, description, window) as EventObservation<T>
+
+export stream_observation := <T>(
+  scope: ResourceRef<any>, description: string,
+  window: StreamObservationWindow = scenario_stream_window()
+): StreamObservation<T> =>
+  unless window.kind is "scenario-stream" or window.kind is "from-binding" or
+      window.kind is "continuous"
+    throw new Error "a stream observation needs a scenario-stream, from-binding, or continuous window"
+  make_observation<T>("stream", scope, description, window) as StreamObservation<T>
+
+export interface Predicate<T>
+  readonly description: string
+  readonly test: (value: T) => Awaitable<boolean>
+
+export predicate := <T>(description: string, test: (value: T) => Awaitable<boolean>): Predicate<T> =>
+  Object.freeze { description, test }
+
+export type NegationPolicy =
+  { readonly kind: "complement" }
+  | { readonly kind: "refused", readonly reason: string }
+
+export interface Expectation<T> extends ActionMatcher
+  readonly family: "expectation"
+  readonly observation: Observation<T>
+  readonly predicate: Predicate<T>
+  readonly timeout?: number
+  readonly negation: NegationPolicy
+  readonly description: string
+  readonly source: SourceSpan
+  readonly [MATCH_WITH_CONTEXT]: (
+    action: () => Awaitable<unknown>, context: ActionMatchContext
+  ) => Awaitable<MatchResult>
+
+export interface ExpectationOptions
+  readonly timeout?: number
+  readonly description?: string
+  readonly negation?: NegationPolicy
+
+default_negation := (temporal: "state" | "event" | "stream"): NegationPolicy =>
+  if temporal is "state"
+    return Object.freeze { kind: "complement" as const }
+  reason := temporal is "event"
+    ? "event negation is refused because absence needs a complete observation window"
+    : "stream negation is refused; use a positive none-expectation or a continuous window"
+  Object.freeze { kind: "refused" as const, reason }
+
+clone_negation := (policy: NegationPolicy): NegationPolicy =>
+  if policy.kind is "complement"
+    return Object.freeze { kind: "complement" as const }
+  reason := policy.reason
+  Object.freeze { kind: "refused" as const, reason }
+
+NO_EXECUTOR := "browser expectation cannot run yet: the browser executor is not implemented"
+
+export expectation := <T>(
+  observation: Observation<T>, wanted: Predicate<T>, options: ExpectationOptions = {}
+): Expectation<T> =>
+  timeout := options.timeout
+  if timeout is not undefined and (not Number.isFinite(timeout) or timeout < 0)
+    throw new Error "expectation timeout needs a non-negative number"
+  description := options.description ?? `${observation.description} ${wanted.description}`
+  negation := clone_negation(options.negation ?? default_negation(observation.temporal))
+  result := (): MatchResult => ({ pass: false, detail: NO_EXECUTOR })
+  test := (_action: () => Awaitable<unknown>): Awaitable<MatchResult> => result()
+  contextual := (
+    _action: () => Awaitable<unknown>, _context: ActionMatchContext
+  ): Awaitable<MatchResult> => result()
+  base := {
+    family: "expectation" as const
+    observation
+    predicate: wanted
+    timeout
+    negation
+    description
+    [MATCHER]: "action" as const
+    desc: description
+    test
+    [MATCH_WITH_CONTEXT]: contextual
+  }
+  with_source(base, new Error()) as Expectation<T>
+
+export interface VisitorPlan
+  readonly ref: ResourceRef<unknown, "visitor">
+  readonly context: ResourceRef<unknown, "context">
+  readonly page: ResourceRef<unknown, "page">
+  readonly base_url?: string
+  readonly description: string
+  readonly source: SourceSpan
+
+export interface VisitorPlanOptions
+  readonly ref?: ResourceRef<unknown, "visitor">
+  readonly context?: ResourceRef<unknown, "context">
+  readonly page?: ResourceRef<unknown, "page">
+  readonly base_url?: string
+  readonly source?: SourceSpan
+
+export visitor_plan := (label: string, options: VisitorPlanOptions = {}): VisitorPlan =>
+  ref := options.ref ?? resource_ref<unknown, "visitor">("visitor", label)
+  context := options.context ?? resource_ref<unknown, "context">("context", `${label} context`)
+  page := options.page ?? resource_ref<unknown, "page">("page", `${label} page`)
+  base_url := options.base_url
+  description := `visitor ${JSON.stringify label}`
+  base := { ref, context, page, base_url, description }
+  with_source base, options.source ?? new Error()
+
+export interface Scenario
+  readonly family: "scenario"
+  readonly [EXECUTION_PLAN]: true
+  readonly visitors: readonly VisitorPlan[]
+  readonly primary: ResourceRef<unknown, "page">
+  readonly actions: readonly Action[]
+  readonly description: string
+  readonly source: SourceSpan
+
+valid_visitor := (visitor: VisitorPlan): boolean =>
+  visitor?.ref?.kind is "visitor" and visitor?.context?.kind is "context" and
+    visitor?.page?.kind is "page"
+
+valid_action := (action: Action): boolean => action?.family is "action" and Object.isFrozen action
+
+export scenario := (
+  visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
+  actions: readonly Action[]
+): Scenario =>
+  throw new Error "scenario needs at least one visitor" unless visitors.length
+  throw new Error "scenario received an invalid visitor plan" unless visitors.every valid_visitor
+  unless visitors.some((visitor) => visitor.page.id is primary.id)
+    throw new Error "scenario primary page must belong to one of its visitors"
+  throw new Error "scenario received a value that is not an Action" unless actions.every valid_action
+  stable_visitors := Object.freeze [...visitors]
+  stable_actions := Object.freeze [...actions]
+  description := `scenario for ${stable_visitors.map((visitor) => visitor.ref.label).join ", "}`
+  base := {
+    family: "scenario" as const
+    [EXECUTION_PLAN]: true as const
+    visitors: stable_visitors
+    primary
+    actions: stable_actions
+    description
+  }
+  with_source base, new Error()
+
+export does := (visitor: VisitorPlan, ...actions: Action[]): Scenario =>
+  scenario [visitor], visitor.page, actions

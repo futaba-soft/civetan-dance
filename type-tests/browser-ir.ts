@@ -1,0 +1,51 @@
+import {
+  resource_ref,
+  target,
+  first,
+  atomic_action,
+  visitor_plan,
+  does,
+  state_observation,
+  predicate,
+  expectation,
+  type ResourceRef,
+  type Target,
+  type AtomicCommand,
+} from '../dist/browser-ir.js';
+
+interface PageValue { readonly page: unique symbol }
+interface ResponseValue { readonly response: unique symbol }
+
+const page = resource_ref<PageValue, 'page'>('page', 'page');
+const anotherPage = resource_ref<ResponseValue, 'page'>('page', 'other page');
+const response = resource_ref<ResponseValue, 'response'>('response', 'response');
+
+declare let pageSlot: ResourceRef<PageValue, 'page'>;
+pageSlot = page;
+// @ts-expect-error ResourceRef<T> is invariant even when the runtime kind is the same
+pageSlot = anotherPage;
+// @ts-expect-error resource kinds cannot be interchanged
+pageSlot = response;
+
+const rows = target({ kind: 'css', selector: 'tr' }, { cardinality: 'many' });
+const row = first(rows);
+const one: Target<'strict-one'> = row;
+void one;
+
+atomic_action({ kind: 'click', target: row });
+// @ts-expect-error actions require an explicitly strict target
+atomic_action({ kind: 'click', target: rows });
+// @ts-expect-error AtomicCommand is a closed union
+const unknownCommand: AtomicCommand = { kind: 'double-click', target: row };
+void unknownCommand;
+
+const plan = does(visitor_plan('alice'), atomic_action({ kind: 'visit', url: '/' }));
+// @ts-expect-error Scenario collections are readonly
+plan.actions.push(atomic_action({ kind: 'reload' }));
+// @ts-expect-error Scenario visitors are readonly
+plan.visitors.pop();
+
+const title = state_observation<string>(page, 'title');
+expectation(title, predicate<string>('is title', value => value.length > 0));
+// @ts-expect-error the predicate value type must match the observation
+expectation(title, predicate<number>('is number', value => value > 0));
