@@ -121,6 +121,7 @@ export interface RawBrowserRuntime
   bind<T>(ref: ResourceRef<T>, value: T): void
   defer(cleanup: Cleanup, metadata: CleanupMetadata): CleanupRegistration
   resolve(target: Target): Promise<ResolvedTarget>
+  screenshot(target?: ResolvedTarget): Promise<Uint8Array>
 
 export interface RawRuntimeOptions
   readonly page?: ResourceRef<unknown, "page">
@@ -195,6 +196,13 @@ export interface BrowserAttemptDriver
   assert(assertion: DriverAssertion, subject: ResolvedTarget | ResourceRef<unknown>,
          polarity: "positive" | "complement", budget: OperationBudget): Promise<DriverAssertionResult>
   read<T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T>
+  /**
+   * The pixels of a target, or of the page when no target is named.
+   *
+   * A backend takes the picture; comparing it against a baseline is civetan's, because the
+   * baseline lives beside the spec and follows the same rules as every other recorded value.
+   */
+  screenshot(target: ResolvedTarget | undefined, budget: OperationBudget): Promise<Uint8Array>
   arm<T>(observation: EventObservation<T> | StreamObservation<T>,
          registry: ResourceRegistry, budget: OperationBudget): Promise<ArmedObserver<T>>
   arm_capture<T>(action: CaptureAction, budget: OperationBudget): Promise<ArmedCapture<T>>

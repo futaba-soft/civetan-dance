@@ -51,6 +51,24 @@ export set_new_snapshots := (allow: boolean): void =>
 running .= { file: "", id: "" }
 seq .= new Map<string, number>
 /** Select the case or suite hook that owns subsequent snapshots. */
+/**
+ * What the run is recording for, and under which rules.
+ *
+ * Screenshots are recorded beside the spec too, and answer to the same three questions: which
+ * case, whether this run may replace what is there, and whether it may write one that was
+ * never there. Asking here keeps one answer rather than two that can disagree.
+ */
+export recording_for := (): {
+  file: string, path: string[], update: boolean, whole: boolean, allow_new: boolean
+} =>
+  parsed: string[] .= []
+  try
+    held := JSON.parse running.id
+    parsed = Array.isArray(held) ? held as string[] : []
+  catch
+    parsed = []
+  { file: running.file, path: parsed, update: update_mode, whole: whole_run, allow_new: record_new }
+
 export set_case := (file: string, path: string[], hook?: string): void =>
   id := hook ? JSON.stringify({ suite: path, hook }) : JSON.stringify path
   # Preserve the sequence when the same hook records more than one snapshot.

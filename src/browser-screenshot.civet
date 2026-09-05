@@ -1,0 +1,217 @@
+/**
+ * Recorded screenshots, and the comparison that decides whether one still matches.
+ *
+ * Playwright's own `toHaveScreenshot` belongs to the Playwright runner and reads its
+ * configuration, so it cannot be borrowed here. What is borrowed is the picture; the baseline
+ * beside the spec, when it may be written, and what "different" means are civetan's, and they
+ * follow the same rules the text snapshots already do.
+ */
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
+import { inflateSync } from "node:zlib"
+
+export interface Pixels
+  readonly width: number
+  readonly height: number
+  /** RGBA, four bytes per pixel. */
+  readonly data: Uint8Array
+
+PNG_SIGNATURE := [137, 80, 78, 71, 13, 10, 26, 10]
+
+/**
+ * Enough of PNG to read what a browser produces: 8 bits per channel, no interlacing.
+ *
+ * Anything else is refused by name rather than guessed at, because a picture read wrongly
+ * would compare wrongly and the report would be confident about it.
+ */
+export decode_png := (bytes: Uint8Array): Pixels =>
+  for i of [0...PNG_SIGNATURE.length]
+    unless bytes[i] is PNG_SIGNATURE[i]
+      throw new Error "not a PNG"
+  view := new DataView bytes.buffer, bytes.byteOffset, bytes.byteLength
+  width .= 0
+  height .= 0
+  depth .= 0
+  colour .= 0
+  interlace .= 0
+  parts: Uint8Array[] := []
+  at .= 8
+  while at < bytes.length
+    length := view.getUint32 at
+    kind := String.fromCharCode bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]
+    body := bytes.subarray at + 8, at + 8 + length
+    if kind is "IHDR"
+      width = view.getUint32 at + 8
+      height = view.getUint32 at + 12
+      depth = bytes[at + 16]
+      colour = bytes[at + 17]
+      interlace = bytes[at + 20]
+    else if kind is "IDAT"
+      parts.push body
+    else if kind is "IEND"
+      break
+    at += 12 + length
+  unless depth is 8
+    throw new Error `this comparison reads 8-bit PNGs, and this one is ${depth}-bit`
+  unless interlace is 0
+    throw new Error "this comparison reads non-interlaced PNGs"
+  channels := colour is 6 ? 4 : colour is 2 ? 3 : colour is 0 ? 1 : 0
+  unless channels
+    throw new Error `this comparison reads greyscale, RGB and RGBA PNGs, not colour type ${colour}`
+  joined := Buffer.concat parts.map (part) => Buffer.from part
+  raw := new Uint8Array inflateSync joined
+  stride := width * channels
+  out := new Uint8Array width * height * 4
+  previous := new Uint8Array stride
+  line := new Uint8Array stride
+  source .= 0
+  for y of [0...height]
+    filter := raw[source++]
+    for x of [0...stride]
+      value := raw[source + x]
+      left := x >= channels ? line[x - channels] : 0
+      up := previous[x]
+      up_left := x >= channels ? previous[x - channels] : 0
+      line[x] =
+        if filter is 0 then value
+        else if filter is 1 then (value + left) and 255
+        else if filter is 2 then (value + up) and 255
+        else if filter is 3 then (value + ((left + up) >> 1)) and 255
+        else
+          # Paeth, written out rather than called: this is the only place that needs it.
+          p := left + up - up_left
+          pa := Math.abs p - left
+          pb := Math.abs p - up
+          pc := Math.abs p - up_left
+          near := pa <= pb and pa <= pc ? left : pb <= pc ? up : up_left
+          (value + near) and 255
+    source += stride
+    for x of [0...width]
+      from := x * channels
+      to := (y * width + x) * 4
+      if channels is 4
+        out[to] = line[from]
+        out[to + 1] = line[from + 1]
+        out[to + 2] = line[from + 2]
+        out[to + 3] = line[from + 3]
+      else if channels is 3
+        out[to] = line[from]
+        out[to + 1] = line[from + 1]
+        out[to + 2] = line[from + 2]
+        out[to + 3] = 255
+      else
+        out[to] = line[from]
+        out[to + 1] = line[from]
+        out[to + 2] = line[from]
+        out[to + 3] = 255
+    previous.set line
+  { width, height, data: out }
+
+export interface Difference
+  readonly same: boolean
+  readonly reason?: string
+  readonly changed: number
+  readonly total: number
+
+export interface CompareOptions
+  /** How far apart two channel values may be before the pixel counts as changed. */
+  readonly per_channel?: number
+  /** How many pixels may differ. */
+  readonly max_changed?: number
+  /** …or what fraction of them. */
+  readonly max_ratio?: number
+
+/**
+ * Two pictures, compared with the tolerances the spec named.
+ *
+ * Both defaults are zero: a screenshot that is allowed to drift is one nobody notices drifting.
+ * A spec that needs room says how much.
+ */
+export compare_pixels := (
+  baseline: Pixels, taken: Pixels, options: CompareOptions = {}
+): Difference =>
+  if baseline.width is not taken.width or baseline.height is not taken.height
+    reason := `the picture is ${taken.width}×${taken.height} and the baseline is`
+      + ` ${baseline.width}×${baseline.height}`
+    return { same: false, reason, changed: 0, total: 0 }
+  per_channel := options.per_channel ?? 0
+  total := baseline.width * baseline.height
+  changed .= 0
+  for i of [0...total]
+    at := i * 4
+    apart .= 0
+    for c of [0...4]
+      distance := Math.abs baseline.data[at + c] - taken.data[at + c]
+      apart = distance if distance > apart
+    changed++ if apart > per_channel
+  allowed := options.max_changed ?? Math.floor((options.max_ratio ?? 0) * total)
+  return { same: true, changed, total } if changed <= allowed
+  reason := `${changed} of ${total} pixels differ`
+    + (allowed ? `, and ${allowed} were allowed to` : "")
+  { same: false, reason, changed, total }
+
+# ═══ Where a baseline lives ══════════════════════════════════════════════
+
+export interface BaselineIdentity
+  /** The spec that took it, relative to the working directory. */
+  readonly file: string
+  /** The describe path down to the case. */
+  readonly path: readonly string[]
+  readonly name: string
+  readonly project?: string
+  readonly platform: string
+
+safe := (value: string): string =>
+  cleaned := value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
+  (cleaned or "unnamed").slice 0, 60
+
+/**
+ * Beside the spec, in `__screenshots__`, the way recorded text snapshots sit in
+ * `__snapshots__`. The platform is part of the name because a picture taken on one is not the
+ * same picture on another, and a baseline that silently means "whichever machine recorded it"
+ * is a baseline nobody can check.
+ */
+export baseline_path := (identity: BaselineIdentity): string =>
+  parts := [safe(identity.name), identity.project ? safe(identity.project) : "", identity.platform]
+  file := parts.filter((p) => !!p).join("-") + ".png"
+  join dirname(identity.file), "__screenshots__", basename(identity.file), safe(identity.path.join "-"), file
+
+export interface BaselineStore
+  read(identity: BaselineIdentity): Uint8Array | undefined
+  write(identity: BaselineIdentity, bytes: Uint8Array): string
+  /** Records the run reached, so the ones it did not can be found. */
+  used(identity: BaselineIdentity): void
+  obsolete(files: readonly string[]): string[]
+
+export create_baseline_store := (): BaselineStore =>
+  seen := new Set<string>
+  read := (identity: BaselineIdentity): Uint8Array | undefined =>
+    path := baseline_path identity
+    return undefined unless existsSync path
+    new Uint8Array readFileSync path
+  write := (identity: BaselineIdentity, bytes: Uint8Array): string =>
+    path := baseline_path identity
+    mkdirSync dirname(path), { recursive: true }
+    writeFileSync path, bytes
+    path
+  used := (identity: BaselineIdentity): void =>
+    seen.add baseline_path identity
+    return
+  obsolete := (files: readonly string[]): string[] =>
+    left: string[] := []
+    for file of files
+      root := join dirname(file), "__screenshots__", basename(file)
+      continue unless existsSync root
+      for name of readdirSync root
+        directory := join root, name
+        for picture of readdirSync directory
+          path := join directory, picture
+          left.push path unless seen.has path
+    left
+  { read, write, used, obsolete }
+
+/** Remove the baselines a whole run no longer takes. */
+export drop_baselines := (paths: readonly string[]): number =>
+  for path of paths
+    rmSync path, { force: true }
+  paths.length

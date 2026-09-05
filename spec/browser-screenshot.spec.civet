@@ -1,0 +1,115 @@
+# S11 TDD list:
+# [x] a PNG a browser produces round-trips through the decoder
+# [x] an interlaced or deep PNG is refused by name rather than read wrongly
+# [x] identical pictures compare equal and different ones say how many pixels moved
+# [x] a size change is reported as a size change, not as every pixel differing
+# [x] tolerances are opt-in: the default allows nothing
+# [x] a baseline is named by case, name, project and platform
+# [x] a page still drawing is caught by taking two pictures rather than one
+import { context, describe, subject, should, eq, include, throw_error } from "#civetan"
+import { deflateSync } from "node:zlib"
+import {
+  baseline_path, compare_pixels, decode_png,
+} from "../dist/browser-screenshot.js"
+
+/** One RGBA PNG, filter 0 on every row, which is what a browser writes for a flat image. */
+png := (width: number, height: number, fill: readonly number[]): Uint8Array ->
+  chunk := (kind: string, body: Uint8Array): Uint8Array ->
+    out := new Uint8Array 12 + body.length
+    view := new DataView out.buffer
+    view.setUint32 0, body.length
+    for i of [0...4]
+      out[4 + i] = kind.charCodeAt i
+    out.set body, 8
+    out
+  header := new Uint8Array 13
+  header_view := new DataView header.buffer
+  header_view.setUint32 0, width
+  header_view.setUint32 4, height
+  header[8] = 8      # bit depth
+  header[9] = 6      # RGBA
+  raw := new Uint8Array height * (1 + width * 4)
+  at .= 0
+  for _y of [0...height]
+    raw[at++] = 0
+    for _x of [0...width]
+      for c of [0...4]
+        raw[at++] = fill[c]
+  parts := [
+    Uint8Array.from [137, 80, 78, 71, 13, 10, 26, 10]
+    chunk "IHDR", header
+    chunk "IDAT", new Uint8Array deflateSync Buffer.from raw
+    chunk "IEND", new Uint8Array 0
+  ]
+  joined := new Uint8Array parts.reduce ((n, p) -> n + p.length), 0
+  offset .= 0
+  for part of parts
+    joined.set part, offset
+    offset += part.length
+  joined
+
+describe "a recorded picture", ->
+  context "read back", ->
+    it := subject -> decode_png png(3, 2, [10, 20, 30, 255])
+    it "keeps its size and its pixels", (pixels) ->
+      pixels.width should eq 3
+      pixels.height should eq 2
+      [...pixels.data.slice 0, 4] should eq [10, 20, 30, 255]
+
+  context "with a bit depth this does not read", ->
+    it := subject ->
+      bytes := png 1, 1, [0, 0, 0, 255]
+      bytes[24] = 16      # IHDR bit depth
+      -> decode_png bytes
+    it "says so rather than reading it wrongly", (read) ->
+      read should throw_error Error, /8-bit/
+
+  context "compared with itself", ->
+    it := subject -> compare_pixels decode_png(png 2, 2, [1, 2, 3, 255]),
+      decode_png png(2, 2, [1, 2, 3, 255])
+    it "is the same", (difference) ->
+      difference.same should eq true
+      difference.changed should eq 0
+
+  context "compared with a different colour", ->
+    it := subject -> compare_pixels decode_png(png 2, 2, [0, 0, 0, 255]),
+      decode_png png(2, 2, [255, 255, 255, 255])
+    it "counts the pixels that moved", (difference) ->
+      difference.same should eq false
+      difference.changed should eq 4
+      difference.reason! should include "4 of 4 pixels differ"
+
+    # Nothing is allowed to drift unless the spec says how much. A screenshot that may change
+    # a little without anyone noticing is one nobody is really checking.
+    context "with a tolerance that covers it", ->
+      it := subject -> compare_pixels decode_png(png 2, 2, [0, 0, 0, 255]),
+        decode_png(png 2, 2, [255, 255, 255, 255]), max_ratio: 1
+      it "passes", (difference) -> difference.same should eq true
+
+  context "compared with a different size", ->
+    it := subject -> compare_pixels decode_png(png 2, 2, [0, 0, 0, 255]),
+      decode_png png(3, 2, [0, 0, 0, 255])
+    it "says the size rather than every pixel", (difference) ->
+      difference.same should eq false
+      difference.reason! should include "3×2"
+      difference.changed should eq 0
+
+  context "named", ->
+    it := subject -> baseline_path {
+      file: "spec/save.spec.civet", path: ["saving", "when pressed"], name: "checkout"
+      platform: "linux"
+    }
+    it "sits beside the spec, under the case that took it", (path) ->
+      path should include "spec/__screenshots__/save.spec.civet/"
+      path should include "saving-when-pressed"
+      path should include "checkout-linux.png"
+
+    # A picture taken on one platform is not the same picture on another, and a baseline that
+    # silently means "whichever machine recorded it" cannot be checked by anyone else.
+    context "for a project", ->
+      it := subject -> baseline_path {
+        file: "spec/save.spec.civet", path: ["saving"], name: "checkout"
+        project: "mobile", platform: "darwin"
+      }
+      it "names the project and the platform", (path) ->
+        path should include "checkout-mobile-darwin.png"

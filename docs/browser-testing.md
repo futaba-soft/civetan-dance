@@ -115,6 +115,7 @@ A reference is a name, not a page. What it stands for exists only while one atte
 | `download filename: "report.csv"`, `open_popup url: "/receipt"` | One event |
 | `log_console level: "error", message: /failed/`, `have_no_page_errors` | A stream |
 | `have_status`, `have_json`, `have_filename` | A captured resource |
+| `match_screenshot "checkout"` | The picture, against the one recorded |
 
 Separate `should` statements are separate cases and run the scenario separately. `all_of` runs
 it once and reports every failure together:
@@ -150,6 +151,34 @@ an expectation has no such window; write the positive expectation for what shoul
 happened instead. Negating a stream is refused for the same reason, and points at the positive
 form — `have_no_page_errors` is one. Continuous absence is said with an interval:
 `remain_hidden banner, for_ms: 500`.
+
+## Recorded pictures
+
+```coffee
+it should match_screenshot "checkout"
+it should match_screenshot "the form", in: by_test_id "form"
+```
+
+The baseline is written beside the spec, in `__screenshots__`, named by the case, the picture,
+the project and the platform — a screenshot taken on one platform is not the same picture on
+another, and a baseline that silently means "whichever machine recorded it" is one nobody else
+can check. Baselines belong in version control, like recorded snapshots.
+
+The first run records and passes, unless `CI` is set in the environment, in which case it fails
+and says so. `-u` replaces what is recorded.
+
+Two pictures are taken and must agree before either is compared: one alone cannot tell a
+settled page from a page still drawing. Nothing is allowed to drift by default; a spec that
+needs room says how much:
+
+```coffee
+it should match_screenshot "chart", max_ratio: 0.001
+it should match_screenshot "chart", per_channel: 2, max_changed: 40
+```
+
+Playwright's own `toHaveScreenshot` is not used: it belongs to the Playwright runner and reads
+that runner's configuration. The picture comes from the browser; when a baseline may be
+written, when it may be replaced, and what counts as different are civetan's.
 
 ## Reaching past the vocabulary
 
