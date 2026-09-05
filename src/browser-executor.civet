@@ -103,6 +103,19 @@ export class BrowserActionFailure extends Error
     @code = "browser-action-failed"
     @cleanup_failures = Object.freeze [...cleanup_failures]
 
+/**
+ * A backend's own words, made safe to keep.
+ *
+ * Playwright colours its messages, and those escapes would travel through the JSON reporter
+ * into whatever reads it — a file, a CI log, a terminal that was told never to colour. The
+ * text is stripped where it enters the record rather than where it is printed, so no consumer
+ * has to know that its source was a coloured terminal message.
+ */
+export plain_text := (value: unknown): string =>
+  said := value instanceof Error ? value.message : String value
+  # eslint-disable-next-line no-control-regex
+  said.replace(/\u001B\[[0-9;]*[A-Za-z]/g, "").replace(/\r/g, "")
+
 export class BrowserExecutorDiagnostic extends Error
   readonly code: string
   @(code: string, message: string, options?: ErrorOptions)
@@ -344,7 +357,7 @@ export prepare_browser_run := async (
         detail := `armed ${armed!.arm.mode}`
         steps.push { id, kind: "observation", text, status: "armed", source, target, detail }
       catch error
-        detail := error instanceof Error ? error.message : String error
+        detail := plain_text error
         step: BrowserStepRecord := {
           id, kind: "observation", text, status: "failed", source, target, detail
         }
@@ -447,7 +460,7 @@ export prepare_browser_run := async (
         cleanup_failures := Array.isArray(composite.cleanup_failures)
           ? composite.cleanup_failures
           : []
-        detail := primary instanceof Error ? primary.message : String primary
+        detail := plain_text primary
         step: BrowserStepRecord := { id, kind, text, status: "failed", duration, source, target, detail }
         error := new BrowserActionFailure `browser action failed: ${text}`, { cause: primary },
           cleanup_failures
@@ -508,9 +521,10 @@ export settle_browser_run := async (
     phase := prepared.failure.step.kind is "observation" ? "Prepare failed" : "Action failed"
     skip_unjudged phase
     prepared.settled "failed"
-    detail := prepared.failure.error instanceof Error
-      ? prepared.failure.error.message
-      : String prepared.failure.error
+    # The story already carries what went wrong and where. Repeating it here would print the
+    # same sentence twice in one failure, so this names the step and leaves the reason to it.
+    stopped := prepared.failure.step
+    detail := `the scenario stopped at ${stopped.text}`
     return { pass: false, detail, failures, steps, attachments: prepared.attachments }
   if parent.signal.aborted or parent.expired()
     skip_unjudged "execution was aborted before settle started"
@@ -599,7 +613,7 @@ export settle_browser_run := async (
           status: "passed", source, target }
         return { step }
       catch error
-        detail := error instanceof Error ? error.message : String error
+        detail := plain_text error
         step: BrowserStepRecord := { id, kind: "expectation", text: expected.description,
           status: "failed", source, target, detail }
         failure: BrowserExpectationFailure := { expectation: expected, error, step }
@@ -612,6 +626,9 @@ export settle_browser_run := async (
       failures.push outcome.failure if outcome.failure
     return
   prepared.settled failures.length ? "failed" : "passed"
+  # Kept, though the story shows these too: `failure.message` is the one field every JSON
+  # consumer reads, and a verdict with no reason in it is not a verdict. The duplication worth
+  # removing was the action failure, which used to say the same sentence twice over.
   detail := failures.length ? failures.map((failure) => failure.step.detail).join("\n") : undefined
   { pass: failures.length is 0, detail, failures, steps, attachments: prepared.attachments }
 

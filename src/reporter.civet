@@ -372,6 +372,7 @@ export documentation := (out: Out, style: Style): Reporter =>
       for s of story
         out.line `${p}  ${dim s.kind.padEnd(7)} ${s.text}`
     browser := f?.browser
+    told_then .= false
     if browser
       actions := browser.steps.filter (step) => step.kind is "action" or step.kind is "raw"
       observations := browser.steps.filter (step) =>
@@ -379,27 +380,44 @@ export documentation := (out: Out, style: Style): Reporter =>
       symbol := (step: BrowserStepRecord): string =>
         step.status is "passed" ? "✓" : step.status is "failed" ? "✗" :
           step.status is "armed" ? "○" : "-"
-      render_browser_steps := (heading: string, steps: BrowserStepRecord[]): void =>
-        return unless steps.length
+      # A step names one thing the reader wrote. A URL or a selector long enough to wrap
+      # stops being that, so the line is cut here and the whole of it stays in the record.
+      STEP_ROOM := 120
+      DETAIL_LINES := 3
+      cut := (text: string, room: number): string =>
+        text.length <= room ? text : `${text.slice 0, room - 1}…`
+      render_browser_steps := (heading: string, steps: BrowserStepRecord[]): boolean =>
+        return false unless steps.length
         out.line `${p}  ${heading}`
         for step of steps
           text := if step.kind is "expectation" and step.status is "skipped"
             "remaining expectations were not judged"
           else
             step.text
-          out.line `${p}    ${symbol step} ${text}`
+          out.line `${p}    ${symbol step} ${cut text, STEP_ROOM}`
           # Arm mechanics stay in the record. Only the detail explaining a failed step is useful
           # in normal documentation output.
           if step.status is "failed" and step.detail
-            out.line `${p}        ${step.detail}`
-        return
+            # A backend's message is its own paragraph. Every line of it is indented under the
+            # step it belongs to, because one line falling to the left margin reads as though
+            # the story had ended.
+            said := step.detail.split("\n").map((l) => l.trim()).filter (l) => !!l
+            for line of said.slice 0, DETAIL_LINES
+              out.line `${p}        ${cut line, STEP_ROOM}`
+            out.line `${p}        ${dim `…and ${said.length - DETAIL_LINES} more lines`}` if
+              said.length > DETAIL_LINES
+        true
       render_browser_steps "When", actions
-      render_browser_steps "Then", observations
+      told_then = render_browser_steps "Then", observations
       if browser.attachments.length
         out.line `${p}  Artifacts`
         for attachment of browser.attachments
           out.line `${p}    ${attachment.kind.padEnd 10}  ${attachment.path}`
-    out.line `${p}  ${dim "Then   "} ${e.then ?? e.name}`
+    # The `Then` label names the line the assertion was written on. A browser story has already
+    # said `Then` about the expectations themselves, and two of the same word next to each other
+    # naming different things is worse than not repeating the source line, which the location
+    # below names anyway.
+    out.line `${p}  ${dim "Then   "} ${e.then ?? e.name}` unless told_then
     if f?.diff
       out.line `${p}     ${c "31", "- expected"}  ${c "32", "+ actual"}`
       for l of f.diff

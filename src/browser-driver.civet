@@ -147,10 +147,10 @@ export interface BrowserArtifactIdentity
 safe_artifact_part := (value: string): string =>
   readable .= value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
   readable ||= "unnamed"
-  readable.slice 0, 100
+  readable.slice 0, 40
 
 artifact_hash := (value: string): string =>
-  createHash("sha256").update(value).digest("hex").slice 0, 10
+  createHash("sha256").update(value).digest("hex").slice 0, 8
 
 /**
  * Reserve a deterministic, collision-resistant artifact name without touching the filesystem.
@@ -168,14 +168,17 @@ export browser_artifact_path := (
       name.includes("\0")
     throw new Error `browser artifact name must be one path segment: ${JSON.stringify name}`
   root_path := resolve root
+  # One readable segment per thing a reader would look for, and a hash only where two of them
+  # could collide after being made safe for a filesystem. The default project adds no segment:
+  # a path is read far more often than a matrix is run.
   file_key := `${safe_artifact_part identity.file}-${artifact_hash identity.file}`
   joined_path := identity.path.join "-"
   path_key := `${safe_artifact_part joined_path}-${artifact_hash JSON.stringify identity.path}`
-  project_key := identity.project
-    ? `project-${safe_artifact_part(identity.project)}-${artifact_hash(identity.project)}`
-    : "project-default"
-  candidate := join root_path, file_key, path_key, project_key,
-    `attempt-${identity.attempt}`, `${identity.ordinal}-${name}`
+  segments := identity.project
+    ? [file_key, path_key, `${safe_artifact_part identity.project}-${artifact_hash identity.project}`]
+    : [file_key, path_key]
+  candidate := join root_path, ...segments,
+    `${identity.attempt}-${identity.ordinal}-${name}`
   below := relative root_path, candidate
   if not below or below is ".." or below.startsWith(`..${sep}`) or isAbsolute below
     throw new Error "browser artifact path escaped its artifact root"

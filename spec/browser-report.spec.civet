@@ -47,6 +47,27 @@ failed := {
   }
 } satisfies CaseEvent
 
+plain_failure := (detail: string, text = "click button \"Save\"") => ({
+  type: "case" as const
+  name: "saves", full: "saves", file: "spec/save.spec.civet", path: ["saves"]
+  depth: 0, status: "failed" as const, duration: 1
+  then: "it should show Saved"
+  failure: {
+    kind: "assertion" as const
+    message: "expected to show Saved"
+    extras: []
+    browser: {
+      steps: [{
+        id: "action-1", kind: "action" as const, text
+        status: "failed" as const
+        source: { file: "spec/save.spec.civet", line: 16, text }
+        detail
+      }]
+      attachments: []
+    }
+  }
+}) satisfies CaseEvent
+
 describe "browser failure documentation", ->
   it := subject -> lines_for(failed).join "\n"
 
@@ -90,8 +111,8 @@ describe "browser artifact paths", ->
     path.startsWith(".civetan/artifacts/") should eq true
     path should include "spec-account-save.spec.civet"
     path should include "account-saving"
-    path should include "attempt-1"
-    path should include "2-failure.png"
+    # attempt and ordinal lead the file name rather than adding a directory of their own.
+    path should include "1-2-failure.png"
 
   it "rejects traversal and either path separator in a supplied name", ->
     (-> browser_artifact_path ".civetan/artifacts", identity, "../outside.png") should throw_error Error
@@ -106,3 +127,38 @@ describe "browser artifact paths", ->
     ]
     it "cannot collide at the same attempt and ordinal", (paths) ->
       (paths.0 === paths.1) should eq false
+
+
+describe "a backend's own message", ->
+  MULTI := "locator.click: strict mode violation\n1) <button>Save</button>\n2) <button>Save</button>\n\nCall log:\n  - waiting"
+
+  context "when it spans several lines", ->
+    it := subject -> lines_for(plain_failure MULTI).join "\n"
+
+    it "indents every line under the step it belongs to", (text) ->
+      for line of text.split("\n").filter (l) -> l.includes "<button>Save</button>"
+        line.startsWith("        ") should eq true
+
+    it "stops after a few lines and says how many were left", (text) ->
+      text should include "more lines"
+
+  context "when a step names something very long", ->
+    LONG := `visit "${"x".repeat 400}"`
+    it := subject -> lines_for(plain_failure "boom", LONG).join "\n"
+
+    it "cuts the line and marks it", (text) ->
+      text should include "…"
+      for line of text.split "\n"
+        (line.length < 200) should eq true
+
+  context "when the browser story is present", ->
+    it := subject -> lines_for(plain_failure "boom").join "\n"
+
+    # The story already said Then about the expectations. The source line is named by the
+    # location below it, so the label is not worth a second word that means something else.
+    it "keeps one Then, the story's, when the story has expectations", ->
+      told := lines_for(failed).join "\n"
+      told.split("\n").filter((l) -> l.includes "Then").length should eq 1
+
+    it "keeps the source-line label when the story never reached its expectations", (text) ->
+      text should include "Then"
