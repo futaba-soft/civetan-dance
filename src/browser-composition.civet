@@ -1,0 +1,74 @@
+import type { CleanupFailure } from "./execution.civet"
+import type { ActionMatchContext, Awaitable, MatchResult } from "./matcher.civet"
+import {
+  execute_browser_matcher, type BrowserExpectationMatcher, type ScenarioThunk,
+} from "./browser-executor.civet"
+import {
+  DEFAULT_BROWSER_RUN_CONFIGURATION, type BrowserDriver, type BrowserRunConfiguration,
+} from "./browser-driver.civet"
+
+interface BrowserDriverRegistration
+  readonly driver: BrowserDriver
+  readonly configuration: BrowserRunConfiguration
+  active: boolean
+
+export interface BrowserDriverRegistrationHandle
+  cancel(): void
+
+registrations: BrowserDriverRegistration[] := []
+
+/** @internal S9's Playwright backend registers here; tests may install a fake. */
+export register_browser_driver := (
+  driver: BrowserDriver,
+  configuration: BrowserRunConfiguration = DEFAULT_BROWSER_RUN_CONFIGURATION
+): BrowserDriverRegistrationHandle =>
+  registration: BrowserDriverRegistration := { driver, configuration, active: true }
+  registrations.push registration
+  cancelled .= false
+  cancel := (): void =>
+    return if cancelled
+    cancelled = true
+    registration.active = false
+    while registrations.length and not registrations.-1.active
+      registrations.pop()
+    return
+  { cancel }
+
+describe_error := (error: unknown): string =>
+  error instanceof Error ? error.message : String error
+
+with_cleanup_failures := (
+  result: MatchResult, cleanup_failures: readonly CleanupFailure[]
+): MatchResult =>
+  return result unless cleanup_failures.length
+  detail := result.pass ? "browser attempt cleanup failed" : result.detail
+  Object.freeze {
+    ...result
+    pass: false
+    detail
+    cleanup_failures: Object.freeze [...cleanup_failures]
+  }
+
+/** @internal Production composition root used by every browser ActionMatcher. */
+export match_registered_browser_expectation := async (
+  subject: () => Awaitable<unknown>, matcher: BrowserExpectationMatcher,
+  context: ActionMatchContext
+): Promise<MatchResult> =>
+  registration := registrations.findLast (candidate) => candidate.active
+  unless registration
+    return {
+      pass: false
+      detail: "no browser driver is registered; call register_browser_driver(driver, configuration) " +
+        "during browser setup (the Playwright driver will do this when it is installed)"
+    }
+  execution := context.execution
+  execution.exclusive "browser matcher", async =>
+    completion := await execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) =>
+      execute_browser_matcher(
+        subject as ScenarioThunk, matcher, registration.driver, attempt,
+        context.polarity, registration.configuration, "caller"
+      )
+    if completion.outcome.status is "fulfilled"
+      return with_cleanup_failures completion.outcome.value, completion.cleanup_failures
+    result: MatchResult := { pass: false, detail: describe_error completion.outcome.reason }
+    with_cleanup_failures result, completion.cleanup_failures

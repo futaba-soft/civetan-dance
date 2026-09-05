@@ -14,6 +14,9 @@ export BROWSER_DRIVER_CONTRACT_VERSION := 1 as const
 export interface BrowserRunConfiguration
   readonly [key: string]: unknown
 
+/** The shared identity used when no project-specific browser configuration was selected. */
+export DEFAULT_BROWSER_RUN_CONFIGURATION: BrowserRunConfiguration := Object.freeze {}
+
 export type RunScope = CleanupScope & { readonly kind: "run" }
 
 export interface BrowserDriver
@@ -27,6 +30,39 @@ export interface BrowserRunDriver
                 registry: ResourceRegistry, budget: OperationBudget): Promise<BrowserAttemptDriver>
   invalidate(reason: unknown): Awaitable<void>
   close(): Awaitable<void>
+
+run_drivers := new WeakMap<RunScope,
+  WeakMap<BrowserDriver, WeakMap<BrowserRunConfiguration, Promise<BrowserRunDriver>>>>
+
+/**
+ * Acquire the run-owned driver for one backend/configuration pair.
+ *
+ * Configuration identity is intentional: the project registry owns one immutable
+ * configuration object, and two separately selected configurations must never share a
+ * browser merely because their enumerable fields happen to look alike.
+ */
+export acquire_browser_run := async (
+  driver: BrowserDriver, configuration: BrowserRunConfiguration, scope: RunScope
+): Promise<BrowserRunDriver> =>
+  by_driver: WeakMap<BrowserDriver,
+    WeakMap<BrowserRunConfiguration, Promise<BrowserRunDriver>>> | undefined .= run_drivers.get scope
+  unless by_driver
+    by_driver = new WeakMap
+    run_drivers.set scope, by_driver
+  by_configuration: WeakMap<BrowserRunConfiguration, Promise<BrowserRunDriver>> | undefined .=
+    by_driver.get driver
+  unless by_configuration
+    by_configuration = new WeakMap
+    by_driver.set driver, by_configuration
+  pending := by_configuration.get configuration
+  return await pending if pending
+  started := Promise.resolve().then => driver.start_run configuration, scope
+  by_configuration.set configuration, started
+  try
+    return await started
+  catch error
+    by_configuration.delete configuration if by_configuration.get(configuration) is started
+    throw error
 
 export type DriverAssertion =
   | { readonly kind: "visible" }

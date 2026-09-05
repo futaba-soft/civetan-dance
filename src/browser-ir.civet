@@ -7,8 +7,9 @@ import {
   type Awaitable, type MatchResult,
 } from "./matcher.civet"
 import type { DriverAssertion, RawBrowserRuntime } from "./browser-driver.civet"
+import { match_registered_browser_expectation } from "./browser-composition.civet"
 
-/** Pure browser-test descriptors. This module deliberately has no driver dependency. */
+/** Browser-test descriptors stay pure; their contextual matcher delegates execution at run time. */
 
 export interface SourceSpan
   readonly file: string
@@ -84,6 +85,8 @@ export interface TargetOptions<C extends Cardinality = "strict-one">
   readonly source?: SourceSpan
 
 SELF := fileURLToPath import.meta.url
+HOME := SELF.slice 0, SELF.lastIndexOf("/") + 1
+is_ours := (frame: string): boolean => frame.includes HOME
 
 source_at := (frame: string | undefined): SourceSpan | undefined =>
   bare := (frame ?? "").trim()
@@ -120,7 +123,7 @@ lazy_source := (site: SourceSpan | Error): (() => SourceSpan) =>
   =>
     return found if found
     frames := site.stack?.split("\n").slice(1) ?? []
-    found = source_at frames.find (frame) => not frame.includes SELF
+    found = source_at frames.find (frame) => not is_ours frame
     found ??= Object.freeze { file: "unknown", line: 0, text: "" }
     found
 
@@ -846,7 +849,7 @@ clone_negation := (policy: NegationPolicy): NegationPolicy =>
   reason := policy.reason
   Object.freeze { kind: "refused" as const, reason }
 
-NO_EXECUTOR := "browser expectation cannot run yet: the browser executor is not implemented"
+NO_EXECUTOR := "browser expectation needs the browser executor context; apply it with should to a Subject or action"
 
 export expectation := <T>(
   observation: Observation<T>, wanted: Predicate<T>, options: ExpectationOptions = {}
@@ -862,8 +865,8 @@ export expectation := <T>(
   result := (): MatchResult => ({ pass: false, detail: NO_EXECUTOR })
   test := (_action: () => Awaitable<unknown>): Awaitable<MatchResult> => result()
   contextual := (
-    _action: () => Awaitable<unknown>, _context: ActionMatchContext
-  ): Awaitable<MatchResult> => result()
+    action: () => Awaitable<unknown>, context: ActionMatchContext
+  ): Awaitable<MatchResult> => match_registered_browser_expectation action, base as Expectation<T>, context
   base := {
     family: "expectation" as const
     observation
@@ -904,8 +907,8 @@ export all_of := (...members: unknown[]): AllOfExpectation =>
   result := (): MatchResult => ({ pass: false, detail: NO_EXECUTOR })
   test := (_action: () => Awaitable<unknown>): Awaitable<MatchResult> => result()
   contextual := (
-    _action: () => Awaitable<unknown>, _context: ActionMatchContext
-  ): Awaitable<MatchResult> => result()
+    action: () => Awaitable<unknown>, context: ActionMatchContext
+  ): Awaitable<MatchResult> => match_registered_browser_expectation action, base as AllOfExpectation, context
   base := {
     family: "all-of" as const
     expectations: stable

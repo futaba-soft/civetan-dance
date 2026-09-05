@@ -2,7 +2,7 @@ import {
   equals, iterableEquality, typeEquality, sparseArrayEquality, arrayBufferEquality,
   subsetEquality, type Tester,
 } from "./vendor/equals.js"
-import type { CaseExecution } from "./execution.civet"
+import type { CaseExecution, CleanupFailure } from "./execution.civet"
 
 export type Awaitable<T> = T | Promise<T>
 
@@ -26,6 +26,8 @@ export interface MatchResult
   readonly actual?: unknown
   readonly expected?: unknown
   readonly detail?: string
+  /** Attempt cleanup failures are secondary and never replace the primary detail. */
+  readonly cleanup_failures?: readonly CleanupFailure[]
 
 export interface ValueMatcher<in T>
   readonly [MATCHER]: "value"

@@ -1,0 +1,149 @@
+import { after, before, context, describe, include, subject, should, eq, MATCH_WITH_CONTEXT } from "#civetan"
+import {
+  expectation, predicate, raw_action, scenario, state_observation, visitor_plan,
+} from "../dist/browser-ir.js"
+import { register_browser_driver } from "../dist/browser-composition.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { create_case_execution, run_with_execution } from "../dist/execution.js"
+
+describe "browser matcher composition root", ->
+  context "without a registered driver", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      expected := expectation(
+        state_observation<boolean>(visitor.page, "ready")
+        predicate<boolean>("ready", -> true)
+      )
+      expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
+        polarity: "positive"
+        execution: {} as any
+      })
+
+    it "tells the user how to configure browser execution", (result: any) ->
+      result.pass should eq false
+      result.detail should include "register_browser_driver(driver, configuration)"
+
+  context "attempt cleanup failure", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      expected := expectation(
+        state_observation<boolean>(visitor.page, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      fake := create_fake_browser_driver {
+        assertions: { visible: [{ pass: false, detail: "primary assertion failed" }] }
+        close_attempts: { 0: { kind: "fail", error: new Error("context close failed") } }
+      }
+      registration := register_browser_driver fake
+      execution := create_case_execution 1_000
+      result := await run_with_execution execution, ->
+        expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
+          polarity: "positive"
+          execution
+        })
+      registration.cancel()
+      await execution.run.close()
+      result
+
+    it "keeps the matcher failure primary and carries cleanup as secondary", (result: any) ->
+      result.pass should eq false
+      result.detail should eq "primary assertion failed"
+      result.cleanup_failures.length should eq 1
+      result.cleanup_failures[0].label should include "fake-browser attempt"
+      result.cleanup_failures[0].error.message should eq "context close failed"
+
+  context "attempt cleanup failure after a passing assertion", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      expected := expectation(
+        state_observation<boolean>(visitor.page, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      fake := create_fake_browser_driver {
+        assertions: { visible: [{ pass: true }] }
+        close_attempts: { 0: { kind: "fail", error: new Error("context close failed") } }
+      }
+      registration := register_browser_driver fake
+      execution := create_case_execution 1_000
+      result := await run_with_execution execution, ->
+        expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
+          polarity: "positive"
+          execution
+        })
+      registration.cancel()
+      await execution.run.close()
+      result
+
+    it "fails the match and carries cleanup as secondary", (result: any) ->
+      result.pass should eq false
+      result.detail should include "cleanup failed"
+      result.cleanup_failures.length should eq 1
+
+  context "two contextual browser matches", ->
+    it := subject async ->
+      events: string[] := []
+      started: (() => void) | undefined .= undefined
+      release: (() => void) | undefined .= undefined
+      first_started := new Promise<void> (resolve) -> started = resolve
+      gate := new Promise<void> (resolve) -> release = resolve
+      make_match := (label: string, wait: boolean) ->
+        visitor := visitor_plan label
+        expected := expectation(
+          state_observation<boolean>(visitor.page, `${label} ready`)
+          predicate<boolean>("ready", -> true)
+          driver_assertion: { kind: "visible" }
+        )
+        action := raw_action `${label} action`, async ->
+          events.push `${label} start`
+          started!() if wait
+          await gate if wait
+          events.push `${label} end`
+        { visitor, expected, action }
+      first_plan := make_match "first", true
+      second_plan := make_match "second", false
+      fake := create_fake_browser_driver {
+        assertions: { visible: [{ pass: true }, { pass: true }] }
+      }
+      registration := register_browser_driver fake
+      execution := create_case_execution 1_000
+      run_one := (plan: any) -> run_with_execution execution, ->
+        plan.expected[MATCH_WITH_CONTEXT]((-> scenario(
+          [plan.visitor], plan.visitor.page, [plan.action]
+        )), { polarity: "positive", execution })
+      first := run_one first_plan
+      await first_started
+      second := run_one second_plan
+      await new Promise<void> (resolve) -> setTimeout resolve, 20
+      before_release := [...events]
+      release!()
+      results := await Promise.all [first, second]
+      registration.cancel()
+      await execution.run.close()
+      { before_release, events, results, transcript: fake.transcript }
+
+    it "serializes through exclusive and gives each matcher attempt identity zero", (result: any) ->
+      result.before_release should eq ["first start"]
+      result.events should eq ["first start", "first end", "second start", "second end"]
+      result.results.map((match: any) -> match.pass) should eq [true, true]
+      attempts := result.transcript.filter((entry: any) -> entry.op is "start-attempt")
+      attempts.map((entry: any) -> entry.attempt) should eq [0, 0]
+
+describe "it should browser expectation", ->
+  fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
+  registration: { cancel(): void } | undefined .= undefined
+  before ->
+    registration = register_browser_driver fake
+    return
+  after ->
+    registration?.cancel()
+    registration = undefined
+    return
+  visitor := visitor_plan "Alice"
+  it := subject -> scenario [visitor], visitor.page, []
+  it should expectation(
+    state_observation<boolean>(visitor.page, "ready")
+    predicate<boolean>("ready", -> true)
+    driver_assertion: { kind: "visible" }
+  )

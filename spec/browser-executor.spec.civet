@@ -65,6 +65,79 @@ import { create_case_execution, run_with_execution } from "../dist/execution.js"
 # [x] a single expectation and one-member all_of use the same executor transcript
 # [x] should_not all_of is refused
 # [x] nested/empty/non-browser all_of diagnostics are fixed in browser-ir.spec.civet
+# S6.5 TDD list:
+# [x] one run reuses one BrowserRunDriver for the same configuration and closes it at run cleanup
+# [x] different run configurations acquire different BrowserRunDrivers
+# [x] invalidation makes the next attempt use a new browser session
+# [x] all_of starts every settle concurrently under one absolute deadline and reports in source order
+# [x] not judged is limited to Prepare/Action failure or abort before settle starts
+# [x] MATCH_WITH_CONTEXT owns exclusive/attempt execution and maps cleanup failures as secondary
+# [x] an unregistered browser driver gives an actionable configuration diagnostic
+# [x] an actual `it should <browser expectation>` passes through the production composition root
+# [x] package-internal wrappers preserve the calling spec source location
+
+describe "browser run coordinator", ->
+  context "two matchers with the same configuration", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      expected := expectation(
+        state_observation<boolean>(visitor.page, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      fake := create_fake_browser_driver {
+        assertions: { visible: [{ pass: true }, { pass: true }] }
+      }
+      configuration := { project: "desktop" }
+      execution := create_case_execution 1_000
+      run_matcher := (ordinal: number) ->
+        run_with_execution execution, ->
+          execution.run_attempt { ordinal, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, [])
+              expected, fake, attempt, "positive", configuration
+            )
+      first := await run_matcher 60
+      second := await run_matcher 61
+      before_cleanup := [...fake.transcript]
+      await execution.run.close()
+      { first, second, before_cleanup, after_cleanup: fake.transcript }
+
+    it "starts one run driver and closes it once at run cleanup", (result: any) ->
+      result.first.outcome.value.pass should eq true
+      result.second.outcome.value.pass should eq true
+      before := result.before_cleanup.map((entry: any) -> entry.op)
+      after := result.after_cleanup.map((entry: any) -> entry.op)
+      before.filter((op: string) -> op is "start-run").length should eq 1
+      before.filter((op: string) -> op is "start-attempt").length should eq 2
+      before.filter((op: string) -> op is "close-run").length should eq 0
+      after.filter((op: string) -> op is "close-run").length should eq 1
+
+  context "two different configurations", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      expected := expectation(
+        state_observation<boolean>(visitor.page, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      fake := create_fake_browser_driver {
+        assertions: { visible: [{ pass: true }, { pass: true }] }
+      }
+      execution := create_case_execution 1_000
+      for [ordinal, configuration] of [{ project: "desktop" }, { project: "mobile" }].entries()
+        await run_with_execution execution, ->
+          execution.run_attempt { ordinal: ordinal + 70, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, [])
+              expected, fake, attempt, "positive", configuration
+            )
+      await execution.run.close()
+      fake.transcript.map((entry: any) -> entry.op)
+
+    it "starts and closes one run driver per configuration", (operations: string[]) ->
+      operations.filter((op) -> op is "start-run").length should eq 2
+      operations.filter((op) -> op is "close-run").length should eq 2
 
 describe "browser executor", ->
   context "two browser matchers in one case execution", ->
@@ -200,7 +273,10 @@ describe "browser executor", ->
           driver_assertion: { kind: "visible" }
         )
         combined := all_of slow, later
-        fake := create_fake_browser_driver { reads: { slow: [false] } }
+        fake := create_fake_browser_driver {
+          reads: { slow: [false] }
+          assertions: { visible: [{ pass: true }] }
+        }
         execution := create_case_execution 40
         completion := await run_with_execution execution, ->
           execution.run_attempt { ordinal: 41, retry: 0 }, (attempt) ->
@@ -211,11 +287,10 @@ describe "browser executor", ->
         await execution.run.close()
         (completion.outcome as any).value
 
-      it "does not invent a timeout for the one it never reached", (result: any) ->
+      it "starts the later assertion in parallel instead of leaving it not judged", (result: any) ->
         result.failures.map((failure: any) -> failure.expectation.description) should eq ["slow"]
         later := result.steps.find (step: any) -> step.text is "later"
-        later.status should eq "skipped"
-        later.detail should include "not judged"
+        later.status should eq "passed"
 
     context "with one expectation", ->
       it := subject async ->
@@ -572,12 +647,12 @@ describe "browser executor", ->
       await execution.run.close()
       (completion.outcome as any).value
 
-    it "gives the later expectation only the parent's remainder and caps its override", (result: any) ->
+    it "starts both with the same absolute deadline and caps the timeout override", (result: any) ->
       result.result.pass should eq true
       wait_budget := result.budgets.find((entry: any) -> entry.op is "wait").budget
       assert_budget := result.budgets.find((entry: any) -> entry.op is "assert").budget
-      (assert_budget.timeout_ms < wait_budget.timeout_ms - 20) should eq true
-      (assert_budget.deadline_at <= result.deadline) should eq true
+      wait_budget.deadline_at should eq result.deadline
+      assert_budget.deadline_at should eq result.deadline
 
   context "several failing expectations", ->
     it := subject async ->
@@ -637,8 +712,39 @@ describe "browser executor", ->
     it "keeps the action as root cause and does not judge state", (result: any) ->
       result.result.pass should eq false
       result.result.failures should eq []
+      unjudged := result.result.steps.find((step: any) -> step.kind is "expectation")
+      unjudged.status should eq "skipped"
+      unjudged.detail should eq "not judged: Action failed"
       result.transcript.filter((entry: any) -> entry.op is "assert" or entry.op is "read").length should eq 0
       result.reasons should eq ["failed"]
+
+  context "Settle aborted before it starts", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      expected := expectation(
+        state_observation<boolean>(visitor.page, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      fake := create_fake_browser_driver()
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 29, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, [])
+            [expected], fake, attempt
+          )
+          execution.abort()
+          settle_browser_run prepared, [expected]
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "leaves the expectation not judged without calling the driver", (result: any) ->
+      result.pass should eq false
+      result.failures should eq []
+      step := result.steps.find((candidate: any) -> candidate.kind is "expectation")
+      step.status should eq "skipped"
+      step.detail should include "aborted before settle started"
 
   context "Plan", ->
     it := subject async ->
@@ -917,17 +1023,23 @@ describe "browser executor", ->
       }
       execution := create_case_execution 1_000
       completion := await run_with_execution execution, ->
-        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
-          prepare_browser_run (-> scenario [visitor], visitor.page,
+        execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run (-> scenario [visitor], visitor.page,
             [atomic_action { kind: "reload" }]), [expected], fake, attempt
+          result := await settle_browser_run prepared, [expected]
+          { prepared, result }
       await execution.run.close()
       { completion, transcript: fake.transcript }
 
     it "returns the Prepare root cause without running any scenario action", (result: any) ->
       result.completion.outcome.status should eq "fulfilled"
-      prepared := result.completion.outcome.value
+      prepared := result.completion.outcome.value.prepared
       prepared.failure.step.kind should eq "observation"
       prepared.steps.-1.status should eq "skipped"
+      expected_step := result.completion.outcome.value.result.steps.find(
+        (step: any) -> step.kind is "expectation"
+      )
+      expected_step.detail should eq "not judged: Prepare failed"
       result.transcript.filter((entry: any) -> entry.op is "act").length should eq 0
 
   context "an action scoped to an unbound resource", ->

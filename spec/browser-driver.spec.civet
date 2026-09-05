@@ -6,7 +6,8 @@ import {
 import { create_case_execution } from "../dist/execution.js"
 import { visitor_plan } from "../dist/browser-ir.js"
 import {
-  BrowserDriverDiagnostic, allocate_browser_attempt, browser_resource_kind, create_resource_registry,
+  BrowserDriverDiagnostic, acquire_browser_run, allocate_browser_attempt, browser_resource_kind,
+  create_resource_registry,
   identify_browser_resource,
 } from "../dist/browser-driver.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
@@ -126,6 +127,33 @@ describe "browser resource registry", ->
       result.seen should eq [result.bound]
 
 describe "browser driver lifecycle", ->
+  context "coordinator invalidation", ->
+    it := subject async ->
+      fake := create_fake_browser_driver()
+      execution := create_case_execution 1_000
+      configuration := { project: "desktop" }
+      visitor := visitor_plan "Alice"
+      run := await acquire_browser_run fake, configuration, execution.run
+      first := await execution.run_attempt { ordinal: 10, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        browser := allocation.driver.raw_runtime(allocation.registry).browser
+        allocation.settled "passed"
+        browser
+      await run.invalidate new Error "browser crashed"
+      acquired_again := await acquire_browser_run fake, configuration, execution.run
+      second := await execution.run_attempt { ordinal: 11, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt acquired_again, [visitor], visitor.page, scope
+        browser := allocation.driver.raw_runtime(allocation.registry).browser
+        allocation.settled "passed"
+        browser
+      await execution.run.close()
+      { first, second, run, acquired_again, transcript: fake.transcript }
+
+    it "keeps the run owner but creates a fresh browser session for the next attempt", (result: any) ->
+      (result.run is result.acquired_again) should eq true
+      (result.first.outcome.value is result.second.outcome.value) should eq false
+      result.transcript.filter((entry: any) -> entry.op is "start-run").length should eq 1
+
   context "a failed final outcome", ->
     it := subject async ->
       fake := create_fake_browser_driver {
