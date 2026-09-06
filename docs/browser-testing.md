@@ -76,7 +76,9 @@ diagnostic and no case runs. Do not use `--project` for this: that option remain
 root used by a module adapter.
 
 `viewport`, `locale`, `timezone`, `color_scheme`, `permissions`, and `storage_state` become the
-corresponding Playwright `newContext` options. A visitor's URL overrides the project's `base_url`.
+corresponding Playwright `newContext` options. A visitor's URL overrides the project's
+`base_url`; `browse()` names none and leaves the project's standing, while `browse ""` refuses
+a base so every visit has to be absolute.
 The project name is included in case events, snapshot keys, screenshot baselines, artifact paths,
 and failed-case replay. A run with one unnamed driver, such as `--browser chromium`, retains the
 previous project-free output.
