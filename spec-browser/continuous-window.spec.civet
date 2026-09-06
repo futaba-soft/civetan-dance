@@ -1,0 +1,39 @@
+# Real-browser regression for an absence asserted over an interval. Keep this out of
+# `npm test`: the review owner runs `npm run test:browser` in the foreground.
+#
+# `remain_hidden` carried a delegated assertion, and a delegated assertion answers the moment it
+# is satisfied — for an absence, straight away. The rest of the window went unwatched, so this
+# passed over an element that appeared inside it. Nothing in the real suite asked for the
+# interval, which is why it survived.
+import { context, describe, MATCH_WITH_CONTEXT, should, subject, eq, include } from "#civetan"
+import { register_browser_driver } from "../dist/browser-composition.js"
+import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { current_execution } from "../dist/execution.js"
+import { browse, by_css, remain_hidden, visit } from "../dist/browser-vocabulary.js"
+
+register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
+
+HIDDEN := '<div id="banner" style="display:none">banner</div>'
+page := (body: string): string => `data:text/html,${encodeURIComponent "<!doctype html>" + body}`
+
+held := async (body: string, for_ms: number) ->
+  visitor := browse ""
+  expected := remain_hidden by_css("#banner"), { for_ms }
+  execution := current_execution "run the continuous window regression"
+  await expected[MATCH_WITH_CONTEXT]((-> visitor.does visit page(body)),
+    { polarity: "positive", execution })
+
+describe "an absence asserted over an interval", ->
+  context "when the element stays away for the whole of it", ->
+    it := subject -> await held HIDDEN, 120
+    it "holds", (result) -> result.pass should eq true
+
+  context "when the element appears inside it", ->
+    shown_at_40 := HIDDEN +
+      '<script>setTimeout(() => document.getElementById("banner").style.display = "block", 40)'
+      + "</script>"
+    it := subject -> await held shown_at_40, 200
+
+    it "fails, and names the window it was watching", (result) ->
+      result.pass should eq false
+      result.detail should include "during its 200ms window"
