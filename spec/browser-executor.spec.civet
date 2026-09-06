@@ -13,8 +13,8 @@ import {
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
 import {
-  browse, download_ref, have_filename, have_json, have_status, have_title,
-  match_screenshot, response_ref,
+  browse, by_css, download_ref, have_filename, have_json, have_status, have_title,
+  match_screenshot, remain_hidden, response_ref,
 } from "../dist/browser-vocabulary.js"
 
 # Fix request A TDD list:
@@ -1675,3 +1675,35 @@ describe "a delegated assertion that answers exactly as its budget runs out", ->
     result.pass should eq false
     result.failures.0.error.code should eq "browser-expectation-failed"
     result.failures.0.error.message should include 'Received string: "Draft"'
+
+# Full-review regression: a window that has to hold for a while cannot be answered by asking
+# once. A delegated assertion returns the moment it is satisfied, which for an absence is
+# straight away, so the rest of the window went unwatched and `remain_hidden` passed over an
+# element that appeared inside it.
+describe "an expectation that has to hold for a while", ->
+  it := subject async ->
+    visitor := visitor_plan "Alice"
+    expected := remain_hidden by_css("#banner"), for_ms: 40
+    fake := create_fake_browser_driver {
+      # Hidden when first read, on screen by the next.
+      reads: { visible: [false, true, true, true, true, true, true, true, true, true] }
+      assertions: { hidden: [{ pass: true }] }
+    }
+    execution := create_case_execution 2_000
+    completion := await run_with_execution execution, ->
+      execution.run_attempt { ordinal: 93, retry: 0 }, async (attempt) ->
+        prepared := await prepare_browser_run(
+          (-> scenario [visitor], visitor.page, []), [expected], fake, attempt
+        )
+        result := await settle_browser_run prepared, [expected]
+        { result, ops: fake.transcript.map (entry: any) => entry.op }
+    await execution.run.close()
+    (completion.outcome as any).value
+
+  it "watches the window instead of asking the backend once", (out: any) ->
+    out.ops.includes("assert") should eq false
+    (out.ops.filter((op: string) -> op is "read").length > 1) should eq true
+
+  it "fails when what it forbids happens inside the window", (out: any) ->
+    out.result.pass should eq false
+    out.result.failures.0.error.message should include "stopped satisfying"

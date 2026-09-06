@@ -672,7 +672,11 @@ export settle_browser_run := async (
         if polarity is "complement" and expected.negation.kind is "refused"
           throw new BrowserExecutorDiagnostic "browser-negation-refused", expected.negation.reason
         if observation.temporal is "state"
-          if assertion
+          # A window that has to hold for a while cannot be answered by asking once. A
+          # delegated assertion returns the moment it is satisfied, which for an absence is
+          # straight away, and the rest of the window would go unwatched.
+          watched := observation.window.kind is "continuous"
+          if assertion and not watched
             scope := observation.scope
             subject := if scope.kind is "target"
               await prepared.attempt.resolve scope.target, time_left(expectation_deadline, expected.description)
