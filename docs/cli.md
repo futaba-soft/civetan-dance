@@ -3,7 +3,7 @@
 Run `npx civetan --help` to print this reference in the terminal.
 
 ```text
-civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [-j <count>]
+civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [--retries <count>] [-j <count>]
 
   -g, --grep <regex>          Run cases whose full names match the pattern
   -f, --failed               Run only cases that failed last time
@@ -14,6 +14,8 @@ civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [-j <count>]
                               pass: allow or fail (default: fail when CI is set in the
                               environment, allow otherwise; -u always records)
   -t, --timeout <ms>         Timeout per case (default: 5000; 0 disables it)
+      --retries <count>      Retry a failed case this many times (default: 0;
+                              timed-out cases are never retried)
   -j, --jobs <count>         Concurrency (default: CPU or spec count, whichever is smaller;
                               1 when using a module adapter). A worker per file costs
                               about 75ms to start, so -j 1 — which runs everything in

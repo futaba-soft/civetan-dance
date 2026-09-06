@@ -2,7 +2,7 @@
 # but it may run a different civetan version, or the spec itself may touch process.send.
 import { describe, context, param, subject, should, 
          eq, be, include } from "#civetan"
-import { inspect, blank, SCHEMA, type Event } from "../dist/reporter.js"
+import { inspect, blank, case_id, SCHEMA, type Event } from "../dist/reporter.js"
 
 start := { type: "run-start", schema: SCHEMA } as Event
 finish := (over: Partial<Record<string, unknown>> = {}): Event =>
@@ -11,6 +11,21 @@ finish := (over: Partial<Record<string, unknown>> = {}): Event =>
 why := (...events: unknown[]) => inspect(events, SCHEMA).protocol_error ?? ""
 
 describe "worker transcripts", ->
+  context "case identity", ->
+    plain := { file: "a.spec.civet", path: ["suite", "case"] }
+    it := subject -> [
+      case_id plain
+      [
+        case_id { ...plain, project: "desktop" }
+        case_id { ...plain, project: "mobile" }
+        case_id { file: plain.file, path: ["desktop", ...plain.path] }
+      ]
+    ]
+    it "keeps the schema-8 ID when no project is selected", ([id]) ->
+      id should eq '["a.spec.civet","suite","case"]'
+    it "distinguishes projects from each other and from a path component", ([, ids]) ->
+      new Set(ids).size should eq 3
+
   context "when the worker finishes", ->
     it := subject -> inspect [start, finish()], SCHEMA
     it "returns run-end", (t) -> t.end?.type should eq "run-end"
@@ -109,10 +124,28 @@ describe "worker transcripts", ->
       why(start, body(story: [{ kind: "Given" }]), finish totals: { ...blank(), passed: 1 })
       why(start, body(failure: { kind: "assertion", message: "m" }),
         finish totals: { ...blank(), passed: 1 })
+      why(start, body(project: 1), finish totals: { ...blank(), passed: 1 })
+      why(start, body(flaky: "yes"), finish totals: { ...blank(), passed: 1 })
+      why(start, body(attempts: [{ retry: -1, status: "failed", duration: 1 }]),
+        finish totals: { ...blank(), passed: 1 })
+      why(start, body(surprise: true), finish totals: { ...blank(), passed: 1 })
     ]
     it "rejects values the reporter cannot render", (all) ->
       for e of all
         e should include "cannot render"
+
+  context "with retry and project fields", ->
+    failure := { kind: "error", message: "first", extras: [] }
+    flaky := {
+      type: "case", name: "c", full: "c", file: "a.civet", path: ["c"], project: "mobile"
+      depth: 0, status: "passed", duration: 2, flaky: true
+      attempts: [
+        { retry: 0, status: "failed", duration: 1, failure }
+        { retry: 1, status: "passed", duration: 1 }
+      ]
+    }
+    it := subject -> why start, flaky, finish totals: { ...blank(), passed: 1 }
+    it "accepts the complete schema-9 shape", (error) -> error should eq ""
 
   context "with a browser failure payload", ->
     browser :=
@@ -155,7 +188,7 @@ describe "worker transcripts", ->
         browser: { ...browser, attachments: [{ kind: "har", path: "failure.har" }] } } }, done)
       error should include "cannot render"
 
-    it "does not change the public schema", -> SCHEMA should eq 8
+    it "uses public schema 9", -> SCHEMA should eq 9
 
   # A transcript tells the same run twice: totals accumulated during the run and individual events.
   # If they disagree, one is false and there is no way to know which one.

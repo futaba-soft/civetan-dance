@@ -59,20 +59,36 @@ seq .= new Map<string, number>
  * never there. Asking here keeps one answer rather than two that can disagree.
  */
 export recording_for := (): {
-  file: string, path: string[], update: boolean, whole: boolean, allow_new: boolean
+  file: string, path: string[], project?: string,
+  update: boolean, whole: boolean, allow_new: boolean
 } =>
   parsed: string[] .= []
+  project: string? .= undefined
   try
     held := JSON.parse running.id
-    parsed = Array.isArray(held) ? held as string[] : []
+    if Array.isArray held
+      parsed = held as string[]
+    else if held and typeof held is "object"
+      identity := held as { path?: unknown, project?: unknown }
+      if (Array.isArray identity.path) and typeof identity.project is "string"
+        parsed = identity.path as string[]
+        project = identity.project
   catch
     parsed = []
-  { file: running.file, path: parsed, update: update_mode, whole: whole_run, allow_new: record_new }
+  base := { file: running.file, path: parsed, update: update_mode,
+            whole: whole_run, allow_new: record_new }
+  project is undefined ? base : { ...base, project }
 
-export set_case := (file: string, path: string[], hook?: string): void =>
-  id := hook ? JSON.stringify({ suite: path, hook }) : JSON.stringify path
+export set_case := (
+  file: string, path: string[], hook?: string, project?: string, restart = false
+): void =>
+  id := if hook
+    project is undefined ? JSON.stringify({ suite: path, hook })
+      : JSON.stringify({ project, suite: path, hook })
+  else
+    project is undefined ? JSON.stringify(path) : JSON.stringify({ project, path })
   # Preserve the sequence when the same hook records more than one snapshot.
-  return if running.file is file and running.id is id
+  return if not restart and running.file is file and running.id is id
   running = { file, id }
   seq = new Map
   return
@@ -107,13 +123,21 @@ valid_key := (key: string): boolean =>
   return false unless JSON.stringify(held) is id
   return true if strings held
   return false unless held and typeof held is "object" and not Array.isArray(held)
-  it := held as { suite?: unknown, hook?: unknown }
+  it := held as { project?: unknown, path?: unknown, suite?: unknown, hook?: unknown }
+  if it.path is not undefined
+    return false unless typeof it.project is "string"
+    return false unless strings it.path
+    return JSON.stringify({ project: it.project, path: it.path }) is id
   return false unless strings it.suite
   return false unless it.hook is "before_all" or it.hook is "after_all"
   # Round-tripping the whole id is not enough on its own: JSON.parse keeps whatever order
   # and extra keys it was given, and stringify hands them back unchanged. Rebuilding from
   # the two properties set_case writes is what rejects a third one, or these two swapped.
-  JSON.stringify({ suite: it.suite, hook: it.hook }) is id
+  if it.project is undefined
+    JSON.stringify({ suite: it.suite, hook: it.hook }) is id
+  else
+    typeof it.project is "string" and
+      JSON.stringify({ project: it.project, suite: it.suite, hook: it.hook }) is id
 
 /**
  * The records of a file carrying this format's stamp, or what stopped the read.

@@ -1,0 +1,32 @@
+import { describe, given, subject, before, after, operator should, eq } from "#civetan"
+
+given_calls .= 0
+subject_calls .= 0
+before_calls .= 0
+after_calls .= 0
+
+describe "retry", ->
+  before -> before_calls++
+  after -> after_calls++
+  world := given ->
+    given_calls++
+    given_calls
+  it := subject ->
+    subject_calls++
+    { given: world(), subject: subject_calls, before: before_calls, after: after_calls }
+
+  it "passes on its second attempt", (seen) ->
+    throw new Error "first attempt" if seen.subject is 1
+    seen should eq { given: 2, subject: 2, before: 2, after: 1 }
+
+describe "retry evidence", ->
+  it := subject -> { given: given_calls, subject: subject_calls,
+                     before: before_calls, after: after_calls }
+  it "recreated hooks, given and subject", (seen) ->
+    seen should eq { given: 2, subject: 2, before: 2, after: 2 }
+
+describe "permanent", ->
+  attempts .= 0
+  it := subject -> ++attempts
+  it "still fails", (attempt) ->
+    attempt should eq 99

@@ -396,7 +396,7 @@ const argv = process.argv.slice(2)
  * — the text lives here because the CLI has to be able to print it with nothing installed
  * beside it, and one of the two has to be the original.
  */
-const USAGE = `civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [-j <count>]
+const USAGE = `civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [--retries <count>] [-j <count>]
 
   -g, --grep <regex>          Run cases whose full names match the pattern
   -f, --failed               Run only cases that failed last time
@@ -407,6 +407,8 @@ const USAGE = `civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [-j
                               pass: allow or fail (default: fail when CI is set in the
                               environment, allow otherwise; -u always records)
   -t, --timeout <ms>         Timeout per case (default: 5000; 0 disables it)
+      --retries <count>      Retry a failed case this many times (default: 0;
+                              timed-out cases are never retried)
   -j, --jobs <count>         Concurrency (default: CPU or spec count, whichever is smaller;
                               1 when using a module adapter). A worker per file costs
                               about 75ms to start, so -j 1 — which runs everything in
@@ -454,13 +456,14 @@ const USAGE = `civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [-j
 const targets = []
 /** How every spec file is named in events, in the memo, and to a worker */
 const label = (f) => relative(process.cwd(), f)
-/** A list of cases, each naming its spec file and the describe path down to it */
+/** A list of cases, each naming its spec file, describe path, and optional runner project. */
 function every_case(v) {
   return Array.isArray(v) && v.every((c) =>
     c && typeof c === "object" && typeof c.file === "string"
-    && Array.isArray(c.path) && c.path.every((n) => typeof n === "string"))
+    && Array.isArray(c.path) && c.path.every((n) => typeof n === "string")
+    && (c.project === undefined || typeof c.project === "string"))
 }
-let grep, only, timeout, jobs, reporter, output, color = "auto", detail = "all"
+let grep, only, timeout, retries = 0, jobs, reporter, output, color = "auto", detail = "all"
 let jobs_given = false
 let file_timeout = 60_000, slow = 100, file_timeout_given = false
 let failed_only = false, watching = false, update = false
@@ -524,6 +527,7 @@ for (let i = 0; i < argv.length; i++) {
   }
   else if (a === "-w" || a === "--watch") watching = alone()
   else if (a === "-t" || a === "--timeout") timeout = count(0)
+  else if (a === "--retries") retries = count(0)
   else if (a === "-j" || a === "--jobs") { jobs = count(1); jobs_given = true }
   else if (a === "-u" || a === "--update") update = alone()
   else if (a === "--new-snapshots") {
@@ -613,7 +617,7 @@ const spread_globals = async (dirs) => {
   }
 }
 
-/** Read the previous run's file/path case IDs once before workers start. */
+/** Read the previous run's file/path/project case IDs once before workers start. */
 const replay = failed_only && MEMO && process.env.CIVETAN_WORKER !== "1"
   // One node_modules can outlive the run that wrote under it — a restored CI cache brings
   // one back — so replay only what this civetan wrote for this working directory.
@@ -667,7 +671,7 @@ if (AM_WORKER) {
       if (cases_registered() === 0) {
         send({ type: "file-error", path: relative(process.cwd(), file), message: NO_CASES })
       } else {
-        await run({ grep, only, timeout, update_snapshots: update,
+        await run({ grep, only, timeout, retries, update_snapshots: update,
           failed_only, new_snapshots,
           reporter: { on: send }, finalize: () => runtime.close() })
         runtime = undefined
@@ -1166,7 +1170,7 @@ const run_serially = async (files) => {
       file_errors.push({ path: relative(process.cwd(), f), message: await explain(String(e?.stack ?? e)) })
     }
   }
-  const summary = await run({ grep, only: replay, timeout, failed_only, new_snapshots,
+  const summary = await run({ grep, only: replay, timeout, retries, failed_only, new_snapshots,
     update_snapshots: update, slow, captured,
     reporter: announcing(await build_reporter(), startup_notes),
     file_errors, runtime_errors, finalize: () => runtime?.close() })
@@ -1348,6 +1352,7 @@ const flags_for_child = (file) => {
   // is shorter than the pattern -f used to build out of every failed name and put here.
   if (replay) out.push("--only", JSON.stringify(replay.filter((c) => c.file === label(file))))
   if (timeout !== undefined) out.push("-t", String(timeout))
+  if (retries !== 0) out.push("--retries", String(retries))
   if (update) out.push("-u")
   // Not for selection — the parent already sent this worker its share as --only — but so
   // the worker knows the run skipped cases and must not treat untouched records as stale.

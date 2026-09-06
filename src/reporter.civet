@@ -1,5 +1,5 @@
 /** Event stream shared by runners, workers, and reporters. */
-export SCHEMA := 8
+export SCHEMA := 9
 
 /** Why a case did not run. Kept separate because CI needs to distinguish them. */
 export type Status =
@@ -25,7 +25,7 @@ export interface Failure
   actual_truncated?: boolean
   diff?: DiffLine[]
   extras: { phase: string, message: string }[]
-  /** Additive browser diagnostics. Consumers of schema 8 may ignore this field. */
+  /** Additive browser diagnostics. Consumers of schema 9 may ignore this field. */
   browser?: BrowserFailurePayload
 
 export interface BrowserStepRecord
@@ -62,9 +62,22 @@ export interface CaseRef
    * `describe "b"` around `"c"`.
    */
   path: string[]
+  /** Selected runner project. Absent when the run has no project dimension. */
+  project?: string
 
 /** One `CaseRef` written as a string, for use as a key or in a set. */
-export case_id := (c: CaseRef): string => JSON.stringify [c.file, ...c.path]
+export case_id := (c: CaseRef): string => JSON.stringify(
+  c.project is undefined
+    ? [c.file, ...c.path]
+    : [c.file, { project: c.project }, ...c.path]
+)
+
+export interface AttemptRecord
+  /** Zero for the first execution, then one higher for each retry. */
+  retry: number
+  status: Status
+  duration: number
+  failure?: Failure
 
 export interface CaseEvent extends CaseRef
   type: "case"
@@ -79,6 +92,10 @@ export interface CaseEvent extends CaseRef
   then?: string
   story?: Step[]
   failure?: Failure
+  /** Every execution of the case. Present only when at least one retry ran. */
+  attempts?: readonly AttemptRecord[]
+  /** True only when an earlier failed attempt was followed by a passing one. */
+  flaky?: boolean
 
 export interface Totals
   /** Examples only. A file that never ran is counted separately, not as a failure */
@@ -186,6 +203,21 @@ SHAPES: Record<string, Record<string, (v: unknown) => boolean>> :=
   "runtime-error": { phase: one_of(["setup", "close"]), message: str }
   "run-end": { schema: count, timed_out: yes_no, duration: finite }
 
+FIELDS: Record<string, Set<string>> :=
+  "run-start": new Set ["type", "schema"]
+  "file": new Set ["type", "path"]
+  "group": new Set ["type", "name", "depth"]
+  "case": new Set [
+    "type", "name", "full", "file", "path", "project", "depth", "status", "duration",
+    "location", "then", "story", "failure", "attempts", "flaky",
+  ]
+  "note": new Set ["type", "level", "text"]
+  "output": new Set ["type", "path", "stream", "text"]
+  "file-error": new Set ["type", "path", "message"]
+  "hook-error": new Set ["type", "hook", "scope", "depth", "message", "location"]
+  "runtime-error": new Set ["type", "phase", "message"]
+  "run-end": new Set ["type", "schema", "totals", "failures", "timed_out", "duration"]
+
 # The parts of a case that are there or not there, checked only when they are.
 where_ok := (v: unknown): boolean =>
   return true if v is undefined
@@ -207,6 +239,16 @@ failure_ok := (v: unknown): boolean =>
   extras_ok := Array.isArray(f.extras) and f.extras.every (x) =>
     !!x and typeof x is "object" and str(x.phase) and str(x.message)
   extras_ok and browser_ok f.browser
+
+attempt_ok := (v: unknown): boolean =>
+  return false unless v and typeof v is "object" and not Array.isArray v
+  a := v as AttemptRecord
+  return false unless Object.keys(v).every (key) =>
+    ["retry", "status", "duration", "failure"].includes key
+  count(a.retry) and one_of(STATUSES)(a.status) and finite(a.duration) and failure_ok(a.failure)
+
+attempts_ok := (v: unknown): boolean =>
+  v is undefined or (Array.isArray(v) and v.every attempt_ok)
 
 browser_source_ok := (v: unknown): boolean =>
   return false unless v and typeof v is "object"
@@ -261,6 +303,8 @@ export inspect := (events: unknown[], schema: number, whole = true): Transcript 
     unless typeof kind is "string" and KINDS.has kind
       return bad `the worker sent an event this one does not know: ${String kind}`
     fields := e as Record<string, unknown>
+    unless Object.keys(fields).every (field) => FIELDS[kind].has field
+      return bad `the worker sent a ${kind} this one cannot render`
     for [field, ok] of Object.entries SHAPES[kind]
       unless ok fields[field]
         return bad `the worker sent a ${kind} whose ${field} is not what a ${kind} has`
@@ -268,6 +312,8 @@ export inspect := (events: unknown[], schema: number, whole = true): Transcript 
       c := e as CaseEvent
       unless where_ok(c.location) and failure_ok(c.failure) and story_ok(c.story)
           and (c.then is undefined or str c.then)
+          and (c.project is undefined or str c.project)
+          and attempts_ok(c.attempts) and (c.flaky is undefined or yes_no c.flaky)
         return bad `the worker sent a case (${c.full}) this one cannot render`
   seen := events as Event[]
   starts := seen.filter (e) => e.type is "run-start"
@@ -290,7 +336,10 @@ export inspect := (events: unknown[], schema: number, whole = true): Transcript 
   for k of Object.keys blank()
     return bad `run-end totals.${k} is not a count` unless count t[k]
   unless Array.isArray(end.failures) and end.failures.every (f) =>
-      !!f and typeof f is "object" and str((f as CaseRef).file) and strs (f as CaseRef).path
+      !!f and typeof f is "object" and not Array.isArray(f)
+        and Object.keys(f).every((key) => ["file", "path", "project"].includes key)
+        and str((f as CaseRef).file) and strs((f as CaseRef).path)
+        and ((f as CaseRef).project is undefined or str (f as CaseRef).project)
     return bad "run-end failures is not a list of cases"
   return bad "run-end timed_out is not a boolean" unless typeof end.timed_out is "boolean"
   # Two accounts of the same run: the totals it added up as it went, and the events that

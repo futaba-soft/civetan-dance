@@ -57,3 +57,15 @@ describe "after a timeout", ->
   describe "snapshot", ->
     it := subject -> out().snapshots
     it "is not written", (b) -> b should eq false
+
+  describe "with retries enabled", ->
+    it := subject ->
+      w := workspace "timeout"
+      try
+        await w.run "-t", "100", "--retries", "2", "-j", "1"
+      finally
+        w.dispose()
+    it "does not retry timed-out work", (r) ->
+      failed := r.lines.find((e: any) => e.type is "case" and e.status is "failed")
+      Object.hasOwn(failed, "attempts") should eq false
+      r.summary.totals should include_properties failed: 1, skipped: 2, passed: 0
