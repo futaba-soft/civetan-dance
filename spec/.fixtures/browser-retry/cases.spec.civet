@@ -1,0 +1,14 @@
+import { describe, subject, should } from "#civetan"
+import { browse, button, raw_playwright_action, show } from "civetan-dance/browser"
+
+# The action gives up on its own local timeout long before the case does, and what it started
+# keeps running. Running the case again beside it is what this must not do.
+describe "an attempt that leaves work running", ->
+  it := subject ->
+    browse("http://example.test").does(
+      raw_playwright_action "open the editor", (_runtime) ->
+        await new Promise<void> => undefined
+        return
+      , timeout_ms: 20
+    )
+  it should show button "Save"

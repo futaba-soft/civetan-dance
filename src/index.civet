@@ -1025,6 +1025,9 @@ run_body := (options: RunOptions): Promise<Summary> =>
           }
           continue
 
+        # An attempt that gave up on something it could not stop is still touching whatever
+        # that was. A second attempt beside it would share its page, its files and its clock.
+        left_running .= false
         execute_attempt := async (retry: number): Promise<CaseEvent> =>
           running = ch
           set_active_spec owner or undefined
@@ -1148,6 +1151,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
                 fail "cleanup", e
           finally
             set_phase "definition"
+            left_running = true if execution.left_work_behind
             # Prevent late callbacks from using this attempt's interception state.
             set_active_spec undefined
           duration := performance.now() - started
@@ -1219,7 +1223,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
             ? { retry, status: final.status, duration: final.duration, failure: final.failure }
             : { retry, status: final.status, duration: final.duration }
           records.push record
-          break if final.status is "passed" or timed_out
+          break if final.status is "passed" or timed_out or left_running
         result .= final as CaseEvent
         if records.length > 1
           duration := records.reduce ((sum, record) => sum + record.duration), 0

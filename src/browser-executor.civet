@@ -820,7 +820,10 @@ export execute_browser_matcher := async (
         "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
     prepared := await prepare_browser_run subject, expectations, driver, attempt, configuration
     settled := await settle_browser_run prepared, expectations, polarity, attempt.deadline
-    attempt.confirm_quiescent() unless left_running prepared, settled
+    if left_running prepared, settled
+      attempt.report_left_running()
+    else
+      attempt.confirm_quiescent()
     settled
   return await body() if coordination is "caller"
   execution.exclusive "browser matcher", body

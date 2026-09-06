@@ -1,0 +1,24 @@
+# Running a case again is only safe when the one before it stopped. An attempt that gave up on
+# something it could not stop is still touching whatever that was, and a second attempt beside
+# it shares its page, its files and its clock.
+#
+# TDD list:
+# [x] an attempt that left work running is not run again
+import { describe, given, subject, should, eq } from "#civetan"
+import { workspace, once } from "./support.civet"
+
+retried := once ->
+  w := workspace "browser-retry"
+  try
+    await w.there "-j", "1", "-t", "5000", "--retries", "2", "--setup", "setup.mjs"
+  finally
+    w.dispose()
+
+describe "a browser attempt that left work running", ->
+  out := given -> await retried()
+  it := subject -> out().lines.filter (l: any) => l.type is "case"
+
+  it "is not run again", (cases: any[]) ->
+    cases should eq cases.slice 0, 1
+    cases.0.status should eq "failed"
+    (cases.0.attempts ?? [{}]).length should eq 1
