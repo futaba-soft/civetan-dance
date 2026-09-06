@@ -26,6 +26,7 @@ import {
 } from "./browser-driver.civet"
 import { mkdir, writeFile } from "node:fs/promises"
 import { dirname } from "node:path"
+import { recording_for } from "./snapshot.civet"
 
 /** Playwright's own names, referenced as types only. */
 type Playwright = typeof import("playwright")
@@ -36,6 +37,10 @@ type Locator = ReturnType<Page["locator"]>
 type Expect = (typeof import("playwright/test"))["expect"]
 type Emitter = { on(event: string, listener: (...args: any[]) => void): unknown,
   off(event: string, listener: (...args: any[]) => void): unknown }
+
+already_closed := (error: unknown): boolean =>
+  message := error instanceof Error ? error.message : String error
+  /already closed|has been closed|target closed/i.test message
 
 export type BrowserName = "chromium" | "firefox" | "webkit"
 
@@ -150,12 +155,26 @@ capture_matches := (action: CaptureAction, value: any): boolean =>
 with_budget_timeout := <T>(promise: Promise<T>, budget: OperationBudget,
                             failure: () => Error): Promise<T> =>
   timeout := budget.timeout_ms
-  return promise unless timeout is not undefined
+  signal := budget.signal
   new Promise<T> (resolve, reject) =>
-    timer := setTimeout (=> reject failure()), Math.max(0, timeout)
+    done .= false
+    timer: ReturnType<typeof setTimeout> | undefined .= undefined
+    finish := (body: () => void): void =>
+      return if done
+      done = true
+      clearTimeout timer if timer is not undefined
+      signal.removeEventListener "abort", aborted
+      body()
+      return
+    aborted := (): void => finish => reject failure()
+    timer = setTimeout((=> finish => reject failure()), Math.max(0, timeout)) if timeout is not undefined
+    if signal.aborted
+      aborted()
+    else
+      signal.addEventListener "abort", aborted, once: true
     promise.then(
-      (value) => clearTimeout(timer); resolve value
-      (error) => clearTimeout(timer); reject error
+      (value) => finish => resolve value
+      (error) => finish => reject error
     )
     return
 
@@ -263,80 +282,179 @@ export create_playwright_driver := (): BrowserDriver =>
   start_run: (configuration: BrowserRunConfiguration, scope: RunScope) =>
     settings := configuration as PlaywrightConfiguration
     { playwright, expect } := await load_playwright()
-    browser := await launched playwright, settings.browser ?? "chromium", settings.headless ?? true
-    closing: Promise<void> | undefined .= undefined
-    close := (): Promise<void> => closing ??= browser.close()
-    scope.defer (=> close()), label: `close ${settings.browser ?? "chromium"}`
-    run_driver(browser, expect, settings, close) as BrowserRunDriver
+    name := settings.browser ?? "chromium"
+    headless := settings.headless ?? true
+    browser := await launched playwright, name, headless
+    run := run_driver browser, expect, settings, => launched(playwright, name, headless)
+    try
+      scope.defer (=> run.close()), label: `close ${name}`
+    catch registration_error
+      try
+        await run.close()
+      catch cleanup_error
+        throw new AggregateError [registration_error, cleanup_error],
+          `Playwright ${name} registration and recovery failed`
+      throw registration_error
+    run
 
 run_driver := (
-  browser: Browser, expect: Expect, settings: PlaywrightConfiguration, close: () => Promise<void>
+  initial_browser: Browser, expect: Expect, settings: PlaywrightConfiguration,
+  relaunch: () => Promise<Browser>
 ): BrowserRunDriver =>
-  invalid .= false
+  browser: Browser | undefined .= initial_browser
+  launching: Promise<Browser> | undefined .= undefined
+  closed .= false
+  acquire := async (): Promise<Browser> =>
+    if closed
+      throw new BrowserDriverDiagnostic "browser-driver-closed",
+        "playwright run driver is closed; cannot start attempt"
+    return browser if browser
+    launching ??= relaunch()
+    try
+      browser = await launching
+      browser
+    finally
+      launching = undefined
   start_attempt: async (
     visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
     attempt: AttemptScope, registry: ResourceRegistry, budget: OperationBudget
   ) =>
-    if invalid
-      throw new BrowserDriverDiagnostic "browser-session-invalidated",
-        "this browser session was invalidated and cannot open another attempt"
+    session := await acquire()
     void budget
     pages := new Map<symbol, Page>
     contexts := new Map<symbol, BrowserContext>
     traced_contexts: { context: BrowserContext, visitor: string, active: boolean }[] := []
+    owned: { cleanup: () => Promise<void>, registration: CleanupRegistration }[] := []
     primary_page: Page | undefined .= undefined
-    discard_and_close := async (): Promise<void> =>
-      for traced of traced_contexts
-        continue unless traced.active
-        traced.active = false
+    once := (body: () => Promise<void>): (() => Promise<void>) =>
+      pending: Promise<void> | undefined .= undefined
+      => pending ??= body()
+    register_owned := async (cleanup: () => Promise<void>, label: string): Promise<void> =>
+      try
+        registration := attempt.defer cleanup, { label }
+        owned.push { cleanup, registration }
+      catch registration_error
         try
-          await traced.context.tracing.stop()
-        catch
-          # Partial allocation cleanup continues with context close.
-      for context of contexts.values()
-        try
-          await context.close()
-        catch
-          # Allocation keeps its original failure when partial cleanup also fails.
+          await cleanup()
+        catch cleanup_error
+          throw new AggregateError [registration_error, cleanup_error],
+            `${label} registration and recovery failed`
+        throw registration_error
       return
-    # Every context and page is the attempt's, and closes with it.
+    discard_and_close := async (): Promise<void> =>
+      failures: unknown[] := []
+      for item of [...owned].reverse()
+        item.registration.cancel()
+        try
+          await item.cleanup()
+        catch error
+          failures.push error
+      throw new AggregateError failures, "Playwright partial allocation cleanup failed" if failures.length
+      return
+    # Register at the acquisition boundary. The attempt may be aborted between any two awaits,
+    # so a later all-at-once registration cannot own resources already returned by Playwright.
     try
       for visitor of visitors
         base_url := visitor.base_url ?? settings.base_url
-        context := await browser.newContext base_url ? { baseURL: base_url } : {}
+        context := await session.newContext base_url ? { baseURL: base_url } : {}
+        close_context := once async =>
+          trace_failure: unknown .= undefined
+          traced := traced_contexts.find (candidate) => candidate.context is context
+          if traced?.active
+            traced.active = false
+            try
+              await traced.context.tracing.stop()
+            catch error
+              trace_failure = error
+          close_failure: unknown .= undefined
+          try
+            await context.close()
+          catch error
+            close_failure = error unless already_closed error
+          if trace_failure is not undefined and close_failure is not undefined
+            throw new AggregateError [trace_failure, close_failure],
+              `Playwright context ${visitor.ref.label} cleanup failed`
+          throw trace_failure if trace_failure is not undefined
+          throw close_failure if close_failure is not undefined
+          return
+        await register_owned close_context, `close playwright context ${visitor.ref.label}`
         contexts.set visitor.context.id, context
         if (settings.trace ?? "on-failure") is not "off"
           await context.tracing.start { screenshots: true, snapshots: true, sources: true }
           traced_contexts.push { context, visitor: visitor.ref.label, active: true }
         page := await context.newPage()
+        close_page := once async =>
+          try
+            await page.close()
+          catch error
+            throw error unless already_closed error
+          return
+        await register_owned close_page, `close playwright page ${visitor.ref.label}`
         pages.set visitor.page.id, page
         registry.bind visitor.context, identify_browser_resource(context, "context")
         registry.bind visitor.page, identify_browser_resource(page, "page")
         registry.bind visitor.ref, identify_browser_resource({ context, page }, "visitor")
         primary_page = page if visitor.page.id is primary.id
     catch error
-      await discard_and_close()
+      try
+        await discard_and_close()
+      catch cleanup_error
+        throw new AggregateError [error, cleanup_error],
+          "Playwright attempt allocation and cleanup failed"
       throw error
     unless primary_page
-      await discard_and_close()
+      try
+        await discard_and_close()
+      catch cleanup_error
+        throw new AggregateError [new BrowserDriverDiagnostic(
+          "browser-primary-page-missing",
+          "the scenario's primary page belongs to no visitor in this attempt"
+        ), cleanup_error], "Playwright attempt allocation and cleanup failed"
       throw new BrowserDriverDiagnostic "browser-primary-page-missing",
         "the scenario's primary page belongs to no visitor in this attempt"
-    driver := attempt_driver browser, expect, settings, attempt, registry, primary_page!, contexts,
-      pages, traced_contexts
+    driver := attempt_driver session, expect, settings, attempt, registry, primary_page!, contexts,
+      pages, traced_contexts, recording_for()
     attempt.defer (=> driver.close()), label: "close playwright browser attempt"
     driver
   invalidate: (reason: unknown) =>
-    invalid = true
+    if closed
+      throw new BrowserDriverDiagnostic "browser-driver-closed",
+        "playwright run driver is closed; cannot invalidate"
+    invalidated := browser
+    browser = undefined
     void reason
-    await close()
+    if invalidated
+      try
+        await invalidated.close()
+      catch error
+        throw error unless already_closed error
     return
-  close: => await close()
+  close: async =>
+    return if closed
+    closed = true
+    active := browser
+    browser = undefined
+    if active
+      try
+        await active.close()
+      catch error
+        throw error unless already_closed error
+    return
+
+/** @internal Structural seam for lifecycle tests; it never launches a real browser. */
+export create_playwright_run_driver := (
+  browser: unknown, expect: unknown, settings: PlaywrightConfiguration = {},
+  relaunch: () => Promise<unknown> = async => browser
+): BrowserRunDriver =>
+  native := browser as Browser
+  run_driver native, expect as Expect, settings, async => await relaunch() as Browser
 
 attempt_driver := (
   browser: Browser, expect: Expect, settings: PlaywrightConfiguration, attempt: AttemptScope,
   registry: ResourceRegistry, primary: Page, contexts: Map<symbol, BrowserContext>,
   pages: Map<symbol, Page>,
-  traced_contexts: { context: BrowserContext, visitor: string, active: boolean }[]
+  traced_contexts: { context: BrowserContext, visitor: string, active: boolean }[],
+  artifact_owner: { file: string, path: string[] }
 ): BrowserAttemptDriver =>
   closed .= false
   attachments: BrowserAttachment[] := []
@@ -490,6 +608,10 @@ attempt_driver := (
         finish value
       else
         values.push value
+        if observation.window.kind is "from-binding" and
+            observation.window.closes.kind is "first-match-or-deadline"
+          frozen = true
+          finish Object.freeze [...values]
       return
     owner_of := (value: any, fallback: unknown): unknown =>
       try
@@ -698,6 +820,9 @@ attempt_driver := (
     open "mutate browser runtime"
     context := primary.context()
     options := action.options as Record<string, any>
+    bounded := (work: Promise<unknown>): Promise<unknown> =>
+      with_budget_timeout work, budget, => new BrowserDriverDiagnostic(
+        "browser-mutation-timeout", `${action.description} did not finish in time`)
     if action.mutation is "route"
       url := options.url ?? "**/*"
       handler := if typeof options.handler is "function"
@@ -711,32 +836,31 @@ attempt_driver := (
           else
             await route.continue options.continue ?? {}
           return
-      await context.route url, handler
+      await bounded context.route(url, handler)
       attempt.defer (=> context.unroute(url, handler)), label: `remove route ${action.description}`
       return
     if action.mutation is "permissions"
-      await context.grantPermissions options.permissions ?? [], { origin: options.origin }
+      await bounded context.grantPermissions(options.permissions ?? [], { origin: options.origin })
       attempt.defer (=> context.clearPermissions()), label: `clear permissions ${action.description}`
       return
     if action.mutation is "offline"
-      await context.setOffline !!options.enabled
+      await bounded context.setOffline(!!options.enabled)
       return
     if action.mutation is "clock"
       page := primary
       clock := page.clock
       operation := options.operation ?? "install"
-      await clock.install(options.value ?? {}) if operation is "install"
-      await clock.setFixedTime(options.value) if operation is "set-fixed-time"
-      await clock.setSystemTime(options.value) if operation is "set-system-time"
-      await clock.pauseAt(options.value) if operation is "pause-at"
-      await clock.fastForward(options.value) if operation is "fast-forward"
-      await clock.runFor(options.value) if operation is "run-for"
-      await clock.resume() if operation is "resume"
+      await bounded(clock.install(options.value ?? {})) if operation is "install"
+      await bounded(clock.setFixedTime(options.value)) if operation is "set-fixed-time"
+      await bounded(clock.setSystemTime(options.value)) if operation is "set-system-time"
+      await bounded(clock.pauseAt(options.value)) if operation is "pause-at"
+      await bounded(clock.fastForward(options.value)) if operation is "fast-forward"
+      await bounded(clock.runFor(options.value)) if operation is "run-for"
+      await bounded(clock.resume()) if operation is "resume"
       unless BROWSER_CLOCK_OPERATIONS.includes operation
         throw new BrowserDriverDiagnostic "browser-clock-operation-unsupported",
           `unsupported clock operation ${JSON.stringify operation}`
       return
-    void budget
     throw new BrowserDriverDiagnostic "browser-mutation-unsupported",
       `unsupported runtime mutation ${JSON.stringify action.mutation}`
   raw_runtime := (registry_: ResourceRegistry, options?: RawRuntimeOptions): RawBrowserRuntime =>
@@ -776,7 +900,7 @@ attempt_driver := (
     root := settings.artifacts ?? "node_modules/.cache/civetan/browser"
     artifact_path := (name: string): string =>
       browser_artifact_path root, {
-        file: "browser", path: ["attempt"], attempt: attempt.identity.ordinal
+        file: artifact_owner.file, path: artifact_owner.path, attempt: attempt.identity.ordinal
         ordinal: ordinal++, project: attempt.identity.project
       }, name
     failed := reason is not "passed"
@@ -821,18 +945,6 @@ attempt_driver := (
   close := async (): Promise<void> =>
     return if closed
     closed = true
-    for traced of traced_contexts
-      continue unless traced.active
-      traced.active = false
-      try
-        await traced.context.tracing.stop()
-      catch
-        # Context close below is still attempted if tracing could not be stopped cleanly.
-    for context of contexts.values()
-      try
-        await context.close()
-      catch
-        # Closing what is already gone is not a cleanup failure.
     return
   {
     resolve, act, mutate, assert, read, screenshot, arm, arm_capture, arm_dialog, raw_runtime

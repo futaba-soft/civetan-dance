@@ -1,7 +1,7 @@
 import type {
   AtomicCommand, CaptureAction, EventObservation, HandlerAction, ResourceKind, ResourceRef,
   RuntimeMutationAction, ScopeRecipe, StateObservation, StreamObservation,
-  Target, VisitorPlan,
+  Target, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
 import { capture_resource_kind, observation_query_key } from "./browser-ir.civet"
 import { execution_if_any, type AttemptScope, type OperationBudget } from "./execution.civet"
@@ -16,6 +16,59 @@ import {
 interface FakeResource
   readonly id: number
   readonly kind: ResourceKind
+
+method_value := (value: any, method: string): any =>
+  member := value?.[method]
+  typeof member is "function" ? member.call(value) : member
+
+matches_text := (pattern: TextPattern | undefined, actual: string): boolean =>
+  return true unless pattern
+  return actual is pattern.value if pattern.kind is "exact"
+  return actual.includes(pattern.value) if pattern.kind is "contains"
+  new RegExp(pattern.value.source, pattern.value.flags).test actual
+
+query_matches := (
+  query: EventObservation<unknown>["query"] | StreamObservation<unknown>["query"], value: any
+): boolean =>
+  if query.kind is "request"
+    method := String method_value(value, "method")
+    url := String method_value(value, "url")
+    return false if query.method is not undefined and
+      method.toUpperCase() is not query.method.toUpperCase()
+    return matches_text query.url, url
+  if query.kind is "response"
+    status := Number method_value(value, "status")
+    return false if query.status is not undefined and status is not query.status
+    return matches_text query.url, String method_value(value, "url")
+  if query.kind is "download"
+    return matches_text query.filename, String method_value(value, "suggestedFilename")
+  if query.kind is "websocket"
+    return matches_text query.url, String method_value(value, "url")
+  if query.kind is "console"
+    return false if query.level is not undefined and String(method_value(value, "type")) is not query.level
+    return matches_text query.message, String method_value(value, "text")
+  true
+
+matches_option := (wanted: unknown, actual: string): boolean =>
+  return true if wanted is undefined
+  return actual.includes(wanted) if typeof wanted is "string"
+  if wanted instanceof RegExp
+    return new RegExp(wanted.source, wanted.flags).test actual
+  matches_text wanted as TextPattern, actual
+
+capture_matches := (action: CaptureAction, value: any): boolean =>
+  options := action.options as Record<string, unknown>
+  if action.event is "response"
+    request := method_value value, "request"
+    method := String method_value(request, "method")
+    status := Number method_value(value, "status")
+    return false if options.method is not undefined and
+      method.toUpperCase() is not String(options.method).toUpperCase()
+    return false if options.status is not undefined and status is not Number(options.status)
+    return matches_option options.url, String method_value(value, "url")
+  if action.event is "download"
+    return matches_option options.filename, String method_value(value, "suggestedFilename")
+  matches_option options.url, String method_value(value, "url")
 
 export type TranscriptEntry =
   | { readonly op: "start-run" }
@@ -324,11 +377,18 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             result := new Promise<T> (resolve) => release = resolve
             fire := (): void =>
               return if fired or disposed
-              fired = true
-              scripted_value := if scripted.values
-                observation.temporal is "event" ? scripted.values.0 : Object.freeze([...scripted.values])
-              else
+              candidates := if scripted.values
+                scripted.values
+              else if observation.temporal is "stream" and Array.isArray scripted.value
                 scripted.value
+              else
+                [scripted.value]
+              matching := candidates.filter (value) => query_matches observation.query, value
+              return if observation.temporal is "event" and not matching.length
+              fired = true
+              scripted_value := observation.temporal is "event"
+                ? matching.0
+                : Object.freeze [...matching]
               release! scripted_value as T
               return
             unless ref
@@ -378,6 +438,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               transcript.push { op: "capture-wait", action: description }
               throw scripted.fail_wait if scripted.fail_wait is not undefined
               value := scripted.value ?? resource(capture_resource_kind action.event)
+              unless capture_matches action, value
+                throw new BrowserDriverDiagnostic "browser-fake-script-mismatch",
+                  `fake capture value cannot satisfy ${JSON.stringify description}`
               value as T
             dispose := async (): Promise<void> =>
               return if disposed

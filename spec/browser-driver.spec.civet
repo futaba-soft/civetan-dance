@@ -1,7 +1,7 @@
 import { describe, context, subject, should, eq, be, include } from "#civetan"
 import {
   atomic_action, capture_action, event_observation, from_binding_window, resource_ref,
-  state_observation, stream_observation, target, text_pattern,
+  runtime_mutation_action, state_observation, stream_observation, target, text_pattern,
 } from "../dist/browser-ir.js"
 import { create_case_execution } from "../dist/execution.js"
 import { visitor_plan } from "../dist/browser-ir.js"
@@ -11,8 +11,10 @@ import {
   identify_browser_resource,
 } from "../dist/browser-driver.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { create_playwright_run_driver } from "../dist/browser-playwright.js"
 import { browser_driver_conformance } from "./browser-driver-conformance.civet"
 import { successful_node_script } from "./support.civet"
+import { set_case } from "../dist/snapshot.js"
 
 # S3 TDD list:
 # [x] attempt ごとに新しい registry / context / page になる
@@ -34,6 +36,188 @@ import { successful_node_script } from "./support.civet"
 # [x] Playwright/fake resolve does not count eagerly or hide count failures
 
 browser_driver_conformance "fake", => create_fake_browser_driver()
+
+describe "Playwright resource ownership without launching a browser", ->
+  resource_set := (behaviors: readonly ("close" | "fail" | "hang")[]) ->
+    scope: any .= undefined
+    contexts: any[] := []
+    pages: any[] := []
+    browser := {
+      closed: 0
+      close: async -> browser.closed++; return
+      newContext: async ->
+        index := contexts.length
+        behavior := behaviors[index] ?? "close"
+        page := {
+          closed: 0
+          close: async -> page.closed++; return
+          context: -> context
+        }
+        context := {
+          closed: 0
+          tracing: { start: async -> return, stop: async -> return }
+          newPage: async -> page
+          route: -> new Promise<void> -> return
+          close: async ->
+            context.closed++
+            if behavior is "hang"
+              await new Promise<void> -> return
+            throw new Error `context ${index + 1} close failed` if behavior is "fail"
+            return
+        }
+        contexts.push context
+        pages.push page
+        context
+    }
+    { browser, contexts, pages, set_scope: (value: any) -> scope = value, get_scope: -> scope }
+
+  context "when its cleanup scope closes during allocation", ->
+    it := subject async ->
+      run := async (boundary: "context" | "page") ->
+        owned := resource_set ["close"]
+        original_new_context := owned.browser.newContext
+        owned.browser.newContext = async ->
+          context := await original_new_context()
+          if boundary is "context"
+            await owned.get_scope().close()
+          else
+            original_new_page := context.newPage
+            context.newPage = async ->
+              page := await original_new_page()
+              await owned.get_scope().close()
+              page
+          context
+        driver := create_playwright_run_driver owned.browser, {}, { trace: "off" }
+        execution := create_case_execution 1_000, undefined, 20
+        visitor := visitor_plan "Alice"
+        completion := await execution.run_attempt { ordinal: 83, retry: 0 }, async (scope) ->
+          owned.set_scope scope
+          driver.start_attempt [visitor], visitor.page, scope, create_resource_registry(),
+            scope.deadline.budget()
+        {
+          rejected: completion.outcome.status is "rejected"
+          contexts: owned.contexts.map((context) -> context.closed)
+          pages: owned.pages.map((page) -> page.closed)
+        }
+      [await run("context"), await run("page")]
+
+    it "recovers each resource acquired across the defer race", (results: any[]) ->
+      results.0.rejected should eq true
+      results.0.contexts should eq [1]
+      results.0.pages should eq [0]
+      results.1.rejected should eq true
+      results.1.contexts should eq [1]
+      results.1.pages should eq [1]
+
+  context "when several contexts close differently", ->
+    it := subject async ->
+      owned := resource_set ["hang", "fail", "close"]
+      run := create_playwright_run_driver owned.browser, {}, { trace: "off" }
+      execution := create_case_execution 1_000, undefined, 20
+      visitors := [visitor_plan("Alice"), visitor_plan("Bob"), visitor_plan("Carol")]
+      completion := await execution.run_attempt { ordinal: 84, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, visitors, visitors.0.page, scope
+        allocation.settled "passed"
+        return
+      {
+        contexts: owned.contexts.map((context) -> context.closed)
+        failures: completion.cleanup_failures.map((failure) -> {
+          label: failure.label, message: (failure.error as Error).message
+        })
+      }
+
+    it "continues per context and reports timeout and genuine rejection", (result: any) ->
+      result.contexts should eq [1, 1, 1]
+      result.failures.map((failure: any) -> failure.label) should eq [
+        "close playwright context Bob", "close playwright context Alice"
+      ]
+      result.failures.0.message should eq "context 2 close failed"
+      result.failures.1.message should include "did not finish within 20ms"
+
+  context "a Playwright mutation with a finite budget", ->
+    it := subject async ->
+      owned := resource_set ["close"]
+      run := create_playwright_run_driver owned.browser, {}, { trace: "off" }
+      execution := create_case_execution 1_000, undefined, 20
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 85, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        action := runtime_mutation_action "route", { url: "**/*" }
+        work := allocation.driver.mutate(action, scope.deadline.budget(20)).then(
+          (-> "resolved"), (-> "rejected")
+        )
+        guard := new Promise<string> (resolve) -> setTimeout (-> resolve "guard"), 80
+        winner := await Promise.race [work, guard]
+        allocation.settled "passed"
+        winner
+      (completion.outcome as any).value
+
+    it "stops waiting when a budget-unaware Playwright API stalls", (winner) ->
+      winner should eq "rejected"
+
+  context "failure artifact identity", ->
+    it := subject async ->
+      paths: string[] := []
+      run_case := async (ordinal: number, name: string) ->
+        owned := resource_set ["close"]
+        owned.browser.newContext = async ->
+          context := (await resource_set(["close"]).browser.newContext()) as any
+          context.newPage = async ->
+            page := await (resource_set(["close"]).browser.newContext()).then((value: any) -> value.newPage())
+            page.screenshot = async (options: any) -> paths.push options.path; return
+            page.ariaSnapshot = async -> ""
+            page.context = -> context
+            page
+          context
+        set_case "spec/workers/a.spec.civet", [name]
+        driver := create_playwright_run_driver owned.browser, {}, {
+          trace: "off", aria_snapshot: "off", artifacts: "/tmp/civetan-artifact-identity"
+        }
+        execution := create_case_execution 1_000
+        visitor := visitor_plan name
+        await execution.run_attempt { ordinal, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt driver, [visitor], visitor.page, scope
+          allocation.settled "failed"
+          return
+      await run_case 7, "case one"
+      await run_case 8, "case two"
+      paths
+
+    it "uses the case path and attempt ordinal instead of one fixed browser/attempt path", (paths) ->
+      paths.length should eq 2
+      (paths.0 is not paths.1) should eq true
+      paths.0 should include "case-one"
+      paths.0 should include "/7-0-failure.png"
+      paths.1 should include "case-two"
+      paths.1 should include "/8-0-failure.png"
+
+  context "Playwright run invalidation", ->
+    it := subject async ->
+      first_owned := resource_set ["close"]
+      second_owned := resource_set ["close"]
+      run := create_playwright_run_driver first_owned.browser, {}, { trace: "off" },
+        async -> second_owned.browser
+      execution := create_case_execution 1_000
+      visitor := visitor_plan "Alice"
+      use := (ordinal: number) ->
+        execution.run_attempt { ordinal, retry: ordinal }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          browser := allocation.driver.raw_runtime(allocation.registry).browser
+          allocation.settled "passed"
+          browser
+      first := await use 0
+      await run.invalidate new Error "browser crashed"
+      second := await use 1
+      await run.close()
+      { first, second, first_owned, second_owned }
+
+    it "relaunches for the next attempt and keeps the cached run driver usable", (result: any) ->
+      result.first.outcome.status should eq "fulfilled"
+      result.second.outcome.status should eq "fulfilled"
+      (result.first.outcome.value is result.first_owned.browser) should eq true
+      (result.second.outcome.value is result.second_owned.browser) should eq true
+      result.first_owned.browser.closed should eq 1
+      result.second_owned.browser.closed should eq 1
 
 describe "fake browser primary page", ->
   it := subject async ->
@@ -429,6 +613,82 @@ describe "scripted fake browser driver", ->
 
       it "resolves an event with the first match and freezes every collected stream item", (result: any) ->
         result should eq { value: "first", frozen: ["one", "two"] }
+
+    context "with values that do not all satisfy the query", ->
+      it := subject async ->
+        request_values := [
+          { method: -> "GET", url: -> "/save" }
+          { method: -> "POST", url: -> "/save" }
+        ]
+        response_values := [
+          { status: -> 500, url: -> "/save" }
+          { status: -> 201, url: -> "/save" }
+        ]
+        console_values := [
+          { type: -> "info", text: -> "saved" }
+          { type: -> "error", text: -> "saved" }
+        ]
+        trigger := atomic_action { kind: "reload" }
+        response_ref_ := resource_ref<object, "response"> "response", "saved response"
+        capture := capture_action "response", response_ref_, trigger,
+          method: "POST", status: 201, url: "/save"
+        impossible_capture := {
+          request: -> request_values.0
+          status: -> 500
+          url: -> "/save"
+        }
+        fake := create_fake_browser_driver {
+          observers: {
+            "POST request": { value: "unused", values: request_values, fire: "wait" }
+            "created response": { value: "unused", values: response_values, fire: "wait" }
+            "error console": { value: [], values: console_values, fire: "freeze" }
+          }
+          captures: { [capture.description]: { value: impossible_capture } }
+        }
+        execution := create_case_execution 500
+        run := await fake.start_run {}, execution.run
+        visitor := visitor_plan "Alice"
+        completion := await execution.run_attempt { ordinal: 87, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          request := event_observation<any>(
+            visitor.page, { kind: "request", method: "POST", url: text_pattern("/save") },
+            "POST request"
+          )
+          response := event_observation<any>(
+            visitor.page, { kind: "response", status: 201, url: text_pattern("/save") },
+            "created response"
+          )
+          console := stream_observation<any[]>(
+            visitor.page, { kind: "console", level: "error", message: text_pattern("saved") },
+            "error console"
+          )
+          armed_request := await allocation.driver.arm request, allocation.registry,
+            scope.deadline.budget()
+          armed_response := await allocation.driver.arm response, allocation.registry,
+            scope.deadline.budget()
+          armed_console := await allocation.driver.arm console, allocation.registry,
+            scope.deadline.budget()
+          captured := await allocation.driver.arm_capture capture, scope.deadline.budget()
+          capture_error := try
+            await captured.wait scope.deadline.budget()
+            undefined
+          catch error
+            error as any
+          allocation.settled "passed"
+          {
+            request: await armed_request.wait(scope.deadline.budget())
+            response: await armed_response.wait(scope.deadline.budget())
+            console: await armed_console.freeze()
+            capture_error
+          }
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "filters events and rejects a capture that could not match in Playwright", (result: any) ->
+        result.request.method() should eq "POST"
+        result.response.status() should eq 201
+        result.console.map((message: any) -> message.type()) should eq ["error"]
+        result.capture_error.code should eq "browser-fake-script-mismatch"
 
   it := subject async ->
     button := target { kind: "role", role: "button", name: text_pattern("Save") }

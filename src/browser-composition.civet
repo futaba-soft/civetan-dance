@@ -18,6 +18,7 @@ export interface BrowserDriverRegistrationHandle
   cancel(): void
 
 registrations: BrowserDriverRegistration[] := []
+attempt_ordinals := new WeakMap<CaseExecution, number>
 
 /** @internal S9's Playwright backend registers here; tests may install a fake. */
 export register_browser_driver := (
@@ -80,8 +81,10 @@ export match_registered_browser_expectation := async (
   # The matcher protocol carries this opaquely so the core declarations stay free of Node's
   # types. Here is where it becomes the execution again.
   execution := context.execution as CaseExecution
+  ordinal := attempt_ordinals.get(execution) ?? 0
+  attempt_ordinals.set execution, ordinal + 1
   execution.exclusive "browser matcher", async =>
-    completion := await execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) =>
+    completion := await execution.run_attempt { ordinal, retry: 0 }, (attempt) =>
       execute_browser_matcher(
         subject as ScenarioThunk, matcher, registration.driver, attempt,
         context.polarity, registration.configuration, "caller"
