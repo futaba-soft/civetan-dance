@@ -111,6 +111,10 @@ Snapshot keys and failed-case replay also include `project` when it exists. A co
 deduplicates, or links cases must therefore use all three identity components and must not fold two
 projects together.
 
+When several browser projects are registered, one browser case produces one case event per project.
+Unit cases are not expanded and omit `project`. `--browser-project` narrows the browser rows before
+execution; `run-end.failures` retains the selected project on every failed row.
+
 ### Migrating a schema-8 consumer
 
 A consumer that rejects unknown schemas must explicitly accept schema 9. It must also:

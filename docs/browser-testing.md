@@ -36,6 +36,72 @@ A run with `--browser` sets the file timeout to 0 unless you pass `--file-timeou
 The default 60s covers loading a file and every case in it, which suits a unit suite and kills
 a working browser file.
 
+## Browser projects
+
+A setup module can register several named browser configurations. A case defined by applying a
+browser expectation to a subject runs once for every project; ordinary unit cases still run once
+and have no project identity.
+
+```js
+// spec/setup.mjs
+import { register_browser_driver, create_playwright_driver } from "civetan-dance/browser"
+
+const registrations = [
+  register_browser_driver(create_playwright_driver(), {
+    project: "chromium",
+    browser: "chromium",
+    base_url: "http://localhost:6006",
+    viewport: { width: 1280, height: 720 },
+  }),
+  register_browser_driver(create_playwright_driver(), {
+    project: "mobile",
+    browser: "chromium",
+    viewport: { width: 390, height: 844 },
+    locale: "ja-JP",
+    timezone: "Asia/Tokyo",
+    color_scheme: "dark",
+    permissions: ["clipboard-read"],
+    storage_state: "spec/.auth/user.json",
+  }),
+]
+
+export default () => () => {
+  for (const registration of registrations) registration.cancel()
+}
+```
+
+Run it with `npx civetan spec --setup spec/setup.mjs`. Every registration in a matrix needs a
+unique, non-empty `project`. `--browser-project mobile` selects one; an unknown name is a setup
+diagnostic and no case runs. Do not use `--project` for this: that option remains the application
+root used by a module adapter.
+
+`viewport`, `locale`, `timezone`, `color_scheme`, `permissions`, and `storage_state` become the
+corresponding Playwright `newContext` options. A visitor's URL overrides the project's `base_url`.
+The project name is included in case events, snapshot keys, screenshot baselines, artifact paths,
+and failed-case replay. A run with one unnamed driver, such as `--browser chromium`, retains the
+previous project-free output.
+
+## Starting the application
+
+The runner can own one foreground web-server command. Its JSON value has the same shape in every
+shell; quote it according to that shell:
+
+```sh
+npx civetan spec --setup spec/setup.mjs --web-server \
+  '{"command":"pnpm exec storybook dev -p 6006","url":"http://localhost:6006","timeout":180000,"reuse_existing":true}'
+```
+
+The parent process checks `url` first when `reuse_existing` is true. Otherwise it starts `command`,
+waits until any HTTP response arrives, runs the specs, and then sends the command's process group
+`SIGTERM` (with a `SIGKILL` fallback). The server is therefore stopped even when an isolated worker
+is killed by `--file-timeout`. A command that exits or reaches `timeout` before readiness produces a
+setup `runtime-error`, and no spec runs. Reused servers are not stopped.
+
+This configuration is CLI-only. Setup modules run inside each worker so they can install drivers
+in that worker's module graph; using the same setup hook to own a server would start one process per
+worker and race for the port. Keeping server ownership in the CLI parent makes its lifetime and
+failure reporting unambiguous. The current contract deliberately supports one server per run.
+
 ## The words
 
 Everything below comes from `civetan-dance/browser`. They are a separate import because

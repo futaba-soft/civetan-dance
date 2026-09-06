@@ -45,9 +45,16 @@ already_closed := (error: unknown): boolean =>
 export type BrowserName = "chromium" | "firefox" | "webkit"
 
 export interface PlaywrightConfiguration extends BrowserRunConfiguration
+  readonly project?: string
   readonly browser?: BrowserName
   readonly headless?: boolean
   readonly base_url?: string
+  readonly viewport?: { readonly width: number, readonly height: number } | null
+  readonly locale?: string
+  readonly timezone?: string
+  readonly color_scheme?: "light" | "dark" | "no-preference" | null
+  readonly permissions?: readonly string[]
+  readonly storage_state?: string | Readonly<Record<string, unknown>>
   /** Where screenshots and other attachments are written. */
   readonly artifacts?: string
   /** Record every trace, only failed-attempt traces, or no traces. */
@@ -356,7 +363,16 @@ run_driver := (
     try
       for visitor of visitors
         base_url := visitor.base_url ?? settings.base_url
-        context := await session.newContext base_url ? { baseURL: base_url } : {}
+        context_options := {
+          ...(base_url ? { baseURL: base_url } : {})
+          ...(settings.viewport is not undefined ? { viewport: settings.viewport } : {})
+          ...(settings.locale is not undefined ? { locale: settings.locale } : {})
+          ...(settings.timezone is not undefined ? { timezoneId: settings.timezone } : {})
+          ...(settings.color_scheme is not undefined ? { colorScheme: settings.color_scheme } : {})
+          ...(settings.permissions is not undefined ? { permissions: [...settings.permissions] } : {})
+          ...(settings.storage_state is not undefined ? { storageState: settings.storage_state } : {})
+        }
+        context := await session.newContext context_options as any
         close_context := once async =>
           trace_failure: unknown .= undefined
           traced := traced_contexts.find (candidate) => candidate.context is context

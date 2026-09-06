@@ -8,34 +8,18 @@ import {
 import {
   DEFAULT_BROWSER_RUN_CONFIGURATION, type BrowserDriver, type BrowserRunConfiguration,
 } from "./browser-driver.civet"
-
-interface BrowserDriverRegistration
-  readonly driver: BrowserDriver
-  readonly configuration: BrowserRunConfiguration
-  active: boolean
-
-export interface BrowserDriverRegistrationHandle
-  cancel(): void
-
-registrations: BrowserDriverRegistration[] := []
+import {
+  browser_registration, register_browser_driver as register_driver,
+  type BrowserDriverRegistrationHandle,
+} from "./browser-registry.civet"
+export type { BrowserDriverRegistrationHandle } from "./browser-registry.civet"
 attempt_ordinals := new WeakMap<CaseExecution, number>
 
 /** @internal S9's Playwright backend registers here; tests may install a fake. */
 export register_browser_driver := (
   driver: BrowserDriver,
   configuration: BrowserRunConfiguration = DEFAULT_BROWSER_RUN_CONFIGURATION
-): BrowserDriverRegistrationHandle =>
-  registration: BrowserDriverRegistration := { driver, configuration, active: true }
-  registrations.push registration
-  cancelled .= false
-  cancel := (): void =>
-    return if cancelled
-    cancelled = true
-    registration.active = false
-    while registrations.length and not registrations.-1.active
-      registrations.pop()
-    return
-  { cancel }
+): BrowserDriverRegistrationHandle => register_driver driver, configuration
 
 describe_error := (error: unknown): string =>
   error instanceof Error ? error.message : String error
@@ -71,7 +55,8 @@ export match_registered_browser_expectation := async (
   subject: () => Awaitable<unknown>, matcher: BrowserExpectationMatcher,
   context: ActionMatchContext
 ): Promise<MatchResult> =>
-  registration := registrations.findLast (candidate) => candidate.active
+  execution := context.execution as CaseExecution
+  registration := browser_registration execution.project
   unless registration
     return {
       pass: false
@@ -80,7 +65,6 @@ export match_registered_browser_expectation := async (
     }
   # The matcher protocol carries this opaquely so the core declarations stay free of Node's
   # types. Here is where it becomes the execution again.
-  execution := context.execution as CaseExecution
   ordinal := attempt_ordinals.get(execution) ?? 0
   attempt_ordinals.set execution, ordinal + 1
   execution.exclusive "browser matcher", async =>

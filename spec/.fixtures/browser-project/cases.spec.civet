@@ -1,0 +1,17 @@
+import { describe, given, subject, should, eq, match_snapshot } from "#civetan"
+import { browse, show, button } from "civetan-dance/browser"
+
+describe "ordinary unit case", ->
+  it := subject -> 42
+  it should eq 42
+
+describe "browser matrix", ->
+  visitor := given -> browse "http://example.test"
+
+  passing := subject ->
+    "same value" should match_snapshot
+    visitor().does()
+  passing should show button "Save"
+
+  failing := subject -> visitor().does()
+  failing should show button "Missing"
