@@ -218,7 +218,29 @@ and the expectations that were judged. An expectation the run never reached says
 than reporting a failure nothing measured.
 
 Artifacts are collected before anything closes, because a download does not survive its
-context.
+context. A failed attempt keeps a screenshot, one Playwright trace for each visitor context,
+and an ARIA snapshot of the primary page. The defaults are equivalent to:
+
+```coffee
+register_browser_driver create_playwright_driver(), {
+  trace: "on-failure"
+  aria_snapshot: "on-failure"
+}
+```
+
+`trace` accepts `"off"`, `"on"`, or `"on-failure"`. `"on-failure"` records while the case runs
+but discards successful traces; `"on"` keeps traces for successful attempts too. Trace files
+remain Playwright `.zip` archives and can be opened without civetan-specific tooling:
+
+```sh
+npx playwright show-trace <path>
+```
+
+`aria_snapshot` accepts `"off"` or `"on-failure"`. Its default writes the primary page's
+`page.ariaSnapshot()` text beside a failure. Because that text describes roles and accessible
+names, it uses the same vocabulary as a strict target failure such as `button "Save"` matching
+two elements, while staying much shorter than the page's complete HTML. Both settings use the
+configured `artifacts` root (default `node_modules/.cache/civetan/browser`).
 
 ## Deadlines
 

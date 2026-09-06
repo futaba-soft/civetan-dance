@@ -62,7 +62,7 @@ interface BrowserStepRecord {
 }
 
 interface BrowserAttachment {
-  readonly kind: "screenshot" | "trace" | "video" | "download" | "log"
+  readonly kind: "screenshot" | "trace" | "video" | "download" | "log" | "aria-snapshot"
   readonly path: string
   readonly mime?: string
 }

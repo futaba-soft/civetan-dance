@@ -39,7 +39,7 @@ export interface BrowserStepRecord
   readonly detail?: string
 
 export interface BrowserAttachment
-  readonly kind: "screenshot" | "trace" | "video" | "download" | "log"
+  readonly kind: "screenshot" | "trace" | "video" | "download" | "log" | "aria-snapshot"
   /** Relative to the working directory. */
   readonly path: string
   readonly mime?: string
@@ -225,7 +225,7 @@ browser_step_ok := (v: unknown): boolean =>
 browser_attachment_ok := (v: unknown): boolean =>
   return false unless v and typeof v is "object"
   attachment := v as BrowserAttachment
-  one_of(["screenshot", "trace", "video", "download", "log"])(attachment.kind) and
+  one_of(["screenshot", "trace", "video", "download", "log", "aria-snapshot"])(attachment.kind) and
     str(attachment.path) and (attachment.mime is undefined or str attachment.mime)
 
 browser_ok := (v: unknown): boolean =>
@@ -414,7 +414,8 @@ export documentation := (out: Out, style: Style): Reporter =>
       if browser.attachments.length
         out.line `${p}  Artifacts`
         for attachment of browser.attachments
-          out.line `${p}    ${attachment.kind.padEnd 10}  ${attachment.path}`
+          # Wide enough for the longest kind, so the paths line up under each other.
+          out.line `${p}    ${attachment.kind.padEnd 13}  ${attachment.path}`
     # The `Then` label names the line the assertion was written on. A browser story has already
     # said `Then` about the expectations themselves, and two of the same word next to each other
     # naming different things is worse than not repeating the source line, which the location
