@@ -243,7 +243,10 @@ Baselines live under `__screenshots__` beside the spec, named by case, screensho
 platform, and belong in version control. A platform is part of the name because the same page
 does not render identically on two of them.
 
-The first run records and passes, unless `CI` is set, where it fails instead. `-u` re-records.
+The first run records and passes, unless `CI` is set, where it fails instead. `-u` re-records,
+and a whole update run also removes the baselines nothing takes any more; any other run only
+says how many there are. A filtered run cannot tell an untouched baseline from an obsolete one,
+so it says nothing.
 
 Two consecutive screenshots must match before either is compared against the baseline, so a
 page still drawing is not recorded as settled. Tolerances default to zero:

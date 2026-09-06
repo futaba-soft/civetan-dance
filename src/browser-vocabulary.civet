@@ -8,9 +8,9 @@
  */
 import { platform } from "node:os"
 import { relative } from "node:path"
-import { recording_for } from "./snapshot.civet"
+import { recording_for, register_sweeper } from "./snapshot.civet"
 import {
-  baseline_path, compare_pixels, create_baseline_store, decode_png,
+  baseline_path, compare_pixels, create_baseline_store, decode_png, drop_baselines,
   type CompareOptions,
 } from "./browser-screenshot.civet"
 import {
@@ -576,6 +576,13 @@ baselines := create_baseline_store()
 
 /** @internal The baselines this run reached, so the ones it did not can be found. */
 export reached_baselines := baselines
+
+# Baselines follow the same rules as recorded text: a whole update run tidies what nothing
+# takes any more, and any other run only says how many there are.
+register_sweeper (files, update) =>
+  stale := baselines.obsolete files
+  return { obsolete: stale.length, dropped: 0 } unless update
+  { obsolete: 0, dropped: drop_baselines stale }
 
 export interface ScreenshotOptions extends CompareOptions
   /** Which element. The page, when none is named. */

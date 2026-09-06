@@ -7,7 +7,7 @@
  * follow the same rules the text snapshots already do.
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
-import { basename, dirname, join } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import { inflateSync } from "node:zlib"
 import { createHash } from "node:crypto"
 
@@ -204,8 +204,11 @@ export create_baseline_store := (): BaselineStore =>
     mkdirSync dirname(path), { recursive: true }
     writeFileSync path, bytes
     path
+  # Both sides resolve: one spells a path from the spec that took the picture and the other
+  # from the file list the run finished with, and two spellings of one file would read as a
+  # picture nobody takes.
   used := (identity: BaselineIdentity): void =>
-    seen.add baseline_path identity
+    seen.add resolve baseline_path identity
     return
   obsolete := (files: readonly string[]): string[] =>
     left: string[] := []
@@ -216,7 +219,7 @@ export create_baseline_store := (): BaselineStore =>
         directory := join root, name
         for picture of readdirSync directory
           path := join directory, picture
-          left.push path unless seen.has path
+          left.push path unless seen.has resolve path
     left
   { read, write, used, obsolete }
 

@@ -1,0 +1,58 @@
+# Recorded pictures follow the rules recorded text already follows: a whole update run tidies
+# what nothing takes any more, and any other run only says how many there are. The store could
+# already tell, and nothing was asking it.
+#
+# TDD list:
+# [x] a whole update run removes the baseline of an assertion that is gone, and says so
+# [x] a run that is not updating only counts them
+import { context, describe, given, subject, should, eq, include } from "#civetan"
+import { readdirSync } from "node:fs"
+import { join } from "node:path"
+import { workspace, once, note_texts } from "./support.civet"
+
+ONE_PICTURE := '''
+import { describe, subject, should } from "#civetan"
+import { browse, match_screenshot } from "civetan-dance/browser"
+
+describe "a page worth a picture", ->
+  it := subject -> browse("http://example.test").does()
+  it should match_screenshot "kept"
+'''
+
+pictures := (dir: string): string[] ->
+  root := join dir, "__screenshots__", "cases.spec.civet"
+  found: string[] := []
+  for name of readdirSync root
+    found.push ...readdirSync join(root, name)
+  found.sort()
+
+swept := once ->
+  w := workspace "browser-baseline"
+  try
+    await w.there "-j", "1", "-u", "--setup", "setup.mjs"
+    recorded := pictures w.dir
+    w.write "cases.spec.civet", ONE_PICTURE
+    counted := await w.there "-j", "1", "--setup", "setup.mjs"
+    left_alone := pictures w.dir
+    tidied := await w.there "-j", "1", "-u", "--setup", "setup.mjs"
+    { recorded, counted, left_alone, tidied, after: pictures w.dir }
+  finally
+    w.dispose()
+
+describe "a baseline nothing takes any more", ->
+  out := given -> await swept()
+  it := subject -> out()
+
+  it "is recorded in the first place", (run: any) ->
+    run.recorded.length should eq 2
+
+  context "on a run that is not updating", ->
+    it "is counted and left alone", (run: any) ->
+      note_texts(run.counted) should include "1 screenshot baselines are no longer used"
+      run.left_alone.length should eq 2
+
+  context "on a whole update run", ->
+    it "is removed, and the run says so", (run: any) ->
+      note_texts(run.tidied) should include "no longer used and were removed"
+      run.after.length should eq 1
+      run.after.0 should include "kept"
