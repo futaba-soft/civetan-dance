@@ -175,8 +175,12 @@ baseline_hash := (value: string): string =>
  * same picture on another, and a baseline that silently means "whichever machine recorded it"
  * is a baseline nobody can check.
  */
+# Readable, then a hash of what it was made from. `a/b` and `a b` read the same once a
+# filesystem has had them, and two pictures answering to one file is worse than a long name.
+keyed := (value: string): string => `${safe value}-${baseline_hash value}`
+
 export baseline_path := (identity: BaselineIdentity): string =>
-  parts := [safe(identity.name), identity.project ? safe(identity.project) : "", identity.platform]
+  parts := [keyed(identity.name), identity.project ? keyed(identity.project) : "", identity.platform]
   file := parts.filter((p) => !!p).join("-") + ".png"
   joined_path := identity.path.join "-"
   path_key := `${safe joined_path}-${baseline_hash JSON.stringify identity.path}`

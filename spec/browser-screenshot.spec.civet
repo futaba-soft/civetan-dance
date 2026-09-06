@@ -9,8 +9,13 @@
 # Fix request A TDD list:
 # [x] PNG filters 1 (Sub), 2 (Up), 3 (Average), and 4 (Paeth) decode exactly
 # [x] baseline case keys cannot collide after joining or readable truncation
-import { context, describe, subject, should, eq, include, throw_error } from "#civetan"
+import { after_all, context, describe, subject, should, eq, include, throw_error } from "#civetan"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { deflateSync } from "node:zlib"
+import { set_case } from "../dist/snapshot.js"
+import { match_screenshot } from "../dist/browser-vocabulary.js"
 import {
   baseline_path, compare_pixels, decode_png,
 } from "../dist/browser-screenshot.js"
@@ -134,7 +139,8 @@ describe "a recorded picture", ->
     it "sits beside the spec, under the case that took it", (path) ->
       path should include "spec/__screenshots__/save.spec.civet/"
       path should include "saving-when-pressed"
-      path should include "checkout-linux.png"
+      path should include "checkout-"
+      path should include "-linux.png"
 
     # A picture taken on one platform is not the same picture on another, and a baseline that
     # silently means "whichever machine recorded it" cannot be checked by anyone else.
@@ -144,7 +150,9 @@ describe "a recorded picture", ->
         project: "mobile", platform: "darwin"
       }
       it "names the project and the platform", (path) ->
-        path should include "checkout-mobile-darwin.png"
+        path should include "checkout-"
+        path should include "-mobile-"
+        path should include "-darwin.png"
 
     context "when readable case names collide", ->
       it := subject ->
@@ -163,3 +171,46 @@ describe "a recorded picture", ->
       it "keeps both component boundaries and text beyond the readable prefix", (paths) ->
         (paths.joined.0 is paths.joined.1) should eq false
         (paths.truncated.0 is paths.truncated.1) should eq false
+
+    # A name and a project are made safe for a filesystem the same way a case path is, so they
+    # collide the same way and need the same hash beside them.
+    context "when screenshot names or project names collide once made safe", ->
+      it := subject ->
+        identity := { file: "spec/save.spec.civet", path: ["saving"], platform: "linux" }
+        names := [
+          baseline_path { ...identity, name: "a/b" }
+          baseline_path { ...identity, name: "a b" }
+        ]
+        projects := [
+          baseline_path { ...identity, name: "shot", project: "a/b" }
+          baseline_path { ...identity, name: "shot", project: "a b" }
+        ]
+        { names, projects }
+
+      it "keeps them apart", (paths) ->
+        (paths.names.0 is paths.names.1) should eq false
+        (paths.projects.0 is paths.projects.1) should eq false
+
+
+# The run decides which browser a picture came from, so the run decides which baseline it
+# belongs to. Taken from the spec instead, a matrix wrote every project over one file.
+describe "a picture taken under a project", ->
+  ROOT := mkdtempSync join(tmpdir(), "civetan-baseline-")
+  after_all ->
+    rmSync ROOT, recursive: true, force: true
+    set_case "", [], undefined, undefined
+    return
+
+  recorded := async (project: string): Promise<string> ->
+    set_case join(ROOT, "shots.spec.civet"), ["under a project"], undefined, project, true
+    shot := Uint8Array.from [137, 80, 78, 71, 13, 10, 26, 10]
+    runtime := { screenshot: async -> shot } as any
+    result := await (match_screenshot("page") as any).run runtime, "positive"
+    String result.detail
+
+  it := subject async -> ({ desktop: await recorded("desktop"), mobile: await recorded("mobile") })
+
+  it "writes it where that project's baselines live", (written: any) ->
+    written.desktop should include "desktop"
+    written.mobile should include "mobile"
+    (written.desktop is written.mobile) should eq false

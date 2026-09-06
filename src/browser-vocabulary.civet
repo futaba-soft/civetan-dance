@@ -580,7 +580,6 @@ export reached_baselines := baselines
 export interface ScreenshotOptions extends CompareOptions
   /** Which element. The page, when none is named. */
   readonly "in"?: Target<"strict-one">
-  readonly project?: string
 
 /**
  * `match_screenshot "checkout"` — the picture, against the one recorded beside the spec.
@@ -593,11 +592,13 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
   raw_playwright_expectation(
     `match_screenshot ${JSON.stringify name}`
     async (runtime, polarity) =>
-      { file, path, update, allow_new } := recording_for()
+      # The project is the run's, not the spec's: a matrix decides which browser this picture
+      # came from, and a baseline shared across two of them is a baseline neither can trust.
+      { file, path, project, update, allow_new } := recording_for()
       # Relative, like every other path this reports: an absolute one names a machine, and
       # the reader of a failure is rarely on it.
       identity := {
-        file: relative(process.cwd(), file), path, name, project: options.project
+        file: relative(process.cwd(), file), path, name, project
         platform: platform()
       }
       selected := options["in"] ? await runtime.resolve(options["in"]) : undefined
