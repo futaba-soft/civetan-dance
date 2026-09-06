@@ -14,11 +14,13 @@ import {
   type CompareOptions,
 } from "./browser-screenshot.civet"
 import {
-  atomic_action, capture_action, contains_pattern, continuous_window, event_observation,
+  atomic_action, BROWSER_CLOCK_OPERATIONS, capture_action, contains_pattern, continuous_window,
+  event_observation,
   expectation, handler_action, predicate, raw_action, raw_playwright_expectation, regex_pattern,
   resource_ref, runtime_mutation_action, scenario, state_observation, stream_observation,
-  target, text_pattern, visitor_plan,
-  type Action, type AtomicAction, type AtomicCommand, type Expectation, type RawActionBody,
+  scenario_default_page, target, text_pattern, visitor_plan,
+  type Action, type AtomicAction, type AtomicCommand, type BrowserClockOperation,
+  type Expectation, type RawActionBody,
   type ResourceRef, type Scenario, type Target, type TextPattern, type VisitorPlan,
 } from "./browser-ir.civet"
 
@@ -52,7 +54,7 @@ export websocket_ref := (label: string) => resource_ref<any, "websocket"> "webso
 export worker_ref := (label: string) => resource_ref<any, "worker"> "worker", label
 
 /** The scenario's own page, for the expectations that read a page rather than an element. */
-export the_page := page_ref "the page"
+export the_page := scenario_default_page
 
 # ═══ Targets ═════════════════════════════════════════════════════════════
 
@@ -274,10 +276,12 @@ export go_offline: Action := runtime_mutation_action "offline", { enabled: true 
 export go_online: Action := runtime_mutation_action "offline", { enabled: false }
 
 export interface ClockOptions
-  readonly operation: "install" | "pause" | "resume" | "fast-forward"
+  readonly operation: BrowserClockOperation
   readonly value?: unknown
 
 export set_clock := (options: ClockOptions) =>
+  unless BROWSER_CLOCK_OPERATIONS.includes options.operation
+    throw new Error `unsupported clock operation ${JSON.stringify options.operation}`
   runtime_mutation_action "clock", { operation: options.operation, value: options.value }
 
 # ═══ State expectations ══════════════════════════════════════════════════
@@ -502,6 +506,13 @@ export have_no_page_errors: Expectation<any[]> := expectation(
 
 # ═══ Captured resources ══════════════════════════════════════════════════
 
+# Raw expectation callbacks return the final verdict: the executor passes polarity through and
+# deliberately does not invert their result. These matchers already publish complement support,
+# so honor should_not here rather than silently treating it as a positive assertion.
+raw_polarity := (matches: boolean, polarity: "positive" | "complement"): boolean =>
+  return matches if polarity is "positive"
+  not matches
+
 /**
  * Reading a captured response or download goes through the raw boundary on purpose. These are
  * backend objects with backend methods, and the alternative — one driver call per accessor —
@@ -512,10 +523,10 @@ export have_status := (
 ): Expectation<unknown> =>
   raw_playwright_expectation(
     `have_status ${expected} in ${where["in"].label}`
-    (runtime) =>
+    (runtime, polarity) =>
       held := runtime.get(where["in"]) as { status(): number }
       actual := held.status()
-      { pass: actual is expected, actual, expected }
+      { pass: raw_polarity(actual is expected, polarity), actual, expected }
   )
 
 export have_json := (
@@ -523,10 +534,11 @@ export have_json := (
 ): Expectation<unknown> =>
   raw_playwright_expectation(
     `have_json in ${where["in"].label}`
-    async (runtime) =>
+    async (runtime, polarity) =>
       held := runtime.get(where["in"]) as { json(): Promise<unknown> }
       actual := await held.json()
-      { pass: JSON.stringify(actual) is JSON.stringify(expected), actual, expected }
+      matches := JSON.stringify(actual) is JSON.stringify(expected)
+      { pass: raw_polarity(matches, polarity), actual, expected }
   )
 
 export have_filename := (
@@ -534,10 +546,10 @@ export have_filename := (
 ): Expectation<unknown> =>
   raw_playwright_expectation(
     `have_filename ${JSON.stringify expected} in ${where["in"].label}`
-    (runtime) =>
+    (runtime, polarity) =>
       held := runtime.get(where["in"]) as { suggestedFilename(): string }
       actual := held.suggestedFilename()
-      { pass: actual is expected, actual, expected }
+      { pass: raw_polarity(actual is expected, polarity), actual, expected }
   )
 
 # ═══ Screenshots ═════════════════════════════════════════════════════════
@@ -562,7 +574,7 @@ export interface ScreenshotOptions extends CompareOptions
 export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expectation<unknown> =>
   raw_playwright_expectation(
     `match_screenshot ${JSON.stringify name}`
-    async (runtime) =>
+    async (runtime, polarity) =>
       { file, path, update, allow_new } := recording_for()
       # Relative, like every other path this reports: an absolute one names a machine, and
       # the reader of a failure is rarely on it.
@@ -578,7 +590,7 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
       second := await runtime.screenshot selected
       unless Buffer.from(first).equals Buffer.from(second)
         return {
-          pass: false
+          pass: raw_polarity(false, polarity)
           detail: "the page was still changing: two screenshots taken in a row differed"
         }
       baselines.used identity
@@ -586,16 +598,17 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
       if saved is undefined or update
         unless allow_new or update
           return {
-            pass: false
+            pass: raw_polarity(false, polarity)
             detail: `no screenshot is recorded for ${JSON.stringify name}`
               + " (CI is set, so this run may not record one)"
           }
         written := baselines.write identity, second
         return {
-          pass: true
+          pass: raw_polarity(true, polarity)
           detail: saved is undefined ? `recorded ${written}` : `replaced ${written}`
         }
       difference := compare_pixels decode_png(saved), decode_png(second), options
-      return { pass: true } if difference.same
-      { pass: false, detail: `${difference.reason}; the baseline is ${baseline_path identity}` }
+      return { pass: raw_polarity(true, polarity) } if difference.same
+      { pass: raw_polarity(false, polarity),
+        detail: `${difference.reason}; the baseline is ${baseline_path identity}` }
   )

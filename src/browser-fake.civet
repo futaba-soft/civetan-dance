@@ -230,24 +230,29 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             throw new AggregateError [error, cleanup_error],
               "fake browser attempt allocation and cleanup failed"
           throw error
+        ensure_target_cardinality := (resolved: ResolvedTarget): void =>
+          target := resolved.target
+          count := script.target_counts?.[target.description] ?? 1
+          if target.cardinality is "strict-one" and count is 0
+            throw new BrowserDriverDiagnostic "browser-target-no-match",
+              `target ${target.description} matched no elements`
+          if target.cardinality is "strict-one" and count > 1
+            throw new BrowserDriverDiagnostic "browser-target-strictness",
+              `target ${target.description} matched ${count} elements; expected exactly one`
+          return
         attempt_driver: BrowserAttemptDriver := {
           resolve: async (target: Target, budget: OperationBudget): Promise<ResolvedTarget> =>
             ensure_attempt_open "resolve target"
             remember_budget "resolve", budget
             transcript.push { op: "resolve", target: target.description, page: primary.label }
-            count := script.target_counts?.[target.description] ?? 1
-            if target.cardinality is "strict-one" and count is 0
-              throw new BrowserDriverDiagnostic "browser-target-no-match",
-                `target ${target.description} matched no elements`
-            if target.cardinality is "strict-one" and count > 1
-              throw new BrowserDriverDiagnostic "browser-target-strictness",
-                `target ${target.description} matched ${count} elements; expected exactly one`
             native := Object.freeze { fake_target: target.description }
-            { target, native, count }
-          act: async (command: AtomicCommand, _operands: readonly ResolvedTarget[],
+            { target, native }
+          act: async (command: AtomicCommand, operands: readonly ResolvedTarget[],
                       budget: OperationBudget): Promise<void> =>
             ensure_attempt_open "act"
             remember_budget "act", budget
+            for operand of operands
+              ensure_target_cardinality operand
             transcript.push { op: "act", action: command.kind }
             return
           mutate: async (action: RuntimeMutationAction, budget: OperationBudget): Promise<void> =>
@@ -256,11 +261,12 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             transcript.push { op: "mutate", action: action.mutation }
             return
           assert: async (assertion: DriverAssertion,
-                         _subject: ResolvedTarget | ResourceRef<unknown>,
+                         subject: ResolvedTarget | ResourceRef<unknown>,
                          polarity: "positive" | "complement",
                          budget: OperationBudget): Promise<DriverAssertionResult> =>
             ensure_attempt_open "assert"
             remember_budget "assert", budget
+            ensure_target_cardinality subject as ResolvedTarget if "target" in subject
             description := assertion_description assertion
             transcript.push { op: "assert", assertion: description, polarity }
             take script.assertions, assertion_positions, assertion.kind, "assertion"
@@ -276,6 +282,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           ): Promise<Uint8Array> =>
             ensure_attempt_open "take a screenshot"
             remember_budget "screenshot", budget
+            ensure_target_cardinality selected if selected
             described := selected ? selected.target.description : "page"
             transcript.push { op: "screenshot", target: described }
             scripted := script.screenshots?.[described] ?? script.screenshots?.page
@@ -434,7 +441,10 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               unless allowed.has ref.id
                 throw new BrowserDriverDiagnostic "browser-raw-output-not-declared",
                   `raw action cannot bind undeclared output ${JSON.stringify ref.label}`
-              _registry.bind ref, value
+              tagged .= value
+              if value and (typeof value is "object" or typeof value is "function")
+                tagged = identify_browser_resource(value as object, ref.kind) as T
+              _registry.bind ref, tagged
               return
             defer := attempt.defer
             deadline := options.deadline ?? attempt.deadline

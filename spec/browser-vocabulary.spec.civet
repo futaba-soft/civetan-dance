@@ -1,13 +1,16 @@
 import {
-  after, before, context, describe, given, subject, should, should_not, eq, include,
+  after, before, context, describe, given, subject, should, should_not, eq, include, throw_error,
   MATCH_WITH_CONTEXT,
 } from "#civetan"
 import {
   all_of, browse, button, by_alt_text, by_css, by_label, by_placeholder, by_role, by_test_id,
   by_title, by_xpath, checkbox, click, combobox, dialog, go_back, go_forward, go_offline,
   go_online, have_no_page_errors, have_status, heading, link, log_console, radio, reload,
-  response_ref, searchbox, send_request, show, text, textbox, visit,
+  response_ref, searchbox, send_request, set_clock, show, text, textbox, visit,
 } from "../dist/browser-vocabulary.js"
+
+# Fix request A TDD list:
+# [x] set_clock exposes exactly the operations implemented by the driver
 import { register_browser_driver } from "../dist/browser-composition.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
@@ -259,6 +262,26 @@ describe "S8a browser vocabulary", ->
 # [x] captured resources are read through the raw boundary and appear as raw steps
 
 describe "the canonical vocabulary", ->
+  context "clock operations", ->
+    it := subject ->
+      operations := [
+        "install", "set-fixed-time", "set-system-time", "pause-at",
+        "fast-forward", "run-for", "resume"
+      ]
+      exposed := operations.map (operation) ->
+        set_clock({ operation, value: 10 } as any).options.operation
+      invalid := -> set_clock { operation: "pause", value: 10 } as any
+      { exposed, invalid }
+
+    it "exposes every driver operation under the same name", (clock) ->
+      clock.exposed should eq [
+        "install", "set-fixed-time", "set-system-time", "pause-at",
+        "fast-forward", "run-for", "resume"
+      ]
+
+    it "rejects the old operation name that no driver implements", (clock) ->
+      clock.invalid should throw_error Error, /unsupported clock operation "pause"/
+
   context "role words", ->
     it := subject ->
       made := {

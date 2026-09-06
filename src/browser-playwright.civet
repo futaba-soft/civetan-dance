@@ -11,6 +11,7 @@ import type {
   RuntimeMutationAction, ScopeRecipe, StateObservation, StreamObservation, Target,
   TargetRecipe, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
+import { BROWSER_CLOCK_OPERATIONS } from "./browser-ir.civet"
 import type {
   Cleanup, CleanupMetadata, CleanupRegistration, Deadline, OperationBudget, AttemptScope,
 } from "./execution.civet"
@@ -357,13 +358,8 @@ attempt_driver := (
   resolve := async (target: Target, budget: OperationBudget): Promise<ResolvedTarget> =>
     open "resolve a target"
     native := locator_of scope_for(target.scope), target.recipe
-    # Counting is what makes strictness reviewable: the failure says how many matched.
-    count .= 0
-    try
-      count = await native.count()
-    catch
-      count = 0
-    { target, native, count }
+    void budget
+    { target, native }
   act := async (
     command: AtomicCommand, operands: readonly ResolvedTarget[], budget: OperationBudget
   ): Promise<void> =>
@@ -497,7 +493,10 @@ attempt_driver := (
       return
     owner_of := (value: any, fallback: unknown): unknown =>
       try
-        return value if query.kind is "popup"
+        # A popup belongs to whatever opened it, which is what we attached the listener to.
+        # Calling the popup its own owner made it belong to nothing the scope could match, so
+        # an observation of one never saw it.
+        return fallback if query.kind is "popup"
         return method_value(method_value(value, "frame"), "page") if query.kind is "request"
         if query.kind is "response"
           request := method_value value, "request"
@@ -733,7 +732,7 @@ attempt_driver := (
       await clock.fastForward(options.value) if operation is "fast-forward"
       await clock.runFor(options.value) if operation is "run-for"
       await clock.resume() if operation is "resume"
-      unless ["install", "set-fixed-time", "set-system-time", "pause-at", "fast-forward", "run-for", "resume"].includes operation
+      unless BROWSER_CLOCK_OPERATIONS.includes operation
         throw new BrowserDriverDiagnostic "browser-clock-operation-unsupported",
           `unsupported clock operation ${JSON.stringify operation}`
       return
@@ -757,7 +756,10 @@ attempt_driver := (
         unless outputs.some (declared) => declared.id is ref.id
           throw new BrowserDriverDiagnostic "browser-raw-undeclared-output",
             `raw action may only bind the references it declared as outputs`
-        registry_.bind ref, value
+        tagged .= value
+        if value and (typeof value is "object" or typeof value is "function")
+          tagged = identify_browser_resource(value as object, ref.kind) as T
+        registry_.bind ref, tagged
         return
       defer: (cleanup: Cleanup, metadata: CleanupMetadata): CleanupRegistration =>
         attempt.defer cleanup, metadata

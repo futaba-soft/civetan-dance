@@ -6,14 +6,26 @@
 # [x] tolerances are opt-in: the default allows nothing
 # [x] a baseline is named by case, name, project and platform
 # [x] a page still drawing is caught by taking two pictures rather than one
+# Fix request A TDD list:
+# [x] PNG filters 1 (Sub), 2 (Up), 3 (Average), and 4 (Paeth) decode exactly
+# [x] baseline case keys cannot collide after joining or readable truncation
 import { context, describe, subject, should, eq, include, throw_error } from "#civetan"
 import { deflateSync } from "node:zlib"
 import {
   baseline_path, compare_pixels, decode_png,
 } from "../dist/browser-screenshot.js"
 
-/** One RGBA PNG, filter 0 on every row, which is what a browser writes for a flat image. */
-png := (width: number, height: number, fill: readonly number[]): Uint8Array ->
+paeth := (left: number, up: number, up_left: number): number ->
+  p := left + up - up_left
+  pa := Math.abs p - left
+  pb := Math.abs p - up
+  pc := Math.abs p - up_left
+  pa <= pb and pa <= pc ? left : pb <= pc ? up : up_left
+
+/** One RGBA PNG whose rows can exercise every PNG inverse-filter path. */
+png := (
+  width: number, height: number, fill: readonly number[], filter = 0
+): Uint8Array ->
   chunk := (kind: string, body: Uint8Array): Uint8Array ->
     out := new Uint8Array 12 + body.length
     view := new DataView out.buffer
@@ -30,11 +42,20 @@ png := (width: number, height: number, fill: readonly number[]): Uint8Array ->
   header[9] = 6      # RGBA
   raw := new Uint8Array height * (1 + width * 4)
   at .= 0
-  for _y of [0...height]
-    raw[at++] = 0
-    for _x of [0...width]
+  for y of [0...height]
+    raw[at++] = filter
+    for x of [0...width]
       for c of [0...4]
-        raw[at++] = fill[c]
+        actual := fill[c]
+        left := x > 0 ? fill[c] : 0
+        up := y > 0 ? fill[c] : 0
+        up_left := x > 0 and y > 0 ? fill[c] : 0
+        predicted .= 0
+        predicted = left if filter is 1
+        predicted = up if filter is 2
+        predicted = (left + up) >> 1 if filter is 3
+        predicted = paeth(left, up, up_left) if filter is 4
+        raw[at++] = (actual - predicted) & 255
   parts := [
     Uint8Array.from [137, 80, 78, 71, 13, 10, 26, 10]
     chunk "IHDR", header
@@ -55,6 +76,17 @@ describe "a recorded picture", ->
       pixels.width should eq 3
       pixels.height should eq 2
       [...pixels.data.slice 0, 4] should eq [10, 20, 30, 255]
+
+    context "with each adaptive row filter", ->
+      it := subject ->
+        for filter of [1..4]
+          decoded := decode_png png(3, 2, [10, 20, 30, 255], filter)
+          { filter, bytes: [...decoded.data] }
+
+      it "reconstructs every RGBA byte for Sub, Up, Average, and Paeth", (rows) ->
+        expected := [...Array(6)].flatMap -> [10, 20, 30, 255]
+        for row of rows
+          row.bytes should eq expected
 
   context "with a bit depth this does not read", ->
     it := subject ->
@@ -113,3 +145,21 @@ describe "a recorded picture", ->
       }
       it "names the project and the platform", (path) ->
         path should include "checkout-mobile-darwin.png"
+
+    context "when readable case names collide", ->
+      it := subject ->
+        identity := { file: "spec/save.spec.civet", name: "checkout", platform: "linux" }
+        joined := [
+          baseline_path { ...identity, path: ["a-b", "c"] }
+          baseline_path { ...identity, path: ["a", "b-c"] }
+        ]
+        prefix := "x".repeat 60
+        truncated := [
+          baseline_path { ...identity, path: [`${prefix}a`] }
+          baseline_path { ...identity, path: [`${prefix}b`] }
+        ]
+        { joined, truncated }
+
+      it "keeps both component boundaries and text beyond the readable prefix", (paths) ->
+        (paths.joined.0 is paths.joined.1) should eq false
+        (paths.truncated.0 is paths.truncated.1) should eq false
