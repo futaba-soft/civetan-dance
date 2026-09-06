@@ -124,6 +124,7 @@ describe "browser artifact paths", ->
   identity := {
     file: "spec/account/save.spec.civet"
     path: ["account", "saving"]
+    retry: 0
     attempt: 1
     ordinal: 2
   }
@@ -134,8 +135,8 @@ describe "browser artifact paths", ->
     path.startsWith(".civetan/artifacts/") should eq true
     path should include "spec-account-save.spec.civet"
     path should include "account-saving"
-    # attempt and ordinal lead the file name rather than adding a directory of their own.
-    path should include "1-2-failure.png"
+    # retry, attempt and ordinal lead the file name rather than adding directories of their own.
+    path should include "0-1-2-failure.png"
 
   it "rejects traversal and either path separator in a supplied name", ->
     (-> browser_artifact_path ".civetan/artifacts", identity, "../outside.png") should throw_error Error
@@ -149,6 +150,17 @@ describe "browser artifact paths", ->
       browser_artifact_path(".civetan/artifacts", other, "failure.png")
     ]
     it "cannot collide at the same attempt and ordinal", (paths) ->
+      (paths.0 === paths.1) should eq false
+
+  # Every retry builds a fresh case execution, so the matcher's own numbering starts again.
+  # Only the retry number tells the second failure's evidence from the first's.
+  context "the same case, tried again", ->
+    again := { ...identity, retry: 1 }
+    it := subject -> [
+      browser_artifact_path(".civetan/artifacts", identity, "failure.png")
+      browser_artifact_path(".civetan/artifacts", again, "failure.png")
+    ]
+    it "keeps what each attempt found", (paths) ->
       (paths.0 === paths.1) should eq false
 
 

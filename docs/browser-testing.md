@@ -290,7 +290,7 @@ When
 Then
   - remaining expectations were not judged
 Artifacts
-  screenshot  node_modules/.cache/civetan/browser/…/0-0-failure.png
+  screenshot  node_modules/.cache/civetan/browser/…/0-0-0-failure.png
 ```
 
 `When` lists the actions in the order they ran. `Then` lists the observations that were armed

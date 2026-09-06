@@ -187,9 +187,9 @@ describe "Playwright resource ownership without launching a browser", ->
       paths.length should eq 2
       (paths.0 is not paths.1) should eq true
       paths.0 should include "case-one"
-      paths.0 should include "/7-0-failure.png"
+      paths.0 should include "/0-7-0-failure.png"
       paths.1 should include "case-two"
-      paths.1 should include "/8-0-failure.png"
+      paths.1 should include "/0-8-0-failure.png"
 
   context "Playwright run invalidation", ->
     it := subject async ->

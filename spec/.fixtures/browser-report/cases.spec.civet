@@ -11,7 +11,7 @@ fake := create_fake_browser_driver {
   ] }
   artifacts: [{ kind: "screenshot", path: browser_artifact_path(
     ".civetan/artifacts"
-    { file: "cases.spec.civet", path: ["browser report", "fails"], attempt: 0, ordinal: 1 }
+    { file: "cases.spec.civet", path: ["browser report", "fails"], retry: 0, attempt: 0, ordinal: 1 }
     "failure.png"
   ) }]
 }

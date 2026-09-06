@@ -138,7 +138,9 @@ export interface BrowserArtifactIdentity
   readonly file: string
   /** Unjoined case path. */
   readonly path: readonly string[]
-  /** Retry/attempt number. */
+  /** Which try of the case this is. Every retry builds a fresh execution. */
+  readonly retry: number
+  /** Which browser matcher within that try. */
   readonly attempt: number
   /** Attachment sequence within this attempt. */
   readonly ordinal: number
@@ -161,9 +163,10 @@ export browser_artifact_path := (
 ): string =>
   unless root
     throw new Error "browser artifact root must not be empty"
-  if not Number.isSafeInteger(identity.attempt) or identity.attempt < 0 or
+  if not Number.isSafeInteger(identity.retry) or identity.retry < 0 or
+      not Number.isSafeInteger(identity.attempt) or identity.attempt < 0 or
       not Number.isSafeInteger(identity.ordinal) or identity.ordinal < 0
-    throw new Error "browser artifact attempt and ordinal must be non-negative integers"
+    throw new Error "browser artifact retry, attempt and ordinal must be non-negative integers"
   if not name or name is "." or name is ".." or name.includes("/") or name.includes("\\") or
       name.includes("\0")
     throw new Error `browser artifact name must be one path segment: ${JSON.stringify name}`
@@ -177,8 +180,10 @@ export browser_artifact_path := (
   segments := identity.project
     ? [file_key, path_key, `${safe_artifact_part identity.project}-${artifact_hash identity.project}`]
     : [file_key, path_key]
+  # The retry leads, because a case tried twice writes twice and the second must not land on
+  # the evidence of the first.
   candidate := join root_path, ...segments,
-    `${identity.attempt}-${identity.ordinal}-${name}`
+    `${identity.retry}-${identity.attempt}-${identity.ordinal}-${name}`
   below := relative root_path, candidate
   if not below or below is ".." or below.startsWith(`..${sep}`) or isAbsolute below
     throw new Error "browser artifact path escaped its artifact root"

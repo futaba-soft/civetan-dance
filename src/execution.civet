@@ -99,6 +99,9 @@ export interface AttemptScope extends CleanupScope
   readonly deadline: Deadline
   confirm_quiescent(): void
   readonly quiescent: boolean
+  /** Say that something this attempt started could not be stopped and is still running. */
+  report_left_running(): void
+  readonly left_running: boolean
 
 export interface AttemptCompletion<T>
   readonly outcome:
@@ -137,6 +140,14 @@ export interface ManagedCaseExecution extends CaseExecution
    * work that merely happened to finish around the same time.
    */
   readonly settled_cleanly: boolean
+  /**
+   * Some attempt said it could not stop what it started.
+   *
+   * The opposite of settled_cleanly is not this: saying nothing is the ordinary case, and only
+   * a report counts. Running the case again beside work that is still going is what this
+   * prevents, so it takes evidence, not the absence of it.
+   */
+  readonly left_work_behind: boolean
 
 execution_storage := new AsyncLocalStorage<CaseExecution>
 
@@ -167,16 +178,22 @@ create_attempt_scope := (
   scope := create_cleanup_scope cleanup_limit_ms
   frozen_identity := Object.freeze { ...identity }
   quiescent .= false
+  left_running .= false
   confirm_quiescent := (): void =>
     quiescent = true
+    return
+  report_left_running := (): void =>
+    left_running = true
     return
   attempt := Object.assign scope, {
     kind: "attempt" as const
     identity: frozen_identity
     deadline
     confirm_quiescent
+    report_left_running
   }
   Object.defineProperty attempt, "quiescent", { enumerable: true, get: => quiescent }
+  Object.defineProperty attempt, "left_running", { enumerable: true, get: => left_running }
   attempt as AttemptScope
 
 /** @internal Construct the state shared by one case and its attempts. */
@@ -191,6 +208,7 @@ export create_case_execution := (
   attempts_started .= 0
   attempts_run .= 0
   attempts_at_rest .= 0
+  attempts_left_running .= 0
   stage: ExecutionStage .= "case"
   exclusive_tail: Promise<void> .= Promise.resolve()
 
@@ -236,6 +254,7 @@ export create_case_execution := (
     quiescent := attempt.quiescent
     attempts_run++
     attempts_at_rest++ if quiescent
+    attempts_left_running++ if attempt.left_running
     { outcome, cleanup_failures, quiescent }
   abort := (): void =>
     controller.abort() unless controller.signal.aborted
@@ -250,6 +269,8 @@ export create_case_execution := (
     ? { run, deadline, with_stage, require_stage, exclusive, run_attempt, abort, close_attempts }
     : { run, deadline, project, with_stage, require_stage, exclusive, run_attempt, abort, close_attempts }
   Object.defineProperty execution, "stage", { enumerable: true, get: => stage }
+  Object.defineProperty execution, "left_work_behind",
+    { enumerable: true, get: => attempts_left_running > 0 }
   Object.defineProperty execution, "manages_attempts",
     { enumerable: true, get: => attempts_started > 0 }
   Object.defineProperty execution, "settled_cleanly", {

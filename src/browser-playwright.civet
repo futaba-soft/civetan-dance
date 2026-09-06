@@ -932,7 +932,8 @@ attempt_driver := (
       browser_artifact_path root, {
         # Relative, so an artifact path names a spec rather than the machine that ran it.
         file: relative(process.cwd(), artifact_owner.file)
-        path: artifact_owner.path, attempt: attempt.identity.ordinal
+        path: artifact_owner.path
+        retry: attempt.identity.retry, attempt: attempt.identity.ordinal
         ordinal: ordinal++, project: attempt.identity.project
       }, name
     failed := reason is not "passed"
