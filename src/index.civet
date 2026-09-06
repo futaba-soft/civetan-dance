@@ -17,7 +17,8 @@ import {
 import { flush_snapshots, set_case, set_new_snapshots, set_update_mode } from "./snapshot.civet"
 import {
   reporters, blank, case_id, SCHEMA, stdout, type CaseRef, type Event, type Out,
-  type Reporter, type ReporterName, type Status, type Style, type Totals,
+  type AttemptRecord, type CaseEvent, type Reporter, type ReporterName, type Status, type Style,
+  type Totals,
 } from "./reporter.civet"
 
 SELF := fileURLToPath import.meta.url
@@ -724,10 +725,14 @@ deadline := <T>(work: Promise<T>, ms: number, what: string): Promise<T> =>
 export interface RunOptions
   /** Filter by name, matched against describe-through-case joined together */
   grep?: RegExp
-  /** Run these file/path case IDs. Composes with grep. */
+  /** Run these file/path/project case IDs. Composes with grep. */
   only?: CaseRef[]
   /** Time limit per case, in ms. 0 disables it */
   timeout?: number
+  /** Number of times to rerun a failed case. */
+  retries?: number
+  /** Runner project identity. There is intentionally no public CLI selector yet. */
+  project?: string
   /** Time limit for after, in ms */
   cleanup_timeout?: number
   /** Re-record snapshots */
@@ -789,6 +794,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
     return
   limit := options.timeout ?? 5000
   cleanup_limit := options.cleanup_timeout ?? 2000
+  retries := options.retries ?? 0
   run_scope := create_run_scope cleanup_limit
   totals := blank()
   timed_out .= false
@@ -812,11 +818,13 @@ run_body := (options: RunOptions): Promise<Summary> =>
 
   place := (src: Src | undefined) =>
     src ? { file: relative(process.cwd(), src.path), line: src.line } : undefined
+  case_ref := (file: string, path: string[]): CaseRef =>
+    options.project is undefined ? { file, path } : { file, path, project: options.project }
 
   # Compute selection once so case status and suite-hook activation agree.
   verdicts := new Map<Example, Status>
   wanted := new Set<Group>
-  # --failed uses file/path IDs because joined names are ambiguous.
+  # --failed uses file/path/project IDs because joined names are ambiguous.
   asked := options.only and new Set options.only.map (c) => case_id c
   survey := (g: Group, chain: Group[], prefix: string, dropped: boolean): boolean =>
     ch := [...chain, g]
@@ -834,7 +842,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
         continue
       focused := focus_of(ch) ? (c.only or ch.some((x) => x.only)) : true
       matched := (not options.grep or fresh_re(options.grep).test(here + c.name))
-        and (not asked or asked.has case_id { file, path: [...trail, c.name] })
+        and (not asked or asked.has case_id case_ref(file, [...trail, c.name]))
       status: Status? :=
         off or c.skip ? (c.todo ? "todo" : "skipped") :
         not focused ? "excluded" :
@@ -857,7 +865,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
       soft_failures = []
       # Suite hooks use separate async state; snapshots belong to the spec running the hook.
       running = []
-      set_case owner or (hook.where?.path ?? ""), trail, kind
+      set_case owner or (hook.where?.path ?? ""), trail, kind, options.project
       set_phase "suite-hook"
       expired .= false
       try
@@ -933,9 +941,10 @@ run_body := (options: RunOptions): Promise<Summary> =>
         continue
       full := here + c.name
       path := [...trail, c.name]
-      base := {
-        type: "case" as const, name: c.name, full, file: where_from, path, depth: depth + 1
-      }
+      base := options.project is undefined
+        ? { type: "case" as const, name: c.name, full, file: where_from, path, depth: depth + 1 }
+        : { type: "case" as const, name: c.name, full, file: where_from, path,
+            project: options.project, depth: depth + 1 }
       # Fall back to the declaration file when no spec owns the case.
       home := owner or (c.where?.path ?? "")
 
@@ -955,7 +964,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
       unset := unset_params ch
       if unset.length
         totals.failed++
-        failures.push { file: where_from, path }
+        failures.push case_ref where_from, path
         emit {
           ...base, status: "failed", duration: 0, location: place c.where
           failure: {
@@ -967,176 +976,198 @@ run_body := (options: RunOptions): Promise<Summary> =>
         }
         continue
 
-      running = ch
-      set_case home, path
-      generation++
-      pending = []
-      soft_failures = []
-      set_phase "case"
-      started := performance.now()
-      execution := create_case_execution limit, run_scope, cleanup_limit
-      errors: PhaseError[] := []
-      fail := (phase: Phase, error: unknown) => errors.push { phase, error }
-      execution_stopped .= false
-      stop_execution := async (): Promise<void> =>
-        return if execution_stopped
-        execution_stopped = true
-        execution.abort()
-        # The scope bounds each entry independently. An outer deadline here would abandon an
-        # older entry while it was still running after a newer entry used the same allowance.
-        try
-          for failure of await execution.close_attempts()
-            fail "cleanup", new Error `${failure.label}: ${describe_error failure.error}`
-            timed_out = true if failure.error instanceof CleanupTimeoutError
-        catch e
-          fail "cleanup", e
-        return
-      settle := (phase: Phase) =>
-        rest := pending
+      execute_attempt := async (retry: number): Promise<CaseEvent> =>
+        running = ch
+        set_active_spec owner or undefined
+        # A retry owns the same snapshot keys, but its first snapshot is ordinal 1 again.
+        set_case home, path, undefined, options.project, retry > 0
+        generation++
         pending = []
-        # Bound assertions that the case started without awaiting.
-        cap := phase is "cleanup" ? cleanup_limit : limit
-        try
-          for r of await deadline(Promise.allSettled(rest), cap, phase)
-            fail phase, r.reason if r.status is "rejected"
-        catch e
-          fail phase, e
-          timed_out = true if e instanceof TimeoutError
-        for e of soft_failures
-          fail phase, e
         soft_failures = []
-        return
-      ran .= 0
-      core := () =>
-        ran++
-        try
+        set_phase "case"
+        started := performance.now()
+        attempt_identity := options.project is undefined
+          ? { retry }
+          : { retry, project: options.project }
+        execution := create_case_execution limit, run_scope, cleanup_limit, attempt_identity
+        errors: PhaseError[] := []
+        fail := (phase: Phase, error: unknown) => errors.push { phase, error }
+        execution_stopped .= false
+        stop_execution := async (): Promise<void> =>
+          return if execution_stopped
+          execution_stopped = true
+          execution.abort()
+          # The scope bounds each entry independently. An outer deadline here would abandon an
+          # older entry while it was still running after a newer entry used the same allowance.
           try
-            for h of hs
-              await h()
+            for failure of await execution.close_attempts()
+              fail "cleanup", new Error `${failure.label}: ${describe_error failure.error}`
+              timed_out = true if failure.error instanceof CleanupTimeoutError
           catch e
-            fail "setup", e
-            return
-          try
-            await c.body()
-          catch e
-            fail "body", e
-        finally
-          await settle "assertion"
-        return
-      # Always restore the definition phase after a case.
-      try
-        await run_with_execution execution, async =>
-          try
-            try
-              wrapped := ar.reduceRight<() => Promise<void>>(
-                (next, wrap) => () =>
-                  await wrap next
-                  return
-                core
-              )
-              # remaining_ms rather than budget(): an expired budget throws, and the case
-              # deadline is what decides that, not the reading of it.
-              case_limit := execution.deadline.remaining_ms() ?? 0
-              await deadline wrapped(), case_limit, "case"
-              unless ran is 1
-                fail "around", new Error(
-                  `around called run() ${ran} times (it must call it exactly once)`)
-            catch e
-              fail(e instanceof TimeoutError ? "body" : "around", e)
-              if e instanceof TimeoutError
-                timed_out = true
-                await stop_execution()
-            await settle "assertion"
-            # Validate interceptions after case-local imports have had a chance to run.
-            left := unreached()
-            if left.length
-              fail "assertion", new Error `no call reached ${left.join ", "};`
-                + " the declared interception was not used"
-          finally
-            # Abort first so managed operations can stop, then close any attempt still alive.
-            await stop_execution()
-          for fn of af
-            try
-              await deadline Promise.resolve(fn()), cleanup_limit, "after"
-            catch e
-              fail "cleanup", e
-              timed_out = true if e instanceof TimeoutError
-            finally
-              await settle "cleanup"
-          // The tool's cleanup wraps the user's: spies stay until every after has run.
-          for e of restore_spies()
             fail "cleanup", e
-      finally
-        set_phase "definition"
-        # Prevent late callbacks from using this case's interception state.
-        set_active_spec undefined
-      duration := performance.now() - started
+          return
+        settle := (phase: Phase) =>
+          rest := pending
+          pending = []
+          # Bound assertions that the case started without awaiting.
+          cap := phase is "cleanup" ? cleanup_limit : limit
+          try
+            for r of await deadline(Promise.allSettled(rest), cap, phase)
+              fail phase, r.reason if r.status is "rejected"
+          catch e
+            fail phase, e
+            timed_out = true if e instanceof TimeoutError
+          for e of soft_failures
+            fail phase, e
+          soft_failures = []
+          return
+        ran .= 0
+        core := () =>
+          ran++
+          try
+            try
+              for h of hs
+                await h()
+            catch e
+              fail "setup", e
+              return
+            try
+              await c.body()
+            catch e
+              fail "body", e
+          finally
+            await settle "assertion"
+          return
+        # Always restore the definition phase after an attempt.
+        try
+          await run_with_execution execution, async =>
+            try
+              try
+                wrapped := ar.reduceRight<() => Promise<void>>(
+                  (next, wrap) => () =>
+                    await wrap next
+                    return
+                  core
+                )
+                # remaining_ms rather than budget(): an expired budget throws, and the case
+                # deadline is what decides that, not the reading of it.
+                case_limit := execution.deadline.remaining_ms() ?? 0
+                await deadline wrapped(), case_limit, "case"
+                unless ran is 1
+                  fail "around", new Error(
+                    `around called run() ${ran} times (it must call it exactly once)`)
+              catch e
+                fail(e instanceof TimeoutError ? "body" : "around", e)
+                if e instanceof TimeoutError
+                  timed_out = true
+                  await stop_execution()
+              await settle "assertion"
+              # Validate interceptions after case-local imports have had a chance to run.
+              left := unreached()
+              if left.length
+                fail "assertion", new Error `no call reached ${left.join ", "};`
+                  + " the declared interception was not used"
+            finally
+              # Abort first so managed operations can stop, then close any attempt still alive.
+              await stop_execution()
+            for fn of af
+              try
+                await deadline Promise.resolve(fn()), cleanup_limit, "after"
+              catch e
+                fail "cleanup", e
+                timed_out = true if e instanceof TimeoutError
+              finally
+                await settle "cleanup"
+            // The tool's cleanup wraps the user's: spies stay until every after has run.
+            for e of restore_spies()
+              fail "cleanup", e
+        finally
+          set_phase "definition"
+          # Prevent late callbacks from using this attempt's interception state.
+          set_active_spec undefined
+        duration := performance.now() - started
 
-      # Attribute output to the owning spec rather than the declaration file.
-      if errors.length is 0
-        totals.passed++
-        emit { ...base, status: "passed", duration }
-        spill where_from
-        continue
-      totals.failed++
-      failures.push { file: where_from, path }
-      # Report the earliest failing phase as the primary error.
-      ordered := [...errors].sort (a, b) => PRIORITY.indexOf(a.phase) - PRIORITY.indexOf(b.phase)
-      e := ordered[0].error
+        return { ...base, status: "passed", duration } if errors.length is 0
+        # Report the earliest failing phase as the primary error.
+        ordered := [...errors].sort (a, b) => PRIORITY.indexOf(a.phase) - PRIORITY.indexOf(b.phase)
+        e := ordered[0].error
 
-      last := new Map<Slot | undefined, number>
-      st.forEach (x, i) =>
-        last.set x.slot, i if x.slot
-        return
-      shown := st.filter (x, i) =>
-        (x.kind !== "Subject" or x.slot?.fired_at is generation) and
-          (not x.slot or last.get(x.slot) is i)
-      by_order := (k: string) =>
-        shown.filter((x) => x.kind is k)
-             .sort (a, b) => (a.slot?.order ?? 0) - (b.slot?.order ?? 0)
-      # The settings this case ran under, then the world they built, then the act.
-      story := [
-        ...by_order "Param"
-        ...by_order "Given"
-        ...shown.filter (x) => x.kind is "Subject"
-      ].map (step) =>
-        kind: step.kind
-        text: (step.label ? `${step.label}  (${step.src})` : step.src ?? "")
-          + (step.bound and step.bound !== "it" ? ` → ${step.bound}` : "")
+        last := new Map<Slot | undefined, number>
+        st.forEach (x, i) =>
+          last.set x.slot, i if x.slot
+          return
+        shown := st.filter (x, i) =>
+          (x.kind !== "Subject" or x.slot?.fired_at is generation) and
+            (not x.slot or last.get(x.slot) is i)
+        by_order := (k: string) =>
+          shown.filter((x) => x.kind is k)
+               .sort (a, b) => (a.slot?.order ?? 0) - (b.slot?.order ?? 0)
+        # The settings this attempt ran under, then the world it built, then the act.
+        story := [
+          ...by_order "Param"
+          ...by_order "Given"
+          ...shown.filter (x) => x.kind is "Subject"
+        ].map (step) =>
+          kind: step.kind
+          text: (step.label ? `${step.label}  (${step.src})` : step.src ?? "")
+            + (step.bound and step.bound !== "it" ? ` → ${step.bound}` : "")
 
-      # Assertions point to their expression; exceptions point to the throwing frame.
-      where := e instanceof ExpectationError
-        ? (e.where ?? c.where)
-        : (thrown_at(e) ?? c.where)
-      compared := e instanceof ExpectationError and not e.negated and e.result and
-        "actual" in e.result and "expected" in e.result ? e.result : undefined
-      # Rendered once each: these are the two most expensive things in a failure
-      want := compared ? detailed compared.expected : undefined
-      got := compared ? detailed compared.actual : undefined
-      browser := e instanceof ExpectationError ? e.result?.browser : undefined
-      emit {
-        ...base, status: "failed", duration, story
-        location: place where
-        then: where?.text
-        failure: {
-          kind: e instanceof ExpectationError ? "assertion" : "error"
-          message: describe_error e
-          expected: want?.text
-          actual: got?.text
-          expected_truncated: want?.truncated || undefined
-          actual_truncated: got?.truncated || undefined
-          diff: compared
-            ? diff(compared.expected, compared.actual)?.map (l) =>
-                op: l.tag is "-" ? "delete" as const
-                  : l.tag is "+" ? "insert" as const : "equal" as const
-                text: l.text
-            : undefined
-          browser
-          extras: ordered.slice(1).map (x) =>
-            phase: PHASE_LABEL[x.phase]
-            message: describe_error x.error
+        # Assertions point to their expression; exceptions point to the throwing frame.
+        where := e instanceof ExpectationError
+          ? (e.where ?? c.where)
+          : (thrown_at(e) ?? c.where)
+        compared := e instanceof ExpectationError and not e.negated and e.result and
+          "actual" in e.result and "expected" in e.result ? e.result : undefined
+        # Rendered once each: these are the two most expensive things in a failure
+        want := compared ? detailed compared.expected : undefined
+        got := compared ? detailed compared.actual : undefined
+        browser := e instanceof ExpectationError ? e.result?.browser : undefined
+        {
+          ...base, status: "failed", duration, story
+          location: place where
+          then: where?.text
+          failure: {
+            kind: e instanceof ExpectationError ? "assertion" : "error"
+            message: describe_error e
+            expected: want?.text
+            actual: got?.text
+            expected_truncated: want?.truncated || undefined
+            actual_truncated: got?.truncated || undefined
+            diff: compared
+              ? diff(compared.expected, compared.actual)?.map (l) =>
+                  op: l.tag is "-" ? "delete" as const
+                    : l.tag is "+" ? "insert" as const : "equal" as const
+                  text: l.text
+              : undefined
+            browser
+            extras: ordered.slice(1).map (x) =>
+              phase: PHASE_LABEL[x.phase]
+              message: describe_error x.error
+          }
         }
-      }
+
+      records: AttemptRecord[] := []
+      final: CaseEvent? .= undefined
+      for retry .= 0; retry <= retries; retry++
+        final = await execute_attempt retry
+        record := final.failure
+          ? { retry, status: final.status, duration: final.duration, failure: final.failure }
+          : { retry, status: final.status, duration: final.duration }
+        records.push record
+        break if final.status is "passed" or timed_out
+      result .= final as CaseEvent
+      if records.length > 1
+        duration := records.reduce ((sum, record) => sum + record.duration), 0
+        result = result.status is "passed"
+          ? { ...result, duration, attempts: records, flaky: true }
+          : { ...result, duration, attempts: records }
+      if result.status is "passed"
+        totals.passed++
+      else
+        totals.failed++
+        failures.push case_ref where_from, path
+      emit result
+      # Attribute output from every attempt to the owning spec.
       spill where_from
     if active
       all_after := g.file ? [...g.after_all, ...root.after_all] : g.after_all

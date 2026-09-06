@@ -1,4 +1,5 @@
-import { describe, context, subject, should, eq, be_greater_than, be, include } from "#civetan"
+import { describe, context, subject, should, eq, be_greater_than, be, include,
+         include_properties } from "#civetan"
 import {
   create_deadline, create_cleanup_scope, create_case_execution,
   current_execution, run_with_execution,
@@ -331,3 +332,36 @@ describe "core execution capsule", ->
         result.phase should eq "close"
         result.message should include "browser session"
         result.message should include "close failed"
+
+  context "project snapshot identity", ->
+    it := subject async ->
+      run := await successful_node_script "spec/.fixtures/execution/project-snapshot.mjs"
+      JSON.parse run.stdout
+
+    it "keeps the same path separate for each project", (result) ->
+      result.keys should eq [
+        '=== {"project":"desktop","path":["same"]} 1'
+        '=== {"project":"mobile","path":["same"]} 1'
+      ]
+    it "propagates project ownership to snapshot consumers", (result) ->
+      result.owner should include_properties path: ["same"], project: "mobile"
+
+  context "runner project propagation", ->
+    it := subject async ->
+      run := await successful_node_script "spec/.fixtures/execution/project-run.mjs"
+      JSON.parse run.stdout
+
+    it "puts the project on the case and final failure reference", (result) ->
+      result.result.project should eq "desktop"
+      result.failures should eq [{
+        file: ""
+        path: ["project", "fails"]
+        project: "desktop"
+      }]
+    it "propagates the project and retry number into attempt identity", (result) ->
+      result.identities should eq [
+        { ordinal: 7, project: "desktop", retry: 0 }
+        { ordinal: 7, project: "desktop", retry: 1 }
+      ]
+    it "does not replay a failure from another project", (result) ->
+      result.replay.status should eq "filtered"

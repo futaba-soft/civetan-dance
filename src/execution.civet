@@ -164,7 +164,8 @@ create_attempt_scope := (
 
 /** @internal Construct the state shared by one case and its attempts. */
 export create_case_execution := (
-  limit_ms: number, run: RunScope = create_run_scope(), cleanup_limit_ms?: number
+  limit_ms: number, run: RunScope = create_run_scope(), cleanup_limit_ms?: number,
+  attempt_identity?: Omit<AttemptIdentity, "ordinal">
 ): ManagedCaseExecution =>
   controller := new AbortController()
   deadline := create_deadline limit_ms, controller
@@ -191,7 +192,14 @@ export create_case_execution := (
     result
   run_attempt := async <T>(identity: AttemptIdentity,
                             body: (attempt: AttemptScope) => Awaitable<T>): Promise<AttemptCompletion<T>> =>
-    attempt := create_attempt_scope identity, deadline, cleanup_limit_ms
+    effective := if attempt_identity
+      merged := { ...identity, retry: attempt_identity.retry }
+      attempt_identity.project is undefined
+        ? merged
+        : { ...merged, project: attempt_identity.project }
+    else
+      identity
+    attempt := create_attempt_scope effective, deadline, cleanup_limit_ms
     active.push attempt
     settle_body := async (): Promise<AttemptCompletion<T>["outcome"]> =>
       try

@@ -27,11 +27,11 @@ describe "browser payload through reporters and workers", ->
 
   it := subject -> reports()
 
-  it "keeps schema 8 in serial and parallel", ({ serial, parallel }) ->
-    serial.lines.0.schema should eq 8
-    serial.summary.schema should eq 8
-    parallel.lines.0.schema should eq 8
-    parallel.summary.schema should eq 8
+  it "keeps schema 9 in serial and parallel", ({ serial, parallel }) ->
+    serial.lines.0.schema should eq 9
+    serial.summary.schema should eq 9
+    parallel.lines.0.schema should eq 9
+    parallel.summary.schema should eq 9
 
   it "carries action and expectation records in source order", ({ serial }) ->
     stable(serial).map((step: any) -> step.kind) should eq ["action", "expectation"]

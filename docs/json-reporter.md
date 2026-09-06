@@ -19,7 +19,7 @@ A run is a sequence of these events:
 | `file-error` | The file yielded no results (load failure, abnormal worker exit, or timeout). It includes its own `path`, so no `file` event precedes it |
 
 ```json
-{"type":"run-start","schema":8}
+{"type":"run-start","schema":9}
 {"type":"file","path":"spec/.demo/diff.spec.civet"}
 {"type":"case","name":"should eq …","full":"structural diff should eq …",
  "file":"spec/.demo/diff.spec.civet","path":["structural diff","should eq …"],"depth":1,
@@ -30,17 +30,19 @@ A run is a sequence of these events:
             "expected":"…","actual":"…",
             "diff":[{"op":"equal","text":"{"},{"op":"delete","text":"  name: \"Alicia\","}],
             "extras":[]}}
-{"type":"run-end","schema":8,"timed_out":false,"duration":158.5,
+{"type":"run-end","schema":9,"timed_out":false,"duration":158.5,
  "totals":{"passed":0,"failed":1,"skipped":0,"todo":0,"filtered":8,"excluded":0,
            "blocked":0,"file_errors":0,"hook_errors":0,"runtime_errors":0},
  "failures":[{"file":"spec/.demo/diff.spec.civet","path":["structural diff","should eq …"]}]}
 ```
 
-Use `file` and `path` together to identify a case. `full` joins the path with
-spaces for display and `-g`, so different structures can produce the same value.
-`run-end.failures` and the state saved by `-f` use `{ file, path }` references.
+Use `file`, `path`, and the optional `project` together to identify a case. `full` joins the
+path with spaces for display and `-g`, so different structures can produce the same value.
+`run-end.failures` and the state saved by `-f` use `{ file, path, project? }` references.
+When no project is selected, `project` is absent and the identity string and saved memo have
+exactly the same shape as schema 8.
 
-A failed browser case may add `failure.browser`. Schema-8 consumers may ignore it.
+A failed browser case may add `failure.browser`. Schema-9 consumers may ignore it.
 
 ```ts
 interface BrowserFailurePayload {
@@ -70,6 +72,59 @@ interface BrowserAttachment {
 Step records preserve source order and describe actions, armed observations, and judged or
 skipped expectations. A `raw` step is an action or an expectation according to its `id` prefix
 (`action-` or `expectation-`). Attachment paths are relative to the working directory.
+
+## Case identity and retries
+
+Schema 9 adds these fields:
+
+```ts
+interface CaseRef {
+  readonly file: string
+  readonly path: string[]
+  readonly project?: string
+}
+
+interface AttemptRecord {
+  readonly retry: number
+  readonly status: Status
+  readonly duration: number
+  readonly failure?: Failure
+}
+
+interface CaseEvent extends CaseRef {
+  // existing fields omitted
+  readonly attempts?: readonly AttemptRecord[]
+  readonly flaky?: boolean
+}
+```
+
+`retry` is zero for the initial attempt. `attempts` is absent when the case ran once, including
+when retries were configured but were not needed. When present, it contains every attempt in
+order, including the final attempt. `flaky: true` means an earlier attempt failed and the final
+attempt passed; `flaky` is otherwise absent. The case event's `duration` is the sum of its attempt
+durations when a retry ran.
+
+Totals and `run-end.failures` describe only final case outcomes. Do not add failed entries from
+`attempts` to failure totals. A timed-out case is not retried because its work may still be active.
+
+Snapshot keys and failed-case replay also include `project` when it exists. A consumer that groups,
+deduplicates, or links cases must therefore use all three identity components and must not fold two
+projects together.
+
+### Migrating a schema-8 consumer
+
+A consumer that rejects unknown schemas must explicitly accept schema 9. It must also:
+
+- allow optional `project` on case events and `run-end.failures`, and include it in identity keys;
+- allow optional `attempts` and `flaky` on case events;
+- keep using the top-level case `status`, totals, and `run-end.failures` as final outcomes rather
+  than counting intermediate attempt failures.
+
+Consumers that do not display retry history may ignore `attempts` and `flaky`, as they do other
+unknown fields. A consumer that cannot represent project-aware identity should reject case events
+with `project` rather than silently merging them. Runs without a project keep the old event and memo
+shapes, but their boundary events still say `schema: 9`, so merely ignoring the version is not a safe
+migration.
 
 `file` is the spec that ran. `location` is the declaration or failure source
 location. A shared helper imported by two specs therefore produces separate
