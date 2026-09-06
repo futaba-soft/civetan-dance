@@ -1,0 +1,121 @@
+import { describe, given, subject, should, eq, include, include_properties,
+         have_length } from "#civetan"
+import { workspace, once } from "./support.civet"
+import { visitor_plan } from "../dist/browser-ir.js"
+import { create_case_execution } from "../dist/execution.js"
+import { allocate_browser_attempt } from "../dist/browser-driver.js"
+import { create_playwright_run_driver } from "../dist/browser-playwright.js"
+
+matrix_run := once ->
+  w := workspace "browser-project"
+  try
+    first := await w.there "-j", "1", "-u", "--setup", "setup.mjs"
+    snapshot := w.read "__snapshots__/cases.spec.civet.snap"
+    replay := await w.there "-j", "1", "--failed", "--setup", "setup.mjs"
+    selected := await w.there "-j", "1", "--browser-project", "mobile",
+      "--setup", "setup.mjs"
+    unknown := await w.there "-j", "1", "--browser-project", "missing",
+      "--setup", "setup.mjs"
+    { first, snapshot, replay, selected, unknown }
+  finally
+    w.dispose()
+
+describe "browser project matrix", ->
+  out := given -> await matrix_run()
+  cases := (run: any, name: string) ->
+    run.lines.filter (event: any) => event.type is "case" and event.name is name
+
+  it := subject -> out()
+
+  it "expands browser cases once per registered project", ({ first }) ->
+    cases(first, 'should show button "Save"').map((event: any) -> event.project) should eq [
+      "chromium", "mobile"
+    ]
+    cases(first, 'should show button "Missing"').map((event: any) -> event.project) should eq [
+      "chromium", "mobile"
+    ]
+
+  it "does not expand or add project identity to unit cases", ({ first }) ->
+    unit := cases first, "should eq 42"
+    unit should have_length 1
+    Object.hasOwn(unit.0, "project") should eq false
+
+  it "keeps snapshots and failure artifacts separate by project", ({ first, snapshot }) ->
+    snapshot should include '"project":"chromium"'
+    snapshot should include '"project":"mobile"'
+    failures := cases first, 'should show button "Missing"'
+    failures.map((event: any) -> event.failure.browser.attachments.0.path) should eq [
+      "artifact-chromium.png", "artifact-mobile.png"
+    ]
+    first.summary.failures should eq [
+      { file: "cases.spec.civet", path: ["browser matrix", 'should show button "Missing"'],
+        project: "chromium" }
+      { file: "cases.spec.civet", path: ["browser matrix", 'should show button "Missing"'],
+        project: "mobile" }
+    ]
+
+  it "replays each failed project identity without replaying the unit case", ({ replay }) ->
+    ran := replay.lines.filter (event: any) => event.type is "case" and
+      event.status is not "filtered"
+    ran.map((event: any) -> [event.name, event.project]) should eq [
+      ['should show button "Missing"', "chromium"]
+      ['should show button "Missing"', "mobile"]
+    ]
+
+  it "selects one browser project while leaving the unit case singular", ({ selected }) ->
+    cases(selected, 'should show button "Save"').map((event: any) -> event.project) should eq ["mobile"]
+    cases(selected, "should eq 42") should have_length 1
+
+  it "reports an unknown project as a setup diagnostic and runs no cases", ({ unknown }) ->
+    unknown.code should eq 2
+    unknown.lines.filter((event: any) -> event.type is "case") should have_length 0
+    diagnostic := unknown.lines.find (event: any) => event.type is "runtime-error"
+    diagnostic should include_properties phase: "setup"
+    diagnostic.message should include "missing"
+    diagnostic.message should include "chromium"
+    diagnostic.message should include "mobile"
+
+describe "Playwright project context settings", ->
+  it := subject async ->
+    received: any[] := []
+    page := { close: async -> return, context: -> context }
+    context := {
+      tracing: { start: async -> return, stop: async -> return }
+      newPage: async -> page
+      close: async -> return
+    }
+    browser := {
+      newContext: async (options: any) -> received.push options; context
+      close: async -> return
+    }
+    settings := {
+      trace: "off" as const
+      project: "mobile"
+      base_url: "http://localhost:6006"
+      viewport: { width: 390, height: 844 }
+      locale: "ja-JP"
+      timezone: "Asia/Tokyo"
+      color_scheme: "dark" as const
+      permissions: ["clipboard-read"]
+      storage_state: { cookies: [], origins: [] }
+    }
+    run := create_playwright_run_driver browser, {}, settings
+    execution := create_case_execution 1_000
+    visitor := visitor_plan "Alice"
+    await execution.run_attempt { ordinal: 0, project: "mobile", retry: 0 }, async (scope) ->
+      allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+      allocation.settled "passed"
+      return
+    await execution.run.close()
+    received.0
+
+  it "maps runner names to Playwright newContext options", (options: any) ->
+    options should eq {
+      baseURL: "http://localhost:6006"
+      viewport: { width: 390, height: 844 }
+      locale: "ja-JP"
+      timezoneId: "Asia/Tokyo"
+      colorScheme: "dark"
+      permissions: ["clipboard-read"]
+      storageState: { cookies: [], origins: [] }
+    }

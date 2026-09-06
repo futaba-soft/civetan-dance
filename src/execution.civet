@@ -110,6 +110,8 @@ export interface AttemptCompletion<T>
 export interface CaseExecution
   readonly run: CleanupScope & { readonly kind: "run" }
   readonly deadline: Deadline
+  /** Project fixed by the runner for every browser attempt in this case execution. */
+  readonly project?: string
   readonly stage: ExecutionStage
   with_stage<T>(stage: ExecutionStage, body: () => Awaitable<T>): Promise<T>
   require_stage(operation: string, allowed: readonly ExecutionStage[], source?: Src): void
@@ -222,9 +224,10 @@ export create_case_execution := (
     for attempt of [...active].reverse()
       failures.push ...await attempt.close()
     failures
-  execution := {
-    run, deadline, with_stage, require_stage, exclusive, run_attempt, abort, close_attempts
-  }
+  project := attempt_identity?.project
+  execution := project is undefined
+    ? { run, deadline, with_stage, require_stage, exclusive, run_attempt, abort, close_attempts }
+    : { run, deadline, project, with_stage, require_stage, exclusive, run_attempt, abort, close_attempts }
   Object.defineProperty execution, "stage", { enumerable: true, get: => stage }
   execution as ManagedCaseExecution
 

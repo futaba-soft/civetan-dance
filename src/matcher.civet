@@ -50,6 +50,8 @@ export interface ActionMatchContext
   readonly execution: unknown
 
 export MATCH_WITH_CONTEXT: unique symbol := Symbol "civetan.match-with-context"
+/** @internal Marks contextual matchers whose cases expand across browser projects. */
+export BROWSER_MATCHER: unique symbol := Symbol "civetan.browser-matcher"
 
 /** @internal Marks a delayed execution plan that value matchers must not inspect as data. */
 export EXECUTION_PLAN: unique symbol := Symbol "civetan.execution-plan"
@@ -106,6 +108,9 @@ export is_action := (x: unknown): x is ActionMatcher =>
 /** @internal Whether an action matcher judges the requested polarity itself. */
 export is_contextual_action := (x: unknown): x is ContextualActionMatcher =>
   is_action(x) and MATCH_WITH_CONTEXT in x
+/** @internal Whether applying this matcher to a Subject defines a browser case. */
+export is_browser_matcher := (x: unknown): boolean =>
+  is_contextual_action(x) and BROWSER_MATCHER in x
 
 value := <T>(desc: string, test: (a: T) => Awaitable<MatchResult>): ValueMatcher<T> =>
   ({ [MATCHER]: "value", desc, test })

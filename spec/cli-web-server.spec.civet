@@ -1,0 +1,119 @@
+import { createServer } from "node:http"
+import { spawn } from "node:child_process"
+import { join } from "node:path"
+import { readFileSync } from "node:fs"
+import { describe, context, subject, should, eq, include, have_length } from "#civetan"
+import { workspace, cli_in } from "./support.civet"
+
+free_port := async (): Promise<number> ->
+  server := createServer()
+  await new Promise<void> (resolve, reject) ->
+    server.once "error", reject
+    server.listen 0, "127.0.0.1", resolve
+  address := server.address()
+  port := typeof address is "object" and address ? address.port : 0
+  await new Promise<void> (resolve, reject) -> server.close (error) ->
+    error ? reject(error) : resolve()
+  port
+
+wait_for := async (predicate: () -> boolean, timeout = 2_000): Promise<void> ->
+  started := Date.now()
+  until predicate()
+    throw new Error "condition did not become true" if Date.now() - started > timeout
+    await new Promise (resolve) -> setTimeout resolve, 20
+
+configuration := (port: number, reuse_existing = false) -> JSON.stringify {
+  command: `node server.mjs ${port} lifecycle.log`
+  url: `http://127.0.0.1:${port}`
+  timeout: 2_000
+  reuse_existing
+}
+
+describe "--web-server", ->
+  context "a server owned by the run", ->
+    it := subject async ->
+      w := workspace "web-server"
+      try
+        port := await free_port()
+        run := await cli_in w.dir, "-r", "json", "-j", "1", "--web-server",
+          configuration(port), "cases.spec.civet"
+        { run, log: w.read("lifecycle.log").trim().split("\n") }
+      finally
+        w.dispose()
+
+    it "starts, waits for a response, runs the spec, and stops in order", ({ run, log }) ->
+      run.code should eq 0
+      log.0.startsWith("spawn ") should eq true
+      (log.indexOf("listen") < log.indexOf("request")) should eq true
+      (log.indexOf("request") < log.indexOf("spec")) should eq true
+      (log.indexOf("spec") < log.indexOf("stop")) should eq true
+
+  context "an already responding server", ->
+    it := subject async ->
+      w := workspace "web-server"
+      child: ReturnType<typeof spawn>? .= undefined
+      try
+        port := await free_port()
+        child = spawn process.execPath, ["server.mjs", String(port), "lifecycle.log"], {
+          cwd: w.dir, stdio: "ignore"
+        }
+        await wait_for ->
+          try readFileSync(join(w.dir, "lifecycle.log"), "utf8").includes "listen"
+          catch then false
+        run := await cli_in w.dir, "-r", "json", "-j", "1", "--web-server",
+          configuration(port, true), "cases.spec.civet"
+        alive .= true
+        try process.kill child.pid!, 0
+        catch then alive = false
+        { run, alive, log: w.read("lifecycle.log").trim().split("\n") }
+      finally
+        child?.kill "SIGTERM"
+        await new Promise (resolve) -> child?.once("close", resolve) if child and child.exitCode is null
+        w.dispose()
+
+    it "reuses it without spawning or stopping another process", ({ run, alive, log }) ->
+      run.code should eq 0
+      alive should eq true
+      log.filter((line: string) -> line.startsWith "spawn ") should have_length 1
+      log.includes("stop") should eq false
+
+  context "a command that exits before readiness", ->
+    it := subject async ->
+      w := workspace "web-server"
+      try
+        port := await free_port()
+        broken := JSON.stringify {
+          command: "node does-not-exist.mjs"
+          url: `http://127.0.0.1:${port}`
+          timeout: 2_000
+        }
+        await cli_in w.dir, "-r", "json", "-j", "1", "--web-server", broken,
+          "cases.spec.civet"
+      finally
+        w.dispose()
+
+    it "reports runtime-error and does not run the spec", (run) ->
+      run.code should eq 2
+      run.lines.filter((event: any) -> event.type is "runtime-error") should have_length 1
+      run.lines.find((event: any) -> event.type is "runtime-error").message should include "web server"
+      run.lines.filter((event: any) -> event.type is "case") should have_length 0
+
+  context "a worker killed by its file timeout", ->
+    it := subject async ->
+      w := workspace "web-server"
+      try
+        port := await free_port()
+        run := await cli_in w.dir, "-r", "json", "--file-timeout", "100",
+          "--web-server", configuration(port), "hang.spec.civet"
+        log := w.read("lifecycle.log").trim().split("\n")
+        pid := Number log.find((line: string) -> line.startsWith("spawn "))!.split(" ").1
+        await wait_for ->
+          try process.kill pid, 0; false
+          catch then true
+        { run, log }
+      finally
+        w.dispose()
+
+    it "still stops the parent-owned server", ({ run, log }) ->
+      run.code should eq 2
+      log.includes("stop") should eq true

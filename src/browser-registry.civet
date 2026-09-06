@@ -1,0 +1,74 @@
+import type { BrowserDriver, BrowserRunConfiguration } from "./browser-driver.civet"
+
+export interface BrowserDriverRegistration
+  readonly driver: BrowserDriver
+  readonly configuration: BrowserRunConfiguration
+  readonly project?: string
+  active: boolean
+
+export interface BrowserDriverRegistrationHandle
+  cancel(): void
+
+registrations: BrowserDriverRegistration[] := []
+
+export register_browser_driver := (
+  driver: BrowserDriver, configuration: BrowserRunConfiguration
+): BrowserDriverRegistrationHandle =>
+  raw_project := configuration.project
+  if raw_project is not undefined and (typeof raw_project is not "string" or not raw_project.trim())
+    throw new Error "browser project must be a non-empty string"
+  project := raw_project as string | undefined
+  stable_configuration := Object.freeze { ...configuration }
+  registration: BrowserDriverRegistration := {
+    driver, configuration: stable_configuration, project, active: true
+  }
+  registrations.push registration
+  cancelled .= false
+  cancel := (): void =>
+    return if cancelled
+    cancelled = true
+    registration.active = false
+    while registrations.length and not registrations.-1.active
+      registrations.pop()
+    return
+  { cancel }
+
+active := (): BrowserDriverRegistration[] => registrations.filter (registration) => registration.active
+
+/**
+ * The projects a run will use.
+ *
+ * A registration with no project name is the single default backend, and registering one
+ * again replaces it: every spec file that arranges its own browser does exactly that, and in
+ * a serial run they all land in one process. Named projects are the matrix, and two of them
+ * cannot share a name. Where both exist, the named ones are the matrix — an unnamed default
+ * alongside them would be a project nobody could select or read in a result.
+ */
+validated := (): BrowserDriverRegistration[] =>
+  found := active()
+  named := found.filter (registration) => registration.project is not undefined
+  seen := new Set<string>
+  for registration of named
+    if seen.has registration.project!
+      throw new Error `browser project ${JSON.stringify registration.project} is registered more than once`
+    seen.add registration.project!
+  return named if named.length
+  last := found.-1
+  last ? [last] : []
+
+/** @internal Project identities in registration order, after applying a CLI selector. */
+export browser_project_names := (selected?: string): (string | undefined)[] =>
+  found := validated()
+  if selected is undefined
+    return found.map (registration) => registration.project
+  chosen := found.find (registration) => registration.project is selected
+  return [selected] if chosen
+  available := found.flatMap (registration) => registration.project is undefined ? [] : [registration.project]
+  suffix := available.length ? `; registered projects: ${available.join ", "}` : "; no named projects are registered"
+  throw new Error `unknown browser project ${JSON.stringify selected}${suffix}`
+
+/** @internal Resolve the backend selected by the running case identity. */
+export browser_registration := (project?: string): BrowserDriverRegistration | undefined =>
+  found := validated()
+  return found.find((registration) => registration.project is project) if project is not undefined
+  found.findLast (registration) => registration.active

@@ -423,8 +423,10 @@ const USAGE = `civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [--
                               path to a module runtime of your own
       --project <path>       Application root for the adapter (default: current directory)
       --setup <path>         Load a setup module before specs (repeatable)
+      --web-server <json>    Start one parent-owned web server and wait for its URL
       --browser <name>       Run browser specs in chromium, firefox, or webkit. Needs the
                               playwright package and its browsers
+      --browser-project <n>  Run only this registered browser project
       --headed               Show the browser rather than running it headless
       --init                 Add the required Civet settings without replacing existing ones
       --globals              With --init, enable globals and add their TypeScript types
@@ -471,7 +473,8 @@ let failed_only = false, watching = false, update = false
 // change of behaviour, not an addition. Jest and Vitest draw the same line here.
 let new_snapshots = process.env.CI ? "fail" : "allow"
 let module_adapter, project = process.cwd(), project_given = false
-let browser_name, headed = false, browser_given = false
+let browser_name, browser_project, headed = false, browser_given = false
+let web_server
 const setups = []
 let init = false, init_globals = false, init_browser_globals = false
 const REPORTERS = ["documentation", "dot", "json"]
@@ -548,7 +551,29 @@ for (let i = 0; i < argv.length; i++) {
   else if (a === "--module-adapter") module_adapter = value()
   else if (a === "--project") { project = resolvePath(value()); project_given = true }
   else if (a === "--setup") setups.push(resolvePath(value()))
+  else if (a === "--web-server") {
+    const raw_server = value()
+    try { web_server = JSON.parse(raw_server) } catch { bad(`${a} must be a JSON object`) }
+    if (!web_server || typeof web_server !== "object" || Array.isArray(web_server)
+        || typeof web_server.command !== "string" || !web_server.command.trim()
+        || typeof web_server.url !== "string" || !web_server.url.trim()) {
+      bad(`${a} needs non-empty string command and url fields`)
+    }
+    const keys = new Set(["command", "url", "timeout", "reuse_existing"])
+    if (!Object.keys(web_server).every((key) => keys.has(key))) {
+      bad(`${a} accepts only command, url, timeout and reuse_existing`)
+    }
+    if (web_server.timeout !== undefined
+        && (!Number.isSafeInteger(web_server.timeout) || web_server.timeout < 0)) {
+      bad(`${a} timeout must be a whole number >= 0`)
+    }
+    if (web_server.reuse_existing !== undefined
+        && typeof web_server.reuse_existing !== "boolean") {
+      bad(`${a} reuse_existing must be true or false`)
+    }
+  }
   else if (a === "--browser") { browser_name = one_of(["chromium", "firefox", "webkit"]); browser_given = true }
+  else if (a === "--browser-project") { browser_project = value(); browser_given = true }
   else if (a === "--headed") { headed = alone(); browser_given = true }
   else if (a === "--color") color = one_of(["auto", "always", "never"])
   else if (a === "--init") init = alone()
@@ -598,7 +623,7 @@ const colored = reporter === "json" || output ? false
  * to start one — so a project with no browser flags pays nothing for this.
  */
 const use_browser = async () => {
-  if (!browser_given) return
+  if (!browser_name && !headed) return
   const { register_browser_driver, create_playwright_driver } =
     await import("civetan-dance/browser")
   register_browser_driver(create_playwright_driver(),
@@ -671,7 +696,7 @@ if (AM_WORKER) {
       if (cases_registered() === 0) {
         send({ type: "file-error", path: relative(process.cwd(), file), message: NO_CASES })
       } else {
-        await run({ grep, only, timeout, retries, update_snapshots: update,
+        await run({ grep, only, timeout, retries, browser_project, update_snapshots: update,
           failed_only, new_snapshots,
           reporter: { on: send }, finalize: () => runtime.close() })
         runtime = undefined
@@ -1059,6 +1084,67 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
     }, PIPE_GRACE).unref?.()
   })
 }
+
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/** A response with any HTTP status means the application is accepting requests. */
+const web_server_responds = async (url, timeout = 250) => {
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(timeout) })
+    await response.body?.cancel().catch(() => {})
+    return true
+  } catch { return false }
+}
+
+/** Start and own one foreground command in the parent process group. */
+const start_web_server = async (settings) => {
+  if (!settings) return undefined
+  if (settings.reuse_existing && await web_server_responds(settings.url)) {
+    return { reused: true, stop: async () => {} }
+  }
+  const child = spawn(settings.command, {
+    cwd: process.cwd(), shell: true, detached: true, stdio: ["ignore", "ignore", "pipe"],
+  })
+  alive.add(child)
+  child.on("exit", () => alive.delete(child))
+  let stderr = ""
+  child.stderr?.setEncoding("utf8")
+  child.stderr?.on("data", (chunk) => { if (stderr.length < 16_384) stderr += chunk })
+  let spawn_error
+  child.once("error", (error) => { spawn_error = error })
+  let stopped = false
+  const stop = async () => {
+    if (stopped) return
+    stopped = true
+    if (child.exitCode !== null || child.signalCode !== null) return
+    end_group(child, "SIGTERM")
+    const closed = new Promise((resolve) => child.once("close", resolve))
+    const graceful = await Promise.race([closed.then(() => true), delay(2_000).then(() => false)])
+    if (!graceful) {
+      end_group(child, "SIGKILL")
+      await Promise.race([closed, delay(500)])
+    }
+  }
+  const timeout = settings.timeout ?? 60_000
+  const began = Date.now()
+  try {
+    while (true) {
+      if (await web_server_responds(settings.url)) return { reused: false, stop }
+      if (spawn_error) throw spawn_error
+      if (child.exitCode !== null || child.signalCode !== null) {
+        const detail = stderr.trim() ? `: ${stderr.trim()}` : ""
+        throw new Error(`command exited before ${settings.url} responded${detail}`)
+      }
+      if (Date.now() - began >= timeout) {
+        throw new Error(`${settings.url} did not respond within ${timeout}ms`)
+      }
+      await delay(50)
+    }
+  } catch (error) {
+    await stop()
+    throw new Error(`web server failed to start: ${error?.message ?? error}`, { cause: error })
+  }
+}
 /** Bound events buffered for ordered reporting. */
 const amount = (name, fallback) => {
   const given = Number(process.env[name])
@@ -1115,6 +1201,19 @@ const build_reporter = async () => {
   return reporters[reporter ?? "documentation"](sink, { color: colored, detail, slow })
 }
 
+const report_setup_failure = async (message) => {
+  const { SCHEMA, blank } = await import("../dist/reporter.js")
+  const report = announcing(await build_reporter(), startup_notes)
+  const totals = blank()
+  totals.runtime_errors = 1
+  const began = performance.now()
+  report.on({ type: "run-start", schema: SCHEMA })
+  report.on({ type: "runtime-error", phase: "setup", message })
+  const duration = performance.now() - began
+  report.on({ type: "run-end", schema: SCHEMA, totals, failures: [], timed_out: false, duration })
+  return { ...totals, failures: [], timed_out: false, duration }
+}
+
 // Report run-configuration notes immediately after run-start.
 const announcing = (r, notes) => notes.length === 0 ? r : {
   progress: r.progress ? (e) => r.progress(e) : undefined,
@@ -1126,7 +1225,7 @@ const announcing = (r, notes) => notes.length === 0 ? r : {
 }
 
 // One tree, so `only` reaches across every file.
-const run_serially = async (files) => {
+const run_serially = async (files, server) => {
   const { run, mark, cases_registered, begin_file } = await import("../dist/index.js")
   const { captured, release } = capture()
   const file_errors = []
@@ -1170,10 +1269,17 @@ const run_serially = async (files) => {
       file_errors.push({ path: relative(process.cwd(), f), message: await explain(String(e?.stack ?? e)) })
     }
   }
-  const summary = await run({ grep, only: replay, timeout, retries, failed_only, new_snapshots,
+  const summary = await run({ grep, only: replay, timeout, retries, browser_project,
+    failed_only, new_snapshots,
     update_snapshots: update, slow, captured,
     reporter: announcing(await build_reporter(), startup_notes),
-    file_errors, runtime_errors, finalize: () => runtime?.close() })
+    file_errors, runtime_errors, finalize: async () => {
+      const failures = []
+      try { await runtime?.close() } catch (error) { failures.push(error) }
+      try { await server?.stop() } catch (error) { failures.push(error) }
+      if (failures.length === 1) throw failures[0]
+      if (failures.length) throw new AggregateError(failures, "runtime and web server cleanup failed")
+    } })
   // Work that timed out is still running and may still write. Holding the streams keeps
   // it out of the output; giving them back would let it corrupt whatever comes next.
   if (!summary.timed_out) release()
@@ -1181,7 +1287,7 @@ const run_serially = async (files) => {
 }
 
 // Workers isolate files while the parent preserves deterministic report order.
-const run_in_parallel = async (files, lanes) => {
+const run_in_parallel = async (files, lanes, server) => {
   const { SCHEMA, blank, inspect } = await import("../dist/reporter.js")
   const report = announcing(await build_reporter(), startup_notes)
   const totals = blank()
@@ -1339,6 +1445,13 @@ const run_in_parallel = async (files, lanes) => {
   report.on({ type: "run-start", schema: SCHEMA })
   await Promise.all(Array.from({ length: lanes }, lane))
   flush()
+  try {
+    await server?.stop()
+  } catch (error) {
+    totals.runtime_errors++
+    report.on({ type: "runtime-error", phase: "close",
+      message: `web server cleanup failed: ${error?.message ?? error}` })
+  }
   const duration = performance.now() - began
   report.on({ type: "run-end", schema: SCHEMA, totals, failures, timed_out, duration })
   return { ...totals, failures, timed_out, duration }
@@ -1361,6 +1474,7 @@ const flags_for_child = (file) => {
   if (module_adapter) out.push("--module-adapter", module_adapter, "--project", project)
   for (const setup of setups) out.push("--setup", setup)
   if (browser_name) out.push("--browser", browser_name)
+  if (browser_project) out.push("--browser-project", browser_project)
   if (headed) out.push("--headed")
   return out
 }
@@ -1437,10 +1551,23 @@ if (watching) {
 
   open_sink(files)
   const lanes = Math.max(1, Math.min(jobs || availableParallelism(), files.length))
-  // A lone file still uses a worker unless -j 1 explicitly disables isolation.
-  const summary = jobs === 1
-    ? await run_serially(files)
-    : await run_in_parallel(files, lanes)
+  let server, summary
+  try {
+    server = await start_web_server(web_server)
+  } catch (error) {
+    summary = await report_setup_failure(await explain(String(error?.message ?? error)))
+  }
+  if (!summary) {
+    try {
+      // A lone file still uses a worker unless -j 1 explicitly disables isolation.
+      summary = jobs === 1
+        ? await run_serially(files, server)
+        : await run_in_parallel(files, lanes, server)
+    } finally {
+      // The normal paths stop before run-end; this is the exception-path safety net.
+      await server?.stop().catch(() => {})
+    }
+  }
 
   if (MEMO) {
     await mkdir(dirname(MEMO), { recursive: true }).catch(() => {})
