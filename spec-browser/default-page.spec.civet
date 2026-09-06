@@ -35,7 +35,7 @@ describe "the default page vocabulary", ->
     click by_css "#request"
     click by_css "#popup"
     click by_css "#download"
-  it should all_of(
+  it should all_of
     have_title "primary page"
     have_url PAGE
     send_request method: "GET", url: `${PAGE}api`
@@ -44,4 +44,3 @@ describe "the default page vocabulary", ->
     open_popup()
     log_console level: "log", message: "primary console"
     have_no_page_errors
-  )

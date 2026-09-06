@@ -52,7 +52,7 @@ describe "Playwright S9b", ->
     ready := target { kind: "label", text: text_pattern("Ready") }
     buttons := target({ kind: "role", role: "button" }, cardinality: "many")
     it := subject -> scenario [visitor], visitor.page, [visit PAGE]
-    it should all_of(
+    it should all_of
       expectation(state_observation(name, { kind: "visible" }, "name visible"),
         predicate("is visible", (value) -> value is true))
       expectation(state_observation(name, { kind: "value" }, "name value"),
@@ -71,7 +71,6 @@ describe "Playwright S9b", ->
         predicate("is the data page", (value) -> value is PAGE))
       expectation(state_observation(visitor.page, { kind: "title" }, "page title"),
         predicate("is state", (value) -> value is "state"))
-    )
 
   context "event and stream observations", ->
     PAGE := SERVED
@@ -82,12 +81,11 @@ describe "Playwright S9b", ->
       { kind: "console", level: "error" }, "console errors"
     title := state_observation<string> visitor.page, { kind: "title" }, "page title"
 
-    it should all_of(
+    it should all_of
       expectation request, predicate("is the navigation", (value) -> value.url() is PAGE)
       expectation console_messages,
         predicate("keeps both messages", (values) -> values.map((item) -> item.text()) should eq ["first", "second"]; true)
       expectation title, predicate("is observed", (value) -> value is "observed")
-    )
 
   context "popup, response, and download captures", ->
     popup := resource_ref<any, "page"> "page", "popup"
