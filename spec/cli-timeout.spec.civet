@@ -17,6 +17,23 @@ describe "when --file-timeout has no effect", ->
     it := subject -> await cli PLAIN, "-r", "json", "--file-timeout", "5000"
     it "stays quiet", (r) -> note_texts(r) should eq ""
 
+# The limit is for a file that has stopped answering, not for one that takes a while. A browser
+# file with fifty cases answers all the way through, and stopping it at a fixed total would be
+# stopping work that was going fine.
+progressing := once ->
+  w := workspace "slow-progress"
+  try
+    await w.run "--file-timeout", "500"
+  finally
+    w.dispose()
+
+describe "a file that keeps answering", ->
+  out := given -> await progressing()
+  it := subject -> out().lines.filter (l: any) => l.type is "case"
+
+  it "is not stopped for taking longer than one limit", (cases: any[]) ->
+    cases.map((c: any) -> c.status) should eq ["passed", "passed", "passed", "passed"]
+
 # ── Stop files that never finish. ─────────────────────────────
 hung := once ->
   w := workspace "hang"

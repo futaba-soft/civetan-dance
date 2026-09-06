@@ -32,9 +32,9 @@ npx civetan spec --browser chromium
 installs it. `--browser` picks `chromium`, `firefox`, or `webkit`, and `--headed` shows the
 window rather than running headless.
 
-A run with `--browser` sets the file timeout to 0 unless you pass `--file-timeout` yourself.
-The default 60s covers loading a file and every case in it, which suits a unit suite and kills
-a working browser file.
+The file timeout measures silence, not total time: a file is given up on 60s after its last
+result, so a browser file with fifty cases in it is never stopped for taking a while. Whether
+the driver comes from `--browser` or from a `--setup` module makes no difference.
 
 ## Browser projects
 
@@ -253,7 +253,7 @@ it := subject ->
     raw_playwright_action "resize the editor pane", (runtime) ->
       await runtime.page.mouse.move 400, 200
 
-it should raw_playwright_expectation "the editor kept its width", (runtime) ->
+it should raw_playwright_expectation "keep the editor's width", (runtime) ->
   width := await runtime.page.evaluate -> document.querySelector("#editor").clientWidth
   { pass: width is 400, actual: width, expected: 400 }
 ```
@@ -261,6 +261,10 @@ it should raw_playwright_expectation "the editor kept its width", (runtime) ->
 The callback receives the page, context, reference registry, signal and deadline. It runs once
 per attempt at its position in the scenario and appears as `raw` in the report, which is what
 the prefix marks: past this point the guarantees above no longer hold.
+
+An action's description is read in `When`, so it names the step: `"resize the editor pane"`. An
+expectation's is read after `should`, so it completes that sentence: `"keep the editor's width"`,
+not `"the editor kept its width"`.
 
 ## Reading a failure
 
