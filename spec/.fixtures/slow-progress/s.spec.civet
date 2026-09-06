@@ -1,0 +1,7 @@
+import { describe, subject, should, be } from "#civetan"
+
+# Each case answers well inside its own limit; together they take longer than one file limit.
+for n of [1..4]
+  describe `part ${n}`, ->
+    it := subject async -> await new Promise<void> (resolve) -> setTimeout resolve, 200
+    it should be undefined

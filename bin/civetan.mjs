@@ -418,7 +418,8 @@ const USAGE = `civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [--
   -o, --output <file>        Write output to a file; use - for stdout
       --color <mode>         Color mode: auto, always, or never
       --slow <ms>            Show durations above this threshold (default: 100)
-      --file-timeout <ms>    Timeout per file (default: 60000; 0 disables it)
+      --file-timeout <ms>    Give up on a file this long after its last result
+                               (default: 60000; 0 disables it)
       --module-adapter vite  Load specs through the application Vite graph, or give the
                               path to a module runtime of your own
       --project <path>       Application root for the adapter (default: current directory)
@@ -587,7 +588,6 @@ if (init_browser_globals && !init) bad("--browser-globals can only be used with 
 // A browser case is not slow by mistake. The file timeout covers loading, every case in the
 // file, and every browser it starts, so the 60s that suits a unit suite kills a working
 // browser file instead of catching a stuck one.
-if (browser_given && !file_timeout_given) file_timeout = 0
 if (project_given && !module_adapter) bad("--project needs --module-adapter")
 // Adapter mode defaults to one shared graph; README.md records the benchmark behind it.
 const startup_notes = []
@@ -1363,12 +1363,19 @@ const run_in_parallel = async (files, lanes, server) => {
       })
       alive.add(child)
       child.on("exit", () => alive.delete(child))
-      // --file-timeout covers hangs outside individual cases, including imports.
+      // --file-timeout covers a file that has stopped answering — a hang outside any single
+      // case, such as an import that never finishes. A file that keeps producing results is
+      // working, however long the whole of it takes, so every result starts the clock again.
       let overdue = false
-      const limit = file_timeout > 0
+      let limit
+      const watch = () => {
+        clearTimeout(limit)
         // The whole group: a spec may have started something that outlives the worker
-        ? setTimeout(() => { overdue = true; end_group(child, "SIGKILL") }, file_timeout)
-        : undefined
+        limit = file_timeout > 0
+          ? setTimeout(() => { overdue = true; end_group(child, "SIGKILL") }, file_timeout)
+          : undefined
+      }
+      watch()
       child.stdout.on("data", take("stdout"))
       child.stderr.on("data", take("stderr"))
       child.on("message", (m) => {
@@ -1376,6 +1383,7 @@ const run_in_parallel = async (files, lanes, server) => {
         if (!m || typeof m !== "object") return
         const e = m.event
         if (!e || typeof e !== "object" || typeof e.type !== "string") return
+        watch()                         // it answered, so it has not stopped answering
         report.progress?.(e)            // as it happens, not as it will be told
         remember(e)
       })

@@ -25,7 +25,8 @@ civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [--retries <count>
   -o, --output <file>        Write output to a file; use - for stdout
       --color <mode>         Color mode: auto, always, or never
       --slow <ms>            Show durations above this threshold (default: 100)
-      --file-timeout <ms>    Timeout per file (default: 60000; 0 disables it)
+      --file-timeout <ms>    Give up on a file this long after its last result
+                               (default: 60000; 0 disables it)
       --module-adapter vite  Load specs through the application Vite graph, or give the
                               path to a module runtime of your own
       --project <path>       Application root for the adapter (default: current directory)
