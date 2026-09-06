@@ -1106,8 +1106,14 @@ const web_server_responds = async (url, timeout = 250) => {
 /** Start and own one foreground command in the parent process group. */
 const start_web_server = async (settings) => {
   if (!settings) return undefined
-  if (settings.reuse_existing && await web_server_responds(settings.url)) {
-    return { reused: true, stop: async () => {} }
+  const answering = await web_server_responds(settings.url)
+  if (answering && settings.reuse_existing) return { reused: true, stop: async () => {} }
+  // Something is already there and this run said not to reuse one. Starting a second command
+  // on the same URL would leave the specs talking to whichever answered first — which is the
+  // one this run does not own and will not stop.
+  if (answering) {
+    throw new Error(`${settings.url} is already answering and reuse_existing is false;`
+      + " stop it, or allow reuse")
   }
   const child = spawn(settings.command, {
     cwd: process.cwd(), shell: true, detached: true, stdio: ["ignore", "ignore", "pipe"],
@@ -1136,12 +1142,14 @@ const start_web_server = async (settings) => {
   const began = Date.now()
   try {
     while (true) {
-      if (await web_server_responds(settings.url)) return { reused: false, stop }
+      // How the command is doing comes before whether the URL answers. Asked the other way
+      // round, a command that died on the first tick was reported as a ready server.
       if (spawn_error) throw spawn_error
       if (child.exitCode !== null || child.signalCode !== null) {
         const detail = stderr.trim() ? `: ${stderr.trim()}` : ""
         throw new Error(`command exited before ${settings.url} responded${detail}`)
       }
+      if (await web_server_responds(settings.url)) return { reused: false, stop }
       if (Date.now() - began >= timeout) {
         throw new Error(`${settings.url} did not respond within ${timeout}ms`)
       }

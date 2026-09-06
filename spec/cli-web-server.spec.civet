@@ -117,3 +117,26 @@ describe "--web-server", ->
     it "still stops the parent-owned server", ({ run, log }) ->
       run.code should eq 2
       log.includes("stop") should eq true
+
+  # Two servers on one URL leave the specs talking to whichever answered first, and that is the
+  # one this run does not own and will not stop.
+  context "when something is already answering and reuse was refused", ->
+    it := subject async ->
+      w := workspace "web-server"
+      squatter := createServer (_request, response) -> response.end "squatting"
+      try
+        port := await free_port()
+        await new Promise<void> (resolve) -> squatter.listen port, "127.0.0.1", resolve
+        run := await cli_in w.dir, "-r", "json", "-j", "1", "--web-server",
+          configuration(port), "cases.spec.civet"
+        { run, port }
+      finally
+        await new Promise<void> (resolve) -> squatter.close (=> resolve())
+        w.dispose()
+
+    it "says so and runs nothing", ({ run }) ->
+      run.code should eq 2
+      errors := run.lines.filter (event: any) => event.type is "runtime-error"
+      errors should have_length 1
+      errors.0.message should include "already answering and reuse_existing is false"
+      run.lines.filter((event: any) => event.type is "case") should have_length 0
