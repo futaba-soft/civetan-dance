@@ -6,7 +6,7 @@ import { create_fake_browser_driver } from "../../dist/browser-fake.js"
 const registration = register_browser_driver(create_fake_browser_driver({
   assertions: {
     text: [{ pass: false, detail: 'Expected string: "Saved"\nReceived string: "Draft"' }],
-    visible: [{ pass: true }],
+    visible: [{ pass: true }, { pass: true }, { pass: true }],
   },
   assertions_take_their_budget: true,
 }), { browser: "chromium" })

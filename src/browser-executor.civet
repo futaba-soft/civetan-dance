@@ -121,22 +121,32 @@ export plain_text := (value: unknown): string =>
 
 export class BrowserExecutorDiagnostic extends Error
   readonly code: string
-  @(code: string, message: string, options?: ErrorOptions)
+  /**
+   * The work this gave up on is still running.
+   *
+   * Only a race that was lost sets it. The mark travels on the diagnostic rather than on its
+   * code because an action's failure arrives wrapped, and the outermost code then says only
+   * that the action failed.
+   */
+  readonly abandoned: boolean
+  @(code: string, message: string, options?: ErrorOptions, abandoned = false)
     super message, options
     @name = "BrowserExecutorDiagnostic"
     @code = code
+    @abandoned = abandoned
 
 await_owned := async <T>(
   body: () => Awaitable<T>, deadline: Deadline, what: string,
   code = "browser-expectation-timeout"
 ): Promise<T> =>
   if deadline.expired() or deadline.signal.aborted
+    # Nothing was started here, so nothing is left running.
     throw new BrowserExecutorDiagnostic code, `${what} ran out of time`
   work := Promise.resolve().then body
   on_abort: (() => void) | undefined .= undefined
   aborted := new Promise<never> (_resolve, reject) =>
     on_abort = (): void =>
-      reject new BrowserExecutorDiagnostic(code, `${what} ran out of time`)
+      reject new BrowserExecutorDiagnostic(code, `${what} ran out of time`, undefined, true)
       return
     deadline.signal.addEventListener "abort", on_abort!, once: true
     return
@@ -145,7 +155,7 @@ await_owned := async <T>(
   timed := new Promise<never> (_resolve, reject) =>
     if remaining is not undefined
       timer = setTimeout (=> reject new BrowserExecutorDiagnostic(
-        code, `${what} ran out of time`)), Math.ceil(Math.max(0, remaining))
+        code, `${what} ran out of time`, undefined, true)), Math.ceil(Math.max(0, remaining))
     return
   try
     await Promise.race [work, aborted, timed]
@@ -707,11 +717,16 @@ export settle_browser_run := async (
  * that failed, an expectation the backend judged — is an answer, and answers leave nothing
  * running.
  */
-ABANDONED := new Set ["browser-action-timeout", "browser-expectation-timeout"]
+gave_up := (error: unknown, depth = 0): boolean =>
+  return false if depth > 4 or not error or (typeof error is not "object")
+  return true if (error as { abandoned?: unknown }).abandoned is true
+  nested := (error as { cleanup_failures?: unknown }).cleanup_failures
+  if Array.isArray nested
+    for entry of nested
+      return true if gave_up entry, depth + 1
+  gave_up (error as { cause?: unknown }).cause, depth + 1
 
 left_running := (prepared: PreparedRun, settled: BrowserSettleResult): boolean =>
-  gave_up := (error: unknown): boolean =>
-    ABANDONED.has (error as { code?: string })?.code ?? ""
   return true if prepared.failure and gave_up prepared.failure.error
   settled.failures.some (failure) => gave_up failure.error
 

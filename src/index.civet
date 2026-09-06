@@ -1289,7 +1289,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
   # Every note comes before run-end, so a consumer can stop reading there
   if timed_out
     emit { type: "note", level: "warn", text: "Work that timed out has not been stopped."
-      + " The rest of this file was not run, its snapshots were not written,"
+      + " Nothing after it ran, its snapshots were not written,"
       + " and anything the stray work prints is dropped" }
   # Close the module runtime before run-end, using the cleanup limit.
   if options.finalize

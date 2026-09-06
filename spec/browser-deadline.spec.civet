@@ -7,11 +7,21 @@
 # [x] an expectation the backend judged at the deadline fails as an assertion, saying what it found
 # [x] the cases after it in the same file still run
 # [x] work that ignores being told to stop is still a timeout, and still ends its file
+# [x] an action that ignores it counts too, though its failure arrives wrapped
 import { context, describe, given, subject, should, eq, include } from "#civetan"
 import { workspace, once } from "./support.civet"
 
 overrun := once ->
   w := workspace "browser-deadline"
+  try
+    await w.there "-j", "1", "-t", "400", "--setup", "setup.mjs"
+  finally
+    w.dispose()
+
+# Its own workspace: stray work ends everything after it in that worker, so a second file of it
+# would only ever be reported as skipped.
+abandoned_action := once ->
+  w := workspace "browser-deadline-action"
   try
     await w.there "-j", "1", "-t", "400", "--setup", "setup.mjs"
   finally
@@ -46,3 +56,12 @@ describe "a case that runs out of time", ->
       cases.map((event: any) -> event.status) should eq ["failed", "skipped"]
       said := cases.0.failure.extras.map((extra: any) -> extra.message).join "\n"
       said should include "did not finish within"
+
+# An abandoned action's diagnostic arrives wrapped in the action failure, so a gate reading only
+# the outermost code would let the case through with the callback still running.
+describe "an action that ignores being told to stop", ->
+  out := given -> await abandoned_action()
+  it := subject -> out().lines.filter (l: any) => l.type is "case"
+
+  it "is a timeout too, though its failure arrives wrapped", (cases: any[]) ->
+    cases.map((c: any) -> c.status) should eq ["failed", "skipped"]

@@ -1383,7 +1383,9 @@ const run_in_parallel = async (files, lanes, server) => {
         if (!m || typeof m !== "object") return
         const e = m.event
         if (!e || typeof e !== "object" || typeof e.type !== "string") return
-        watch()                         // it answered, so it has not stopped answering
+        // A result, not any well-formed message: the point is that the file is still getting
+        // through its work, and only these say that it is.
+        if (e.type === "case" || e.type === "file") watch()
         report.progress?.(e)            // as it happens, not as it will be told
         remember(e)
       })
