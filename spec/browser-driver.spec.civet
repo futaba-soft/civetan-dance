@@ -44,6 +44,8 @@ describe "Playwright resource ownership without launching a browser", ->
     pages: any[] := []
     browser := {
       closed: 0
+      connected: true
+      isConnected: -> browser.connected
       close: async -> browser.closed++; return
       newContext: async ->
         index := contexts.length
@@ -218,6 +220,34 @@ describe "Playwright resource ownership without launching a browser", ->
       (result.second.outcome.value is result.second_owned.browser) should eq true
       result.first_owned.browser.closed should eq 1
       result.second_owned.browser.closed should eq 1
+
+  # A browser that has gone is worse than none: every context asked of it fails with the same
+  # closed-target message, for this attempt and every case after it in the run. Recovery cannot
+  # wait for someone to notice and call invalidate.
+  context "a browser that went away between attempts", ->
+    it := subject async ->
+      first_owned := resource_set ["close"]
+      second_owned := resource_set ["close"]
+      run := create_playwright_run_driver first_owned.browser, {}, { trace: "off" },
+        async -> second_owned.browser
+      execution := create_case_execution 1_000
+      visitor := visitor_plan "Alice"
+      use := (ordinal: number) ->
+        execution.run_attempt { ordinal, retry: ordinal }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          browser := allocation.driver.raw_runtime(allocation.registry).browser
+          allocation.settled "passed"
+          browser
+      first := await use 0
+      first_owned.browser.connected = false
+      second := await use 1
+      await run.close()
+      { first: (first.outcome as any).value, second: (second.outcome as any).value,
+        first_owned, second_owned }
+
+    it "is replaced rather than handed out again", (result: any) ->
+      (result.first is result.first_owned.browser) should eq true
+      (result.second is result.second_owned.browser) should eq true
 
 describe "fake browser primary page", ->
   it := subject async ->
@@ -867,7 +897,7 @@ describe "what the Playwright boundary hands over", ->
       route: -> new Promise<void> -> return
       close: async -> return
     }
-    { close: async -> return, newContext: async -> context }
+    { close: async -> return, isConnected: -> true, newContext: async -> context }
 
   # `expect(locator).toHaveText(value, options)`, recorded rather than performed.
   recorder := (thrown?: Error) ->

@@ -89,6 +89,7 @@ describe "Playwright project context settings", ->
       close: async -> return
     }
     browser := {
+      isConnected: -> true
       newContext: async (options: any) -> received.push options; context
       close: async -> return
     }
