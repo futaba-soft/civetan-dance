@@ -540,7 +540,12 @@ complain := (desc: string, r: MatchResult, negated: boolean): string =>
   head := "actual" in r
     ? `expected ${show r.actual} ${negated ? "not to" : "to"} ${desc}`
     : `expected ${negated ? "not to" : "to"} ${desc}`
-  r.detail ? `${head}  (${r.detail})` : head
+  return head unless r.detail
+  # One line. A backend can answer in a dozen, and the whole of that answer is kept beside the
+  # step that produced it; a summary as long as what it summarises is not one.
+  break_at := r.detail.indexOf "\n"
+  said := break_at < 0 ? r.detail : `${r.detail.slice(0, break_at).trimEnd()} …`
+  `${head}  (${said})`
 
 pending: Promise<void>[] .= []
 soft_failures: unknown[] .= []
@@ -724,6 +729,28 @@ deadline := <T>(work: Promise<T>, ms: number, what: string): Promise<T> =>
     work.finally => clearTimeout timer
     new Promise<never> (_, reject) =>
       timer = setTimeout(() => reject(new TimeoutError(what, ms)), ms)
+  ]
+
+/**
+ * Whether work that has been told to stop actually did, inside the closing allowance.
+ *
+ * A case that runs out of time has usually been waiting on something that knows how to give
+ * up — a browser expectation waiting for text that never appeared. Told to stop, it answers
+ * with what it was waiting for, and that answer is what the reader came for; the clock running
+ * out is only how the answer was reached. Work that cannot be stopped never answers, and the
+ * case stays a timeout with the rest of its file unrun, because nothing here can promise that
+ * it is no longer touching anything.
+ *
+ * Answering is necessary but not sufficient — see settled_cleanly at the call site.
+ */
+answered := (work: Promise<unknown>, ms: number): Promise<boolean> =>
+  stopped := work.then((=> true), (=> true))
+  return stopped unless ms > 0
+  let timer: ReturnType<typeof setTimeout>
+  Promise.race [
+    stopped.finally => clearTimeout timer
+    new Promise<boolean> (resolve) =>
+      timer = setTimeout((() => resolve(false)), ms)
   ]
 
 export interface RunOptions
@@ -1074,7 +1101,23 @@ run_body := (options: RunOptions): Promise<Summary> =>
                   # remaining_ms rather than budget(): an expired budget throws, and the case
                   # deadline is what decides that, not the reading of it.
                   case_limit := execution.deadline.remaining_ms() ?? 0
-                  await deadline wrapped(), case_limit, "case"
+                  running := wrapped()
+                  try
+                    await deadline running, case_limit, "case"
+                  catch e
+                    throw e unless e instanceof TimeoutError
+                    execution.abort()
+                    # Nothing here knows how to give up, so there is nothing to wait for.
+                    throw e unless execution.manages_attempts
+                    throw e unless await answered running, cleanup_limit
+                    # Answering is not enough: work that ignored the abort and happened to
+                    # finish inside the allowance overran its budget and has to say so, or -t
+                    # would mean nothing. Only an attempt that reports it came to rest turns a
+                    # timeout back into what it found.
+                    throw e unless execution.settled_cleanly
+                    # Whatever it found is already recorded; only an around wrapper can still
+                    # be carrying something to raise.
+                    await running
                   unless ran is 1
                     fail "around", new Error(
                       `around called run() ${ran} times (it must call it exactly once)`)

@@ -434,7 +434,10 @@ export documentation := (out: Out, style: Style): Reporter =>
       # A step names one thing the reader wrote. A URL or a selector long enough to wrap
       # stops being that, so the line is cut here and the whole of it stays in the record.
       STEP_ROOM := 120
-      DETAIL_LINES := 3
+      # Enough for a delegated assertion to finish its sentence: what failed, what it looked
+      # at, what it wanted, what it found, and how long it waited. Cutting before "what it
+      # found" leaves the reader with everything except the answer.
+      DETAIL_LINES := 5
       cut := (text: string, room: number): string =>
         text.length <= room ? text : `${text.slice 0, room - 1}…`
       render_browser_steps := (heading: string, steps: BrowserStepRecord[]): boolean =>

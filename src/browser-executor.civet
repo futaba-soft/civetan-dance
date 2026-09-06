@@ -699,6 +699,22 @@ export settle_browser_run := async (
   detail := failures.length ? failures.map((failure) => failure.step.detail).join("\n") : undefined
   { pass: failures.length is 0, detail, failures, steps, attachments: prepared.attachments }
 
+/**
+ * Whether anything this attempt started is still running.
+ *
+ * An await given up at its deadline leaves its work behind: the backend call is still in
+ * flight, and closing the context is what will eventually end it. Everything else — an action
+ * that failed, an expectation the backend judged — is an answer, and answers leave nothing
+ * running.
+ */
+ABANDONED := new Set ["browser-action-timeout", "browser-expectation-timeout"]
+
+left_running := (prepared: PreparedRun, settled: BrowserSettleResult): boolean =>
+  gave_up := (error: unknown): boolean =>
+    ABANDONED.has (error as { code?: string })?.code ?? ""
+  return true if prepared.failure and gave_up prepared.failure.error
+  settled.failures.some (failure) => gave_up failure.error
+
 export execute_browser_matcher := async (
   subject: ScenarioThunk, matcher: BrowserExpectationMatcher, driver: BrowserDriver,
   attempt: AttemptScope, polarity: "positive" | "complement" = "positive",
@@ -712,6 +728,8 @@ export execute_browser_matcher := async (
       throw new BrowserExecutorDiagnostic "browser-negation-refused",
         "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
     prepared := await prepare_browser_run subject, expectations, driver, attempt, configuration
-    settle_browser_run prepared, expectations, polarity, attempt.deadline
+    settled := await settle_browser_run prepared, expectations, polarity, attempt.deadline
+    attempt.confirm_quiescent() unless left_running prepared, settled
+    settled
   return await body() if coordination is "caller"
   execution.exclusive "browser matcher", body
