@@ -21,7 +21,7 @@ export {
   within, same_element, one_of, first, last, item_number, at_index
 
   # ── actions ───────────────────────────────────────────────────
-  visit, go_back, go_forward, reload
+  visit, go_back, go_forward, reload, wait
   click, check, uncheck, hover, fill, select, press, upload, drag
 
   # ── composite actions ─────────────────────────────────────────

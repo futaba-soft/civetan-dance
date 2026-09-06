@@ -17,7 +17,7 @@ VALUES := [
   "by_role", "by_label", "by_placeholder", "by_alt_text", "by_title", "by_test_id"
   "by_css", "by_xpath", "text"
   "within", "same_element", "one_of", "first", "last", "item_number", "at_index"
-  "visit", "go_back", "go_forward", "reload"
+  "visit", "go_back", "go_forward", "reload", "wait"
   "click", "check", "uncheck", "hover", "fill", "select", "press", "upload", "drag"
   "accept_dialog", "dismiss_dialog", "answer_dialog"
   "capture_popup", "capture_response", "capture_download"

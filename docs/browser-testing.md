@@ -142,7 +142,20 @@ press "Enter", in: searchbox "Search"
 upload "avatar.png", to: by_label "Avatar"
 drag from: card("A"), to: column "Done"
 click target: button("Menu"), mouse_button: "right"
+wait 250
 ```
+
+`wait` is for the things that happen after a while and not because of anything — a debounce, an
+animation, a cooldown — where the passing of time is itself a step. It does **not** wait for a
+condition: an expectation already waits, and says what it was waiting for when it never arrives.
+Reach for it when what you are about to assert only becomes true once time has passed, and never
+to make a flaky assertion pass.
+
+The scenario's clock is the case's, so a wait spends the case deadline and leaves that much less
+for what follows. If the case runs out mid-wait, the wait is the step that failed and says so.
+It does not move `set_clock`'s virtual time; use the clock's own operations for that. Events and
+streams are watched across it, and state is only read once the whole scenario, wait included, has
+finished.
 
 The value comes first and the target is named last. Written the other way round the named
 argument binds to the target instead, and the line compiles into something other than it
