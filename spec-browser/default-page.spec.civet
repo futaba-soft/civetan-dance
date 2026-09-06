@@ -1,0 +1,48 @@
+# Real-browser regression for the vocabulary sentinel. Do not run this from the unit suite:
+# the review owner runs `npm run test:browser` in the foreground.
+import { after_all, describe, should, subject } from "#civetan"
+import { createServer } from "node:http"
+import { register_browser_driver } from "../dist/browser-composition.js"
+import { create_playwright_driver } from "../dist/browser-playwright.js"
+import {
+  all_of, browse, by_css, click, download, have_no_page_errors, have_title, have_url,
+  log_console, open_popup, receive_response, send_request, visit,
+} from "../dist/browser-vocabulary.js"
+
+register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
+
+server := createServer (request, response) ->
+  if request.url is "/"
+    response.writeHead 200, "content-type": "text/html"
+    response.end """
+      <!doctype html><title>primary page</title>
+      <script>console.log('primary console')</script>
+      <button id="request" onclick="fetch('/api')">Request</button>
+      <button id="popup" onclick="window.open('/popup')">Popup</button>
+      <a id="download" href="/report" download="report.txt">Download</a>
+    """
+    return
+  response.writeHead 200, "content-type": request.url is "/report" ? "text/plain" : "text/html"
+  response.end request.url is "/popup" ? "<title>popup</title>" : "ok"
+  return
+await new Promise<void> (resolve) => server.listen 0, "127.0.0.1", => resolve()
+PAGE := `http://127.0.0.1:${(server.address() as { port: number }).port}/`
+after_all -> server.close()
+
+describe "the default page vocabulary", ->
+  it := subject -> browse("").does(
+    visit PAGE
+    click by_css "#request"
+    click by_css "#popup"
+    click by_css "#download"
+  )
+  it should all_of(
+    have_title "primary page"
+    have_url PAGE
+    send_request method: "GET", url: `${PAGE}api`
+    receive_response status: 200, url: `${PAGE}api`
+    download filename: "report.txt"
+    open_popup()
+    log_console level: "log", message: "primary console"
+    have_no_page_errors
+  )

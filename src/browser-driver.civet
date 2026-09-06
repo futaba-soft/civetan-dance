@@ -81,7 +81,6 @@ export type DriverAssertion =
 export interface ResolvedTarget
   readonly target: Target
   readonly native: unknown
-  readonly count: number
 
 export interface DriverAssertionResult
   readonly pass: boolean
@@ -221,6 +220,10 @@ export interface ExpectedResourceBinding
   readonly ref: ResourceRef<any>
   readonly action: string
 
+export interface ResourceAlias
+  readonly ref: ResourceRef<any>
+  readonly to: ResourceRef<any>
+
 export interface BrowserAttemptAllocation
   readonly driver: BrowserAttemptDriver
   readonly registry: ResourceRegistry
@@ -252,12 +255,14 @@ export class BrowserDriverDiagnostic extends Error
     @code = code
 
 export create_resource_registry := (
-  expected: readonly ExpectedResourceBinding[] = []
+  expected: readonly ExpectedResourceBinding[] = [], aliases: readonly ResourceAlias[] = []
 ): ResourceRegistry =>
   active .= true
   values := new Map<symbol, unknown>
   refs := new Map expected.map (binding) => [binding.ref.id, binding.action]
+  alias_ids := new Map aliases.map (alias) => [alias.ref.id, alias.to.id]
   listeners := new Map<symbol, Set<(value: unknown) => void>>
+  resolve_id := (ref: ResourceRef<any>): symbol => alias_ids.get(ref.id) ?? ref.id
   ensure_active := (operation: string): void =>
     unless active
       throw new BrowserDriverDiagnostic "browser-resource-registry-closed",
@@ -265,7 +270,8 @@ export create_resource_registry := (
     return
   bind := <T>(ref: ResourceRef<T>, value: T): void =>
     ensure_active "bind a resource"
-    if values.has ref.id
+    id := resolve_id ref
+    if values.has id
       throw new BrowserDriverDiagnostic "browser-resource-already-bound",
         `resource ${JSON.stringify ref.label} (${ref.kind}) was already bound in this attempt`
     actual := browser_resource_kind value
@@ -273,25 +279,27 @@ export create_resource_registry := (
       received := actual ?? typeof value
       throw new BrowserDriverDiagnostic "browser-resource-kind-mismatch",
         `resource ${JSON.stringify ref.label} expects kind ${ref.kind}, but received ${received}`
-    values.set ref.id, value
-    waiting := listeners.get ref.id
+    values.set id, value
+    waiting := listeners.get id
     if waiting
-      listeners.delete ref.id
+      listeners.delete id
       for listener of waiting
         listener value
     return
   get := <T>(ref: ResourceRef<T>): T =>
     ensure_active "read a resource"
-    unless values.has ref.id
+    id := resolve_id ref
+    unless values.has id
       action := refs.get(ref.id) ?? `capture ${ref.kind} as ${JSON.stringify ref.label}`
       throw new BrowserDriverDiagnostic "browser-resource-unbound",
         `resource ${JSON.stringify ref.label} (${ref.kind}) is not bound in this attempt; expected ${action} to bind it`
-    values.get(ref.id) as T
+    values.get(id) as T
   has := (ref: ResourceRef<unknown>): boolean =>
     ensure_active "inspect a resource"
-    values.has ref.id
+    values.has resolve_id(ref)
   on_bind := <T>(ref: ResourceRef<T>, listener: (value: T) => void): CleanupRegistration =>
     ensure_active "observe a resource binding"
+    id := resolve_id ref
     # Not `active`: that one says whether the registry is still open, and this one says
     # whether this registration has yet to fire. Sharing the name would read as one flag.
     armed .= true
@@ -300,18 +308,18 @@ export create_resource_registry := (
       armed = false
       listener value as T
       return
-    if values.has ref.id
-      wrapped values.get(ref.id)
+    if values.has id
+      wrapped values.get(id)
     else
-      waiting: Set<(value: unknown) => void> | undefined .= listeners.get ref.id
+      waiting: Set<(value: unknown) => void> | undefined .= listeners.get id
       unless waiting
         waiting = new Set
-        listeners.set ref.id, waiting
+        listeners.set id, waiting
       waiting.add wrapped
     cancel := (): void =>
       return unless armed
       armed = false
-      listeners.get(ref.id)?.delete wrapped
+      listeners.get(id)?.delete wrapped
       return
     { cancel }
   dispose := (): void =>
@@ -325,9 +333,10 @@ export create_resource_registry := (
 export allocate_browser_attempt := async (
   run: BrowserRunDriver, visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
   attempt: AttemptScope,
-  expected: readonly ExpectedResourceBinding[] = [], local_limit_ms?: number
+  expected: readonly ExpectedResourceBinding[] = [], local_limit_ms?: number,
+  aliases: readonly ResourceAlias[] = []
 ): Promise<BrowserAttemptAllocation> =>
-  registry := create_resource_registry(expected) as ManagedResourceRegistry
+  registry := create_resource_registry(expected, aliases) as ManagedResourceRegistry
   budget := attempt.deadline.budget local_limit_ms
   driver := await run.start_attempt visitors, primary, attempt, registry, budget
   attachments: BrowserAttachment[] := []

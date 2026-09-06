@@ -6,12 +6,21 @@ import {
   runtime_mutation_action, state_observation, stream_observation,
   raw_playwright_expectation,
 } from "../dist/browser-ir.js"
-import { identify_browser_resource } from "../dist/browser-driver.js"
+import { browser_resource_kind, identify_browser_resource } from "../dist/browser-driver.js"
 import {
   execute_browser_matcher, prepare_browser_run, settle_browser_run,
 } from "../dist/browser-executor.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
+import {
+  browse, download_ref, have_filename, have_json, have_status, have_title,
+  match_screenshot, response_ref,
+} from "../dist/browser-vocabulary.js"
+
+# Fix request A TDD list:
+# [x] default the_page resolves to the Scenario primary page
+# [x] raw runtime bind tags a declared output with its ResourceRef kind
+# [x] captured-resource and screenshot matchers honor should_not
 
 # Browser execution-contract review regression list:
 # [x] 1. multi-visitor primary reaches the driver and scenario-default resolution
@@ -142,6 +151,23 @@ describe "browser run coordinator", ->
       operations.filter((op) -> op is "close-run").length should eq 2
 
 describe "browser executor", ->
+  context "the vocabulary's default page", ->
+    it := subject async ->
+      expected := have_title "Primary"
+      fake := create_fake_browser_driver {
+        assertions: { title: [{ pass: true }] }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+          execute_browser_matcher((-> browse("").does()), expected, fake, attempt)
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "resolves the sentinel to the Scenario primary before asserting", (result: any) ->
+      result.pass should eq true
+      result.steps.-1.status should eq "passed"
+
   context "a raw Playwright expectation", ->
     it := subject async ->
       calls: any[] := []
@@ -169,6 +195,35 @@ describe "browser executor", ->
       result.result.pass should eq true
       result.result.steps.-1.kind should eq "raw"
       result.result.steps.-1.text should eq "inspect raw page"
+
+  context "vocabulary raw matcher polarity", ->
+    it := subject async ->
+      response := response_ref "saved response"
+      report := download_ref "saved report"
+      runtime := {
+        get: (ref: any) ->
+          return { suggestedFilename: -> "report.csv" } if ref.id is report.id
+          { status: -> 200, json: async -> { saved: true } }
+      } as any
+      captured := await Promise.all [
+        (have_status(200, in: response) as any).run runtime, "complement"
+        (have_json({ saved: true }, in: response) as any).run runtime, "complement"
+        (have_filename("report.csv", in: report) as any).run runtime, "complement"
+      ]
+      shots := [Uint8Array.from([1]), Uint8Array.from([2])]
+      screenshot_runtime := {
+        screenshot: async -> shots.shift()!
+      } as any
+      picture := await (match_screenshot("changing under complement") as any).run(
+        screenshot_runtime, "complement"
+      )
+      { captured, picture }
+
+    it "complements captured-resource matches", (result: any) ->
+      result.captured.map((verdict: any) -> verdict.pass) should eq [false, false, false]
+
+    it "complements a screenshot mismatch", (result: any) ->
+      result.picture.pass should eq true
 
   context "two browser matchers in one case execution", ->
     it := subject async ->
@@ -1243,6 +1298,29 @@ describe "browser executor", ->
       prepared.steps[0].kind should eq "raw"
       prepared.steps[0].status should eq "failed"
       prepared.failure.error.cause.code should eq "browser-raw-output-not-declared"
+
+    context "with a newly created declared resource", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        popup := resource_ref<object, "page"> "page", "raw popup"
+        created := {}
+        seen: any := {}
+        action := raw_action "create and bind a popup", ((runtime) ->
+          runtime.bind popup, created
+          seen.same = runtime.get(popup) is created
+          seen.kind = browser_resource_kind runtime.get popup
+        ), outputs: [popup]
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, [action]), [], fake, attempt
+        await execution.run.close()
+        { prepared: (completion.outcome as any).value, seen }
+
+      it "tags it from the declared ref before binding", (result: any) ->
+        result.prepared.failure should eq undefined
+        result.seen should eq { same: true, kind: "page" }
 
     context "when the callback throws", ->
       it := subject async ->

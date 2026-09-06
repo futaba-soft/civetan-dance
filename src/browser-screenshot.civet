@@ -9,6 +9,7 @@
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 import { inflateSync } from "node:zlib"
+import { createHash } from "node:crypto"
 
 export interface Pixels
   readonly width: number
@@ -74,9 +75,9 @@ export decode_png := (bytes: Uint8Array): Pixels =>
       up_left := x >= channels ? previous[x - channels] : 0
       line[x] =
         if filter is 0 then value
-        else if filter is 1 then (value + left) and 255
-        else if filter is 2 then (value + up) and 255
-        else if filter is 3 then (value + ((left + up) >> 1)) and 255
+        else if filter is 1 then (value + left) & 255
+        else if filter is 2 then (value + up) & 255
+        else if filter is 3 then (value + ((left + up) >> 1)) & 255
         else
           # Paeth, written out rather than called: this is the only place that needs it.
           p := left + up - up_left
@@ -84,7 +85,7 @@ export decode_png := (bytes: Uint8Array): Pixels =>
           pb := Math.abs p - up
           pc := Math.abs p - up_left
           near := pa <= pb and pa <= pc ? left : pb <= pc ? up : up_left
-          (value + near) and 255
+          (value + near) & 255
     source += stride
     for x of [0...width]
       from := x * channels
@@ -165,6 +166,9 @@ safe := (value: string): string =>
   cleaned := value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
   (cleaned or "unnamed").slice 0, 60
 
+baseline_hash := (value: string): string =>
+  createHash("sha256").update(value).digest("hex").slice 0, 8
+
 /**
  * Beside the spec, in `__screenshots__`, the way recorded text snapshots sit in
  * `__snapshots__`. The platform is part of the name because a picture taken on one is not the
@@ -174,7 +178,9 @@ safe := (value: string): string =>
 export baseline_path := (identity: BaselineIdentity): string =>
   parts := [safe(identity.name), identity.project ? safe(identity.project) : "", identity.platform]
   file := parts.filter((p) => !!p).join("-") + ".png"
-  join dirname(identity.file), "__screenshots__", basename(identity.file), safe(identity.path.join "-"), file
+  joined_path := identity.path.join "-"
+  path_key := `${safe joined_path}-${baseline_hash JSON.stringify identity.path}`
+  join dirname(identity.file), "__screenshots__", basename(identity.file), path_key, file
 
 export interface BaselineStore
   read(identity: BaselineIdentity): Uint8Array | undefined

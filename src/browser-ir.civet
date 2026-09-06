@@ -21,6 +21,15 @@ export type ResourceKind =
   "visitor" | "browser" | "context" | "page" | "frame"
   | "download" | "request" | "response" | "websocket" | "worker" | "api-response"
 
+export BROWSER_CLOCK_OPERATIONS := Object.freeze [
+  "install", "set-fixed-time", "set-system-time", "pause-at",
+  "fast-forward", "run-for", "resume"
+] as readonly string[]
+
+export type BrowserClockOperation =
+  "install" | "set-fixed-time" | "set-system-time" | "pause-at" |
+  "fast-forward" | "run-for" | "resume"
+
 export RESOURCE_REF_TYPE: unique symbol := Symbol "civetan.browser-resource-type"
 
 export interface ResourceRef<T, K extends ResourceKind = ResourceKind>
@@ -42,6 +51,9 @@ export resource_ref := <T = unknown, K extends ResourceKind = ResourceKind>(
     kind
     [RESOURCE_REF_TYPE]: invariant
   }
+
+/** @internal Sentinel resolved by the executor to each Scenario's declared primary page. */
+export scenario_default_page := resource_ref<unknown, "page"> "page", "the page"
 
 export type Cardinality = "strict-one" | "many"
 

@@ -2,7 +2,7 @@ import type { Awaitable } from "./matcher.civet"
 import {
   type Action, type AllOfExpectation, type Expectation, type Observation, type ObservedExpectation,
   type Scenario, type ScopeRecipe,
-  type SourceSpan, type Target,
+  scenario_default_page, type SourceSpan, type Target,
 } from "./browser-ir.civet"
 import {
   acquire_browser_run, allocate_browser_attempt, DEFAULT_BROWSER_RUN_CONFIGURATION,
@@ -306,7 +306,8 @@ export prepare_browser_run := async (
     collect_bindings action
   allocation := await execution.with_stage "allocate", async =>
     run := await acquire_browser_run driver, configuration, execution.run
-    allocate_browser_attempt run, planned.visitors, planned.primary, attempt, expected_bindings
+    allocate_browser_attempt run, planned.visitors, planned.primary, attempt, expected_bindings,
+      undefined, [{ ref: scenario_default_page, to: planned.primary }]
   steps: BrowserStepRecord[] := []
   failure: PreparedRun["failure"] .= undefined
   observers := new Map<Observation<unknown>, ArmedObserver<unknown>>

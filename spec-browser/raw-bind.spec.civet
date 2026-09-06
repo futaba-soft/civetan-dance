@@ -1,0 +1,23 @@
+# Real-browser regression for resources created beyond the raw boundary. The review owner runs
+# this suite in the foreground; unit tests must not launch a browser.
+import { describe, should, subject } from "#civetan"
+import type { BrowserContext, Page } from "playwright"
+import { register_browser_driver } from "../dist/browser-composition.js"
+import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { raw_playwright_expectation } from "../dist/browser-ir.js"
+import {
+  browse, page_ref, raw_playwright_action,
+} from "../dist/browser-vocabulary.js"
+
+register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
+
+describe "a page created inside a raw action", ->
+  popup := page_ref "raw popup"
+  create_popup := raw_playwright_action "create a popup", (async (runtime) ->
+    created := await (runtime.context as BrowserContext).newPage()
+    await created.setContent "<title>raw popup</title>"
+    runtime.bind popup, created
+  ), outputs: [popup]
+  it := subject -> browse("").does create_popup
+  it should raw_playwright_expectation "binds as the declared page kind", async (runtime) ->
+    { pass: await (runtime.get(popup) as Page).title() is "raw popup" }

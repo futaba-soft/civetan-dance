@@ -30,6 +30,8 @@ import { successful_node_script } from "./support.civet"
 # [x] 全 driver 呼び出しの budget は case deadline を越えない
 # S5 prerequisite:
 # [x] artifact reason is settled only after the final Settle outcome is known
+# Fix request A TDD list:
+# [x] Playwright/fake resolve does not count eagerly or hide count failures
 
 browser_driver_conformance "fake", => create_fake_browser_driver()
 
@@ -51,6 +53,27 @@ describe "fake browser primary page", ->
 
   it "resolves scenario-default targets against the declared primary", (entry: any) ->
     entry.page should eq "Bob page"
+
+describe "target resolution contract", ->
+  it := subject async ->
+    selected := target { kind: "role", role: "button", name: text_pattern("Missing") }
+    fake := create_fake_browser_driver {
+      target_counts: { [selected.description]: 0 }
+    }
+    execution := create_case_execution 1_000
+    visitor := visitor_plan "Alice"
+    run := await fake.start_run {}, execution.run
+    completion := await execution.run_attempt { ordinal: 12, retry: 0 }, async (scope) ->
+      allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+      resolved := await allocation.driver.resolve selected, scope.deadline.budget()
+      allocation.settled "passed"
+      resolved
+    await execution.run.close()
+    (completion.outcome as any).value
+
+  it "constructs a locator without counting or deciding strictness", (resolved: any) ->
+    Object.hasOwn(resolved, "count") should eq false
+    resolved.target.description should include "Missing"
 
 describe "fake capture resource kinds", ->
   it := subject async ->
@@ -549,12 +572,16 @@ describe "scripted fake browser driver", ->
       completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
         no_match := try
-          await allocation.driver.resolve missing, scope.deadline.budget()
+          resolved := await allocation.driver.resolve missing, scope.deadline.budget()
+          command := atomic_action({ kind: "click", target: missing }).command
+          await allocation.driver.act command, [resolved], scope.deadline.budget()
           undefined
         catch error
           error as BrowserDriverDiagnostic
         too_many := try
-          await allocation.driver.resolve duplicate, scope.deadline.budget()
+          resolved := await allocation.driver.resolve duplicate, scope.deadline.budget()
+          command := atomic_action({ kind: "click", target: duplicate }).command
+          await allocation.driver.act command, [resolved], scope.deadline.budget()
           undefined
         catch error
           error as BrowserDriverDiagnostic
