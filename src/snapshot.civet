@@ -30,6 +30,33 @@ serial .= 0
 update_mode .= false
 /** Only a complete run may remove snapshots for cases it did not encounter. */
 whole_run .= true
+/**
+ * What else a run tidies besides its recorded text.
+ *
+ * Screenshot baselines follow the same update and obsolete rules, but they belong to the
+ * browser entry, which a project without browser specs never loads. Whoever owns them says so
+ * here, and the runner asks without knowing who answered.
+ */
+export interface Sweeper
+  (files: readonly string[], update: boolean): { readonly obsolete: number, readonly dropped: number }
+
+sweepers: Sweeper[] := []
+
+export register_sweeper := (sweeper: Sweeper): void =>
+  sweepers.push sweeper
+  return
+
+export sweep := (
+  files: readonly string[], update: boolean
+): { obsolete: number, dropped: number } =>
+  obsolete .= 0
+  dropped .= 0
+  for sweeper of sweepers
+    counted := sweeper files, update
+    obsolete += counted.obsolete
+    dropped += counted.dropped
+  { obsolete, dropped }
+
 export set_update_mode := (on: boolean, whole = true): void =>
   update_mode = on
   whole_run = whole

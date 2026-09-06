@@ -1,0 +1,10 @@
+import { describe, subject, should } from "#civetan"
+import { browse, match_screenshot } from "civetan-dance/browser"
+
+describe "a page worth a picture", ->
+  it := subject -> browse("http://example.test").does()
+  it should match_screenshot "kept"
+
+describe "a page whose picture stops being taken", ->
+  it := subject -> browse("http://example.test").does()
+  it should match_screenshot "dropped"

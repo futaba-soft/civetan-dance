@@ -14,7 +14,8 @@ import { current_phase, inside_execution, set_phase } from "./context.civet"
 import {
   CleanupTimeoutError, create_case_execution, create_run_scope, current_execution, run_with_execution,
 } from "./execution.civet"
-import { flush_snapshots, set_case, set_new_snapshots, set_update_mode } from "./snapshot.civet"
+import { flush_snapshots, set_case, set_new_snapshots, set_update_mode, sweep }
+  from "./snapshot.civet"
 import {
   reporters, blank, case_id, SCHEMA, stdout, type CaseRef, type Event, type Out,
   type AttemptRecord, type CaseEvent, type Reporter, type ReporterName, type Status, type Style,
@@ -812,8 +813,8 @@ export interface Summary extends Totals
 
 run_body := (options: RunOptions): Promise<Summary> =>
   # Partial runs update reached snapshots without deleting untouched entries.
-  set_update_mode !!options.update_snapshots,
-    not options.grep and not options.only and not options.failed_only and not has_only
+  whole_run := not options.grep and not options.only and not options.failed_only and not has_only
+  set_update_mode !!options.update_snapshots, whole_run
   set_new_snapshots options.new_snapshots !== "fail"
   style: Style := {
     color: options.color ?? false, detail: options.detail ?? "all", slow: options.slow
@@ -1286,6 +1287,15 @@ run_body := (options: RunOptions): Promise<Summary> =>
   if snaps.obsolete.length
     emit { type: "note", level: "warn", text:
       `${snaps.obsolete.length} snapshots are no longer used (-u tidies them up)` }
+  # Whatever else the run records follows the same rules; nothing answers when nothing owns any.
+  swept := timed_out or not whole_run ? { obsolete: 0, dropped: 0 }
+    : sweep ran, !!options.update_snapshots
+  if swept.dropped
+    emit { type: "note", level: "info", text:
+      `${swept.dropped} screenshot baselines are no longer used and were removed` }
+  if swept.obsolete
+    emit { type: "note", level: "warn", text:
+      `${swept.obsolete} screenshot baselines are no longer used (-u tidies them up)` }
   if snaps.conflicts.length
     emit { type: "note", level: "warn", text:
       `${snaps.conflicts.length} files changed while this run was reading them, so what it`
