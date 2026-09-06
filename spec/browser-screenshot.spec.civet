@@ -29,7 +29,7 @@ paeth := (left: number, up: number, up_left: number): number ->
 
 /** One RGBA PNG whose rows can exercise every PNG inverse-filter path. */
 png := (
-  width: number, height: number, fill: readonly number[], filter = 0
+  width: number, height: number, fill: readonly number[], filter = 0, keep_rows = height
 ): Uint8Array ->
   chunk := (kind: string, body: Uint8Array): Uint8Array ->
     out := new Uint8Array 12 + body.length
@@ -61,10 +61,12 @@ png := (
         predicted = (left + up) >> 1 if filter is 3
         predicted = paeth(left, up, up_left) if filter is 4
         raw[at++] = (actual - predicted) & 255
+  # A picture cut short: the header still promises `height` rows and fewer arrive.
+  kept := raw.subarray 0, keep_rows * (1 + width * 4)
   parts := [
     Uint8Array.from [137, 80, 78, 71, 13, 10, 26, 10]
     chunk "IHDR", header
-    chunk "IDAT", new Uint8Array deflateSync Buffer.from raw
+    chunk "IDAT", new Uint8Array deflateSync Buffer.from kept
     chunk "IEND", new Uint8Array 0
   ]
   joined := new Uint8Array parts.reduce ((n, p) -> n + p.length), 0
@@ -92,6 +94,18 @@ describe "a recorded picture", ->
         expected := [...Array(6)].flatMap -> [10, 20, 30, 255]
         for row of rows
           row.bytes should eq expected
+
+  # pngjs, which Playwright's own comparison uses, refuses both of these by name. A picture
+  # read wrongly compares wrongly, and the report is confident about it.
+  context "with a filter type no PNG defines", ->
+    it := subject -> -> decode_png png(3, 2, [10, 20, 30, 255], 7)
+    it "says so rather than guessing at Paeth", (read) ->
+      read should throw_error Error, /filter/
+
+  context "cut short of the rows its header promises", ->
+    it := subject -> -> decode_png png(3, 4, [10, 20, 30, 255], 0, 2)
+    it "says so rather than filling the rest with black", (read) ->
+      read should throw_error Error, /rows/
 
   context "with a bit depth this does not read", ->
     it := subject ->

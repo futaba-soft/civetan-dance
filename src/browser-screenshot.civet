@@ -62,12 +62,23 @@ export decode_png := (bytes: Uint8Array): Pixels =>
   joined := Buffer.concat parts.map (part) => Buffer.from part
   raw := new Uint8Array inflateSync joined
   stride := width * channels
+  # What the header promised against what arrived. Short, the reads past the end are undefined,
+  # every one of them lands as a black pixel, and the comparison answers about a picture that
+  # was never there.
+  expected_length := height * (1 + stride)
+  if raw.length < expected_length
+    throw new Error `this PNG says it has ${height} rows and carries ${
+      Math.floor(raw.length / (1 + stride))}`
   out := new Uint8Array width * height * 4
   previous := new Uint8Array stride
   line := new Uint8Array stride
   source .= 0
   for y of [0...height]
     filter := raw[source++]
+    # PNG defines five. Reading a sixth as Paeth would decode every row of it into something
+    # that is not what was recorded, and say nothing.
+    if filter > 4
+      throw new Error `this comparison reads PNG filter types 0 to 4, and a row uses ${filter}`
     for x of [0...stride]
       value := raw[source + x]
       left := x >= channels ? line[x - channels] : 0

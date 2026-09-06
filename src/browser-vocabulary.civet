@@ -6,6 +6,7 @@
  * recorded beside the JavaScript Civet actually compiles it to: a word that reads one way and
  * binds another is the failure this vocabulary exists to prevent.
  */
+import { deep_equal } from "./matcher.civet"
 import { platform } from "node:os"
 import { relative } from "node:path"
 import { recording_for, register_sweeper } from "./snapshot.civet"
@@ -555,7 +556,10 @@ export have_json := (
     async (runtime, polarity) =>
       held := runtime.get(where["in"]) as { json(): Promise<unknown> }
       actual := await held.json()
-      matches := JSON.stringify(actual) is JSON.stringify(expected)
+      # The core already knows what two values being the same means, and says where they
+      # differ. Comparing the two JSON texts made key order a failure — an order no server
+      # promises — while letting past what a text comparison cannot see.
+      matches := deep_equal actual, expected
       { pass: raw_polarity(matches, polarity), actual, expected }
   )
 
