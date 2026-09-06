@@ -122,6 +122,21 @@ export interface CaseExecution
 export interface ManagedCaseExecution extends CaseExecution
   abort(): void
   close_attempts(): Promise<CleanupFailure[]>
+  /**
+   * An attempt has been started, so there is something here that can answer for itself.
+   *
+   * A case with none of these has nothing that knows how to give up, so there is no point in
+   * waiting past its deadline to ask.
+   */
+  readonly manages_attempts: boolean
+  /**
+   * Every attempt this case ran came to rest, and at least one ran.
+   *
+   * An attempt says so only when nothing it started was left running — no await was abandoned
+   * at its deadline. It is the difference between work that stopped because it was told to and
+   * work that merely happened to finish around the same time.
+   */
+  readonly settled_cleanly: boolean
 
 execution_storage := new AsyncLocalStorage<CaseExecution>
 
@@ -173,6 +188,9 @@ export create_case_execution := (
   deadline := create_deadline limit_ms, controller
   active: AttemptScope[] := []
   completed_cleanup_failures: CleanupFailure[] := []
+  attempts_started .= 0
+  attempts_run .= 0
+  attempts_at_rest .= 0
   stage: ExecutionStage .= "case"
   exclusive_tail: Promise<void> .= Promise.resolve()
 
@@ -202,6 +220,7 @@ export create_case_execution := (
     else
       identity
     attempt := create_attempt_scope effective, deadline, cleanup_limit_ms
+    attempts_started++
     active.push attempt
     settle_body := async (): Promise<AttemptCompletion<T>["outcome"]> =>
       try
@@ -215,6 +234,8 @@ export create_case_execution := (
     at := active.indexOf attempt
     active.splice at, 1 if at >= 0
     quiescent := attempt.quiescent
+    attempts_run++
+    attempts_at_rest++ if quiescent
     { outcome, cleanup_failures, quiescent }
   abort := (): void =>
     controller.abort() unless controller.signal.aborted
@@ -229,6 +250,12 @@ export create_case_execution := (
     ? { run, deadline, with_stage, require_stage, exclusive, run_attempt, abort, close_attempts }
     : { run, deadline, project, with_stage, require_stage, exclusive, run_attempt, abort, close_attempts }
   Object.defineProperty execution, "stage", { enumerable: true, get: => stage }
+  Object.defineProperty execution, "manages_attempts",
+    { enumerable: true, get: => attempts_started > 0 }
+  Object.defineProperty execution, "settled_cleanly", {
+    enumerable: true
+    get: => attempts_run > 0 and attempts_at_rest is attempts_run
+  }
   execution as ManagedCaseExecution
 
 /** @internal Construct one absolute deadline for a case. */

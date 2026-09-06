@@ -309,3 +309,10 @@ configured `artifacts` root (default `node_modules/.cache/civetan/browser`).
 
 Actions and expectations share the case deadline (`-t`), and a per-step timeout can only
 shorten it. A delegated assertion is given the remaining time and does its own waiting.
+
+An expectation that is never satisfied therefore answers exactly as the case runs out. When it
+does, the case has the cleanup limit — the same two seconds `after` and `close` get — to stop and
+report. What you read is the answer the backend gave, what it expected and what it found, and the
+cases after it in the file still run. A callback that ignores being told to stop never answers, so
+its case is a timeout and the rest of its file is not run: nothing here can promise that the stray
+work has let go.

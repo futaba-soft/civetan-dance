@@ -162,8 +162,21 @@ describe "a backend's own message", ->
       for line of text.split("\n").filter (l) -> l.includes "<button>Save</button>"
         line.startsWith("        ") should eq true
 
-    it "stops after a few lines and says how many were left", (text) ->
-      text should include "more lines"
+
+  # Playwright answers with what it looked at, what it wanted, what it found, and how long it
+  # waited, and then a call log several times that length. Cutting before "what it found"
+  # leaves the reader with everything except the answer.
+  context "long enough to bury its answer", ->
+    LONG := "expect(locator).toHaveText(expected) failed\n\nLocator:  getByText(/face/)\n"
+      + "Expected: \"face 3\"\nReceived: \"face 2\"\nTimeout:  3000ms\n\nCall log:\n"
+      + "  - Expect \"toHaveText\"\n  - waiting for getByText(/face/)\n"
+      + "    40 x locator resolved to <div>face 2</div>"
+    it := subject -> lines_for(plain_failure LONG).join "\n"
+
+    it "still reaches what it wanted and what it found", (text) ->
+      text should include 'Expected: "face 3"'
+      text should include 'Received: "face 2"'
+      text should include "…and 4 more lines"
 
   context "when a step names something very long", ->
     LONG := `visit "${"x".repeat 400}"`

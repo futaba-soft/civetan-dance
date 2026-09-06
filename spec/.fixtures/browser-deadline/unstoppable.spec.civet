@@ -1,0 +1,12 @@
+import { describe, subject, should } from "#civetan"
+import { browse, raw_playwright_expectation } from "civetan-dance/browser"
+
+describe "a raw callback that ignores being told to stop", ->
+  it := subject -> browse("http://example.test").does()
+  it should raw_playwright_expectation "settle", (_runtime) ->
+    await new Promise<void> => undefined
+    { pass: true }
+
+describe "the case after that one", ->
+  it := subject -> browse("http://example.test").does()
+  it should raw_playwright_expectation "settle", -> { pass: true }

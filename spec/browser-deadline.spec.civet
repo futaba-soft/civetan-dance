@@ -1,0 +1,48 @@
+# The case deadline is the whole budget, and something waiting on it answers exactly as it
+# runs out. Read as a race, that answer always loses to the runner's own case timer, so the
+# report said the case hung instead of saying what was never true — and a hung case takes the
+# rest of its file with it, hiding every other result in it.
+#
+# TDD list:
+# [x] an expectation the backend judged at the deadline fails as an assertion, saying what it found
+# [x] the cases after it in the same file still run
+# [x] work that ignores being told to stop is still a timeout, and still ends its file
+import { context, describe, given, subject, should, eq, include } from "#civetan"
+import { workspace, once } from "./support.civet"
+
+overrun := once ->
+  w := workspace "browser-deadline"
+  try
+    await w.there "-j", "1", "-t", "400", "--setup", "setup.mjs"
+  finally
+    w.dispose()
+
+describe "a case that runs out of time", ->
+  out := given -> await overrun()
+  from := (run: any, file: string): any[] ->
+    run.lines.filter (event: any) => event.type is "case" and event.file.endsWith file
+
+  it := subject -> out()
+
+  context "waiting on something that answers when told to stop", ->
+    it "fails as an assertion, saying what the backend found", (run: any) ->
+      first := from(run, "cases.spec.civet").0
+      first.status should eq "failed"
+      first.failure.kind should eq "assertion"
+      # The whole answer is kept beside the step that produced it; the summary keeps to a line.
+      judged := first.failure.browser.steps.filter (step: any) => step.kind is "expectation"
+      judged.0.detail should include 'Received string: "Draft"'
+
+    it "leaves the rest of its file running", (run: any) ->
+      from(run, "cases.spec.civet").map((event: any) -> event.status) should eq [
+        "failed", "passed"
+      ]
+
+  # The allowance is for stopping, not for finishing. Work that ignores the abort would
+  # otherwise be handed a second budget, and -t would stop meaning anything.
+  context "waiting on something that ignores being told to stop", ->
+    it "still ends its file, and says the case did not finish", (run: any) ->
+      cases := from run, "unstoppable.spec.civet"
+      cases.map((event: any) -> event.status) should eq ["failed", "skipped"]
+      said := cases.0.failure.extras.map((extra: any) -> extra.message).join "\n"
+      said should include "did not finish within"
