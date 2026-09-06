@@ -365,3 +365,29 @@ describe "core execution capsule", ->
       ]
     it "does not replay a failure from another project", (result) ->
       result.replay.status should eq "filtered"
+
+# Review regression: the case answers for every attempt it started, not only for the ones that
+# have finished. One still going is one it cannot answer for, however cleanly the others stopped.
+describe "a case with one attempt still going", ->
+  it := subject async ->
+    execution := create_case_execution 1_000
+    release: (() => void) | undefined .= undefined
+    gate := new Promise<void> (resolve) -> release = resolve
+    await execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+      attempt.confirm_quiescent()
+      return
+    after_first := execution.settled_cleanly
+    second := execution.run_attempt { ordinal: 1, retry: 0 }, async (attempt) ->
+      attempt.confirm_quiescent()
+      await gate
+      return
+    during := execution.settled_cleanly
+    release!()
+    await second
+    await execution.run.close()
+    { after_first, during, after_second: execution.settled_cleanly }
+
+  it "does not say it came to rest while one is still running", (seen: any) ->
+    seen.after_first should eq true
+    seen.during should eq false
+    seen.after_second should eq true

@@ -35,6 +35,23 @@ describe "a file that keeps answering", ->
     cases.map((c: any) -> c.status) should eq ["passed", "passed", "passed", "passed"]
 
 # ── Stop files that never finish. ─────────────────────────────
+
+# Chatter is not a result. A file that keeps the channel busy without getting anywhere has
+# stopped answering just as surely as one that says nothing.
+noisy := once ->
+  w := workspace "heartbeat"
+  try
+    await w.run "--file-timeout", "1000"
+  finally
+    w.dispose()
+
+describe "a file that talks without finishing", ->
+  out := given -> await noisy()
+  it := subject -> out().lines.find (l: any) => l.type is "file-error"
+
+  it "is given up on all the same", (e: any) ->
+    e.message should include "did not finish within"
+
 hung := once ->
   w := workspace "hang"
   try

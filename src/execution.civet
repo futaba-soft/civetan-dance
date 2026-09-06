@@ -254,7 +254,10 @@ export create_case_execution := (
     { enumerable: true, get: => attempts_started > 0 }
   Object.defineProperty execution, "settled_cleanly", {
     enumerable: true
-    get: => attempts_run > 0 and attempts_at_rest is attempts_run
+    # Started and finished have to agree: one attempt still going is one the case cannot
+    # answer for, however cleanly the ones before it stopped.
+    get: => attempts_run > 0 and attempts_started is attempts_run and
+      attempts_at_rest is attempts_run
   }
   execution as ManagedCaseExecution
 

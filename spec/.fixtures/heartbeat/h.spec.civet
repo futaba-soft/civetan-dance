@@ -1,0 +1,10 @@
+# Never finishes loading, but keeps the parent hearing from it. The limit is about results,
+# not about noise, so this still has to be given up on.
+import { describe } from "#civetan"
+void describe
+
+beat := (): void =>
+  process.send?.({ event: { type: "output", text: "still here" } })
+  return
+setInterval beat, 20
+await new Promise<void> => undefined
