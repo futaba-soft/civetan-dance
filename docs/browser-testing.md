@@ -70,7 +70,9 @@ export default () => () => {
 }
 ```
 
-Run it with `npx civetan spec --setup spec/setup.mjs`. Every registration in a matrix needs a
+Run it with `npx civetan spec --setup spec/setup.mjs`. `--browser` and `--headed` still belong
+to the command: whichever project runs, they win over what the setup asked for, so a matrix can
+be watched with `--headed` without editing it. Every registration in a matrix needs a
 unique, non-empty `project`. `--browser-project mobile` selects one; an unknown name is a setup
 diagnostic and no case runs. Do not use `--project` for this: that option remains the application
 root used by a module adapter.

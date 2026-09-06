@@ -9,9 +9,10 @@ import {
   DEFAULT_BROWSER_RUN_CONFIGURATION, type BrowserDriver, type BrowserRunConfiguration,
 } from "./browser-driver.civet"
 import {
-  browser_registration, register_browser_driver as register_driver,
+  browser_registration, register_browser_driver as register_driver, set_browser_overrides,
   type BrowserDriverRegistrationHandle,
 } from "./browser-registry.civet"
+export { set_browser_overrides } from "./browser-registry.civet"
 export type { BrowserDriverRegistrationHandle } from "./browser-registry.civet"
 attempt_ordinals := new WeakMap<CaseExecution, number>
 

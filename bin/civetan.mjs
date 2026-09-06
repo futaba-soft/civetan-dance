@@ -624,8 +624,15 @@ const colored = reporter === "json" || output ? false
  */
 const use_browser = async () => {
   if (!browser_name && !headed) return
-  const { register_browser_driver, create_playwright_driver } =
+  const { register_browser_driver, create_playwright_driver, set_browser_overrides } =
     await import("civetan-dance/browser")
+  // A setup module may register a named matrix, and that matrix is the setup's. Which browser
+  // answers, and whether it is on screen, stay the run's — so these travel with the selection
+  // rather than as a default nothing selects.
+  const override = {}
+  if (browser_name) override.browser = browser_name
+  if (headed) override.headless = false
+  set_browser_overrides(override)
   register_browser_driver(create_playwright_driver(),
     { browser: browser_name ?? "chromium", headless: !headed })
 }

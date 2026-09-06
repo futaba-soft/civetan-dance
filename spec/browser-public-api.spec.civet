@@ -30,7 +30,7 @@ VALUES := [
   "match_screenshot"
   "all_of"
   "raw_playwright_action", "raw_playwright_expectation"
-  "register_browser_driver", "create_playwright_driver"
+  "register_browser_driver", "create_playwright_driver", "set_browser_overrides"
 ]
 
 # Named so that an accidental export fails with a reason rather than a diff.

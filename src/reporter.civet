@@ -406,13 +406,16 @@ export documentation := (out: Out, style: Style): Reporter =>
   # Several failures in one context share one story. Telling it once is enough — but only
   # while it is the same context of the same file, and only for failures in a row
   told .= ""
+  # A matrix runs the same case once per project, so two lines otherwise read identically and
+  # a reader cannot tell which browser, viewport or locale produced which.
+  named := (e: CaseEvent): string => e.project ? `${e.name} [${e.project}]` : e.name
   render := (e: CaseEvent) =>
     p := pad e.depth
     f := e.failure
-    out.line `${p}${c "31", `✗ ${e.name}`}${took e.duration}`
+    out.line `${p}${c "31", `✗ ${named e}`}${took e.duration}`
     story := e.story ?? []
     # The context is part of the key, so a matching story elsewhere is still told in full
-    key := JSON.stringify [e.file, e.path.slice(0, -1), story]
+    key := JSON.stringify [e.file, e.path.slice(0, -1), e.project, story]
     again := story.length > 0 and key is told
     told = key
     if again
@@ -507,7 +510,7 @@ export documentation := (out: Out, style: Style): Reporter =>
       if e.status !== "failed" and everything
         show_path()
         if e.status is "passed"
-          out.line `${pad e.depth}${c "32", `✓ ${e.name}`}${took e.duration}`
+          out.line `${pad e.depth}${c "32", `✓ ${named e}`}${took e.duration}`
         else
           out.line `${pad e.depth}${dim `- ${e.name}${aside e.status}`}`
     else if e.type is "output"
