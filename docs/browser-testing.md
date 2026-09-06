@@ -95,7 +95,9 @@ npx civetan spec --setup spec/setup.mjs --web-server \
   '{"command":"pnpm exec storybook dev -p 6006","url":"http://localhost:6006","timeout":180000,"reuse_existing":true}'
 ```
 
-The parent process checks `url` first when `reuse_existing` is true. Otherwise it starts `command`,
+The parent process checks `url` first. With `reuse_existing` true it uses whatever answers;
+with it false, something already answering is a setup error rather than a server this run
+silently borrows and never stops. Otherwise it starts `command`,
 waits until any HTTP response arrives, runs the specs, and then sends the command's process group
 `SIGTERM` (with a `SIGKILL` fallback). The server is therefore stopped even when an isolated worker
 is killed by `--file-timeout`. A command that exits or reaches `timeout` before readiness produces a
