@@ -18,6 +18,7 @@ import { documentation, type CaseEvent } from "../dist/reporter.js"
 
 # S8a TDD list:
 # [x] browse constructs a Visitor descriptor without allocating a browser
+# [x] a visitor that names no URL leaves the base URL to the registered project
 # [x] Visitor.does constructs an ordered variadic Scenario
 # [x] button uses an exact accessible-name role target
 # [x] text exactly/containing/matching construct the three TextPattern variants
@@ -37,6 +38,15 @@ describe "S8a browser vocabulary", ->
       transcript should eq []
       visitor.plan.base_url should eq "https://example.test"
       visitor.plan.ref.kind should eq "visitor"
+
+    # A registered project can carry the base URL, and the driver falls back to it only when
+    # the visitor names none. `browse ""` is the way to say "no base at all", so saying nothing
+    # has to be spelled differently — otherwise a project's base_url is unreachable.
+    context "a visitor that names no URL of its own", ->
+      it := subject -> { named: browse().plan.base_url, none: browse("").plan.base_url }
+      it "leaves the base URL to the project, while an empty string refuses one", (urls: any) ->
+        (urls.named is undefined) should eq true
+        urls.none should eq ""
 
     context "a variadic action block", ->
       it := subject ->

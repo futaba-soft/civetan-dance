@@ -37,7 +37,13 @@ export interface Visitor
   readonly plan: VisitorPlan
   does(...actions: Action[]): Scenario
 
-export browse := (url: string): Visitor =>
+/**
+ * A visitor, optionally with the URL its pages are relative to.
+ *
+ * Named here, the URL wins. Left out, the registered project's `base_url` stands. `browse ""`
+ * is neither: it refuses a base, so every visit has to be absolute.
+ */
+export browse := (url?: string): Visitor =>
   plan := visitor_plan "primary", { base_url: url }
   does := (...actions: Action[]): Scenario => scenario [plan], plan.page, actions
   Object.freeze { family: "visitor" as const, plan, does }
