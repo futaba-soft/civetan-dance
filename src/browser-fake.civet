@@ -97,6 +97,13 @@ export interface FakeBrowserScript
   readonly fail_start_run?: unknown
   readonly target_counts?: Readonly<Record<string, number>>
   readonly assertions?: Readonly<Record<string, readonly DriverAssertionResult[]>>
+  /**
+   * Answer only once the budget is spent, the way a delegated assertion does.
+   *
+   * A real backend notices its own timeout and then builds the message, so its answer lands a
+   * moment after the budget rather than exactly on it.
+   */
+  readonly assertions_take_their_budget?: boolean
   readonly reads?: Readonly<Record<string, readonly unknown[]>>
   /** One entry per capture, so a spec can make two shots differ or agree. */
   readonly screenshots?: Readonly<Record<string, readonly (readonly number[])[]>>
@@ -322,7 +329,12 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             ensure_target_cardinality subject as ResolvedTarget if "target" in subject
             description := assertion_description assertion
             transcript.push { op: "assert", assertion: description, polarity }
-            take script.assertions, assertion_positions, assertion.kind, "assertion"
+            answer := take script.assertions, assertion_positions, assertion.kind, "assertion"
+            if script.assertions_take_their_budget and budget.timeout_ms is not undefined
+              await new Promise<void> (resolve) =>
+                setTimeout (=> resolve()), budget.timeout_ms! + 1
+                return
+            answer
           read: async <T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T> =>
             ensure_attempt_open "read state"
             remember_budget "read", budget
