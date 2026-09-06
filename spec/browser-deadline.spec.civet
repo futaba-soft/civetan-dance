@@ -45,8 +45,14 @@ describe "a case that runs out of time", ->
 
     it "leaves the rest of its file running", (run: any) ->
       from(run, "cases.spec.civet").map((event: any) -> event.status) should eq [
-        "failed", "passed"
+        "failed", "passed", "failed", "passed"
       ]
+
+    # The word exists so that letting time pass is not written past the raw boundary, where the
+    # timer outlives the case and takes the rest of the file with it.
+    it "counts a wait the case could not afford", (run: any) ->
+      waited := from(run, "cases.spec.civet").2
+      waited.failure.browser.steps.0.detail should include "ran out of time"
 
   # The allowance is for stopping, not for finishing. Work that ignores the abort would
   # otherwise be handed a second budget, and -t would stop meaning anything.

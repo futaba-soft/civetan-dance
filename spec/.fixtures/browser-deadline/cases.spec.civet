@@ -1,5 +1,5 @@
 import { describe, eq, subject, should } from "#civetan"
-import { browse, button, have_text } from "civetan-dance/browser"
+import { browse, button, have_text, show, wait } from "civetan-dance/browser"
 
 describe "an expectation that never becomes true", ->
   it := subject -> browse("http://example.test").does()
@@ -8,3 +8,11 @@ describe "an expectation that never becomes true", ->
 describe "the case after it", ->
   it := subject -> 1 + 1
   it should eq 2
+
+describe "a wait the case cannot afford", ->
+  it := subject -> browse("http://example.test").does wait 5_000
+  it should show button "Save"
+
+describe "the case after the wait", ->
+  it := subject -> 3 + 4
+  it should eq 7

@@ -18,6 +18,7 @@ import {
   event_observation,
   expectation, handler_action, predicate, raw_action, raw_playwright_expectation, regex_pattern,
   resource_ref, runtime_mutation_action, scenario, state_observation, stream_observation,
+  wait_action,
   scenario_default_page, target, text_pattern, visitor_plan,
   type Action, type AtomicAction, type AtomicCommand, type BrowserClockOperation,
   type Expectation, type RawActionBody,
@@ -254,6 +255,16 @@ export capture_download := (
 ) =>
   rest: Record<string, unknown> := { filename: options.filename }
   capture_action "download", into, options.from, rest
+
+/**
+ * Let time pass.
+ *
+ * For the things that happen after a while and not because of anything — a debounce, an
+ * animation, a cooldown — where the passing of time is itself the step. Not for waiting until
+ * something becomes true: an expectation already waits, and says what it was waiting for when
+ * it never arrives.
+ */
+export wait := (duration_ms: number): Action => wait_action duration_ms
 
 export interface RawActionOptions
   readonly outputs?: readonly ResourceRef<any>[]

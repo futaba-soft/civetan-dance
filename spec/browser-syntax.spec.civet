@@ -41,6 +41,26 @@ describe "browser syntax corpus", ->
     it := subject -> await compiled source
     it "becomes variadic ordered actions", (js) -> js should eq expected
 
+  # A bare number among target-bearing steps: the one place a reader might wonder whether the
+  # line binds to what follows it.
+  context "a wait among the steps", ->
+    source := [
+      "visitor().does"
+      '  click button "Next"'
+      "  wait 250"
+      '  click button "Save"'
+      ""
+    ].join "\n"
+    expected := [
+      "visitor().does("
+      '  click(button("Next")),'
+      "  wait(250),"
+      '  click(button("Save")))'
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "takes the duration and nothing after it", (js) -> js should eq expected
+
   context "an all_of expectation block", ->
     source := [
       "it should all_of"

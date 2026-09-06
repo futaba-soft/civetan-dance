@@ -445,6 +445,9 @@ export interface RuntimeMutationAction
   readonly description: string
   readonly source: SourceSpan
 
+/** setTimeout wraps past this, which would turn a very long wait into an instant one. */
+export MAXIMUM_WAIT_MS := 2_147_483_647
+
 export type RawActionBody = (runtime: RawBrowserRuntime) => unknown | Promise<unknown>
 
 export interface RawActionOptions
@@ -460,7 +463,23 @@ export interface RawAction
   readonly description: string
   readonly source: SourceSpan
 
-export type Action = AtomicAction | CaptureAction | HandlerAction | RuntimeMutationAction | RawAction
+/**
+ * Time passing, as a step of its own.
+ *
+ * It carries no timeout: the duration is the only thing that finishes it, so a shorter one
+ * could only ever fail and a longer one could only ever mean nothing. The case deadline is
+ * still the ceiling, and cutting the wait short is reported as the wait failing.
+ */
+export interface WaitAction
+  readonly family: "action"
+  readonly kind: "wait"
+  readonly duration_ms: number
+  readonly timeout_ms?: undefined
+  readonly description: string
+  readonly source: SourceSpan
+
+export type Action =
+  AtomicAction | CaptureAction | HandlerAction | RuntimeMutationAction | RawAction | WaitAction
 
 is_descriptor := (value: object): boolean =>
   family := (value as { family?: unknown }).family
@@ -642,6 +661,19 @@ export raw_action := (
   timeout_ms := action_timeout options.timeout_ms, "raw action"
   outputs := Object.freeze([...(options.outputs ?? [])]) as readonly ResourceRef<unknown>[]
   base := { family: "action" as const, kind: "raw" as const, run, outputs, timeout_ms, description }
+  with_source base, new Error()
+
+export wait_action := (duration_ms: number): WaitAction =>
+  unless typeof duration_ms is "number" and Number.isFinite(duration_ms) and duration_ms >= 0
+    throw new Error "wait needs a non-negative number of milliseconds"
+  if duration_ms > MAXIMUM_WAIT_MS
+    throw new Error `wait cannot be longer than ${MAXIMUM_WAIT_MS}ms`
+  # -0 reads back as "-0" in the description, and nobody wrote that.
+  ms := duration_ms is 0 ? 0 : duration_ms
+  base := {
+    family: "action" as const, kind: "wait" as const, duration_ms: ms
+    description: `wait ${ms}ms`
+  }
   with_source base, new Error()
 
 export type ObservationWindow =

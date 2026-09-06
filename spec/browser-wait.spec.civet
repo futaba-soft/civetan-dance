@@ -1,0 +1,91 @@
+# Letting time pass, as a step of its own.
+#
+# Ported specs reached for this ninety times out of ninety and had to write it past the raw
+# boundary, where the timer outlives the deadline: the case cannot then say it came to rest, and
+# the rest of its file does not run. That is what this word is for — not for waiting until
+# something becomes true, which is what an expectation already does.
+#
+# TDD list:
+# [x] wait builds an action that reads as one line, and refuses a duration it cannot honour
+# [x] the backend is never asked to do it
+# [x] it is cut short by the case deadline, and says so
+# [x] cut short, it leaves nothing running, so the case can still say it came to rest
+# [x] it is one step in When, and the actions after it still run in order
+import { context, describe, subject, should, eq, include, throw_error } from "#civetan"
+import { scenario, visitor_plan } from "../dist/browser-ir.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { create_case_execution, run_with_execution } from "../dist/execution.js"
+import { prepare_browser_run } from "../dist/browser-executor.js"
+import { visit, wait } from "../dist/browser-vocabulary.js"
+
+run_actions := async (limit_ms: number, actions: any[]) ->
+  visitor := visitor_plan "Alice"
+  fake := create_fake_browser_driver()
+  execution := create_case_execution limit_ms
+  started := performance.now()
+  completion := await run_with_execution execution, ->
+    execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+      prepare_browser_run (-> scenario [visitor], visitor.page, actions), [], fake, attempt
+  elapsed := performance.now() - started
+  await execution.run.close()
+  { prepared: (completion.outcome as any).value, transcript: fake.transcript, elapsed }
+
+describe "wait", ->
+  context "as a descriptor", ->
+    it := subject -> wait 250
+    it "says how long, in one line", (action: any) ->
+      action.kind should eq "wait"
+      action.duration_ms should eq 250
+      action.description should eq "wait 250ms"
+
+    it "carries no timeout of its own", (action: any) ->
+      (action.timeout_ms is undefined) should eq true
+
+  context "given a duration it cannot honour", ->
+    it := subject -> ({
+      negative: -> wait -1
+      not_a_number: -> wait Number.NaN
+      endless: -> wait Number.POSITIVE_INFINITY
+      # setTimeout wraps past this, turning a very long wait into an instant one.
+      too_long: -> wait 2_147_483_648
+    })
+    it "refuses it by name rather than waiting for the wrong length", (bad: any) ->
+      bad.negative should throw_error Error, /non-negative/
+      bad.not_a_number should throw_error Error, /non-negative/
+      bad.endless should throw_error Error, /non-negative/
+      bad.too_long should throw_error Error, /2147483647/
+
+  context "when it fits inside the case", ->
+    it := subject async -> await run_actions 2_000, [visit("/"), wait(30), visit("/next")]
+
+    it "asks the backend for everything but the waiting", (out: any) ->
+      out.transcript.filter((entry: any) -> entry.op is "act").length should eq 2
+      out.transcript.some((entry: any) -> entry.op is "wait") should eq false
+
+    # The scenario is not finished until the wait is, which is what puts the wait before
+    # anything a state expectation reads.
+    it "holds the scenario open for as long as it was asked to", (out: any) ->
+      (out.elapsed >= 30) should eq true
+
+    it "is one step in the story, and what follows it still runs in order", (out: any) ->
+      steps := out.prepared.steps.filter (step: any) => step.kind is "action"
+      steps.map((step: any) -> step.text) should eq [
+        'visit "/"', "wait 30ms", 'visit "/next"'
+      ]
+      steps.map((step: any) -> step.status) should eq ["passed", "passed", "passed"]
+
+  context "when the case runs out first", ->
+    it := subject async -> await run_actions 60, [wait(5_000), visit("/next")]
+
+    it "says it ran out of time, and skips what came after", (out: any) ->
+      steps := out.prepared.steps.filter (step: any) => step.kind is "action"
+      steps.0.status should eq "failed"
+      steps.0.detail should include "ran out of time"
+      steps.1.status should eq "skipped"
+
+    # A timer still pending is work the case cannot answer for, and a failure that says so is
+    # what stops the attempt reporting it came to rest. This one owns its timer and drops it.
+    it "does not report work left behind", (out: any) ->
+      cause := out.prepared.failure.error.cause
+      cause.code should eq "browser-action-timeout"
+      (cause.abandoned is true) should eq false

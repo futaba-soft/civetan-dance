@@ -209,7 +209,9 @@ export interface BrowserSettleResult
   /** Populated during attempt cleanup, before run_attempt resolves. */
   readonly attachments: readonly BrowserAttachment[]
 
-action_target := (action: Action, scenario: Scenario): string =>
+action_target := (action: Action, scenario: Scenario): string | undefined =>
+  # Waiting operates nothing, so naming the page beside it would be an invention.
+  return undefined if action.kind is "wait"
   if action.kind is "capture" or action.kind is "handler"
     return action_target action.trigger, scenario
   if action.kind is "atomic"
@@ -225,6 +227,43 @@ action_target := (action: Action, scenario: Scenario): string =>
 observation_target := (observation: Observation<unknown>): string =>
   scope := observation.scope
   scope.kind is "target" ? scope.target.description : scope.ref.label
+
+/**
+ * Let time pass, and stop the moment the case does.
+ *
+ * `await_owned` would do the waiting, but it gives up on work it cannot stop and marks the
+ * failure as such. A timer this started is exactly the kind it can stop, so it owns all three
+ * things — the wait, the deadline, the abort — and drops the other two whichever fires. That
+ * is what lets the attempt report it came to rest, and it is the whole difference between this
+ * and a sleep written past the raw boundary.
+ */
+wait_out := (duration_ms: number, deadline: Deadline, what: string): Promise<void> =>
+  ran_out := (): BrowserExecutorDiagnostic =>
+    new BrowserExecutorDiagnostic "browser-action-timeout", `${what} ran out of time`
+  remaining := deadline.remaining_ms()
+  if deadline.signal.aborted or (remaining is not undefined and remaining <= 0)
+    return Promise.reject ran_out()
+  new Promise<void> (resolve, reject) =>
+    settled .= false
+    waiting: ReturnType<typeof setTimeout> | undefined .= undefined
+    cutting: ReturnType<typeof setTimeout> | undefined .= undefined
+    aborted: (() => void) | undefined .= undefined
+    stop := (body: () => void): void =>
+      return if settled
+      settled = true
+      clearTimeout waiting if waiting is not undefined
+      clearTimeout cutting if cutting is not undefined
+      deadline.signal.removeEventListener "abort", aborted! if aborted
+      body()
+      return
+    aborted = (): void =>
+      stop (=> reject ran_out())
+      return
+    deadline.signal.addEventListener "abort", aborted, once: true
+    if remaining is not undefined and remaining <= duration_ms
+      cutting = setTimeout (=> stop (=> reject ran_out())), Math.ceil Math.max(0, remaining)
+    waiting = setTimeout (=> stop (=> resolve())), Math.ceil Math.max(0, duration_ms)
+    return
 
 pause_before_retry := async (deadline: Deadline, maximum_ms = 5): Promise<void> =>
   remaining := deadline.remaining_ms()
@@ -402,6 +441,11 @@ export prepare_browser_run := async (
     return
   perform_action := async (action: Action, parent_deadline: Deadline = attempt.deadline): Promise<void> =>
     action_deadline := bounded_deadline parent_deadline, action.timeout_ms
+    # Before the budget, which needs none of it and throws once the case has run out — which is
+    # the moment this has the most to say.
+    if action.kind is "wait"
+      await wait_out action.duration_ms, action_deadline, action.description
+      return
     budget := action_deadline.budget()
     try
       if action.kind is "capture"
@@ -439,6 +483,8 @@ export prepare_browser_run := async (
         await await_owned (=> allocation.driver.mutate(action, budget)), action_deadline,
           action.description, "browser-action-timeout"
         return
+      unless action.kind is "atomic"
+        throw new Error `unsupported action kind ${(action as { kind: string }).kind}`
       command := action.command
       ensure_scope := (scope: ScopeRecipe): void =>
         if scope.kind is "scenario-default"
