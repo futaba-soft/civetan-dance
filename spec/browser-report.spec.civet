@@ -42,7 +42,11 @@ failed := {
         source: { file: "spec/save.spec.civet", line: 18, text: "show Saved" }
         detail: "not judged: Action failed"
       }]
-      attachments: [{ kind: "screenshot" as const, path: ".civetan/artifacts/save.png" }]
+      attachments: [
+        { kind: "screenshot" as const, path: ".civetan/artifacts/save.png" }
+        { kind: "trace" as const, path: ".civetan/artifacts/save-trace.zip" }
+        { kind: "aria-snapshot" as const, path: ".civetan/artifacts/save-aria.txt" }
+      ]
     }
   }
 } satisfies CaseEvent
@@ -76,7 +80,9 @@ describe "browser failure documentation", ->
     text should include "✗ click button \"Save\"\n        strict target matched 2 elements"
     text should include "Then\n    ○ request POST /api/save"
     text should include "- remaining expectations were not judged"
-    text should include "Artifacts\n    screenshot  .civetan/artifacts/save.png"
+    text should include "Artifacts\n    screenshot     .civetan/artifacts/save.png"
+    text should include "trace          .civetan/artifacts/save-trace.zip"
+    text should include "aria-snapshot  .civetan/artifacts/save-aria.txt"
 
   it "keeps arm mode out of normal output", (text) ->
     text should_not include "direct-before-scenario"

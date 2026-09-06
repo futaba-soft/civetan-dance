@@ -23,6 +23,8 @@ import {
   type DriverAssertionResult, type RawBrowserRuntime, type RawRuntimeOptions,
   type ResolvedTarget, type ResourceRegistry, type RunScope,
 } from "./browser-driver.civet"
+import { mkdir, writeFile } from "node:fs/promises"
+import { dirname } from "node:path"
 
 /** Playwright's own names, referenced as types only. */
 type Playwright = typeof import("playwright")
@@ -42,6 +44,10 @@ export interface PlaywrightConfiguration extends BrowserRunConfiguration
   readonly base_url?: string
   /** Where screenshots and other attachments are written. */
   readonly artifacts?: string
+  /** Record every trace, only failed-attempt traces, or no traces. */
+  readonly trace?: "off" | "on" | "on-failure"
+  /** Save the primary page's accessibility tree after a failed attempt. */
+  readonly aria_snapshot?: "off" | "on-failure"
 
 INSTALL := "npm i -D playwright"
 DOWNLOAD := "npx playwright install"
@@ -276,22 +282,48 @@ run_driver := (
     void budget
     pages := new Map<symbol, Page>
     contexts := new Map<symbol, BrowserContext>
+    traced_contexts: { context: BrowserContext, visitor: string, active: boolean }[] := []
     primary_page: Page | undefined .= undefined
+    discard_and_close := async (): Promise<void> =>
+      for traced of traced_contexts
+        continue unless traced.active
+        traced.active = false
+        try
+          await traced.context.tracing.stop()
+        catch
+          # Partial allocation cleanup continues with context close.
+      for context of contexts.values()
+        try
+          await context.close()
+        catch
+          # Allocation keeps its original failure when partial cleanup also fails.
+      return
     # Every context and page is the attempt's, and closes with it.
-    for visitor of visitors
-      base_url := visitor.base_url ?? settings.base_url
-      context := await browser.newContext base_url ? { baseURL: base_url } : {}
-      page := await context.newPage()
-      contexts.set visitor.context.id, context
-      pages.set visitor.page.id, page
-      registry.bind visitor.context, identify_browser_resource(context, "context")
-      registry.bind visitor.page, identify_browser_resource(page, "page")
-      registry.bind visitor.ref, identify_browser_resource({ context, page }, "visitor")
-      primary_page = page if visitor.page.id is primary.id
+    try
+      for visitor of visitors
+        base_url := visitor.base_url ?? settings.base_url
+        context := await browser.newContext base_url ? { baseURL: base_url } : {}
+        contexts.set visitor.context.id, context
+        if (settings.trace ?? "on-failure") is not "off"
+          await context.tracing.start { screenshots: true, snapshots: true, sources: true }
+          traced_contexts.push { context, visitor: visitor.ref.label, active: true }
+        page := await context.newPage()
+        pages.set visitor.page.id, page
+        registry.bind visitor.context, identify_browser_resource(context, "context")
+        registry.bind visitor.page, identify_browser_resource(page, "page")
+        registry.bind visitor.ref, identify_browser_resource({ context, page }, "visitor")
+        primary_page = page if visitor.page.id is primary.id
+    catch error
+      await discard_and_close()
+      throw error
     unless primary_page
+      await discard_and_close()
       throw new BrowserDriverDiagnostic "browser-primary-page-missing",
         "the scenario's primary page belongs to no visitor in this attempt"
-    attempt_driver browser, expect, settings, attempt, registry, primary_page!, contexts, pages
+    driver := attempt_driver browser, expect, settings, attempt, registry, primary_page!, contexts,
+      pages, traced_contexts
+    attempt.defer (=> driver.close()), label: "close playwright browser attempt"
+    driver
   invalidate: (reason: unknown) =>
     invalid = true
     void reason
@@ -302,7 +334,8 @@ run_driver := (
 attempt_driver := (
   browser: Browser, expect: Expect, settings: PlaywrightConfiguration, attempt: AttemptScope,
   registry: ResourceRegistry, primary: Page, contexts: Map<symbol, BrowserContext>,
-  pages: Map<symbol, Page>
+  pages: Map<symbol, Page>,
+  traced_contexts: { context: BrowserContext, visitor: string, active: boolean }[]
 ): BrowserAttemptDriver =>
   closed .= false
   attachments: BrowserAttachment[] := []
@@ -737,21 +770,62 @@ attempt_driver := (
   ): Promise<AttemptArtifacts> =>
     # Before anything closes: a download does not survive its context, and neither does a page
     # that could still be photographed.
-    return { attachments } if closed or reason is "passed"
+    return { attachments } if closed
     root := settings.artifacts ?? "node_modules/.cache/civetan/browser"
-    try
-      path := browser_artifact_path root, {
+    artifact_path := (name: string): string =>
+      browser_artifact_path root, {
         file: "browser", path: ["attempt"], attempt: attempt.identity.ordinal
         ordinal: ordinal++, project: attempt.identity.project
-      }, "failure.png"
-      await primary.screenshot { path }
-      attachments.push { kind: "screenshot", path, mime: "image/png" }
-    catch
-      # A screenshot that cannot be taken is not the failure being reported.
+      }, name
+    failed := reason is not "passed"
+    if failed
+      try
+        path := artifact_path "failure.png"
+        await mkdir dirname(path), recursive: true
+        await primary.screenshot { path }
+        attachments.push { kind: "screenshot", path, mime: "image/png" }
+      catch
+        # A screenshot that cannot be taken is not the failure being reported.
+      if (settings.aria_snapshot ?? "on-failure") is not "off"
+        try
+          # Role + accessible-name vocabulary is the same coordinate system as a failure such
+          # as `button "Save" matched 2 elements`. Beside that failure this is far shorter and
+          # more immediately readable than the page's complete HTML.
+          snapshot := await primary.ariaSnapshot()
+          path := artifact_path "aria-snapshot.txt"
+          await mkdir dirname(path), recursive: true
+          await writeFile path, snapshot, "utf8"
+          attachments.push { kind: "aria-snapshot", path, mime: "text/plain" }
+        catch
+          # An unavailable accessibility tree must not replace the failure being diagnosed.
+    keep_traces := settings.trace is "on" or
+      ((settings.trace ?? "on-failure") is "on-failure" and failed)
+    for [index, traced] of traced_contexts.entries()
+      continue unless traced.active
+      traced.active = false
+      try
+        if keep_traces
+          visitor := traced.visitor.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") ||
+            "visitor"
+          path := artifact_path `trace-${index + 1}-${visitor}.zip`
+          await mkdir dirname(path), recursive: true
+          await traced.context.tracing.stop { path }
+          attachments.push { kind: "trace", path, mime: "application/zip" }
+        else
+          await traced.context.tracing.stop()
+      catch
+        # Trace collection is diagnostic and cannot replace the case's primary result.
     { attachments }
   close := async (): Promise<void> =>
     return if closed
     closed = true
+    for traced of traced_contexts
+      continue unless traced.active
+      traced.active = false
+      try
+        await traced.context.tracing.stop()
+      catch
+        # Context close below is still attempted if tracing could not be stopped cleanly.
     for context of contexts.values()
       try
         await context.close()

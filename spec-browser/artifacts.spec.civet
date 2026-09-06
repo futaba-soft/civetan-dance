@@ -1,0 +1,85 @@
+# Real-browser artifact coverage. Do not run this through `npm test`; it deliberately causes a
+# Playwright action failure inside a passing meta-test and requires an installed Chromium.
+import { after_all, context, describe, eq, include, should, subject } from "#civetan"
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { isAbsolute, join, relative, resolve } from "node:path"
+import type { Page } from "playwright"
+import { allocate_browser_attempt } from "../dist/browser-driver.js"
+import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { visitor_plan } from "../dist/browser-ir.js"
+import { create_case_execution } from "../dist/execution.js"
+
+ROOT := mkdtempSync join(tmpdir(), "civetan-browser-artifacts-")
+after_all -> rmSync ROOT, recursive: true, force: true
+
+run_attempt := async (name: string, failed: boolean, multiple_visitors: boolean) ->
+  artifact_root := join ROOT, name
+  execution := create_case_execution 10_000
+  alice := visitor_plan "Alice"
+  bob := visitor_plan "Bob"
+  visitors .= [alice]
+  visitors = [alice, bob] if multiple_visitors
+  primary .= alice.page
+  primary = bob.page if multiple_visitors
+  run := await create_playwright_driver().start_run {
+    browser: "chromium", headless: true, artifacts: artifact_root
+  }, execution.run
+  ordinal .= 2
+  ordinal = 1 if failed
+  completion := await execution.run_attempt { ordinal, retry: 0 }, async (scope) ->
+    allocation := await allocate_browser_attempt run, visitors, primary, scope
+    for visitor of visitors
+      page := allocation.registry.get(visitor.page) as Page
+      body .= '<button>Cancel</button>'
+      if visitor.page.id is primary.id
+        body = '<button>Save</button>'
+        body = '<button>Save</button><button>Save</button>' if failed
+      await page.setContent body
+    action_failed .= false
+    page := allocation.registry.get(primary) as Page
+    try
+      await page.getByRole("button", { name: "Save" }).click()
+    catch
+      action_failed = true
+    if failed
+      allocation.settled "failed"
+    else
+      allocation.settled "passed"
+    { allocation, action_failed }
+  await execution.run.close()
+  throw completion.outcome.reason if completion.outcome.status is "rejected"
+  value := completion.outcome.value
+  files .= 0
+  files = readdirSync(artifact_root, recursive: true).length if existsSync artifact_root
+  { attachments: value.allocation.attachments, action_failed: value.action_failed,
+    artifact_root, files }
+
+describe "Playwright failure artifacts", ->
+  context "a failed case with two visitors", ->
+    it := subject -> await run_attempt "failed", true, true
+
+    it "keeps the diagnostics inside the artifact root", (result) ->
+      result.action_failed should eq true
+      traces := result.attachments.filter (attachment) -> attachment.kind is "trace"
+      snapshots := result.attachments.filter (attachment) -> attachment.kind is "aria-snapshot"
+      traces.length should eq 2
+      new Set(traces.map((attachment) -> attachment.path)).size should eq 2
+      traces.some((attachment) -> attachment.path.includes "Alice") should eq true
+      traces.some((attachment) -> attachment.path.includes "Bob") should eq true
+      snapshots.length should eq 1
+      readFileSync(snapshots.0.path, "utf8") should include '- button "Save"'
+      for attachment of [...traces, ...snapshots]
+        existsSync(attachment.path) should eq true
+        (statSync(attachment.path).size > 0) should eq true
+      for attachment of result.attachments
+        below := relative result.artifact_root, resolve attachment.path
+        (below is ".." or below.startsWith("../") or isAbsolute below) should eq false
+
+  context "a successful case with the default on-failure settings", ->
+    it := subject -> await run_attempt "passed", false, false
+
+    it "discards the active trace and leaves no artifacts", (result) ->
+      result.action_failed should eq false
+      result.attachments should eq []
+      result.files should eq 0
