@@ -326,6 +326,10 @@ run_driver := (
     if closed
       throw new BrowserDriverDiagnostic "browser-driver-closed",
         "playwright run driver is closed; cannot start attempt"
+    # A browser that has gone is worse than none. Every context asked of it fails with the same
+    # closed-target message, for this attempt and every case after it, and the recovery the
+    # contract provides cannot wait for someone to notice and call invalidate.
+    browser = undefined if browser and not browser.isConnected()
     return browser if browser
     launching ??= relaunch()
     try
