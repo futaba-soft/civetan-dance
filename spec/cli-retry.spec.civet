@@ -1,0 +1,61 @@
+import { describe, context, given, subject, should, eq, include_properties, have_length } from "#civetan"
+import { workspace, once, memo_cases, cli, PLAIN } from "./support.civet"
+
+retried := once ->
+  w := workspace "retry"
+  try
+    first := await w.there "--retries", "2"
+    memo := memo_cases w.dir
+    replay := await w.there "--failed", "--retries", "2", "-j", "1"
+    { first, memo, replay }
+  finally
+    w.dispose()
+
+describe "--retries", ->
+  out := given -> await retried()
+  flaky := (r: any) => r.lines.find (e: any) => e.type is "case" and
+    e.name is "passes on its second attempt"
+  permanent := (r: any) => r.lines.find (e: any) => e.type is "case" and
+    e.name is "still fails"
+
+  it := subject -> out()
+
+  it "reports a recovered case as passed and flaky", ({ first }) ->
+    flaky(first) should include_properties status: "passed", flaky: true
+    flaky(first).attempts.map((a: any) => [a.retry, a.status]) should eq [
+      [0, "failed"], [1, "passed"]
+    ]
+
+  it "keeps each failed attempt when the final result fails", ({ first }) ->
+    permanent(first).attempts should have_length 3
+    permanent(first).attempts.map((a: any) => a.status) should eq ["failed", "failed", "failed"]
+
+  it "counts only final outcomes", ({ first }) ->
+    first.summary.totals should include_properties passed: 2, failed: 1
+    first.summary.failures should eq [
+      { file: "a.spec.civet", path: ["permanent", "still fails"] }
+    ]
+
+  it "recreates hooks, given and subject for the retry", ({ first }) ->
+    rebuilt := first.lines.find (e: any) => e.type is "case" and
+      e.name is "recreated hooks, given and subject"
+    rebuilt.status should eq "passed"
+
+  it "memoizes and replays only the final failure", ({ memo, replay }) ->
+    memo should eq [{ file: "a.spec.civet", path: ["permanent", "still fails"] }]
+    ran := replay.lines.filter((e: any) => e.type is "case" and e.status is not "filtered")
+    ran.map((e: any) => e.name) should eq ["still fails"]
+
+describe "the default retry count", ->
+  it := subject -> await cli PLAIN, "-r", "json", "-j", "1", "--retries", "0"
+  it "does not add retry or project bytes to case events", (r) ->
+    for e of r.lines.filter((line: any) => line.type is "case")
+      Object.hasOwn(e, "attempts") should eq false
+      Object.hasOwn(e, "flaky") should eq false
+      Object.hasOwn(e, "project") should eq false
+
+  context "when the count is invalid", ->
+    it := subject -> await cli PLAIN, "--retries=-1"
+    it "rejects it as CLI misuse", (r) ->
+      r.code should eq 2
+      r.stderr.includes("whole number >= 0") should eq true

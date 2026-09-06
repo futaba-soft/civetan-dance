@@ -1,0 +1,8 @@
+import { appendFileSync } from "node:fs"
+import { describe, subject, should, eq } from "#civetan"
+
+describe "served case", ->
+  it := subject ->
+    appendFileSync "lifecycle.log", "spec\n"
+    1
+  it should eq 1
