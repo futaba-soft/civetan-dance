@@ -75,8 +75,8 @@ export match_registered_browser_expectation := async (
   unless registration
     return {
       pass: false
-      detail: "no browser driver is registered; call register_browser_driver(driver, configuration) " +
-        "during browser setup (the Playwright driver will do this when it is installed)"
+      detail: "no browser driver is registered; run with --browser chromium, firefox or"
+        + " webkit, or call register_browser_driver in a --setup module"
     }
   # The matcher protocol carries this opaquely so the core declarations stay free of Node's
   # types. Here is where it becomes the execution again.

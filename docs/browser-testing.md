@@ -6,7 +6,7 @@ and decides when each step runs.
 
 ```coffee
 import { describe, given, subject, should } from "civetan-dance"
-import { browse, button, click, show, text, visit } from "civetan-dance/browser"
+import { browse, button, click, fill, show, text, textbox, visit } from "civetan-dance/browser"
 
 describe "saving a profile", ->
   visitor := given -> browse "http://localhost:3000"
@@ -115,7 +115,7 @@ A reference is a name, not a page. What it stands for exists only while one atte
 | `download filename: "report.csv"`, `open_popup url: "/receipt"` | One event |
 | `log_console level: "error", message: /failed/`, `have_no_page_errors` | A stream |
 | `have_status`, `have_json`, `have_filename` | A captured resource |
-| `match_screenshot "checkout"` | The picture, against the one recorded |
+| `match_screenshot "checkout"` | The screenshot, against its baseline |
 
 Separate `should` statements are separate cases and run the scenario separately. `all_of` runs
 it once and reports every failure together:
@@ -146,39 +146,34 @@ the fact.
 `should_not show spinner` waits for the spinner to become hidden after the scenario. It does
 **not** mean the spinner never appeared.
 
-Negating an event is refused. "It did not happen" needs a complete window to be true in, and
-an expectation has no such window; write the positive expectation for what should have
-happened instead. Negating a stream is refused for the same reason, and points at the positive
-form — `have_no_page_errors` is one. Continuous absence is said with an interval:
-`remain_hidden banner, for_ms: 500`.
+Event and stream expectations cannot be negated: "no request like this arrived" is a claim
+about everything that did not happen, which no single observation can settle. Say the positive
+instead — the request you do expect, or an absence expectation such as `have_no_page_errors`.
+For an element, `remain_hidden banner, for_ms: 500` asserts absence over an interval.
 
-## Recorded pictures
+## Recorded screenshots
 
 ```coffee
 it should match_screenshot "checkout"
 it should match_screenshot "the form", in: by_test_id "form"
 ```
 
-The baseline is written beside the spec, in `__screenshots__`, named by the case, the picture,
-the project and the platform — a screenshot taken on one platform is not the same picture on
-another, and a baseline that silently means "whichever machine recorded it" is one nobody else
-can check. Baselines belong in version control, like recorded snapshots.
+Baselines live under `__screenshots__` beside the spec, named by case, screenshot, project and
+platform, and belong in version control. A platform is part of the name because the same page
+does not render identically on two of them.
 
-The first run records and passes, unless `CI` is set in the environment, in which case it fails
-and says so. `-u` replaces what is recorded.
+The first run records and passes, unless `CI` is set, where it fails instead. `-u` re-records.
 
-Two pictures are taken and must agree before either is compared: one alone cannot tell a
-settled page from a page still drawing. Nothing is allowed to drift by default; a spec that
-needs room says how much:
+Two consecutive screenshots must match before either is compared against the baseline, so a
+page still drawing is not recorded as settled. Tolerances default to zero:
 
 ```coffee
 it should match_screenshot "chart", max_ratio: 0.001
 it should match_screenshot "chart", per_channel: 2, max_changed: 40
 ```
 
-Playwright's own `toHaveScreenshot` is not used: it belongs to the Playwright runner and reads
-that runner's configuration. The picture comes from the browser; when a baseline may be
-written, when it may be replaced, and what counts as different are civetan's.
+Playwright takes the screenshot; civetan stores the baseline and decides what counts as
+different. `toHaveScreenshot` is not used — it belongs to the Playwright runner.
 
 ## Reaching past the vocabulary
 
@@ -195,9 +190,9 @@ it should raw_playwright_expectation "the editor kept its width", (runtime) ->
   { pass: width is 400, actual: width, expected: 400 }
 ```
 
-The callback receives the page, the context, the reference registry, an `AbortSignal`, and the
-remaining deadline. It runs at its position in the scenario, once per attempt. Raw steps appear
-as raw in the report: the `raw_` prefix marks where the guarantees of the ordinary IR stop.
+The callback receives the page, context, reference registry, signal and deadline. It runs once
+per attempt at its position in the scenario and appears as `raw` in the report, which is what
+the prefix marks: past this point the guarantees above no longer hold.
 
 ## Reading a failure
 
@@ -244,13 +239,5 @@ configured `artifacts` root (default `node_modules/.cache/civetan/browser`).
 
 ## Deadlines
 
-A case has one deadline, and everything inside it shares that:
-
-```text
-case deadline (-t / --timeout)
-├─ action override
-└─ expectation override
-```
-
-No override can exceed what the case has left. A backend assertion is delegated once with the
-remaining time and does its own waiting; civetan does not poll around it.
+Actions and expectations share the case deadline (`-t`), and a per-step timeout can only
+shorten it. A delegated assertion is given the remaining time and does its own waiting.

@@ -340,8 +340,8 @@ describe "the canonical vocabulary", ->
       policy.errors.kind should eq "refused"
 
     it "says what to write instead of the refused negation", (policy: any) ->
-      policy.request.reason should include "write the positive expectation"
-      policy.console.reason should include "none-expectation"
+      policy.request.reason should include "assert the event you do expect"
+      policy.console.reason should include "have_no_page_errors"
 
   context "reading a captured resource", ->
     it := subject -> have_status(200, in: response_ref "saved")

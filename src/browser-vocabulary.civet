@@ -311,7 +311,7 @@ export remain_hidden := (
     description: `remain_hidden ${selected.description} for ${options.for_ms}ms`
     driver_assertion: { kind: "hidden" }
     negation: { kind: "refused", reason:
-      "remain_hidden is already an absence; assert the appearance you expect instead" }
+      "remain_hidden already asserts absence; assert the appearance you expect instead" }
   )
 
 export interface OnPage
@@ -383,10 +383,11 @@ export be_enabled := (where: InTarget): Expectation<boolean> =>
 
 # ═══ Event and stream expectations ═══════════════════════════════════════
 
-REFUSED_EVENT := "an event either happened or it did not, and `should_not` has no window to"
-  + " say that in; write the positive expectation for what should have happened"
-REFUSED_STREAM := "a stream negation has no end; write the positive none-expectation, or name"
-  + " an interval with remain_hidden"
+# Not "there is no window" — both have one. Negating either asks about everything that did not
+# happen, which one observation cannot settle.
+REFUSED_EVENT := "an event expectation cannot be negated; assert the event you do expect"
+REFUSED_STREAM := "a stream expectation cannot be negated; assert the absence directly, as"
+  + " have_no_page_errors does"
 
 matches_pattern := (pattern: TextPattern | undefined, value: string): boolean =>
   return true unless pattern
@@ -599,8 +600,8 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
         unless allow_new or update
           return {
             pass: raw_polarity(false, polarity)
-            detail: `no screenshot is recorded for ${JSON.stringify name}`
-              + " (CI is set, so this run may not record one)"
+            detail: `no screenshot is recorded for ${JSON.stringify name}; rerun with -u to`
+              + " record one (CI is set, so this run may not)"
           }
         written := baselines.write identity, second
         return {

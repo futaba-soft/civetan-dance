@@ -426,7 +426,7 @@ const USAGE = `civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [-j
       --headed               Show the browser rather than running it headless
       --init                 Add the required Civet settings without replacing existing ones
       --globals              With --init, enable globals and add their TypeScript types
-      --browser-globals      With --init, do the same for the browser words
+      --browser-globals      With --init, add the browser globals and their types
   -h, --help                 Print this and stop
   -v, --version              Print the versions that decide how specs compile, and stop
       --                     Treat all remaining arguments as paths`
