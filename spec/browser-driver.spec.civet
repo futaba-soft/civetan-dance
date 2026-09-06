@@ -854,3 +854,68 @@ describe "scripted fake browser driver", ->
       result.no_match.code should eq "browser-target-no-match"
       result.too_many.code should eq "browser-target-strictness"
       result.too_many.message should include "matched 2 elements"
+
+# Playwright-boundary regression list (found by porting a real suite):
+# [x] an unlimited case budget reaches Playwright as unlimited, not as its own default
+# [x] a failed assertion keeps what was expected and what was found, not just its first line
+describe "what the Playwright boundary hands over", ->
+  minimal_browser := ->
+    page := { close: async -> return, context: -> context }
+    context := {
+      tracing: { start: async -> return, stop: async -> return }
+      newPage: async -> page
+      route: -> new Promise<void> -> return
+      close: async -> return
+    }
+    { close: async -> return, newContext: async -> context }
+
+  # `expect(locator).toHaveText(value, options)`, recorded rather than performed.
+  recorder := (thrown?: Error) ->
+    calls: any[] := []
+    matchers := (negated: boolean) -> ({
+      toHaveText: async (value: unknown, options: any) ->
+        calls.push { negated, value, timeout: options?.timeout }
+        throw thrown if thrown
+        return
+    })
+    expect := (_subject: unknown) -> Object.assign matchers(false), { not: matchers(true) }
+    { calls, expect: expect as any }
+
+  judged := async (limit_ms: number, thrown?: Error) ->
+    recording := recorder thrown
+    run := create_playwright_run_driver minimal_browser(), recording.expect, { trace: "off" }
+    execution := create_case_execution limit_ms
+    visitor := visitor_plan "Alice"
+    completion := await execution.run_attempt { ordinal: 90, retry: 0 }, async (scope) ->
+      allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+      result := await allocation.driver.assert(
+        { kind: "text", expected: text_pattern "Saved" }
+        { native: {} } as any, "positive", scope.deadline.budget()
+      )
+      allocation.settled "passed"
+      result
+    await execution.run.close()
+    { calls: recording.calls, result: (completion.outcome as any).value }
+
+  # Playwright reads an absent timeout as its own default — five seconds for an assertion,
+  # thirty for an action — so a run told to take as long as it needs would stop at whichever
+  # came first and blame the page.
+  context "a case with no deadline at all", ->
+    it := subject async -> await judged 0
+    it "spells unlimited the way Playwright spells it", (out: any) ->
+      out.calls.0.timeout should eq 0
+
+  context "a case with a deadline", ->
+    it := subject async -> await judged 1_000
+    it "hands over what is left of the case", (out: any) ->
+      (out.calls.0.timeout > 0 and out.calls.0.timeout <= 1_000) should be true
+
+  context "when the assertion fails", ->
+    message := 'expect(locator).toHaveText(expected) failed\n\n'
+      + 'Locator: getByText(/^face \\d+$/)\nExpected string: "face 3"\nReceived string: "face 2"\n'
+      + 'Timeout: 3000ms'
+    it := subject async -> await judged 1_000, new Error message
+    it "keeps what was expected and what was found, not only the first line", (out: any) ->
+      out.result.pass should eq false
+      out.result.detail should include 'Expected string: "face 3"'
+      out.result.detail should include 'Received string: "face 2"'

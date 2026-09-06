@@ -24,6 +24,7 @@ import {
   type DriverAssertionResult, type RawBrowserRuntime, type RawRuntimeOptions,
   type ResolvedTarget, type ResourceRegistry, type RunScope,
 } from "./browser-driver.civet"
+import { plain_text } from "./browser-executor.civet"
 import { mkdir, writeFile } from "node:fs/promises"
 import { dirname, relative } from "node:path"
 import { recording_for } from "./snapshot.civet"
@@ -158,6 +159,16 @@ capture_matches := (action: CaptureAction, value: any): boolean =>
   if action.event is "download"
     return matches_option options.filename, String method_value(value, "suggestedFilename")
   matches_option options.url, String method_value(value, "url")
+
+/**
+ * A budget said the way Playwright says it.
+ *
+ * `undefined` means "no deadline" here and "use your own default" to Playwright — thirty
+ * seconds for an action, five for an assertion. A run told to take as long as it needs would
+ * otherwise stop at whichever of those came first, and say the page never settled when it was
+ * Playwright's clock that ran out. Unlimited is spelled zero on this side.
+ */
+delegated_timeout := (budget: OperationBudget): number => budget.timeout_ms ?? 0
 
 with_budget_timeout := <T>(promise: Promise<T>, budget: OperationBudget,
                             failure: () => Error): Promise<T> =>
@@ -498,7 +509,7 @@ attempt_driver := (
     command: AtomicCommand, operands: readonly ResolvedTarget[], budget: OperationBudget
   ): Promise<void> =>
     open "run an action"
-    timeout := budget.timeout_ms
+    timeout := delegated_timeout budget
     wait := { timeout }
     first := operands.0?.native as Locator | undefined
     if command.kind is "visit"
@@ -551,12 +562,14 @@ attempt_driver := (
       else
         registry.get(subject as ResourceRef<unknown>) as Page
     try
-      await assert_with expect, assertion, native, polarity, budget.timeout_ms
+      await assert_with expect, assertion, native, polarity, delegated_timeout budget
       { pass: true }
     catch error
-      # Playwright's own rendering names the locator, what was expected, and the timeout.
-      detail := error instanceof Error ? error.message.split("\n").find((l) => l.trim()) : String error
-      { pass: false, detail: detail ?? "the browser assertion failed" }
+      # Playwright's own rendering names the locator, what was expected and what it found, and
+      # the wait it gave up after. Only the first line of that says which assertion failed, so
+      # keeping just that line throws away the answer to the reader's actual question.
+      detail := plain_text(error).trim()
+      { pass: false, detail: detail or "the browser assertion failed" }
   read := async <T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T> =>
     open "read browser state"
     scope := observation.scope
@@ -564,12 +577,13 @@ attempt_driver := (
     if scope.kind is "target"
       locator := locator_of scope_for(scope.target.scope), scope.target.recipe
       return (await locator.isVisible()) as unknown as T if query.kind is "visible"
-      return (await locator.textContent({ timeout: budget.timeout_ms })) as unknown as T if query.kind is "text"
-      return (await locator.inputValue({ timeout: budget.timeout_ms })) as unknown as T if query.kind is "value"
+      wait := { timeout: delegated_timeout budget }
+      return (await locator.textContent wait) as unknown as T if query.kind is "text"
+      return (await locator.inputValue wait) as unknown as T if query.kind is "value"
       return (await locator.count()) as unknown as T if query.kind is "count"
-      return (await locator.isChecked({ timeout: budget.timeout_ms })) as unknown as T if query.kind is "checked"
-      return (await locator.isEnabled({ timeout: budget.timeout_ms })) as unknown as T if query.kind is "enabled"
-      return (await locator.ariaSnapshot({ timeout: budget.timeout_ms })) as unknown as T
+      return (await locator.isChecked wait) as unknown as T if query.kind is "checked"
+      return (await locator.isEnabled wait) as unknown as T if query.kind is "enabled"
+      return (await locator.ariaSnapshot wait) as unknown as T
     page := registry.get(scope.ref) as Page
     return page.url() as unknown as T if query.kind is "url"
     (await page.title()) as unknown as T
@@ -577,7 +591,7 @@ attempt_driver := (
     selected: ResolvedTarget | undefined, budget: OperationBudget
   ): Promise<Uint8Array> =>
     open "take a screenshot"
-    timeout := budget.timeout_ms
+    timeout := delegated_timeout budget
     return await (selected.native as Locator).screenshot { timeout } if selected
     await primary.screenshot { timeout }
   arm := async <T>(

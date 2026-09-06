@@ -1646,3 +1646,32 @@ describe "browser executor", ->
       step.status should eq "passed"
       step.source.file should eq "spec/browser-executor.spec.civet"
       step.target should eq "Alice page"
+
+# Playwright-boundary regression list (found by porting a real suite):
+# [x] a delegated assertion that spends its whole budget still reports what it found
+describe "a delegated assertion that answers exactly as its budget runs out", ->
+  it := subject async ->
+    visitor := visitor_plan "Alice"
+    expected := have_title "Saved"
+    fake := create_fake_browser_driver {
+      assertions: { title: [
+        { pass: false, detail: 'Expected string: "Saved"\nReceived string: "Draft"' }
+      ] }
+      assertions_take_their_budget: true
+    }
+    execution := create_case_execution 40
+    completion := await run_with_execution execution, ->
+      execution.run_attempt { ordinal: 92, retry: 0 }, async (attempt) ->
+        prepared := await prepare_browser_run(
+          (-> scenario [visitor], visitor.page, []), [expected], fake, attempt
+        )
+        await settle_browser_run prepared, [expected]
+    await execution.run.close()
+    (completion.outcome as any).value
+
+  # A backend given the rest of the case answers exactly when the case has nothing left. Reading
+  # the clock before reading the answer turns every such failure into "ran out of time".
+  it "reports what the backend found, not that the clock ran out", (result: any) ->
+    result.pass should eq false
+    result.failures.0.error.code should eq "browser-expectation-failed"
+    result.failures.0.error.message should include 'Received string: "Draft"'

@@ -625,10 +625,14 @@ export settle_browser_run := async (
               scope.ref
             result := await prepared.attempt.assert assertion, subject, assert_polarity,
               time_left(expectation_deadline, expected.description)
-            time_left(expectation_deadline, expected.description)
+            # What the backend said comes first. A delegated assertion waits out the budget it
+            # was given, so the clock is spent exactly when it answers; reading the clock first
+            # would replace "expected face 3, received face 2" with "ran out of time", which is
+            # the one sentence that tells a reader nothing.
             unless result.pass
               throw new BrowserExecutorDiagnostic "browser-expectation-failed",
                 result.detail ?? `browser assertion did not satisfy ${expected.description}`
+            time_left(expectation_deadline, expected.description)
           else
             await poll_state prepared, expected, polarity, expectation_deadline
         else if observation.temporal is "event"
