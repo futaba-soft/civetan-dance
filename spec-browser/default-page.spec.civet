@@ -30,12 +30,11 @@ PAGE := `http://127.0.0.1:${(server.address() as { port: number }).port}/`
 after_all -> server.close()
 
 describe "the default page vocabulary", ->
-  it := subject -> browse("").does(
+  it := subject -> browse("").does
     visit PAGE
     click by_css "#request"
     click by_css "#popup"
     click by_css "#download"
-  )
   it should all_of(
     have_title "primary page"
     have_url PAGE

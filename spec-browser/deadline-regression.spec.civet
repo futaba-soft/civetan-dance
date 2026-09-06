@@ -26,10 +26,10 @@ run_case := async (buttons: string) ->
   expected := show text exactly: "one"
   execution := current_execution "run the browser deadline regression"
   started := performance.now()
-  result := await expected[MATCH_WITH_CONTEXT]((-> visitor.does(
+  result := await expected[MATCH_WITH_CONTEXT]((-> visitor.does
     visit page(buttons)
     click button "Save"
-  )), { polarity: "positive", execution })
+  ), { polarity: "positive", execution })
   { result, elapsed: performance.now() - started }
 
 describe "a Playwright action finishing before the case deadline", ->
