@@ -128,12 +128,12 @@ describe "browser matcher composition root", ->
       await execution.run.close()
       { before_release, events, results, transcript: fake.transcript }
 
-    it "serializes through exclusive and gives each matcher attempt identity zero", (result: any) ->
+    it "serializes through exclusive and gives each matcher a distinct attempt identity", (result: any) ->
       result.before_release should eq ["first start"]
       result.events should eq ["first start", "first end", "second start", "second end"]
       result.results.map((match: any) -> match.pass) should eq [true, true]
       attempts := result.transcript.filter((entry: any) -> entry.op is "start-attempt")
-      attempts.map((entry: any) -> entry.attempt) should eq [0, 0]
+      attempts.map((entry: any) -> entry.attempt) should eq [0, 1]
 
 describe "it should browser expectation", ->
   fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }

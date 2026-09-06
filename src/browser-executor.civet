@@ -8,7 +8,7 @@ import {
   acquire_browser_run, allocate_browser_attempt, DEFAULT_BROWSER_RUN_CONFIGURATION,
   type ArmedObserver, type BrowserAttemptDriver,
   type BrowserAttachment, type BrowserDriver, type BrowserRunConfiguration, type ExpectedResourceBinding,
-  type DriverAssertion, type ResourceRegistry,
+  type DriverAssertion, type ResolvedTarget, type ResourceRegistry,
 } from "./browser-driver.civet"
 import {
   current_execution, type AttemptScope, type Deadline, type OperationBudget,
@@ -30,6 +30,7 @@ export interface PreparedRun
   readonly registry: ResourceRegistry
   readonly observers: ReadonlyMap<Observation<unknown>, ArmedObserver<unknown>>
   readonly frozen: ReadonlyMap<Observation<unknown>, Promise<unknown>>
+  readonly deadlines: ReadonlyMap<Expectation<any>, Deadline>
   readonly scenario_completed_at: number
   readonly steps: readonly BrowserStepRecord[]
   readonly attachments: readonly BrowserAttachment[]
@@ -132,13 +133,12 @@ await_owned := async <T>(
   if deadline.expired() or deadline.signal.aborted
     throw new BrowserExecutorDiagnostic code, `${what} ran out of time`
   work := Promise.resolve().then body
+  on_abort: (() => void) | undefined .= undefined
   aborted := new Promise<never> (_resolve, reject) =>
-    on_abort := (): void =>
-      deadline.signal.removeEventListener "abort", on_abort
+    on_abort = (): void =>
       reject new BrowserExecutorDiagnostic(code, `${what} ran out of time`)
       return
-    deadline.signal.addEventListener "abort", on_abort, once: true
-    work.finally(=> deadline.signal.removeEventListener "abort", on_abort).catch => undefined
+    deadline.signal.addEventListener "abort", on_abort!, once: true
     return
   remaining := deadline.remaining_ms()
   timer: ReturnType<typeof setTimeout> | undefined .= undefined
@@ -150,6 +150,8 @@ await_owned := async <T>(
   try
     await Promise.race [work, aborted, timed]
   finally
+    # Both in the finally, so the listener and the timer go whichever of the three wins.
+    deadline.signal.removeEventListener "abort", on_abort! if on_abort
     clearTimeout timer if timer is not undefined
 
 interface CompositeActionFailure
@@ -168,8 +170,12 @@ dispose_after := async <T>(
     failed = true
     primary = error
   cleanup_failures: unknown[] := []
+  # Start disposal before consulting the expired action deadline. Listener removal is an
+  # unconditional ownership obligation, including when the operation body used all its time.
+  disposal := Promise.resolve().then dispose
+  disposal.catch => undefined
   try
-    await await_owned dispose, deadline, `dispose ${description}`, "browser-action-timeout"
+    await await_owned (=> disposal), deadline, `dispose ${description}`, "browser-action-timeout"
   catch error
     cleanup_failures.push error
   if failed
@@ -312,6 +318,7 @@ export prepare_browser_run := async (
   failure: PreparedRun["failure"] .= undefined
   observers := new Map<Observation<unknown>, ArmedObserver<unknown>>
   frozen := new Map<Observation<unknown>, Promise<unknown>>
+  expectation_deadlines := new Map<Expectation<any>, Deadline>
   await execution.with_stage "prepare", async =>
     observer_index .= 0
     for expected of expectations
@@ -330,13 +337,10 @@ export prepare_browser_run := async (
           throw new BrowserExecutorDiagnostic "browser-observation-scope-invalid", message
         bound_before_arm := allocation.registry.has scope.ref
         arm_deadline := bounded_deadline attempt.deadline, expected.timeout
+        expectation_deadlines.set expected, arm_deadline
         armed: ArmedObserver<unknown> | undefined .= undefined
-        try
-          armed = await allocation.driver.arm observation, allocation.registry,
-            arm_deadline.budget()
-        finally
-          close_bounded_deadline arm_deadline if expected.timeout is not undefined and
-            expected.timeout > 0
+        armed = await allocation.driver.arm observation, allocation.registry,
+          arm_deadline.budget()
         window := observation.window
         mode := armed!.arm.mode
         valid_window .= false
@@ -358,6 +362,23 @@ export prepare_browser_run := async (
             "use from_binding for that same resource or a driver-supported ancestor buffer"
         observers.set observation, armed!
         attempt.defer (=> armed!.dispose()), label: `dispose observer ${observation.description}`
+        if observation.temporal is "stream" and window.kind is "from-binding" and
+            window.closes.kind is not "scenario-complete"
+          release_binding: (() => void) | undefined .= undefined
+          bound := new Promise<void> (resolve) => release_binding = resolve
+          binding := allocation.registry.on_bind window.ref, => release_binding!()
+          attempt.defer (=> binding.cancel(); return),
+            label: `stop close policy ${observation.description}`
+          close_stream := await_owned((async =>
+            await bound
+            if window.closes.kind is "duration" and window.closes.for_ms > 0
+              await pause_before_retry arm_deadline, window.closes.for_ms
+            if window.closes.kind is "first-match-or-deadline"
+              return await armed!.wait time_left(arm_deadline, expected.description)
+            await armed!.freeze()
+          ), arm_deadline, expected.description)
+          close_stream.catch => undefined
+          frozen.set observation, close_stream
         detail := `armed ${armed!.arm.mode}`
         steps.push { id, kind: "observation", text, status: "armed", source, target, detail }
       catch error
@@ -405,7 +426,8 @@ export prepare_browser_run := async (
         return
       if action.kind is "runtime-mutation"
         allocation.registry.get planned.primary
-        await allocation.driver.mutate action, budget
+        await await_owned (=> allocation.driver.mutate(action, budget)), action_deadline,
+          action.description, "browser-action-timeout"
         return
       command := action.command
       ensure_scope := (scope: ScopeRecipe): void =>
@@ -418,18 +440,22 @@ export prepare_browser_run := async (
         return
       ensure_target := (target: Target): void => ensure_scope target.scope
       allocation.registry.get planned.primary
-      operands := []
+      operands: ResolvedTarget[] := []
       if command.kind is "click" or command.kind is "check" or command.kind is "uncheck" or
           command.kind is "hover" or command.kind is "fill" or command.kind is "select" or
             command.kind is "press" or command.kind is "upload"
         ensure_target command.target
-        operands.push await allocation.driver.resolve command.target, budget
+        operands.push await await_owned (=> allocation.driver.resolve(command.target, budget)),
+          action_deadline, action.description, "browser-action-timeout"
       else if command.kind is "drag"
         ensure_target command.from
         ensure_target command.to
-        operands.push await allocation.driver.resolve command.from, budget
-        operands.push await allocation.driver.resolve command.to, budget
-      await allocation.driver.act command, operands, budget
+        operands.push await await_owned (=> allocation.driver.resolve(command.from, budget)),
+          action_deadline, action.description, "browser-action-timeout"
+        operands.push await await_owned (=> allocation.driver.resolve(command.to, budget)),
+          action_deadline, action.description, "browser-action-timeout"
+      await await_owned (=> allocation.driver.act(command, operands, budget)), action_deadline,
+        action.description, "browser-action-timeout"
       return
     finally
       close_bounded_deadline action_deadline if action.timeout_ms is not undefined and
@@ -483,9 +509,8 @@ export prepare_browser_run := async (
     if closes_at_scenario
       observer := observers.get observation
       if observer
-        freeze_deadline := bounded_deadline attempt.deadline, expected.timeout
+        freeze_deadline := expectation_deadlines.get(expected) ?? attempt.deadline
         freeze := await_owned((=> observer.freeze()), freeze_deadline, expected.description)
-          .finally => close_bounded_deadline freeze_deadline
         freeze.catch => undefined
         frozen.set observation, freeze
   final_outcome: "passed" | "failed" | undefined .= undefined
@@ -493,11 +518,14 @@ export prepare_browser_run := async (
     if final_outcome and final_outcome is not outcome
       throw new Error `browser run was already settled as ${final_outcome}`
     final_outcome = outcome
+    for owned_deadline of expectation_deadlines.values()
+      close_bounded_deadline owned_deadline
     allocation.settled outcome
     return
   {
     scenario: planned, attempt: allocation.driver, registry: allocation.registry, observers, frozen,
-    scenario_completed_at, steps, attachments: allocation.attachments, failure, settled
+    scenario_completed_at, steps, attachments: allocation.attachments, failure, settled,
+    deadlines: expectation_deadlines
   }
 
 export settle_browser_run := async (
@@ -553,7 +581,7 @@ export settle_browser_run := async (
         prepared.scenario.primary.label
       else
         observation_target expected.observation
-      expectation_deadline := bounded_deadline parent, expected.timeout
+      expectation_deadline := prepared.deadlines.get(expected) ?? bounded_deadline(parent, expected.timeout)
       assertion: DriverAssertion | undefined .= expected.expectation_kind is "observation"
         ? expected.driver_assertion
         : undefined

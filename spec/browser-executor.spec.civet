@@ -87,6 +87,23 @@ import {
 # [x] an actual `it should <browser expectation>` passes through the production composition root
 # [x] package-internal wrappers preserve the calling spec source location
 
+# Fix request B TDD list:
+# [x] 1. action local timeout races resolve / act / mutate awaits
+# [x] 2. event expectation timeout covers the complete observation window
+# [x] 3. from_binding streams honor duration and first-match-or-deadline close policies
+# [x] 4. cleanup scopes rely on entry limits without an outer duplicate deadline
+# [x] 5. Playwright registers every allocation immediately and recovers partial failures
+# [x] 6. Playwright closes contexts independently and reports real close failures
+# [x] 7. timed-out capture / dialog actions always dispose their listeners
+# [x] 8. failure artifacts use the running case and attempt identity
+# [x] 9. fake and Playwright invalidation both replace the browser for the next attempt
+# [x] 10. fake scripted events and captures must satisfy their queries
+
+# Fix request C TDD list:
+# [x] a failed browser action leaves no deadline contender waiting for the case abort
+# [x] the same regression is covered with a real Playwright driver in spec-browser/
+# [x] a successful browser case remains fast
+
 describe "browser run coordinator", ->
   context "two matchers with the same configuration", ->
     it := subject async ->
@@ -151,6 +168,52 @@ describe "browser run coordinator", ->
       operations.filter((op) -> op is "close-run").length should eq 2
 
 describe "browser executor", ->
+  context "driver calls under an action-local timeout", ->
+    it := subject async ->
+      run := async (blocked: "resolve" | "act" | "mutate") ->
+        visitor := visitor_plan "Alice"
+        button := target { kind: "role", role: "button", name: text_pattern("Save") }
+        action := if blocked is "resolve"
+          atomic_action { kind: "click", target: button }, timeout_ms: 20
+        else if blocked is "act"
+          atomic_action { kind: "reload" }, timeout_ms: 20
+        else
+          runtime_mutation_action "offline", { enabled: true, timeout_ms: 20 }
+        base := create_fake_browser_driver()
+        driver := {
+          ...base
+          start_run: async (configuration: any, scope: any) ->
+            owned := await base.start_run configuration, scope
+            {
+              ...owned
+              start_attempt: async (visitors: any, primary: any, attempt: any,
+                                    registry: any, budget: any) ->
+                allocated := await owned.start_attempt visitors, primary, attempt, registry, budget
+                stalled := -> new Promise<void> -> return
+                return { ...allocated, [blocked]: stalled }
+            }
+        } as any
+        execution := create_case_execution 0
+        work := run_with_execution execution, ->
+          execution.run_attempt { ordinal: 80, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, [action]), [], driver, attempt
+        completed := work.then (completion) ->
+          prepared := (completion.outcome as any).value
+          { kind: "completed", code: prepared.failure?.error.cause.code }
+        guard := new Promise<any> (resolve) ->
+          setTimeout (-> resolve { kind: "guard" }), 80
+        winner := await Promise.race [completed, guard]
+        execution.abort()
+        await execution.run.close()
+        winner
+      Promise.all [run("resolve"), run("act"), run("mutate")]
+
+    it "stops every driver await at the action deadline", (results: any[]) ->
+      results.map((result) -> result.kind) should eq ["completed", "completed", "completed"]
+      results.map((result) -> result.code) should eq [
+        "browser-action-timeout", "browser-action-timeout", "browser-action-timeout"
+      ]
+
   context "the vocabulary's default page", ->
     it := subject async ->
       expected := have_title "Primary"
@@ -509,6 +572,34 @@ describe "browser executor", ->
       budgets := result.budgets.map((entry: any) -> entry.op)
       (budgets.indexOf("act") < budgets.lastIndexOf("wait")) should eq true
 
+    context "when its timeout expires while the scenario is running", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        observed := event_observation<string> visitor.page, { kind: "request" }, "quick request"
+        expected := expectation observed, predicate<string>("matches", -> true), timeout: 20
+        slow := raw_action "slow scenario", async ->
+          await new Promise<void> (resolve) -> setTimeout resolve, 50
+          return
+        fake := create_fake_browser_driver {
+          observers: { "quick request": { value: "late", fire: "wait" } }
+        }
+        execution := create_case_execution 500
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 81, retry: 0 }, async (attempt) ->
+            prepared := await prepare_browser_run(
+              (-> scenario [visitor], visitor.page, [slow]), [expected], fake, attempt
+            )
+            settled_at := performance.now()
+            result := await settle_browser_run prepared, [expected]
+            { result, settle_elapsed: performance.now() - settled_at }
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "does not grant a fresh timeout after the observation window", (result: any) ->
+        result.result.pass should eq false
+        result.result.failures[0].error.code should eq "browser-expectation-timeout"
+        (result.settle_elapsed < 15) should eq true
+
     context "with a pending predicate", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
@@ -624,6 +715,46 @@ describe "browser executor", ->
         result.result.pass should eq true
         result.frozen_at_completion should eq false
         (result.elapsed >= 25 and result.elapsed < 200) should eq true
+
+    context "opened by a resource binding", ->
+      it := subject async ->
+        run := async (closes: any, fire: "wait" | "freeze") ->
+          visitor := visitor_plan "Alice"
+          response := resource_ref<object, "response"> "response", `bound ${fire} response`
+          observed := stream_observation<any[]>(
+            response, { kind: "response" }, `bound ${fire} stream`,
+            from_binding_window(response, closes)
+          )
+          expected := expectation observed,
+            predicate<any[]>("has one response", (values) -> values.length is 1), timeout: 100
+          capture := capture_action "response", response, atomic_action({ kind: "reload" })
+          fake := create_fake_browser_driver {
+            observers: { [observed.description]: { value: [], values: ["matched"], fire } }
+            captures: { [capture.description]: {} }
+          }
+          execution := create_case_execution 500
+          completion := await run_with_execution execution, ->
+            execution.run_attempt { ordinal: 82, retry: 0 }, async (attempt) ->
+              prepared := await prepare_browser_run(
+                (-> scenario [visitor], visitor.page, [capture]), [expected], fake, attempt
+              )
+              settle_started := performance.now()
+              result := await settle_browser_run prepared, [expected]
+              { result, settle_elapsed: performance.now() - settle_started }
+          await execution.run.close()
+          (completion.outcome as any).value
+        [
+          await run({ kind: "duration", for_ms: 30 }, "freeze")
+          await run({ kind: "first-match-or-deadline" }, "wait")
+        ]
+
+      it "waits the declared duration and closes immediately on the first match", (results: any[]) ->
+        duration := results.0
+        first := results.1
+        duration.result.pass should eq true
+        (duration.settle_elapsed >= 25) should eq true
+        first.result.pass should eq true
+        (first.settle_elapsed < 25) should eq true
 
   context "a state without a web-first assertion", ->
     it := subject async ->
@@ -806,6 +937,73 @@ describe "browser executor", ->
       unjudged.detail should eq "not judged: Action failed"
       result.transcript.filter((entry: any) -> entry.op is "assert" or entry.op is "read").length should eq 0
       result.reasons should eq ["failed"]
+
+  context "a browser action that fails before its case deadline", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      duplicate := target { kind: "role", role: "button", name: text_pattern("Save") }
+      expected := expectation(
+        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      fake := create_fake_browser_driver { target_counts: { [duplicate.description]: 2 } }
+      execution := create_case_execution 1_000, undefined, 100
+      started := performance.now()
+      try
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 88, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page,
+                [atomic_action { kind: "click", target: duplicate }])
+              expected, fake, attempt
+            )
+        {
+          elapsed: performance.now() - started
+          pass: (completion.outcome as any).value.pass
+          signal_aborted: execution.deadline.signal.aborted
+        }
+      finally
+        execution.abort()
+        await execution.run.close()
+
+    # A failure is reported when it happens, not when the case runs out of time. Waiting for
+    # the deadline to notice would make every failing browser case as slow as the timeout.
+    it "reports the failure well before the deadline", (result: any) ->
+      result.pass should eq false
+      result.signal_aborted should eq false
+      (result.elapsed < 250) should eq true
+
+  context "a successful browser action before its case deadline", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      save := target { kind: "role", role: "button", name: text_pattern("Save") }
+      expected := expectation(
+        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      fake := create_fake_browser_driver {
+        target_counts: { [save.description]: 1 }
+        assertions: { visible: [{ pass: true }] }
+      }
+      execution := create_case_execution 1_000, undefined, 100
+      started := performance.now()
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 89, retry: 0 }, (attempt) ->
+          execute_browser_matcher(
+            (-> scenario [visitor], visitor.page,
+              [atomic_action { kind: "click", target: save }])
+            expected, fake, attempt
+          )
+      elapsed := performance.now() - started
+      execution.abort()
+      await execution.run.close()
+      { elapsed, pass: (completion.outcome as any).value.pass }
+
+    it "remains fast", (result: any) ->
+      result.pass should eq true
+      (result.elapsed < 250) should eq true
 
   context "Settle aborted before it starts", ->
     it := subject async ->
@@ -1109,6 +1307,38 @@ describe "browser executor", ->
         two.cause.code should eq "browser-dialog-unexpected"
         zero.operations.filter((op: string) -> op is "dialog-dispose").length should eq 1
         two.operations.filter((op: string) -> op is "dialog-dispose").length should eq 1
+
+  context "a capture or dialog whose body reaches its deadline", ->
+    it := subject async ->
+      run := async (kind: "capture" | "dialog") ->
+        visitor := visitor_plan `timed ${kind}`
+        pending := raw_action "pending trigger", (-> new Promise<void> -> return)
+        fake: any .= undefined
+        action: any .= undefined
+        if kind is "capture"
+          popup := resource_ref<object, "page"> "page", "timed popup"
+          action = capture_action "popup", popup, pending, timeout_ms: 20
+          fake = create_fake_browser_driver { captures: { [action.description]: {} } }
+        else
+          action = handler_action "accept-dialog", pending, timeout_ms: 20
+          fake = create_fake_browser_driver { dialogs: { [action.description]: { count: 1 } } }
+        execution := create_case_execution 0
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 86, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, [action]), [], fake, attempt
+        execution.abort()
+        await execution.run.close()
+        {
+          failure: (completion.outcome as any).value.failure
+          disposals: fake.transcript.filter((entry: any) -> entry.op is `${kind}-dispose`).length
+        }
+      [await run("capture"), await run("dialog")]
+
+    it "always removes the one-shot listener after the timed-out body", (results: any[]) ->
+      results.map((result) -> result.failure.error.cause.code) should eq [
+        "browser-action-timeout", "browser-action-timeout"
+      ]
+      results.map((result) -> result.disposals) should eq [1, 1]
 
   context "a Prepare failure", ->
     it := subject async ->

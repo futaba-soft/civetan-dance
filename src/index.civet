@@ -982,15 +982,14 @@ run_body := (options: RunOptions): Promise<Summary> =>
         return if execution_stopped
         execution_stopped = true
         execution.abort()
-        # Bounded like every other cleanup the runner performs. A browser context that will
-        # not close is exactly the case this runs in, and waiting for it would hang the run.
+        # The scope bounds each entry independently. An outer deadline here would abandon an
+        # older entry while it was still running after a newer entry used the same allowance.
         try
-          for failure of await deadline(execution.close_attempts(), cleanup_limit, "cleanup")
+          for failure of await execution.close_attempts()
             fail "cleanup", new Error `${failure.label}: ${describe_error failure.error}`
             timed_out = true if failure.error instanceof CleanupTimeoutError
         catch e
           fail "cleanup", e
-          timed_out = true if e instanceof TimeoutError
         return
       settle := (phase: Phase) =>
         rest := pending
@@ -1158,7 +1157,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
   await walk root, [], [], [], [], [], -1, "", false, false
   # Run-owned resources outlive every case, but close before the module runtime does.
   try
-    for failure of await deadline(run_scope.close(), cleanup_limit, "close")
+    for failure of await run_scope.close()
       totals.runtime_errors++
       timed_out = true if failure.error instanceof CleanupTimeoutError
       emit {
@@ -1167,7 +1166,6 @@ run_body := (options: RunOptions): Promise<Summary> =>
       }
   catch error
     totals.runtime_errors++
-    timed_out = true if error instanceof TimeoutError
     emit { type: "runtime-error", phase: "close", message: describe_error error }
   # The spec files this run reached, so a snapshot file no case opened can be recognised.
   ran: string[] := []

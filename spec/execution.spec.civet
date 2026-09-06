@@ -287,6 +287,14 @@ describe "core execution capsule", ->
         result.timedOut should be true
         result.extras.join("\n") should include "cleanup did not finish within 20ms"
 
+    context "when several attempt cleanups each fit their entry limit", ->
+      it := subject async ->
+        run := await successful_node_script "spec/.fixtures/execution/attempt-cleanup-sequence.mjs"
+        JSON.parse run.stdout
+
+      it "finishes every entry before finalize even when their total exceeds one limit", (order) ->
+        order should eq ["newer", "older", "finalize"]
+
     context "when timed-out work overlaps the next run", ->
       it := subject async ->
         run := await successful_node_script "spec/.fixtures/execution/stray-context.mjs"
@@ -302,6 +310,16 @@ describe "core execution capsule", ->
 
     it "runs after all case cleanup and before finalize", (order) ->
       order should eq ["after", "run cleanup", "finalize"]
+
+    context "when several run cleanups each fit their entry limit", ->
+      it := subject async ->
+        run := await successful_node_script "spec/.fixtures/execution/run-cleanup-sequence.mjs"
+        JSON.parse run.stdout
+
+      it "finishes every entry without an outer scope timeout", (result) ->
+        result.order should eq ["newer", "older", "finalize"]
+        result.runtimeErrors should eq 0
+        result.closeErrors should eq 0
 
     context "when run cleanup fails", ->
       it := subject async ->
