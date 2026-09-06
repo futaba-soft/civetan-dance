@@ -135,6 +135,25 @@ export class BrowserExecutorDiagnostic extends Error
     @code = code
     @abandoned = abandoned
 
+/**
+ * How long work gets to stop of its own accord once its own deadline has passed.
+ *
+ * A backend handed a budget stops on it, within a tick of when this gives up waiting. Long
+ * enough to see that happen, short enough that work which ignores its budget is still called
+ * what it is.
+ */
+STOPPING_GRACE_MS := 25
+
+stopped_within := (work: Promise<unknown>, ms: number): Promise<boolean> =>
+  # Either way it settled; only whether it did is the question here.
+  done := work.then((=> true), (=> true))
+  let timer: ReturnType<typeof setTimeout>
+  Promise.race [
+    done.finally => clearTimeout timer
+    new Promise<boolean> (resolve) =>
+      timer = setTimeout((() => resolve(false)), ms)
+  ]
+
 await_owned := async <T>(
   body: () => Awaitable<T>, deadline: Deadline, what: string,
   code = "browser-expectation-timeout"
@@ -159,6 +178,13 @@ await_owned := async <T>(
     return
   try
     await Promise.race [work, aborted, timed]
+  catch error
+    throw error unless error instanceof BrowserExecutorDiagnostic and error.abandoned
+    # The backend was given this same budget, so it is stopping too. Wait a moment to see it
+    # stop before saying it is still running: an event that never arrived is the ordinary
+    # browser failure, and calling it stray work would cost the rest of the file.
+    throw error unless await stopped_within work, STOPPING_GRACE_MS
+    throw new BrowserExecutorDiagnostic code, `${what} ran out of time`
   finally
     # Both in the finally, so the listener and the timer go whichever of the three wins.
     deadline.signal.removeEventListener "abort", on_abort! if on_abort

@@ -14,7 +14,7 @@ import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
 import {
   browse, by_css, download_ref, have_filename, have_json, have_status, have_title,
-  match_screenshot, remain_hidden, response_ref,
+  match_screenshot, remain_hidden, response_ref, send_request,
 } from "../dist/browser-vocabulary.js"
 
 # Fix request A TDD list:
@@ -1707,3 +1707,30 @@ describe "an expectation that has to hold for a while", ->
   it "fails when what it forbids happens inside the window", (out: any) ->
     out.result.pass should eq false
     out.result.failures.0.error.message should include "stopped satisfying"
+
+
+# Full-review regression: an event that never arrives is the ordinary browser failure, and the
+# backend is handed the same budget the executor bounds it with. Both stop at the same instant
+# and the outer bound wins, which used to mark as still running work that had in fact stopped —
+# so the case could not be reported and its file lost every case after it.
+describe "an event that never arrives", ->
+  it := subject async ->
+    visitor := visitor_plan "Alice"
+    expected := send_request { method: "POST", url: "/never" }
+    fake := create_fake_browser_driver {
+      observers: { "send_request POST /never": { value: undefined, fire: "never" } }
+    }
+    execution := create_case_execution 150
+    completion := await run_with_execution execution, ->
+      execution.run_attempt { ordinal: 94, retry: 0 }, (attempt) ->
+        execute_browser_matcher(
+          (-> scenario [visitor], visitor.page, []), expected, fake, attempt, "positive"
+        )
+    await execution.run.close()
+    completion
+
+  it "says what did not arrive, and leaves nothing running", (out: any) ->
+    out.outcome.value.pass should eq false
+    # The backend owns the waiting, so it is the backend that says what it was waiting for.
+    out.outcome.value.failures.0.error.message should include "did not match in time"
+    out.quiescent should eq true

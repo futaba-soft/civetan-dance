@@ -412,12 +412,41 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
                 (scripted.fire is "arm" and actual_mode is "after-binding")
               return
             fire() if scripted.fire is "arm" and actual_mode is not "after-binding"
+            # The contract hands `wait` a budget because only the backend can stop its own
+            # waiting, and a fake that returns the bare promise cannot be held to that. It
+            # also hid the difference the executor needs: an event that never arrived, where
+            # the backend stopped too, against work that is genuinely still running.
             wait := (wait_budget: OperationBudget): Promise<T> =>
               ensure_attempt_open "wait for observer"
               remember_budget "wait", wait_budget
               can_fire := actual_mode is not "after-binding" or binding_seen
               fire() if can_fire and (scripted.fire ?? "wait") is "wait"
-              result
+              timeout := wait_budget.timeout_ms
+              signal := wait_budget.signal
+              return result if timeout is undefined and not signal
+              new Promise<T> (resolve, reject) =>
+                done .= false
+                timer: ReturnType<typeof setTimeout> | undefined .= undefined
+                give_up := (why: string): void =>
+                  return if done
+                  done = true
+                  clearTimeout timer if timer is not undefined
+                  signal?.removeEventListener "abort", aborted
+                  reject new BrowserDriverDiagnostic("browser-observation-timeout",
+                    `${description} ${why}`)
+                  return
+                aborted := (): void => give_up "was abandoned before it matched"
+                timer = setTimeout (=> give_up "did not match in time"), timeout if
+                  timeout is not undefined
+                signal?.addEventListener "abort", aborted, once: true
+                result.then (value) =>
+                  return if done
+                  done = true
+                  clearTimeout timer if timer is not undefined
+                  signal?.removeEventListener "abort", aborted
+                  resolve value
+                  return
+                return
             freeze := (): Promise<T> =>
               ensure_attempt_open "freeze observer"
               transcript.push { op: "freeze", observation: description }
