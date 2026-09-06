@@ -1734,3 +1734,27 @@ describe "an event that never arrives", ->
     # The backend owns the waiting, so it is the backend that says what it was waiting for.
     out.outcome.value.failures.0.error.message should include "did not match in time"
     out.quiescent should eq true
+
+# Equality is the core's, and it already knows what two values being the same means. Comparing
+# the two JSON texts instead made key order a failure — an order no server promises — while
+# letting through the things a text comparison cannot see.
+describe "a JSON body", ->
+  judged := async (actual: unknown, expected: unknown) ->
+    runtime := { get: -> ({ json: async -> actual }) } as any
+    await (have_json(expected, in: response_ref "save") as any).run runtime, "positive"
+
+  context "with its keys in another order", ->
+    it := subject async -> await judged { b: 2, a: 1 }, { a: 1, b: 2 }
+    it "is the same body", (result: any) -> result.pass should eq true
+
+  context "with a different value", ->
+    it := subject async -> await judged { a: 1, b: 3 }, { a: 1, b: 2 }
+    it "is not", (result: any) ->
+      result.pass should eq false
+      result.actual should eq { a: 1, b: 3 }
+      result.expected should eq { a: 1, b: 2 }
+
+  context "nested", ->
+    it := subject async ->
+      await judged { outer: { y: [1, 2], x: 1 } }, { outer: { x: 1, y: [1, 2] } }
+    it "is compared all the way down", (result: any) -> result.pass should eq true
