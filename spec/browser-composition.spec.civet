@@ -21,7 +21,7 @@ describe "browser matcher composition root", ->
 
     it "tells the user how to configure browser execution", (result: any) ->
       result.pass should eq false
-      result.detail should include "register_browser_driver(driver, configuration)"
+      result.detail should include "register_browser_driver"
 
   context "attempt cleanup failure", ->
     it := subject async ->

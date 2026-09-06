@@ -25,7 +25,7 @@ import {
   type ResolvedTarget, type ResourceRegistry, type RunScope,
 } from "./browser-driver.civet"
 import { mkdir, writeFile } from "node:fs/promises"
-import { dirname } from "node:path"
+import { dirname, relative } from "node:path"
 import { recording_for } from "./snapshot.civet"
 
 /** Playwright's own names, referenced as types only. */
@@ -71,7 +71,7 @@ load_playwright := async (): Promise<{ playwright: Playwright, expect: Expect }>
     expect = (await import("playwright/test")).expect
   catch cause
     throw new BrowserDriverDiagnostic "browser-playwright-missing",
-      `the Playwright backend needs the playwright package: ${INSTALL}`, { cause }
+      `playwright is not installed; run \`${INSTALL}\``, { cause }
   { playwright, expect }
 
 MISSING_EXECUTABLE := /Executable doesn't exist|please run the following command/i
@@ -83,7 +83,7 @@ launched := async (playwright: Playwright, name: BrowserName, headless: boolean)
     message := cause instanceof Error ? cause.message : String cause
     if MISSING_EXECUTABLE.test message
       throw new BrowserDriverDiagnostic "browser-executable-missing",
-        `playwright has no ${name} to launch: ${DOWNLOAD} ${name}`, { cause }
+        `${name} is not installed; run \`${DOWNLOAD} ${name}\``, { cause }
     throw new BrowserDriverDiagnostic "browser-launch-failed",
       `playwright could not launch ${name}: ${message}`, { cause }
 
@@ -182,7 +182,7 @@ type Scope = Page | Locator
 
 unsupported := (what: string): never =>
   throw new BrowserDriverDiagnostic "browser-playwright-unsupported",
-    `the Playwright driver does not carry ${what} yet; reach it through raw_playwright_action`
+    `${what} is not supported; reach it with raw_playwright_action`
 
 locator_of := (scope: Scope, recipe: TargetRecipe): Locator =>
   if recipe.kind is "role"
@@ -900,7 +900,9 @@ attempt_driver := (
     root := settings.artifacts ?? "node_modules/.cache/civetan/browser"
     artifact_path := (name: string): string =>
       browser_artifact_path root, {
-        file: artifact_owner.file, path: artifact_owner.path, attempt: attempt.identity.ordinal
+        # Relative, so an artifact path names a spec rather than the machine that ran it.
+        file: relative(process.cwd(), artifact_owner.file)
+        path: artifact_owner.path, attempt: attempt.identity.ordinal
         ordinal: ordinal++, project: attempt.identity.project
       }, name
     failed := reason is not "passed"

@@ -392,8 +392,10 @@ export documentation := (out: Out, style: Style): Reporter =>
         return false unless steps.length
         out.line `${p}  ${heading}`
         for step of steps
+          # Named rather than counted: several skipped expectations printed the same
+          # sentence several times, and which ones went unjudged was the part that mattered.
           text := if step.id.startsWith("expectation-") and step.status is "skipped"
-            "remaining expectations were not judged"
+            `${step.text}  (not judged)`
           else
             step.text
           out.line `${p}    ${symbol step} ${cut text, STEP_ROOM}`

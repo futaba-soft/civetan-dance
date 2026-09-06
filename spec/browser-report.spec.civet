@@ -79,7 +79,7 @@ describe "browser failure documentation", ->
     text should include "When\n    ✓ visit \"/dashboard\""
     text should include "✗ click button \"Save\"\n        strict target matched 2 elements"
     text should include "Then\n    ○ request POST /api/save"
-    text should include "- remaining expectations were not judged"
+    text should include "- show Saved  (not judged)"
     text should include "Artifacts\n    screenshot     .civetan/artifacts/save.png"
     text should include "trace          .civetan/artifacts/save-trace.zip"
     text should include "aria-snapshot  .civetan/artifacts/save-aria.txt"

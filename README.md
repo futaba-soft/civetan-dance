@@ -132,19 +132,9 @@ concurrency settings.
 
 ## Browser testing
 
-Specs that drive a browser are written the same way, with Playwright behind them:
-
-```coffee
-it := subject ->
-  visitor().does
-    visit "/profile"
-    click button "Save"
-
-it should show text exactly: "Saved"
-```
-
-The words come from `civetan-dance/browser`, `playwright` is an optional peer dependency, and
-`--browser chromium` picks what runs them. See [Browser testing](docs/browser-testing.md).
+Browser specs are written the same way, with the vocabulary from `civetan-dance/browser` and
+Playwright behind it. `npx civetan spec --browser chromium` runs them. See
+[Browser testing](docs/browser-testing.md).
 
 ## Documentation
 
