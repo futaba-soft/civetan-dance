@@ -11,6 +11,23 @@ export interface BrowserDriverRegistrationHandle
 
 registrations: BrowserDriverRegistration[] := []
 
+/**
+ * What the run says about the browser, over what a setup module said.
+ *
+ * Which browser answers is the run's to decide, the same way the module adapter is. A named
+ * matrix is the setup's, but `--headed` and `--browser` are the run's, and a matrix that
+ * ignored them left the flags doing nothing at all.
+ */
+overrides: Partial<BrowserRunConfiguration> .= {}
+
+export set_browser_overrides := (values: Partial<BrowserRunConfiguration>): void =>
+  overrides = { ...values }
+  return
+
+overridden := (registration: BrowserDriverRegistration): BrowserDriverRegistration =>
+  return registration unless Object.keys(overrides).length
+  { ...registration, configuration: Object.freeze { ...registration.configuration, ...overrides } }
+
 export register_browser_driver := (
   driver: BrowserDriver, configuration: BrowserRunConfiguration
 ): BrowserDriverRegistrationHandle =>
@@ -52,9 +69,9 @@ validated := (): BrowserDriverRegistration[] =>
     if seen.has registration.project!
       throw new Error `browser project ${JSON.stringify registration.project} is registered more than once`
     seen.add registration.project!
-  return named if named.length
+  return named.map overridden if named.length
   last := found.-1
-  last ? [last] : []
+  last ? [overridden last] : []
 
 /** @internal Project identities in registration order, after applying a CLI selector. */
 export browser_project_names := (selected?: string): (string | undefined)[] =>

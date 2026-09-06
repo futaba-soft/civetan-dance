@@ -210,3 +210,20 @@ describe "a backend's own message", ->
 
     it "keeps the source-line label when the story never reached its expectations", (text) ->
       text should include "Then"
+
+
+# A matrix runs the same case once per project. Two lines that read identically leave a reader
+# unable to tell which browser, viewport or locale produced which.
+describe "a case that ran under a project", ->
+  under := (project: string, status: "passed" | "failed") => ({
+    ...failed, project, status
+    ...(status is "passed" ? { failure: undefined } : {})
+  }) as CaseEvent
+
+  context "when it failed", ->
+    it := subject -> lines_for(under "mobile", "failed").join "\n"
+    it "says which one", (text) -> text should include "✗ saves [mobile]"
+
+  context "when it passed", ->
+    it := subject -> lines_for(under "chromium", "passed").join "\n"
+    it "says which one there too", (text) -> text should include "✓ saves [chromium]"

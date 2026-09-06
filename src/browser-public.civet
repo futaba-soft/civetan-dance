@@ -53,7 +53,7 @@ export {
 
 # Registering a backend is how a project says which browser its specs run in. The Playwright
 # one is the only backend that ships; a project may register another that meets the contract.
-export { register_browser_driver } from "./browser-composition.civet"
+export { register_browser_driver, set_browser_overrides } from "./browser-composition.civet"
 export { create_playwright_driver } from "./browser-playwright.civet"
 
 export type { Visitor } from "./browser-vocabulary.civet"

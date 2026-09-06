@@ -2,6 +2,10 @@ import { describe, given, subject, should, eq, include, include_properties,
          have_length } from "#civetan"
 import { workspace, once } from "./support.civet"
 import { visitor_plan } from "../dist/browser-ir.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import {
+  browser_registration, register_browser_driver, set_browser_overrides,
+} from "../dist/browser-registry.js"
 import { create_case_execution } from "../dist/execution.js"
 import { allocate_browser_attempt } from "../dist/browser-driver.js"
 import { create_playwright_run_driver } from "../dist/browser-playwright.js"
@@ -119,3 +123,26 @@ describe "Playwright project context settings", ->
       permissions: ["clipboard-read"]
       storageState: { cookies: [], origins: [] }
     }
+
+# Which browser answers is the run's to decide, the same way the module adapter is. A named
+# matrix belongs to the setup module, but `--headed` and `--browser` belong to the command, and
+# a matrix that ignored them left both flags doing nothing at all.
+describe "the run's browser flags against a setup's matrix", ->
+  it := subject ->
+    handles := [
+      register_browser_driver create_fake_browser_driver(),
+        { project: "desktop", browser: "chromium", headless: true }
+      register_browser_driver create_fake_browser_driver(),
+        { project: "mobile", browser: "chromium", headless: true }
+    ]
+    try
+      set_browser_overrides { headless: false, browser: "firefox" }
+      chosen := browser_registration "mobile"
+      { headless: chosen!.configuration.headless, browser: chosen!.configuration.browser,
+        project: chosen!.project }
+    finally
+      set_browser_overrides {}
+      handle.cancel() for handle of handles
+
+  it "reaches the project the run selected", (chosen: any) ->
+    chosen should eq { headless: false, browser: "firefox", project: "mobile" }
