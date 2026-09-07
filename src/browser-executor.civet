@@ -2,14 +2,15 @@ import type { Awaitable } from "./matcher.civet"
 import {
   type Action, type AllOfExpectation, type BrowserURLPattern, type CapturePopupFilter,
   type CaptureResponseFilter, type Expectation, type Observation, type ObservedExpectation,
-  type Scenario, type ScopeRecipe,
-  browser_base_url, resolve_url_pattern, scenario_default_page, type SourceSpan, type Target,
+  type ResourceRef, type Scenario, type ScopeRecipe,
+  browser_base_url, resolve_url_pattern, scenario_default_page, scope_description,
+  type SourceSpan, type Target,
 } from "./browser-ir.civet"
 import {
   acquire_browser_run, allocate_browser_attempt, DEFAULT_BROWSER_RUN_CONFIGURATION,
   type ArmedObserver, type BrowserAttemptDriver,
   type BrowserAttachment, type BrowserDriver, type BrowserRunConfiguration, type ExpectedResourceBinding,
-  type DriverAssertion, type ResolvedTarget, type ResourceRegistry,
+  type DriverAssertion, type RawBrowserRuntime, type ResolvedTarget, type ResourceRegistry,
 } from "./browser-driver.civet"
 import {
   current_execution, ExecutionDeadlineReached, is_owned_allocation_timeout,
@@ -32,6 +33,8 @@ export interface PreparedRun
   readonly registry: ResourceRegistry
   readonly observers: ReadonlyMap<Observation<unknown>, ArmedObserver<unknown>>
   readonly frozen: ReadonlyMap<Observation<unknown>, Promise<unknown>>
+  /** Event/stream scopes found unbound at the exact end of Run. */
+  readonly unbound: ReadonlyMap<Observation<unknown>, unknown>
   readonly deadlines: ReadonlyMap<Expectation<any>, Deadline>
   readonly scenario_completed_at: number
   readonly steps: readonly BrowserStepRecord[]
@@ -41,6 +44,81 @@ export interface PreparedRun
 
 export type ScenarioThunk = () => Awaitable<Scenario>
 export type BrowserExpectationMatcher = Expectation<any> | AllOfExpectation
+
+/**
+ * Validate only references this attempt can reach. Module-level declarations may reuse names;
+ * one attempt may not, because reports and fake scripts would otherwise name two identities the
+ * same way. Re-visiting one ID is ordinary graph traversal and remains legal.
+ */
+validate_resource_names := (
+  planned: Scenario, expectations: readonly Expectation<any>[]
+): void =>
+  visited := new Set<symbol>
+  named := new Map<string, ResourceRef<unknown>>
+  add := (ref: ResourceRef<unknown>): void =>
+    return if visited.has ref.id
+    visited.add ref.id
+    unless typeof ref.label is "string" and ref.label.trim().length
+      throw new BrowserExecutorDiagnostic "browser-resource-name-empty",
+        `${ref.kind} resource needs a non-empty label`
+    key := `${ref.kind}\u0000${ref.label}`
+    previous := named.get key
+    if previous and previous.id is not ref.id
+      shown := `${ref.kind} ${JSON.stringify ref.label}`
+      throw new BrowserExecutorDiagnostic "browser-resource-name-duplicate",
+        `${shown} names two different resources in one attempt; reuse the same ResourceRef ` +
+        "for one resource, or give separate resources different labels"
+    named.set key, ref
+    return
+  add_scope := (scope: ScopeRecipe): void =>
+    return if scope.kind is "scenario-default"
+    if scope.kind is "resource"
+      add scope.ref
+      return
+    add_scope scope.parent
+    return
+  add_target := (selected: Target): void => add_scope selected.scope
+  add_action := (action: Action): void =>
+    if action.kind is "atomic"
+      command := action.command
+      if command.kind is "click" or command.kind is "check" or command.kind is "uncheck" or
+          command.kind is "hover" or command.kind is "fill" or command.kind is "select" or
+          command.kind is "press" or command.kind is "upload"
+        add_target command.target
+      else if command.kind is "drag"
+        add_target command.from
+        add_target command.to
+      return
+    if action.kind is "capture"
+      add action.owner
+      add action.ref
+      add_action action.trigger
+      return
+    if action.kind is "handler"
+      add_action action.trigger
+      return
+    if action.kind is "raw"
+      action.outputs.forEach add
+    return
+  for visitor of planned.visitors
+    add visitor.ref
+    add visitor.context
+    add visitor.page
+  add planned.primary
+  planned.actions.forEach add_action
+  for expected of expectations
+    if expected.expectation_kind is "raw"
+      expected.resources.forEach add
+      expected.targets.forEach add_target
+    else
+      observation := expected.observation
+      scope := observation.scope
+      if scope.kind is "target"
+        add_target scope.target
+      else
+        add scope.ref
+      add observation.window.ref if observation.window.kind is "from-binding"
+  return
 
 validate_scenario_urls := (
   planned: Scenario, expectations: readonly Expectation<any>[], configuration: BrowserRunConfiguration
@@ -342,7 +420,8 @@ action_target := (action: Action, scenario: Scenario): string | undefined =>
 
 observation_target := (observation: Observation<unknown>): string =>
   scope := observation.scope
-  scope.kind is "target" ? scope.target.description : scope.ref.label
+  scope.kind is "target" ? scope.target.description :
+    scope_description({ kind: "resource", ref: scope.ref } as ScopeRecipe)
 
 /**
  * Let time pass, and stop the moment the case does.
@@ -494,6 +573,7 @@ export prepare_browser_run := async (
   planned := await execution.with_stage "plan", => subject()
   unless planned?.family is "scenario"
     throw new Error "browser subject must return a Scenario"
+  validate_resource_names planned, expectations
   expected_bindings: ExpectedResourceBinding[] := []
   collect_bindings := (action: Action): void =>
     if action.kind is "capture"
@@ -521,6 +601,7 @@ export prepare_browser_run := async (
   failure: PreparedRun["failure"] .= undefined
   observers := new Map<Observation<unknown>, ArmedObserver<unknown>>
   frozen := new Map<Observation<unknown>, Promise<unknown>>
+  unbound := new Map<Observation<unknown>, unknown>
   expectation_deadlines := new Map<Expectation<any>, Deadline>
   await execution.with_stage "prepare", async =>
     observer_index .= 0
@@ -629,7 +710,23 @@ export prepare_browser_run := async (
         outputs := action.outputs
         deadline := action_deadline
         runtime := allocation.driver.raw_runtime allocation.registry, { page, context, outputs, deadline }
-        await await_owned (=> action.run runtime), action_deadline, action.description,
+        bind_allowed .= true
+        action_runtime: RawBrowserRuntime := {
+          ...runtime
+          bind: <T>(ref: ResourceRef<T>, value: T): void =>
+            unless bind_allowed
+              throw new BrowserExecutorDiagnostic "browser-raw-bind-expired",
+                `raw action ${JSON.stringify action.description} cannot bind ${ref.kind} ` +
+                `${JSON.stringify ref.label} after its callback has settled`
+            runtime.bind ref, value
+            return
+        }
+        run_callback := async (): Promise<unknown> =>
+          try
+            await action.run action_runtime
+          finally
+            bind_allowed = false
+        await await_owned run_callback, action_deadline, action.description,
           "browser-action-timeout"
         return
       if action.kind is "runtime-mutation"
@@ -708,6 +805,22 @@ export prepare_browser_run := async (
         failure = { step, error }
       index++
     return
+  # Prepare may arm against an ancestor before a captured resource exists. Run completion is
+  # the first honest boundary at which that resource must exist, and it comes before any
+  # scenario-complete stream is frozen. Keep the verdict per observation so one missing
+  # resource does not make unrelated all_of members unjudgeable.
+  unless failure
+    for expected of expectations
+      continue if expected.expectation_kind is "raw"
+      observation := expected.observation as Observation<unknown>
+      continue if observation.temporal is "state"
+      scope := observation.scope
+      continue unless scope.kind is "resource"
+      unless allocation.registry.has scope.ref
+        try
+          allocation.registry.get scope.ref
+        catch error
+          unbound.set observation, error
   scenario_completed_at := performance.now()
   for expected of expectations
     continue if expected.expectation_kind is "raw"
@@ -716,6 +829,7 @@ export prepare_browser_run := async (
     window := observation.window
     closes_at_scenario := window.kind is "scenario-stream" or
       (window.kind is "from-binding" and window.closes.kind is "scenario-complete")
+    continue if unbound.has observation
     if closes_at_scenario
       observer := observers.get observation
       if observer
@@ -733,7 +847,7 @@ export prepare_browser_run := async (
     allocation.settled outcome
     return
   {
-    scenario: planned, attempt: allocation.driver, registry: allocation.registry, observers, frozen,
+    scenario: planned, attempt: allocation.driver, registry: allocation.registry, observers, frozen, unbound,
     scenario_completed_at, steps, attachments: allocation.attachments, failure, settled,
     deadlines: expectation_deadlines
   }
@@ -832,6 +946,7 @@ export settle_browser_run := async (
             status: "passed", source, target }
           return { step }
         observation := expected.observation
+        throw prepared.unbound.get(observation) if prepared.unbound.has observation
         if polarity is "complement" and expected.negation.kind is "refused"
           throw new BrowserExecutorDiagnostic "browser-negation-refused", expected.negation.reason
         if observation.temporal is "state"

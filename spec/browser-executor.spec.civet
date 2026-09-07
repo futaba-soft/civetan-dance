@@ -92,6 +92,12 @@ import {
 # [x] URL preflight happens before driver allocation
 # [x] fake default-page and nested-popup captures inherit the owning context base
 # [x] fake mutation transcripts distinguish route outcomes and clock operations
+# Review hardening TDD list:
+# [x] event/stream observations decide bound vs unbound immediately after Run, before wait/freeze
+# [x] one unbound expectation fails at settle without making unrelated all_of members unjudgeable
+# [x] action failure skips expectations without an additional unbound-resource diagnostic
+# [x] raw bind authority expires when the returned Awaitable settles
+# [x] planning rejects all reachable duplicate/empty resource names before allocation
 
 # Fix request B TDD list:
 # [x] 1. action local timeout races resolve / act / mutate awaits
@@ -1046,29 +1052,41 @@ describe "browser executor", ->
       state := state_observation<boolean> missing, { kind: "visible" }, "missing button visibility"
       expected := expectation state, predicate<boolean>("visible", -> true),
         driver_assertion: { kind: "visible" }
+      response := resource_ref<object, "response"> "response", "never bound after action failure"
+      event := event_observation<string>(
+        response, { kind: "response" }, "event skipped after action failure",
+        from_binding_window(response, { kind: "first-match-or-deadline" })
+      )
+      event_expected := expectation event, predicate<string>("arrived", -> true)
       fake := create_fake_browser_driver {
         target_counts: { [missing.description]: 0 }
         assertions: { visible: [{ pass: false }] }
+        observers: { "event skipped after action failure": { value: "unused", fire: "binding" } }
       }
       execution := create_case_execution 1_000
       completion := await run_with_execution execution, ->
         execution.run_attempt { ordinal: 28, retry: 0 }, async (attempt) ->
           prepared := await prepare_browser_run(
             (-> scenario [visitor], visitor.page, [atomic_action { kind: "click", target: missing }])
-            [expected], fake, attempt
+            [expected, event_expected], fake, attempt
           )
-          result := await settle_browser_run prepared, [expected]
-          { result, transcript: fake.transcript, reasons: fake.artifact_reasons }
+          result := await settle_browser_run prepared, [expected, event_expected]
+          { result, transcript: fake.transcript, budgets: fake.budgets,
+            reasons: fake.artifact_reasons }
       await execution.run.close()
       (completion.outcome as any).value
 
     it "keeps the action as root cause and does not judge state", (result: any) ->
       result.result.pass should eq false
       result.result.failures should eq []
-      unjudged := result.result.steps.find((step: any) -> step.kind is "expectation")
-      unjudged.status should eq "skipped"
-      unjudged.detail should eq "not judged: Action failed"
+      unjudged := result.result.steps.filter((step: any) -> step.kind is "expectation")
+      unjudged.map((step: any) -> step.status) should eq ["skipped", "skipped"]
+      unjudged.map((step: any) -> step.detail) should eq [
+        "not judged: Action failed", "not judged: Action failed"
+      ]
       result.transcript.filter((entry: any) -> entry.op is "assert" or entry.op is "read").length should eq 0
+      result.transcript.filter((entry: any) -> entry.op is "freeze") should eq []
+      result.budgets.filter((entry: any) -> entry.op is "wait") should eq []
       result.reasons should eq ["failed"]
 
   context "a browser action that fails before its case deadline", ->
@@ -1201,6 +1219,185 @@ describe "browser executor", ->
         result.completion.outcome.status should eq "rejected"
         result.completion.outcome.reason.message.includes("stage plan") should eq true
         result.transcript should eq []
+
+    context "with two reachable resources that have the same kind and label", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        first := resource_ref<object, "page"> "page", "receipt"
+        second := resource_ref<object, "page"> "page", "receipt"
+        actions := [
+          raw_action("declare first receipt", (-> return), outputs: [first])
+          raw_action("declare second receipt", (-> return), outputs: [second])
+        ]
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 500
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 48, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, actions), [], fake, attempt
+        await execution.run.close()
+        { completion, transcript: fake.transcript }
+
+      it "rejects the ambiguous name before allocation", (result: any) ->
+        result.completion.outcome.reason.code should eq "browser-resource-name-duplicate"
+        result.completion.outcome.reason.message should include 'page "receipt"'
+        result.transcript should eq []
+
+    context "with duplicate resources referenced only by raw-backed canonical expectations", ->
+      it := subject async ->
+        visitor := visitor_plan "expectation resources"
+        first := response_ref "save"
+        second := response_ref "save"
+        expectations := [have_status(200, in: first), have_json({}, in: second)]
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 500
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 49, retry: 0 }, (attempt) ->
+            prepare_browser_run(
+              (-> scenario([visitor], visitor.page, [])), expectations, fake, attempt
+            )
+        await execution.run.close()
+        { completion, transcript: fake.transcript }
+
+      it "keeps the referenced resources in the plan graph and rejects them before allocation", (result: any) ->
+        result.completion.outcome.reason.code should eq "browser-resource-name-duplicate"
+        result.completion.outcome.reason.message should include 'response "save"'
+        result.transcript should eq []
+
+    context "resource reachability and identity exceptions", ->
+      it := subject async ->
+        duplicate := (kind: any, label: string) -> [
+          resource_ref(kind, label), resource_ref(kind, label)
+        ]
+        cases: { name: string, plan: () => { scenario: any, expectations: any[] } }[] := []
+        cases.push { name: "visitor identity", plan: ->
+          [first, second] := duplicate "visitor", "shared visitor"
+          alice := visitor_plan "visitor-id-a", ref: first
+          bob := visitor_plan "visitor-id-b", ref: second
+          { scenario: scenario([alice, bob], alice.page, []), expectations: [] }
+        }
+        cases.push { name: "visitor context", plan: ->
+          [first, second] := duplicate "context", "shared context"
+          alice := visitor_plan "visitor-context-a", context: first
+          bob := visitor_plan "visitor-context-b", context: second
+          { scenario: scenario([alice, bob], alice.page, []), expectations: [] }
+        }
+        cases.push { name: "visitor page", plan: ->
+          [first, second] := duplicate "page", "shared visitor page"
+          alice := visitor_plan "visitor-page-a", page: first
+          bob := visitor_plan "visitor-page-b", page: second
+          { scenario: scenario([alice, bob], alice.page, []), expectations: [] }
+        }
+        cases.push { name: "capture output and raw output", plan: ->
+          visitor := visitor_plan "action-output"
+          [first, second] := duplicate "response", "save"
+          capture := capture_action "response", first, atomic_action({ kind: "reload" })
+          raw := raw_action "declare other save", (-> return), outputs: [second]
+          { scenario: scenario([visitor], visitor.page, [capture, raw]), expectations: [] }
+        }
+        cases.push { name: "capture owners", plan: ->
+          visitor := visitor_plan "action-owner"
+          [first, second] := duplicate "page", "owner"
+          one := resource_ref<object, "response"> "response", "owner result one"
+          two := resource_ref<object, "response"> "response", "owner result two"
+          actions := [
+            capture_action("response", one, atomic_action({ kind: "reload" }), in: first)
+            capture_action("response", two, atomic_action({ kind: "reload" }), in: second)
+          ]
+          { scenario: scenario([visitor], visitor.page, actions), expectations: [] }
+        }
+        cases.push { name: "page target scopes", plan: ->
+          visitor := visitor_plan "page-target"
+          [first, second] := duplicate "page", "target owner"
+          child := -> target { kind: "role", role: "button" }, description: "button"
+          actions := [
+            atomic_action { kind: "click", target: within(first, child()) }
+            atomic_action { kind: "click", target: within(second, child()) }
+          ]
+          { scenario: scenario([visitor], visitor.page, actions), expectations: [] }
+        }
+        cases.push { name: "frame target scopes", plan: ->
+          visitor := visitor_plan "frame-target"
+          [first, second] := duplicate "frame", "target frame"
+          child := -> target { kind: "role", role: "button" }, description: "button"
+          actions := [
+            atomic_action { kind: "click", target: within(first, child()) }
+            atomic_action { kind: "click", target: within(second, child()) }
+          ]
+          { scenario: scenario([visitor], visitor.page, actions), expectations: [] }
+        }
+        cases.push { name: "observation scope and from-binding", plan: ->
+          visitor := visitor_plan "observation"
+          [first, second] := duplicate "response", "observed save"
+          observed := event_observation<string>(
+            first, { kind: "response" }, "save event",
+            from_binding_window(second, { kind: "first-match-or-deadline" })
+          )
+          expected := expectation observed, predicate<string>("arrived", -> true)
+          { scenario: scenario([visitor], visitor.page, []), expectations: [expected] }
+        }
+        cases.push { name: "raw expectation target scopes", plan: ->
+          visitor := visitor_plan "expectation-target"
+          [first, second] := duplicate "page", "screenshot owner"
+          child := -> target { kind: "css", selector: "main" }, description: "main"
+          expectations := [
+            match_screenshot("first", in: within(first, child()))
+            match_screenshot("second", in: within(second, child()))
+          ]
+          { scenario: scenario([visitor], visitor.page, []), expectations }
+        }
+        results: any[] := []
+        for [ordinal, entry] of cases.entries()
+          made := entry.plan()
+          fake := create_fake_browser_driver()
+          execution := create_case_execution 500
+          completion := await run_with_execution execution, ->
+            execution.run_attempt { ordinal: 60 + ordinal, retry: 0 }, (attempt) ->
+              prepare_browser_run (-> made.scenario), made.expectations, fake, attempt
+          await execution.run.close()
+          results.push {
+            name: entry.name, code: (completion.outcome as any).reason?.code,
+            transcript: fake.transcript
+          }
+        results
+
+      it "checks visitors, action refs, target scopes, and observation windows", (results: any[]) ->
+        results.map((result) -> result.name) should eq [
+          "visitor identity", "visitor context", "visitor page",
+          "capture output and raw output", "capture owners",
+          "page target scopes", "frame target scopes", "observation scope and from-binding"
+          "raw expectation target scopes"
+        ]
+        results.map((result) -> result.code) should eq Array(results.length).fill(
+          "browser-resource-name-duplicate"
+        )
+        results.every((result) -> result.transcript.length is 0) should eq true
+
+    context "empty labels and repeated identities", ->
+      it := subject async ->
+        run := async (label: string, refs: any[]) ->
+          visitor := visitor_plan label
+          actions := refs.map((ref, index) ->
+            raw_action(`declare ${index}`, (-> return), outputs: [ref]))
+          fake := create_fake_browser_driver()
+          execution := create_case_execution 500
+          completion := await run_with_execution execution, ->
+            execution.run_attempt { ordinal: 70, retry: 0 }, (attempt) ->
+              prepare_browser_run (-> scenario([visitor], visitor.page, actions)), [], fake, attempt
+          await execution.run.close()
+          { status: completion.outcome.status, code: (completion.outcome as any).reason?.code }
+        same := resource_ref<object, "page"> "page", "same identity"
+        {
+          empty: await run("empty label", [resource_ref("page", "   ")])
+          repeated: await run("repeated identity", [same, same])
+          different_kinds: await run("different kinds", [
+            resource_ref("page", "shared label"), resource_ref("response", "shared label")
+          ])
+        }
+
+      it "rejects blank labels but permits one ID repeatedly and the same label across kinds", (result: any) ->
+        result.empty.code should eq "browser-resource-name-empty"
+        result.repeated should eq { status: "fulfilled", code: undefined }
+        result.different_kinds should eq { status: "fulfilled", code: undefined }
 
   context "Prepare ordering", ->
     context "with a relative URL scoped to a raw external page", ->
@@ -1357,6 +1554,9 @@ describe "browser executor", ->
       steps := result.completion.outcome.value.steps
       steps.every((step: any) -> step.source.file is "spec/browser-executor.spec.civet") should eq true
       steps.every((step: any) -> typeof step.target is "string" and step.target.length > 0) should eq true
+      steps.slice(0, 2).map((step: any) -> step.target) should eq [
+        'page "Alice page"', 'page "Alice page"'
+      ]
       steps.map((step: any) -> step.status) should eq ["armed", "armed", "passed"]
 
     context "with a state observation", ->
@@ -1787,6 +1987,58 @@ describe "browser executor", ->
       it "rejects the impossible transcript", (prepared: any) ->
         prepared.failure.error.code should eq "browser-observation-window-unavailable"
 
+  context "event and stream observations whose resources stay unbound", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      event_ref := resource_ref<object, "response"> "response", "event response"
+      stream_ref := resource_ref<object, "response"> "response", "stream response"
+      event := event_observation<string>(
+        event_ref, { kind: "response" }, "event on unbound response",
+        from_binding_window(event_ref, { kind: "first-match-or-deadline" })
+      )
+      stream := stream_observation<readonly string[]>(
+        stream_ref, { kind: "response" }, "stream on unbound response",
+        from_binding_window(stream_ref, { kind: "scenario-complete" })
+      )
+      state := state_observation<string> visitor.page, { kind: "title" }, "unrelated title"
+      expectations := [
+        expectation event, predicate<string>("arrived", -> true)
+        expectation stream, predicate<readonly string[]>("has none", (values) -> values.length is 0)
+        expectation(state, predicate<string>("is ready", -> true),
+          driver_assertion: { kind: "title", expected: "Ready" })
+      ]
+      fake := create_fake_browser_driver {
+        observers: {
+          "event on unbound response": { value: "unused", fire: "binding" }
+          "stream on unbound response": { value: [], fire: "binding" }
+        }
+        assertions: { title: [{ pass: true }] }
+      }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 46, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, []), expectations, fake, attempt
+          )
+          result := await settle_browser_run prepared, expectations
+          { result, transcript: fake.transcript, budgets: fake.budgets }
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "fails only the affected expectations at the Run boundary without wait or freeze", (result: any) ->
+      result.result.failures.map((failure: any) -> failure.error.code) should eq [
+        "browser-resource-unbound", "browser-resource-unbound"
+      ]
+      result.result.steps.slice(-3).map((step: any) -> step.status) should eq [
+        "failed", "failed", "passed"
+      ]
+      result.result.steps.slice(0, 2).map((step: any) -> step.target) should eq [
+        'response "event response"', 'response "stream response"'
+      ]
+      result.budgets.filter((entry: any) -> entry.op is "wait") should eq []
+      result.transcript.filter((entry: any) -> entry.op is "freeze") should eq []
+      result.transcript.filter((entry: any) -> entry.op is "assert").length should eq 1
+
   context "a raw action output boundary", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
@@ -1846,6 +2098,38 @@ describe "browser executor", ->
       it "preserves the thrown value as the action failure cause", (result: any) ->
         (result.prepared.failure.error.cause is result.original) should eq true
         result.prepared.failure.error.cause.message should eq "raw library failed"
+
+    context "when retained code binds after the callback has settled", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        popup := resource_ref<object, "page"> "page", "late raw popup"
+        late_result: Promise<unknown> | undefined .= undefined
+        action := raw_action "retain a late binder", ((runtime) ->
+          late_result = new Promise (resolve) ->
+            setTimeout (->
+              try
+                runtime.bind popup, {}
+                resolve "bound"
+              catch error
+                resolve error
+            ), 0
+          return
+        ), outputs: [popup]
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 47, retry: 0 }, async (attempt) ->
+            prepared := await prepare_browser_run(
+              (-> scenario [visitor], visitor.page, [action]), [], fake, attempt
+            )
+            { prepared, late: await late_result! }
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "revokes bind authority as soon as the returned Awaitable settles", (result: any) ->
+        result.prepared.failure should eq undefined
+        result.late.code should eq "browser-raw-bind-expired"
+        result.late.message should include "callback has settled"
 
     context "when the callback never settles", ->
       it := subject async ->

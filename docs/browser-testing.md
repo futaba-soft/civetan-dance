@@ -147,8 +147,11 @@ Everything below comes from `civetan-dance/browser`. They are a separate import 
 | `item_number 3, in: rows` | One-based |
 | `at_index 2, in: rows` | Zero-based |
 
-Every string matches **exactly**. Playwright's own default differs per API; inheriting that
-would make one word mean something another does not.
+Every string matches **exactly**. Exact text comparison ignores leading and trailing whitespace
+and treats consecutive whitespace as one space, so `"Alice Smith"` matches `" Alice   Smith "`.
+Like Playwright, it also removes U+200B zero-width spaces and U+00AD soft hyphens before comparing.
+Playwright's own default differs per API; inheriting any other default would make one word mean
+something another does not.
 
 `within` stays inside one DOM tree. Its first argument may be a target, a captured page, or a
 raw-bound frame; resource descriptions retain both the kind and label, such as `button "Print"
@@ -216,6 +219,11 @@ A capture listens to the scenario page unless `in:` names another page or contex
 part of the capture itself, so a popup can open and capture a second popup without falling back
 to the scenario's primary page.
 
+Within one attempt, every reachable resource needs a non-empty name, and two different references
+of the same kind cannot share one name. Reuse the same reference when two steps mean the same
+resource; use names such as `"first receipt"` and `"second receipt"` for different pages. Another
+scenario may use `"receipt"` again.
+
 There is no canonical `capture_frame`. A `frameattached` event occurs before a frame's name or
 URL is necessarily final, so selecting the frame at that instant would make a readable-looking
 spec silently miss the frame it meant. `within_frame` descends through a stable iframe element.
@@ -275,7 +283,8 @@ specification-level behaviors above.
 |---|---|
 | `show target`, `remain_hidden banner, for_ms: 500` | Visibility |
 | `have_url`, `have_title` | The page |
-| `have_text "x", in: status`, `have_value`, `have_count 3, in: rows`, `be_checked`, `be_enabled` | An element |
+| `have_text "x", in: status`, `have_value`, `be_checked`, `be_enabled` | One element |
+| `have_count 3, in: rows` | A collection declared with `many: true` |
 | `send_request method: "POST", url: "/api/save"`, `receive_response status: 200` | One event |
 | `download filename: "report.csv"`, `open_popup url: "/receipt"` | One event |
 | `log_console level: "error", message: /failed/`, `have_no_page_errors` | A stream |
@@ -286,6 +295,13 @@ specification-level behaviors above.
 matcher can stand in for a field — `have_json { id: any(Number), name: "Alice" }, in: saved`. A
 single failing body is reported as a diff of the two, unless a matcher stands in somewhere,
 where a diff would call a field different that the expectation accepted.
+
+`have_count` accepts only a collection target such as `by_role "row", many: true`. To verify that
+one specifically named element is absent, write `should_not show button "Busy"`; to require that
+absence for an interval, write `remain_hidden banner, for_ms: 500`. A strict-one target with zero
+matches is hidden for these visibility expectations. Its value, text, actions, and other
+single-element operations still require exactly one match, and two or more matches are always a
+strictness failure.
 
 Separate `should` statements are separate cases and run the scenario separately. `all_of` runs
 it once and reports every failure together:
@@ -310,6 +326,13 @@ it should all_of
 Event observers are armed before the first action runs. An event that arrived while the
 scenario was running is therefore caught, rather than missed by an observer installed after
 the fact.
+
+A resource may still be unbound while observers are armed: a capture or raw action can bind it
+during the scenario. Immediately after the last awaited action, before a stream is frozen, each
+event and stream observation fixes whether its resource was bound. An unbound one fails only its
+own expectation as `browser-resource-unbound`; it does not wait for an event timeout or turn other
+members of `all_of` into “not judged”. If an action already failed, expectations remain skipped and
+no extra unbound-resource failure is added.
 
 ## `should_not`
 
@@ -366,6 +389,15 @@ it should raw_playwright_expectation "keep the editor's width", (runtime) ->
 The callback receives the page, context, reference registry, signal and deadline. It runs once
 per attempt at its position in the scenario and appears as `raw` in the report, which is what
 the prefix marks: past this point the guarantees above no longer hold.
+
+`runtime.bind` may bind only references declared in the action's `outputs`, and that authority
+ends when the callback's returned Awaitable settles. A timer or retained closure that tries to
+bind later receives `browser-raw-bind-expired`; deferred resource creation therefore cannot move
+the scenario's Run-complete boundary.
+
+When a raw expectation closes over a reference or target, declare it in the optional
+`resources: [...]` or `targets: [...]` metadata. Canonical captured-resource and screenshot
+expectations do this automatically, allowing planning to validate every name before allocation.
 
 An action's description is read in `When`, so it names the step: `"resize the editor pane"`. An
 expectation's is read after `should`, so it completes that sentence: `"keep the editor's width"`,
