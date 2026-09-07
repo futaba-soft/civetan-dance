@@ -14,6 +14,7 @@ import {
   type Target,
   type PlaywrightConfiguration,
 } from '../dist/browser-public.js';
+import type { BrowserContextOptions, LaunchOptions } from 'playwright';
 
 const save: Target<'strict-one'> = button('Save');
 const steps: Action[] = [visit('/profile'), click(save)];
@@ -49,11 +50,23 @@ const forbiddenContextBase: PlaywrightConfiguration = {
   // @ts-expect-error base_url belongs to the civetan configuration, not context_options
   context_options: { baseURL: 'https://example.test' },
 };
+const aliasedLaunchHeadless: LaunchOptions = { headless: false };
+const aliasedLaunchTimeout: LaunchOptions = { timeout: 500 };
+const aliasedContextBase: BrowserContextOptions = { baseURL: 'https://example.test' };
+// @ts-expect-error aliases cannot smuggle civetan-owned launch fields through structural typing
+const forbiddenAliasedLaunchHeadless: PlaywrightConfiguration = { launch_options: aliasedLaunchHeadless };
+// @ts-expect-error aliases cannot smuggle civetan-owned timeout through structural typing
+const forbiddenAliasedLaunchTimeout: PlaywrightConfiguration = { launch_options: aliasedLaunchTimeout };
+// @ts-expect-error aliases cannot smuggle civetan-owned base_url through structural typing
+const forbiddenAliasedContextBase: PlaywrightConfiguration = { context_options: aliasedContextBase };
 // @ts-expect-error context settings no longer have a second top-level spelling
 const forbiddenTopLevelViewport: PlaywrightConfiguration = { viewport: { width: 390, height: 844 } };
 void forbiddenLaunchHeadless;
 void forbiddenLaunchTimeout;
 void forbiddenContextBase;
+void forbiddenAliasedLaunchHeadless;
+void forbiddenAliasedLaunchTimeout;
+void forbiddenAliasedContextBase;
 void forbiddenTopLevelViewport;
 
 const registeredPlaywright = register_browser_driver(create_playwright_driver(), {

@@ -1,4 +1,4 @@
-import { describe, given, subject, should, eq, include, include_properties,
+import { describe, given, subject, should, eq, be, include, include_properties,
          have_length } from "#civetan"
 import { workspace, once } from "./support.civet"
 import { visitor_plan } from "../dist/browser-ir.js"
@@ -8,7 +8,9 @@ import {
 } from "../dist/browser-registry.js"
 import { create_case_execution } from "../dist/execution.js"
 import { allocate_browser_attempt } from "../dist/browser-driver.js"
-import { create_playwright_run_driver, playwright_launch_options } from "../dist/browser-playwright.js"
+import {
+  create_playwright_driver, create_playwright_run_driver, playwright_launch_options,
+} from "../dist/browser-playwright.js"
 import type { PlaywrightConfiguration } from "../dist/browser-playwright.js"
 
 matrix_run := once ->
@@ -135,9 +137,7 @@ describe "Playwright launch settings", ->
     launch_options: {
       channel: "chromium"
       args: ["--disable-gpu"]
-      headless: true
-      timeout: 99_000
-    } as any
+    }
   }
 
   it "passes Playwright options while keeping headless and timeout owned", (options: any) ->
@@ -149,6 +149,15 @@ describe "Playwright launch settings", ->
     }
 
 describe "browser configuration snapshots", ->
+  # S2 hardening list:
+  # [x] registration rejects a mismatched driver contract version
+  # [x] registration rejects a non-plain top-level configuration
+  # [x] forbidden Playwright-owned keys are rejected by presence at registration
+  # [x] aliased Playwright options retain the forbidden-key type error
+  # [x] plain containers preserve symbols and literal __proto__ keys
+  # [x] Buffer, Date and RegExp are copied without breaking their mutable operations
+  # [x] logger and other opaque instances retain identity
+  # [x] Map, Set and class instances are outside the mutation-isolation guarantee
   it := subject ->
     args := ["--first"]
     permissions := ["clipboard-read"]
@@ -190,6 +199,143 @@ describe "browser configuration snapshots", ->
       }
       frozen: true
     }
+
+  it "rejects an incompatible contract before publishing the registration", ->
+    driver: any := create_fake_browser_driver()
+    driver.contract_version = 1
+    message := try
+      register_browser_driver driver, {}
+      "registered"
+    catch error
+      (error as Error).message
+    message should include "contract version 1"
+    message should include "requires 2"
+
+  it "rejects a version-2 driver missing its synchronous validation hook", ->
+    driver: any := create_fake_browser_driver()
+    driver.validate_configuration = undefined
+    message := try
+      register_browser_driver driver, {}
+      "registered"
+    catch error
+      (error as Error).message
+    message should include "contract version 2"
+    message should include "validate_configuration()"
+
+  it "requires only the top-level configuration itself to be plain", ->
+    class Configuration
+    messages := for configuration of [[], new Configuration()]
+      try
+        register_browser_driver create_fake_browser_driver(), configuration as any
+        "registered"
+      catch error
+        (error as Error).message
+    messages should eq ["browser configuration must be a plain object",
+      "browser configuration must be a plain object"]
+
+  it "rejects Playwright-owned nested keys by presence, even when undefined", ->
+    driver := create_playwright_driver()
+    configurations := [
+      { launch_options: { headless: undefined } }
+      { launch_options: { timeout: undefined } }
+      { context_options: { baseURL: undefined } }
+    ]
+    messages := for configuration of configurations
+      try
+        register_browser_driver driver, configuration as any
+        "registered"
+      catch error
+        (error as Error).message
+    messages should eq [
+      "launch_options.headless is owned by civetan; use top-level headless"
+      "launch_options.timeout is owned by the civetan execution capsule"
+      "context_options.baseURL is owned by civetan; use top-level base_url"
+    ]
+
+  it "preserves symbol and __proto__ data while evaluating accessors once", ->
+    symbol := Symbol "option"
+    reads .= 0
+    source: any := {}
+    Object.defineProperty source, symbol, { enumerable: true, value: { stable: true } }
+    Object.defineProperty source, "__proto__", { enumerable: true, value: { literal: true } }
+    Object.defineProperty source, "computed", { enumerable: true, get: -> reads++; { value: 7 } }
+    registration := register_browser_driver create_fake_browser_driver(), source
+    try
+      held: any := browser_registration()!.configuration
+      reads should eq 1
+      held[symbol] should eq { stable: true }
+      held["__proto__"] should eq { literal: true }
+      held.computed should eq { value: 7 }
+      Object.getPrototypeOf(held) should be Object.prototype
+    finally
+      registration.cancel()
+
+  it "preserves cycles in plain object and array snapshots", ->
+    configuration: any := Object.create null
+    members: any[] := []
+    configuration.members = members
+    configuration.self = configuration
+    members.push members
+    registration := register_browser_driver create_fake_browser_driver(), configuration
+    try
+      held: any := browser_registration()!.configuration
+      (held.self is held) should eq true
+      (held.members.0 is held.members) should eq true
+      Object.getPrototypeOf(held) should be null
+      Object.isFrozen(held) should eq true
+      Object.isFrozen(held.members) should eq true
+    finally
+      registration.cancel()
+
+  it "copies mutable value types without freezing their internal operations", ->
+    date := new Date "2026-01-01T00:00:00Z"
+    pattern := /Alice/g
+    pattern.lastIndex = 2
+    bytes := Buffer.from [1, 2, 3]
+    registration := register_browser_driver create_fake_browser_driver(),
+      { project: "values", date, pattern, bytes } as any
+    try
+      date.setUTCFullYear 2030
+      pattern.lastIndex = 0
+      pattern.compile "Bob", "g"
+      bytes[0] = 9
+      held: any := browser_registration("values")!.configuration
+      before := {
+        date: held.date.toISOString(), source: held.pattern.source,
+        last_index: held.pattern.lastIndex, bytes: [...held.bytes]
+      }
+      held.date.setUTCFullYear 2027
+      held.pattern.lastIndex = 0
+      matched := held.pattern.test "Alice"
+      before should eq {
+        date: "2026-01-01T00:00:00.000Z", source: "Alice", last_index: 2, bytes: [1, 2, 3]
+      }
+      matched should eq true
+      Object.isFrozen(held.date) should eq false
+      Object.isFrozen(held.pattern) should eq false
+    finally
+      registration.cancel()
+
+  it "retains opaque and behavior-bearing identities", ->
+    logger := { logs: [] as string[], log: (message: string) -> logger.logs.push message; return }
+    map := new Map [["mode", "safe"]]
+    set := new Set ["read"]
+    class Token
+    token := new Token()
+    registration := register_browser_driver create_playwright_driver(), {
+      project: "opaque", launch_options: { logger } as any,
+      context_options: { extra: { map, set, token } } as any
+    }
+    try
+      held: any := browser_registration("opaque")!.configuration
+      held.launch_options.logger.log "kept"
+      (held.launch_options.logger is logger) should eq true
+      logger.logs should eq ["kept"]
+      (held.context_options.extra.map is map) should eq true
+      (held.context_options.extra.set is set) should eq true
+      (held.context_options.extra.token is token) should eq true
+    finally
+      registration.cancel()
 
 # Which browser answers is the run's to decide, the same way the module adapter is. A named
 # matrix belongs to the setup module, but `--headed` and `--browser` belong to the command, and

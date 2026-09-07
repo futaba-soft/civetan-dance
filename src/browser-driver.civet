@@ -7,23 +7,30 @@ import type {
 } from "./browser-ir.civet"
 import type {
   AttemptScope, Cleanup, CleanupMetadata, CleanupRegistration, CleanupScope, Deadline,
-  OperationBudget,
+  OperationBudget, RunScope as ExecutionRunScope, SharedAllocation,
 } from "./execution.civet"
-import { await_owned_allocation } from "./execution.civet"
+import {
+  await_owned_allocation, create_shared_allocation,
+} from "./execution.civet"
 
 /** Internal browser backend contract. It is versioned even though it is not a package export. */
 export BROWSER_DRIVER_CONTRACT_VERSION := 2 as const
 
 export type BrowserRunConfiguration = object
 
+export interface BrowserConfigurationValidation
+  /** Reject unsupported configuration synchronously, before registration publishes it. */
+  validate_configuration(configuration: BrowserRunConfiguration): void
+
 /** The shared identity used when no project-specific browser configuration was selected. */
 export DEFAULT_BROWSER_RUN_CONFIGURATION: BrowserRunConfiguration := Object.freeze {}
 
-export type RunScope = CleanupScope & { readonly kind: "run" }
+export type RunScope = ExecutionRunScope
 
 export interface BrowserDriver<Configuration extends BrowserRunConfiguration = BrowserRunConfiguration>
   readonly contract_version: 2
   readonly name: string
+  readonly validate_configuration: BrowserConfigurationValidation["validate_configuration"]
   start_run(configuration: Configuration, scope: RunScope,
             budget: OperationBudget): Promise<BrowserRunDriver>
 
@@ -32,10 +39,11 @@ export interface BrowserRunDriver
                 attempt: AttemptScope,
                 registry: ResourceRegistry, budget: OperationBudget): Promise<BrowserAttemptDriver>
   invalidate(reason: unknown): Awaitable<void>
-  close(): Awaitable<void>
+  /** Concurrent and later calls share one Promise outcome and one underlying close effect. */
+  close(): Promise<void>
 
 run_drivers := new WeakMap<RunScope,
-  WeakMap<BrowserDriver<any>, WeakMap<BrowserRunConfiguration, Promise<BrowserRunDriver>>>>
+  WeakMap<BrowserDriver<any>, WeakMap<BrowserRunConfiguration, SharedAllocation<BrowserRunDriver>>>>
 
 /**
  * Acquire the run-owned driver for one backend/configuration pair.
@@ -46,30 +54,43 @@ run_drivers := new WeakMap<RunScope,
  */
 export acquire_browser_run := async <Configuration extends BrowserRunConfiguration>(
   driver: BrowserDriver<Configuration>, configuration: Configuration, scope: RunScope,
-  attempt: AttemptScope
+  attempt: AttemptScope, budget: OperationBudget = attempt.deadline.budget()
 ): Promise<BrowserRunDriver> =>
   by_driver: WeakMap<BrowserDriver<any>,
-    WeakMap<BrowserRunConfiguration, Promise<BrowserRunDriver>>> | undefined .= run_drivers.get scope
+    WeakMap<BrowserRunConfiguration, SharedAllocation<BrowserRunDriver>>> | undefined .= run_drivers.get scope
   unless by_driver
     by_driver = new WeakMap
     run_drivers.set scope, by_driver
-  by_configuration: WeakMap<BrowserRunConfiguration, Promise<BrowserRunDriver>> | undefined .=
+  by_configuration: WeakMap<BrowserRunConfiguration, SharedAllocation<BrowserRunDriver>> | undefined .=
     by_driver.get driver
   unless by_configuration
     by_configuration = new WeakMap
     by_driver.set driver, by_configuration
-  pending := by_configuration.get configuration
-  if pending
-    return await await_owned_allocation attempt, attempt.deadline.budget(),
-      `wait for ${driver.name} browser run`, (=> pending!), (async => return)
-  budget := attempt.deadline.budget()
-  started := await_owned_allocation attempt, budget, `start ${driver.name} browser run`,
-    (=> driver.start_run configuration, scope, budget), (async (run) => await run.close())
-  by_configuration.set configuration, started
+  allocation: SharedAllocation<BrowserRunDriver> | undefined .= by_configuration.get configuration
+  if allocation?.status is "failed" or allocation?.status is "closed"
+    by_configuration.delete configuration
+    allocation = undefined
+  unless allocation
+    run_budget: OperationBudget := {
+      timeout_ms: undefined, deadline_at: undefined, signal: scope.signal
+    }
+    allocation = create_shared_allocation `start ${driver.name} browser run`,
+      (=> driver.start_run configuration, scope, run_budget), (async (run) => await run.close())
+    by_configuration.set configuration, allocation
+    try
+      scope.defer (=> allocation!.close()), label: `close ${driver.name} browser run allocation`
+    catch registration_error
+      try
+        await allocation.close()
+      catch cleanup_error
+        throw new AggregateError [registration_error, cleanup_error],
+          `${driver.name} browser run registration and recovery failed`
+      throw registration_error
+
   try
-    return await started
+    return await allocation.wait attempt, budget
   catch error
-    by_configuration.delete configuration if by_configuration.get(configuration) is started
+    by_configuration.delete configuration if allocation.status is "failed" or allocation.status is "closed"
     throw error
 
 export type DriverAssertion =
@@ -219,7 +240,8 @@ export interface BrowserAttemptDriver
   arm_dialog(action: HandlerAction, budget: OperationBudget): Promise<ArmedDialog>
   raw_runtime(registry: ResourceRegistry, options?: RawRuntimeOptions): RawBrowserRuntime
   collect_artifacts(reason: "passed" | "failed" | "timed-out"): Promise<AttemptArtifacts>
-  close(): Awaitable<void>
+  /** Concurrent and later calls share one Promise outcome and one underlying close effect. */
+  close(): Promise<void>
 
 export interface ResourceRegistry
   bind<T>(ref: ResourceRef<T>, value: T): void
@@ -345,10 +367,10 @@ export allocate_browser_attempt := async (
   run: BrowserRunDriver, visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
   attempt: AttemptScope,
   expected: readonly ExpectedResourceBinding[] = [], local_limit_ms?: number,
-  aliases: readonly ResourceAlias[] = []
+  aliases: readonly ResourceAlias[] = [], allocation_budget?: OperationBudget
 ): Promise<BrowserAttemptAllocation> =>
   registry := create_resource_registry(expected, aliases) as ManagedResourceRegistry
-  budget := attempt.deadline.budget local_limit_ms
+  budget := allocation_budget ?? attempt.deadline.budget(local_limit_ms)
   driver: BrowserAttemptDriver .= undefined as unknown as BrowserAttemptDriver
   try
     driver = await await_owned_allocation attempt, budget, "start browser attempt",

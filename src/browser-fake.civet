@@ -4,7 +4,9 @@ import type {
   Target, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
 import { capture_resource_kind, observation_query_key } from "./browser-ir.civet"
-import { execution_if_any, type AttemptScope, type OperationBudget } from "./execution.civet"
+import {
+  execution_if_any, is_execution_deadline_reached, type AttemptScope, type OperationBudget,
+} from "./execution.civet"
 import {
   BROWSER_DRIVER_CONTRACT_VERSION, BrowserDriverDiagnostic, identify_browser_resource,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
@@ -95,6 +97,8 @@ export type TranscriptEntry =
 export interface FakeBrowserScript
   readonly artifacts?: readonly BrowserAttachment[]
   readonly fail_start_run?: unknown
+  /** Contract-fault injection for a run allocation that answers after its caller's budget. */
+  readonly start_run?: { readonly kind: "delay", readonly ms: number } | { readonly kind: "hang" }
   readonly target_counts?: Readonly<Record<string, number>>
   readonly assertions?: Readonly<Record<string, readonly DriverAssertionResult[]>>
   /**
@@ -203,6 +207,11 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
     guard_stage "start browser run"
     remember_budget "start-run", budget
     transcript.push { op: "start-run" }
+    run_allocation := script.start_run
+    if run_allocation?.kind is "hang"
+      await new Promise<void> => return
+    else if run_allocation?.kind is "delay"
+      await new Promise<void> (resolve) => setTimeout resolve, run_allocation.ms
     browser: FakeResource .= resource "browser"
     invalidated .= false
     closed .= false
@@ -445,9 +454,13 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
                   reject new BrowserDriverDiagnostic("browser-observation-timeout",
                     `${description} ${why}`)
                   return
-                aborted := (): void => give_up "was abandoned before it matched"
+                aborted := (): void => give_up(
+                  is_execution_deadline_reached(wait_budget.signal.reason)
+                    ? "did not match in time"
+                    : "was abandoned before it matched"
+                )
                 timer = setTimeout (=> give_up "did not match in time"), timeout if
-                  timeout is not undefined
+                  timeout is not undefined and not wait_budget.deadline_is_signaled
                 signal?.addEventListener "abort", aborted, once: true
                 result.then (value) =>
                   return if done
@@ -616,6 +629,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
   {
     contract_version: BROWSER_DRIVER_CONTRACT_VERSION
     name
+    validate_configuration: -> return
     start_run
     transcript
     budgets

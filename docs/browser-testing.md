@@ -85,10 +85,14 @@ root used by a module adapter.
 the top level so `--headed` can override it, `base_url` stays at the top level so a visitor can
 override it, and operation timeouts come only from the execution capsule. Consequently
 `headless` and `timeout` are not accepted in `launch_options`, and `baseURL` is not accepted in
-`context_options`. A visitor's URL overrides the project's `base_url`; `browse()` names none and
+`context_options`; registration rejects those properties even when their value is `undefined`.
+A visitor's URL overrides the project's `base_url`; `browse()` names none and
 leaves the project's standing, while `browse ""` refuses a base so every visit has to be
-absolute. Registration copies and freezes nested option data, so later mutation of a setup
-object cannot change an already registered project.
+absolute. Registration snapshots plain data containers. Arrays and plain objects are recursively
+copied and frozen; `Buffer`, `Date`, and `RegExp` values are copied, with `Date` and `RegExp`
+left operational rather than frozen. Other instances, including behavior-bearing objects such
+as Playwright loggers, retain their identity and are outside the mutation-isolation guarantee.
+The top-level configuration itself must be a plain object.
 The project name is included in case events, snapshot keys, screenshot baselines, artifact paths,
 and failed-case replay. A run with one unnamed driver, such as `--browser chromium`, retains the
 previous project-free output.
@@ -347,10 +351,14 @@ configured `artifacts` root (default `node_modules/.cache/civetan/browser`).
 Actions and expectations share the case deadline (`-t`), and a per-step timeout can only
 shorten it. A delegated assertion is given the remaining time and does its own waiting.
 
-Browser launch, context creation, and page creation spend that same deadline. Playwright's
-independent launch timeout is disabled, so a failure is attributed to the case clock rather than
-to a second competing clock. If an allocation answers after its deadline, civetan closes the
-late resource immediately and waits for that recovery during bounded cleanup. A retry starts only
+Browser launch, context creation, and page creation spend that same deadline. A run allocation
+is shared, but each case waits with its own remaining budget; one short case cannot impose its
+deadline on another waiter. Playwright's independent launch timeout is disabled, so a failure is
+attributed to the case clock rather than to a second competing clock. The execution capsule owns
+one timer for the absolute case deadline; the runner and managed allocations observe its abort
+signal instead of scheduling timers for the same instant. If an allocation answers after its
+deadline, civetan closes the late resource immediately and waits for that recovery during bounded
+cleanup. A retry starts only
 after recovery is confirmed; if allocation or cleanup never answers, the attempt is left-running
 and no retry is started beside it.
 

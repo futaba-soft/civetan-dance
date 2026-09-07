@@ -9,11 +9,33 @@ export interface OperationBudget
   readonly timeout_ms: number | undefined
   readonly deadline_at: number | undefined
   readonly signal: AbortSignal
+  /** @internal The signal, rather than a second waiter timer, owns this deadline. */
+  readonly deadline_is_signaled?: boolean
+  /** @internal The clock which produced deadline_at. */
+  readonly now?: () => number
+
+export interface DeadlineClock
+  now(): number
+  schedule(callback: () => void, delay_ms: number): unknown
+  cancel(handle: unknown): void
+
+export class ExecutionDeadlineReached extends Error
+  readonly code: "execution-deadline-reached"
+  @()
+    super "execution deadline reached"
+    @name = "ExecutionDeadlineReached"
+    @code = "execution-deadline-reached"
+
+/** @internal Whether an abort was emitted by the owner of an absolute deadline. */
+export is_execution_deadline_reached := (reason: unknown): reason is ExecutionDeadlineReached =>
+  reason instanceof ExecutionDeadlineReached
 
 export interface Deadline
   readonly started_at: number
   readonly deadline_at: number | undefined
   readonly signal: AbortSignal
+  /** The signal is guaranteed to abort when deadline_at is reached. */
+  readonly signal_drives_deadline: boolean
   remaining_ms(): number | undefined
   budget(local_limit_ms?: number): OperationBudget
   expired(): boolean
@@ -97,7 +119,9 @@ export interface AttemptScope extends CleanupScope
   readonly kind: "attempt"
   readonly identity: AttemptIdentity
   readonly deadline: Deadline
+  /** Claim that every operation started by this attempt is registered with its ownership scope. */
   confirm_quiescent(): void
+  /** True only after cleanup confirms that the claim left no managed work running. */
   readonly quiescent: boolean
   /** Say that something this attempt started could not be stopped and is still running. */
   report_left_running(): void
@@ -113,7 +137,7 @@ export interface AttemptCompletion<T>
   readonly quiescent: boolean
 
 export interface CaseExecution
-  readonly run: CleanupScope & { readonly kind: "run" }
+  readonly run: RunScope
   readonly deadline: Deadline
   /** Project fixed by the runner for every browser attempt in this case execution. */
   readonly project?: string
@@ -167,12 +191,20 @@ export run_with_execution := async <T>(execution: CaseExecution,
                                         body: () => Awaitable<T>): Promise<T> =>
   execution_storage.run execution, async => await body()
 
-type RunScope = CleanupScope & { readonly kind: "run" }
+export type RunScope = CleanupScope & {
+  readonly kind: "run"
+  readonly signal: AbortSignal
+}
 
 /** @internal Construct the cleanup scope shared by every case in one run. */
 export create_run_scope := (cleanup_limit_ms?: number): RunScope =>
   scope := create_cleanup_scope cleanup_limit_ms
-  Object.assign scope, { kind: "run" as const }
+  controller := new AbortController()
+  close_scope := scope.close
+  close := (): Promise<CleanupFailure[]> =>
+    controller.abort() unless controller.signal.aborted
+    close_scope()
+  Object.assign scope, { kind: "run" as const, signal: controller.signal, close }
 
 create_attempt_scope := (
   identity: AttemptIdentity, deadline: Deadline, cleanup_limit_ms?: number
@@ -214,6 +246,168 @@ export class AllocationTimeoutError extends Error
     @code = "allocation-timeout"
     @abandoned = true
 
+owned_allocation_timeouts := new WeakSet<object>
+
+/** @internal Create a timeout attributable to Civetan's managed allocation protocol. */
+export managed_allocation_timeout := (label: string): AllocationTimeoutError =>
+  error := new AllocationTimeoutError label
+  owned_allocation_timeouts.add error
+  error
+
+/** Whether the allocation ownership protocol, rather than a backend, produced this timeout. */
+export is_owned_allocation_timeout := (error: unknown): error is AllocationTimeoutError =>
+  Boolean(error and typeof error is "object" and owned_allocation_timeouts.has error as object)
+
+effective_allocation_timeout := (budget: OperationBudget): number | undefined =>
+  relative := budget.timeout_ms
+  absolute := budget.deadline_at is undefined
+    ? undefined
+    : budget.deadline_at - (budget.now?.() ?? performance.now())
+  return absolute if relative is undefined
+  return relative if absolute is undefined
+  Math.min relative, absolute
+
+/** @internal Await shared work with one caller's budget without claiming ownership of its value. */
+export await_budgeted_operation := async <T>(
+  budget: OperationBudget, label: string, operation: () => Awaitable<T>
+): Promise<T> =>
+  timeout := effective_allocation_timeout budget
+  if budget.signal.aborted or (timeout is not undefined and timeout <= 0)
+    throw managed_allocation_timeout label
+  work := Promise.resolve().then operation
+  signal := budget.signal
+  timer_timeout := budget.deadline_is_signaled ? undefined : timeout
+  timed_out: Promise<never> := new Promise (_resolve, reject) =>
+    done .= false
+    timer: ReturnType<typeof setTimeout> | undefined .= undefined
+    finish := (): void =>
+      return if done
+      done = true
+      clearTimeout timer if timer is not undefined
+      signal.removeEventListener "abort", aborted
+      reject managed_allocation_timeout label
+      return
+    aborted := (): void => finish()
+    if timer_timeout is not undefined
+      timer = setTimeout finish, Math.ceil Math.max(0, timer_timeout)
+    if signal.aborted
+      finish()
+    else
+      signal.addEventListener "abort", aborted, once: true
+    work.finally(=>
+      return if done
+      done = true
+      clearTimeout timer if timer is not undefined
+      signal.removeEventListener "abort", aborted
+    ).catch => undefined
+    return
+  await Promise.race [work, timed_out]
+
+export type SharedAllocationStatus = "pending" | "ready" | "closing" | "closed" | "failed"
+
+/** A run-owned allocation shared by independently-budgeted attempt waiters. */
+export interface SharedAllocation<T>
+  readonly status: SharedAllocationStatus
+  wait(attempt: AttemptScope, budget: OperationBudget): Promise<T>
+  close(): Promise<void>
+
+/** @internal Start one allocation whose last departing waiter owns late-value recovery. */
+export create_shared_allocation := <T>(
+  label: string, allocate: () => Awaitable<T>, release: (value: T) => Awaitable<void>
+): SharedAllocation<T> =>
+  status: SharedAllocationStatus .= "pending"
+  waiters .= 0
+  abandoned .= false
+  published .= false
+  release_work: Promise<void> | undefined .= undefined
+  close_work: Promise<void> | undefined .= undefined
+  raw: Promise<T> | undefined .= undefined
+  release_once := (held: T): Promise<void> =>
+    release_work ??= Promise.resolve().then => release held
+  start := (): Promise<T> =>
+    return raw if raw
+    if abandoned
+      return Promise.reject managed_allocation_timeout `start ${label}`
+    raw = Promise.resolve().then allocate
+    recovery := raw.then(
+      async (held) =>
+        if abandoned
+          status = "closing"
+          try
+            await release_once held
+          finally
+            status = "closed"
+          return
+        status = "ready"
+        return
+      (_error) =>
+        status = "failed"
+        return
+    )
+    recovery.catch => undefined
+    raw
+  close := (): Promise<void> =>
+    abandoned = true
+    status = "closing" if status is "pending" or status is "ready"
+    unless raw
+      status = "closed"
+      return close_work ??= Promise.resolve()
+    close_work ??= raw.then(
+      async (held) =>
+        try
+          await release_once held
+        finally
+          status = "closed"
+        return
+      (_error) =>
+        status = "failed"
+        return
+    )
+  wait := async (attempt: AttemptScope, budget: OperationBudget): Promise<T> =>
+    if status is "closing" or status is "closed"
+      await await_budgeted_operation budget, `wait for ${label} recovery`, (=> close())
+      throw managed_allocation_timeout `wait for ${label}`
+    if status is "failed"
+      return await await_budgeted_operation budget, label, (=> start())
+    waiters++
+    active .= true
+    recovery_to_wait: Promise<void> | undefined .= undefined
+    leave := (give_up: boolean): void =>
+      return unless active
+      active = false
+      waiters--
+      if give_up and waiters is 0 and
+          (status is "pending" or (status is "ready" and not published))
+        recovery_to_wait = close().catch (error) =>
+          attempt.report_left_running()
+          throw error
+        attempt.track_left_running recovery_to_wait
+      return
+    registration := attempt.defer (async =>
+      # Closing an attempt withdraws this waiter even when its timer lost the boundary race.
+      leave true
+      await recovery_to_wait if recovery_to_wait
+      return
+    ), label: `recover ${label} waiter`
+    try
+      held := await await_budgeted_operation budget, label, (=> start())
+      if abandoned
+        leave true
+        registration.cancel()
+        await close()
+        throw managed_allocation_timeout `wait for ${label}`
+      published = true
+      leave false
+      registration.cancel()
+      return held
+    catch error
+      leave is_owned_allocation_timeout error
+      registration.cancel() unless recovery_to_wait and is_owned_allocation_timeout error
+      throw error
+  allocation := { wait, close } as SharedAllocation<T>
+  Object.defineProperty allocation, "status", { enumerable: true, get: => status }
+  allocation
+
 /**
  * Await creation of one owned resource without losing it when its deadline wins the race.
  *
@@ -225,8 +419,9 @@ export await_owned_allocation := async <T>(
   attempt: AttemptScope, budget: OperationBudget, label: string,
   allocate: () => Awaitable<T>, release: (value: T) => Awaitable<void>
 ): Promise<T> =>
-  if budget.signal.aborted or budget.timeout_ms is 0
-    throw new AllocationTimeoutError label
+  timeout := effective_allocation_timeout budget
+  if budget.signal.aborted or (timeout is not undefined and timeout <= 0)
+    throw managed_allocation_timeout label
   late .= false
   # Register recovery before invoking user/backend code. A scope that started closing between
   # the caller's last await and this one must reject without letting an unowned allocation start.
@@ -246,8 +441,8 @@ export await_owned_allocation := async <T>(
   # allocation answers, this is what waits for and reports the late cleanup.
   registration := attempt.defer (=> recovery), label: `recover late ${label}`
   work = Promise.resolve().then allocate
-  timeout := budget.timeout_ms
   signal := budget.signal
+  timer_timeout := budget.deadline_is_signaled ? undefined : timeout
   timed_out: Promise<never> := new Promise (_resolve, reject) =>
     done .= false
     timer: ReturnType<typeof setTimeout> | undefined .= undefined
@@ -256,10 +451,11 @@ export await_owned_allocation := async <T>(
       done = true
       clearTimeout timer if timer is not undefined
       signal.removeEventListener "abort", aborted
-      reject new AllocationTimeoutError label
+      reject managed_allocation_timeout label
       return
     aborted := (): void => finish()
-    timer = setTimeout finish, Math.ceil(Math.max(0, timeout)) if timeout is not undefined
+    if timer_timeout is not undefined
+      timer = setTimeout finish, Math.ceil Math.max(0, timer_timeout)
     if signal.aborted
       finish()
     else
@@ -276,7 +472,7 @@ export await_owned_allocation := async <T>(
     registration.cancel()
     value
   catch error
-    if error instanceof AllocationTimeoutError
+    if is_owned_allocation_timeout error
       late = true
       attempt.track_left_running recovery
     else
@@ -286,10 +482,10 @@ export await_owned_allocation := async <T>(
 /** @internal Construct the state shared by one case and its attempts. */
 export create_case_execution := (
   limit_ms: number, run: RunScope = create_run_scope(), cleanup_limit_ms?: number,
-  attempt_identity?: Omit<AttemptIdentity, "ordinal">
+  attempt_identity?: Omit<AttemptIdentity, "ordinal">, deadline_clock?: DeadlineClock
 ): ManagedCaseExecution =>
   controller := new AbortController()
-  deadline := create_deadline limit_ms, controller
+  deadline := create_deadline limit_ms, controller, deadline_clock
   active: AttemptScope[] := []
   completed_cleanup_failures: CleanupFailure[] := []
   attempts_started .= 0
@@ -338,7 +534,7 @@ export create_case_execution := (
     completed_cleanup_failures.push ...cleanup_failures
     at := active.indexOf attempt
     active.splice at, 1 if at >= 0
-    quiescent := attempt.quiescent
+    quiescent := attempt.quiescent and not attempt.left_running
     attempts_run++
     attempts_at_rest++ if quiescent
     attempts_left_running++ if attempt.left_running
@@ -369,29 +565,66 @@ export create_case_execution := (
   }
   execution as ManagedCaseExecution
 
-/** @internal Construct one absolute deadline for a case. */
-export create_deadline := (limit_ms: number | undefined,
-                           controller: AbortController = new AbortController): Deadline =>
-  started_at := performance.now()
+SYSTEM_DEADLINE_CLOCK: DeadlineClock := {
+  now: -> performance.now()
+  schedule: (callback, delay_ms) ->
+    setTimeout callback, delay_ms
+  cancel: (handle) -> clearTimeout handle as ReturnType<typeof setTimeout>; return
+}
+
+/**
+ * @internal Construct one absolute deadline for a case.
+ *
+ * This is the sole wall-clock owner for its absolute deadline. Consumers subscribe to its
+ * signal; they do not race it with another timer aimed at the same instant.
+ */
+export create_deadline := (
+  limit_ms: number | undefined, controller: AbortController = new AbortController,
+  clock: DeadlineClock = SYSTEM_DEADLINE_CLOCK
+): Deadline =>
+  started_at := clock.now()
   deadline_at: number | undefined .= undefined
   deadline_at = started_at + limit_ms if limit_ms is not undefined and limit_ms > 0
   signal := controller.signal
+  timer: unknown .= undefined
+  clear_deadline_timer := (): void =>
+    if timer is not undefined
+      clock.cancel timer
+      timer = undefined
+    return
+  if deadline_at is not undefined
+    delay := Math.ceil Math.max(0, deadline_at - clock.now())
+    timer = clock.schedule(
+      (=> controller.abort(new ExecutionDeadlineReached) unless signal.aborted), delay
+    )
+    if signal.aborted
+      clear_deadline_timer()
+    else
+      signal.addEventListener "abort", clear_deadline_timer, once: true
   remaining_ms := (): number | undefined =>
     return undefined if deadline_at is undefined
-    Math.max 0, deadline_at - performance.now()
+    Math.max 0, deadline_at - clock.now()
   expired := (): boolean =>
     remaining := remaining_ms()
     remaining is not undefined and remaining <= 0
   budget := (local_limit_ms?: number): OperationBudget =>
-    now := performance.now()
+    now := clock.now()
     parent := deadline_at is undefined ? undefined : Math.max(0, deadline_at - now)
     throw new Error "execution deadline has expired" if parent is not undefined and parent <= 0
     local := local_limit_ms is not undefined and local_limit_ms > 0 ? local_limit_ms : undefined
     timeout_ms: number | undefined .= local
-    timeout_ms = parent if parent is not undefined and (timeout_ms is undefined or parent < timeout_ms)
+    parent_owns := parent is not undefined and (timeout_ms is undefined or parent <= timeout_ms)
+    timeout_ms = parent if parent_owns
     child_deadline_at: number | undefined .= undefined
     if timeout_ms is not undefined
       child_deadline_at = now + timeout_ms
       child_deadline_at = deadline_at if deadline_at is not undefined and deadline_at < child_deadline_at
-    { timeout_ms, deadline_at: child_deadline_at, signal }
-  { started_at, deadline_at, signal, remaining_ms, budget, expired }
+    {
+      timeout_ms, deadline_at: child_deadline_at, signal
+      deadline_is_signaled: parent_owns
+      now: -> clock.now()
+    }
+  {
+    started_at, deadline_at, signal, signal_drives_deadline: true
+    remaining_ms, budget, expired
+  }

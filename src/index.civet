@@ -13,6 +13,7 @@ import {
 import { current_phase, inside_execution, set_phase } from "./context.civet"
 import {
   CleanupTimeoutError, create_case_execution, create_run_scope, current_execution, run_with_execution,
+  type Deadline,
 } from "./execution.civet"
 import { flush_snapshots, set_case, set_new_snapshots, set_update_mode, sweep }
   from "./snapshot.civet"
@@ -732,6 +733,24 @@ deadline := <T>(work: Promise<T>, ms: number, what: string): Promise<T> =>
       timer = setTimeout(() => reject(new TimeoutError(what, ms)), ms)
   ]
 
+/** Wait for a case's own deadline signal instead of creating a competing wall-clock timer. */
+case_deadline := <T>(work: Promise<T>, active: Deadline, ms: number): Promise<T> =>
+  return work if active.deadline_at is undefined
+  on_abort: (() => void) | undefined .= undefined
+  expired := new Promise<never> (_resolve, reject) =>
+    on_abort = (): void =>
+      reject new TimeoutError "case", ms
+      return
+    if active.signal.aborted
+      on_abort()
+    else
+      active.signal.addEventListener "abort", on_abort!, once: true
+    return
+  work.finally(=>
+    active.signal.removeEventListener "abort", on_abort! if on_abort
+  ).catch => undefined
+  Promise.race [work, expired]
+
 /**
  * Whether work that has been told to stop actually did, inside the closing allowance.
  *
@@ -1107,7 +1126,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
                   case_limit := execution.deadline.remaining_ms() ?? 0
                   running := wrapped()
                   try
-                    await deadline running, case_limit, "case"
+                    await case_deadline running, execution.deadline, case_limit
                   catch e
                     throw e unless e instanceof TimeoutError
                     execution.abort()

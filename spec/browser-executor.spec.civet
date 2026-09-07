@@ -11,7 +11,9 @@ import {
   execute_browser_matcher, prepare_browser_run, settle_browser_run,
 } from "../dist/browser-executor.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
-import { create_case_execution, run_with_execution } from "../dist/execution.js"
+import {
+  AllocationTimeoutError, create_case_execution, run_with_execution,
+} from "../dist/execution.js"
 import {
   browse, by_css, download_ref, have_filename, have_json, have_status, have_title,
   match_screenshot, remain_hidden, response_ref, send_request,
@@ -104,7 +106,138 @@ import {
 # [x] the same regression is covered with a real Playwright driver in spec-browser/
 # [x] a successful browser case remains fast
 
+# Allocation deadline race TDD list:
+# [x] one case deadline schedules one clock event while a managed run allocation is pending
+# [x] that event is reported as the managed allocation timeout without relying on timer order
+# [x] the whole Allocate stage reads one case budget for run and attempt allocation
+# [x] the original tight real-clock regression remains stable
+
 describe "browser run coordinator", ->
+  context "a deterministically expired managed allocation", ->
+    it := subject async ->
+      now .= 0
+      scheduled: { callback: () => void, cancelled: boolean }[] := []
+      clock := {
+        now: -> now
+        schedule: (callback: () => void, _ms: number) ->
+          entry := { callback, cancelled: false }
+          scheduled.push entry
+          entry
+        cancel: (entry: { cancelled: boolean }) -> entry.cancelled = true; return
+      }
+      execution := create_case_execution 5, undefined, 50, undefined, clock
+      release_start: (() => void) | undefined .= undefined
+      started: (() => void) | undefined .= undefined
+      start_seen := new Promise<void> (resolve) -> started = resolve
+      start_gate := new Promise<void> (resolve) -> release_start = resolve
+      fake := create_fake_browser_driver {
+        assertions: { visible: [{ pass: true }] }
+      }
+      original_start := fake.start_run
+      driver := {
+        ...fake
+        start_run: async (...args: Parameters<typeof original_start>) ->
+          started!()
+          await start_gate
+          original_start ...args
+      }
+      visitor := visitor_plan "Alice"
+      expected := expectation(
+        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      pending := run_with_execution execution, ->
+        execution.run_attempt { ordinal: 98, retry: 0 }, (attempt) ->
+          execute_browser_matcher(
+            (-> scenario [visitor], visitor.page, []), expected, driver, attempt
+          )
+      await start_seen
+      active_schedules := scheduled.filter((entry) -> not entry.cancelled)
+      now = 5
+      active_schedules.0.callback()
+      release_start!()
+      completion := await pending
+      await execution.run.close()
+      {
+        completion
+        schedules: active_schedules.length
+        deadline_reason: execution.deadline.signal.reason?.code
+        settled: execution.settled_cleanly
+        left: execution.left_work_behind
+      }
+
+    it "uses one deadline event and reports its allocation meaning", (result: any) ->
+      result.schedules should eq 1
+      result.deadline_reason should eq "execution-deadline-reached"
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.completion.quiescent should eq true
+      result.settled should eq true
+      result.left should eq false
+
+  context "allocation timeout quiescence", ->
+    run := async (driver: any) ->
+      visitor := visitor_plan "Alice"
+      expected := expectation(
+        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      execution := create_case_execution 5, undefined, 50
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 99, retry: 0 }, (attempt) ->
+          execute_browser_matcher(
+            (-> scenario [visitor], visitor.page, []), expected, driver, attempt
+          )
+      await execution.run.close()
+      { completion, settled: execution.settled_cleanly, left: execution.left_work_behind }
+
+    it := subject async ->
+      managed := await run create_fake_browser_driver {
+        start_run: { kind: "delay", ms: 10 }
+        assertions: { visible: [{ pass: true }] }
+      }
+      untrusted := await run create_fake_browser_driver {
+        fail_start_run: new AllocationTimeoutError "backend allocation"
+      }
+      { managed, untrusted }
+
+    it "claims a retry boundary after a managed allocation is recovered", ({ managed: result }: any) ->
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.completion.quiescent should eq true
+      result.settled should eq true
+      result.left should eq false
+
+    it "does not trust a backend error that only looks like the managed timeout", ({ untrusted: result }: any) ->
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.completion.quiescent should eq false
+      result.settled should eq false
+      result.left should eq false
+
+  context "the Allocate stage's case budget", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      fake := create_fake_browser_driver {}
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 97, retry: 0 }, async (attempt) ->
+          reads .= 0
+          deadline := attempt.deadline as any
+          original_budget := deadline.budget.bind deadline
+          deadline.budget = (...args: any[]) ->
+            reads++
+            original_budget ...args
+          await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, []), [], fake, attempt
+          )
+          reads
+      execution.abort()
+      await execution.run.close()
+      completion
+
+    it "takes one snapshot for both run and attempt allocation", (completion: any) ->
+      completion.outcome.value should eq 1
+
   context "two matchers with the same configuration", ->
     it := subject async ->
       visitor := visitor_plan "Alice"

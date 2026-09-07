@@ -3,7 +3,7 @@ import {
   atomic_action, capture_action, event_observation, from_binding_window, resource_ref,
   runtime_mutation_action, state_observation, stream_observation, target, text_pattern,
 } from "../dist/browser-ir.js"
-import { create_case_execution } from "../dist/execution.js"
+import { create_case_execution, create_run_scope } from "../dist/execution.js"
 import { visitor_plan } from "../dist/browser-ir.js"
 import {
   BrowserDriverDiagnostic, acquire_browser_run, allocate_browser_attempt, browser_resource_kind,
@@ -38,14 +38,55 @@ import { set_case } from "../dist/snapshot.js"
 # [x] unresolved / failed late cleanup は left-running になり retry できない
 # [x] launch_options / context_options は owned fields を除いて Playwright へ届く
 # [x] registration は nested configuration を snapshot する
+# S2 hardening list:
+# [x] run/attempt close is single-flight across concurrent and later callers
+# [x] a failed close returns the same rejection to every caller
+# [x] each shared run waiter keeps its own deadline
+# [x] one timed-out waiter does not close a run needed by another waiter
+# [x] the last timed-out waiter closes a late run before retry can proceed
+# [x] a browser returned by relaunch after the last waiter leaves is closed, not published
+# [x] an owned allocation timeout can claim quiescence only after recovery settles
 # S5 prerequisite:
 # [x] artifact reason is settled only after the final Settle outcome is known
 # Fix request A TDD list:
 # [x] Playwright/fake resolve does not count eagerly or hide count failures
 
-browser_driver_conformance "fake", => create_fake_browser_driver()
+browser_driver_conformance "fake", (scenario = {}) =>
+  script: any := {}
+  if scenario.start_run_delay_ms is not undefined
+    script.start_run = { kind: "delay", ms: scenario.start_run_delay_ms }
+  if scenario.start_attempt_delay_ms is not undefined
+    script.start_attempts = { 98: { kind: "delay", ms: scenario.start_attempt_delay_ms } }
+  script.close_run = { kind: "fail", error: scenario.run_close_error } if
+    scenario.run_close_error
+  script.close_attempts = { 94: { kind: "fail", error: scenario.attempt_close_error } } if
+    scenario.attempt_close_error
+  create_fake_browser_driver script
 
 describe "Playwright resource ownership without launching a browser", ->
+  context "when run close fails and is called again", ->
+    it := subject async ->
+      calls .= 0
+      browser := {
+        isConnected: -> true
+        close: async -> calls++; throw new Error "native close failed"
+      }
+      run := create_playwright_run_driver browser, {}, { trace: "off" }
+      first := run.close()
+      second := run.close()
+      concurrent := await Promise.allSettled [first, second]
+      third := run.close()
+      later := await Promise.allSettled [third]
+      { same: first is second and first is third, concurrent, later, calls }
+
+    it "keeps one native effect and one Promise outcome", (result: any) ->
+      result.same should eq true
+      result.concurrent.map((entry: any) -> entry.reason.message) should eq [
+        "native close failed", "native close failed"
+      ]
+      result.later.0.reason.message should eq "native close failed"
+      result.calls should eq 1
+
   resource_set := (behaviors: readonly ("close" | "fail" | "hang")[]) ->
     scope: any .= undefined
     contexts: any[] := []
@@ -445,14 +486,68 @@ describe "browser resource registry", ->
       result.seen should eq [result.bound]
 
 describe "browser driver lifecycle", ->
+  context "shared run allocation with different waiter deadlines", ->
+    it := subject async ->
+      run_scope := create_run_scope 50
+      starts .= 0
+      closes .= 0
+      received_budget: any .= undefined
+      driver: any := {
+        contract_version: 2
+        name: "shared-run"
+        validate_configuration: -> return
+        start_run: async (_configuration: any, scope: any, budget: any) ->
+          starts++
+          received_budget = budget
+          await new Promise<void> (resolve) -> setTimeout resolve, 20
+          closing: Promise<void> | undefined .= undefined
+          close := -> closing ??= Promise.resolve().then(-> closes++; return)
+          run := {
+            start_attempt: async -> throw new Error "unused"
+            invalidate: async -> return
+            close
+          }
+          scope.defer close, label: "close shared run"
+          run
+      }
+      configuration := {}
+      short := create_case_execution 5, run_scope, 50
+      long := create_case_execution 100, run_scope, 50
+      first := short.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+        acquire_browser_run driver, configuration, run_scope, attempt
+      await Promise.resolve()
+      second := long.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+        acquire_browser_run driver, configuration, run_scope, attempt
+      [short_result, long_result] := await Promise.all [first, second]
+      before_close := closes
+      await run_scope.close()
+      {
+        short_result, long_result, starts, before_close, closes
+        run_budget: { timeout_ms: received_budget.timeout_ms,
+          deadline_at: received_budget.deadline_at,
+          same_signal: received_budget.signal is run_scope.signal,
+          aborted: received_budget.signal.aborted }
+      }
+
+    it "lets the long waiter receive the shared run without inheriting the short deadline", (result: any) ->
+      result.short_result.outcome.reason.code should eq "allocation-timeout"
+      result.long_result.outcome.status should eq "fulfilled"
+      result.starts should eq 1
+      result.before_close should eq 0
+      result.closes should eq 1
+      result.run_budget should eq {
+        timeout_ms: undefined, deadline_at: undefined, same_signal: true, aborted: true
+      }
+
   context "a run driver returned after its allocation deadline", ->
     it := subject async ->
       execution := create_case_execution 5, undefined, 50
       closed .= 0
       configuration := Object.freeze { project: "late" }
       driver: any := {
-        contract_version: 1
+        contract_version: 2
         name: "late-run"
+        validate_configuration: -> return
         start_run: async ->
           await new Promise<void> (resolve) -> setTimeout resolve, 10
           {
@@ -471,6 +566,58 @@ describe "browser driver lifecycle", ->
       result.completion.outcome.reason.code should eq "allocation-timeout"
       result.closed should eq 1
       result.left_running should eq false
+
+  context "a late shared run whose close fails", ->
+    it := subject async ->
+      execution := create_case_execution 5, undefined, 50
+      configuration := Object.freeze { project: "late-close-failure" }
+      driver: any := {
+        contract_version: 2
+        name: "late-close-failure"
+        validate_configuration: -> return
+        start_run: async ->
+          await new Promise<void> (resolve) -> setTimeout resolve, 10
+          {
+            start_attempt: async -> throw new Error "unused"
+            invalidate: async -> return
+            close: -> Promise.reject new Error "late run close failed"
+          }
+      }
+      completion := await execution.run_attempt { ordinal: 100, retry: 0 }, (attempt) ->
+        acquire_browser_run driver, configuration, execution.run, attempt
+      run_failures := await execution.run.close()
+      { completion, run_failures, left: execution.left_work_behind,
+        settled: execution.settled_cleanly }
+
+    it "keeps retry unsafe after ownership recovery cannot be confirmed", (result: any) ->
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.completion.cleanup_failures.0.error.message should eq "late run close failed"
+      result.run_failures.0.error.message should eq "late run close failed"
+      result.left should eq true
+      result.settled should eq false
+
+  context "a replacement browser returned after its last waiter deadline", ->
+    it := subject async ->
+      replacement := {
+        closed: 0
+        isConnected: -> true
+        close: async -> replacement.closed++; return
+        newContext: async -> throw new Error "late replacement must not be published"
+      }
+      disconnected := { isConnected: -> false, close: async -> return }
+      run := create_playwright_run_driver disconnected, {}, { trace: "off" }, async ->
+        await new Promise<void> (resolve) -> setTimeout resolve, 10
+        replacement
+      execution := create_case_execution 5, undefined, 50
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 92, retry: 0 }, async (attempt) ->
+        await allocate_browser_attempt run, [visitor], visitor.page, attempt
+      { completion, replacement, left: execution.left_work_behind }
+
+    it "closes the late browser instead of publishing it to the run", (result: any) ->
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.replacement.closed should eq 1
+      result.left should eq false
 
   context "an attempt driver returned after its allocation deadline", ->
     it := subject async ->
@@ -708,6 +855,50 @@ describe "browser driver lifecycle", ->
       result.failures.length should eq 1
       result.failures[0].label should include "fake-browser browser run"
       (result.failures[0].error as Error).message should eq "browser close failed"
+
+  context "a failed close called more than once", ->
+    it := subject async ->
+      run_error := new Error "run close failed once"
+      attempt_error := new Error "attempt close failed once"
+      fake := create_fake_browser_driver {
+        close_run: { kind: "fail", error: run_error }
+        close_attempts: { 93: { kind: "fail", error: attempt_error } }
+      }
+      execution := create_case_execution 1_000
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 93, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        first := allocation.driver.close()
+        second := allocation.driver.close()
+        outcomes := await Promise.allSettled [first, second]
+        third := allocation.driver.close()
+        later := await Promise.allSettled [third]
+        { same: first is second and first is third, outcomes, later }
+      first := run.close()
+      second := run.close()
+      run_outcomes := await Promise.allSettled [first, second]
+      third := run.close()
+      run_later := await Promise.allSettled [third]
+      {
+        attempt: (completion.outcome as any).value
+        run: { same: first is second and first is third, outcomes: run_outcomes, later: run_later }
+        operations: fake.transcript.map((entry: any) -> entry.op)
+      }
+
+    it "shares each rejection and performs each close effect once", (result: any) ->
+      result.attempt.same should eq true
+      result.attempt.outcomes.map((entry: any) -> entry.reason.message) should eq [
+        "attempt close failed once", "attempt close failed once"
+      ]
+      result.attempt.later.0.reason.message should eq "attempt close failed once"
+      result.run.same should eq true
+      result.run.outcomes.map((entry: any) -> entry.reason.message) should eq [
+        "run close failed once", "run close failed once"
+      ]
+      result.run.later.0.reason.message should eq "run close failed once"
+      result.operations.filter((op: string) -> op is "close-attempt").length should eq 1
+      result.operations.filter((op: string) -> op is "close-run").length should eq 1
 
   context "a close that never settles", ->
     it := subject async ->
