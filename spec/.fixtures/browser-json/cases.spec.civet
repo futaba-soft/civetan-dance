@@ -1,0 +1,12 @@
+import { describe, subject, should } from "#civetan"
+import {
+  browse, button, capture_response, click, have_json, response_ref,
+} from "civetan-dance/browser"
+
+saved := response_ref "save"
+
+describe "a body that is not what the spec expected", ->
+  it := subject ->
+    browse("http://example.test").does capture_response saved,
+      url: "/api/save", from: click button "Save"
+  it should have_json { saved: true, id: 8 }, in: saved

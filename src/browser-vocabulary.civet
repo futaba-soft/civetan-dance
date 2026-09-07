@@ -556,9 +556,10 @@ export have_json := (
     async (runtime, polarity) =>
       held := runtime.get(where["in"]) as { json(): Promise<unknown> }
       actual := await held.json()
-      # The core already knows what two values being the same means, and says where they
-      # differ. Comparing the two JSON texts made key order a failure — an order no server
-      # promises — while letting past what a text comparison cannot see.
+      # The core already knows what two values being the same means, and what it returns is
+      # what the report turns into a diff. Comparing the two JSON texts made key order a
+      # failure, and key order is not something a server promises. It carries the core's
+      # matchers with it, so a field can be asserted as any(Number) rather than as a value.
       matches := deep_equal actual, expected
       { pass: raw_polarity(matches, polarity), actual, expected }
   )

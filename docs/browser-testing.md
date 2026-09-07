@@ -202,6 +202,11 @@ A reference is a name, not a page. What it stands for exists only while one atte
 | `have_status`, `have_json`, `have_filename` | A captured resource |
 | `match_screenshot "checkout"` | The screenshot, against its baseline |
 
+`have_json` compares the body the way `eq` compares anything: key order does not matter, and a
+matcher can stand in for a field — `have_json { id: any(Number), name: "Alice" }, in: saved`. A
+single failing body is reported as a diff of the two, unless a matcher stands in somewhere,
+where a diff would call a field different that the expectation accepted.
+
 Separate `should` statements are separate cases and run the scenario separately. `all_of` runs
 it once and reports every failure together:
 

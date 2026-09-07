@@ -20,6 +20,33 @@ export interface Pixels
 PNG_SIGNATURE := [137, 80, 78, 71, 13, 10, 26, 10]
 
 /**
+ * The critical chunks this reads, plus the one it may skip.
+ *
+ * A palette is critical, and legal beside truecolour as a suggestion a reader may ignore —
+ * which this does, since it refuses the colour type that would need one. Any other critical
+ * chunk is one a reader must understand, so not understanding it means refusing the file.
+ */
+SKIPPABLE := new Set ["PLTE"]
+
+crc_table := (): Uint32Array =>
+  table := new Uint32Array 256
+  for n of [0...256]
+    value .= n
+    for _ of [0...8]
+      value = value & 1 ? (value >>> 1) ^ 0xedb88320 : value >>> 1
+    table[n] = value >>> 0
+  table
+
+CRC_TABLE := crc_table()
+
+/** A chunk carries its own checksum, and a baseline damaged in place is what it catches. */
+crc32 := (bytes: Uint8Array, from: number, to: number): number =>
+  value .= 0xffffffff
+  for i of [from...to]
+    value = CRC_TABLE[(value ^ bytes[i]) & 255] ^ (value >>> 8)
+  (value ^ 0xffffffff) >>> 0
+
+/**
  * Enough of PNG to read what a browser produces: 8 bits per channel, no interlacing.
  *
  * Anything else is refused by name rather than guessed at, because a picture read wrongly
@@ -36,22 +63,47 @@ export decode_png := (bytes: Uint8Array): Pixels =>
   colour .= 0
   interlace .= 0
   parts: Uint8Array[] := []
+  header_seen .= false
+  data_seen .= false
+  end_seen .= false
   at .= 8
   while at < bytes.length
+    # Every step is checked against the file it is walking. A length taken on trust reads
+    # whatever follows, and what follows decodes into a picture nobody recorded.
+    if at + 12 > bytes.length
+      throw new Error "this PNG has a chunk header running past the end of the file"
     length := view.getUint32 at
+    if length > bytes.length - at - 12
+      throw new Error "this PNG has a chunk running past the end of the file"
     kind := String.fromCharCode bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]
     body := bytes.subarray at + 8, at + 8 + length
+    unless crc32(bytes, at + 4, at + 8 + length) is view.getUint32 at + 8 + length
+      throw new Error `this PNG's ${kind} chunk is damaged`
     if kind is "IHDR"
+      throw new Error "this PNG has more than one IHDR" if header_seen
+      throw new Error "this PNG does not start with its IHDR" unless at is 8
+      throw new Error "this PNG has an IHDR that is not 13 bytes" unless length is 13
+      header_seen = true
       width = view.getUint32 at + 8
       height = view.getUint32 at + 12
       depth = bytes[at + 16]
       colour = bytes[at + 17]
+      unless bytes[at + 18] is 0 and bytes[at + 19] is 0
+        throw new Error "this comparison reads PNGs compressed and filtered the standard way"
       interlace = bytes[at + 20]
     else if kind is "IDAT"
+      data_seen = true
       parts.push body
     else if kind is "IEND"
+      end_seen = true
       break
+    else if kind.charCodeAt(0) < 97 and not SKIPPABLE.has kind
+      # Uppercase means critical: a reader that does not understand it must not pretend to.
+      throw new Error `this PNG has a ${kind} chunk, which this comparison cannot read past`
     at += 12 + length
+  throw new Error "this PNG has no IHDR" unless header_seen
+  throw new Error "this PNG has no image data" unless data_seen
+  throw new Error "this PNG does not end" unless end_seen
   unless depth is 8
     throw new Error `this comparison reads 8-bit PNGs, and this one is ${depth}-bit`
   unless interlace is 0
@@ -66,7 +118,7 @@ export decode_png := (bytes: Uint8Array): Pixels =>
   # every one of them lands as a black pixel, and the comparison answers about a picture that
   # was never there.
   expected_length := height * (1 + stride)
-  if raw.length < expected_length
+  if raw.length is not expected_length
     throw new Error `this PNG says it has ${height} rows and carries ${
       Math.floor(raw.length / (1 + stride))}`
   out := new Uint8Array width * height * 4

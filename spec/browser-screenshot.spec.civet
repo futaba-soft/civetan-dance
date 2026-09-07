@@ -28,26 +28,44 @@ paeth := (left: number, up: number, up_left: number): number ->
   pa <= pb and pa <= pc ? left : pb <= pc ? up : up_left
 
 /** One RGBA PNG whose rows can exercise every PNG inverse-filter path. */
+# Real CRCs, so a fixture is a PNG a decoder can believe rather than one that happens to
+# parse. A helper that skipped them could only ever test a decoder that skipped them too.
+crc := (bytes: Uint8Array): number ->
+  value .= 0xffffffff
+  for byte of bytes
+    value ^= byte
+    for _ of [0...8]
+      value = value & 1 ? (value >>> 1) ^ 0xedb88320 : value >>> 1
+  (value ^ 0xffffffff) >>> 0
+
+chunk := (kind: string, body: Uint8Array): Uint8Array ->
+  out := new Uint8Array 12 + body.length
+  view := new DataView out.buffer
+  view.setUint32 0, body.length
+  for i of [0...4]
+    out[4 + i] = kind.charCodeAt i
+  out.set body, 8
+  view.setUint32 8 + body.length, crc out.subarray(4, 8 + body.length)
+  out
+
+interface Damage
+  /** Rows of data actually written, against the number the header claims. */
+  readonly rows?: number
+  readonly depth?: number
+
 png := (
-  width: number, height: number, fill: readonly number[], filter = 0, keep_rows = height
+  width: number, height: number, fill: readonly number[], filter = 0, damage: Damage = {}
 ): Uint8Array ->
-  chunk := (kind: string, body: Uint8Array): Uint8Array ->
-    out := new Uint8Array 12 + body.length
-    view := new DataView out.buffer
-    view.setUint32 0, body.length
-    for i of [0...4]
-      out[4 + i] = kind.charCodeAt i
-    out.set body, 8
-    out
   header := new Uint8Array 13
   header_view := new DataView header.buffer
   header_view.setUint32 0, width
   header_view.setUint32 4, height
-  header[8] = 8      # bit depth
+  header[8] = damage.depth ?? 8
   header[9] = 6      # RGBA
-  raw := new Uint8Array height * (1 + width * 4)
+  written := Math.max height, damage.rows ?? height
+  raw := new Uint8Array written * (1 + width * 4)
   at .= 0
-  for y of [0...height]
+  for y of [0...written]
     raw[at++] = filter
     for x of [0...width]
       for c of [0...4]
@@ -61,8 +79,10 @@ png := (
         predicted = (left + up) >> 1 if filter is 3
         predicted = paeth(left, up, up_left) if filter is 4
         raw[at++] = (actual - predicted) & 255
-  # A picture cut short: the header still promises `height` rows and fewer arrive.
-  kept := raw.subarray 0, keep_rows * (1 + width * 4)
+  # The header promises `height` rows; this is how many are written. Fewer is a picture cut
+  # short, more is one whose header understates it — and the CRC covers whichever, so neither
+  # can be made by editing a finished file.
+  kept := raw.subarray 0, (damage.rows ?? height) * (1 + width * 4)
   parts := [
     Uint8Array.from [137, 80, 78, 71, 13, 10, 26, 10]
     chunk "IHDR", header
@@ -95,23 +115,73 @@ describe "a recorded picture", ->
         for row of rows
           row.bytes should eq expected
 
-  # pngjs, which Playwright's own comparison uses, refuses both of these by name. A picture
-  # read wrongly compares wrongly, and the report is confident about it.
+  # A picture read wrongly compares wrongly, and the report is confident about it. pngjs, which
+  # Playwright's own comparison uses, refuses an undefined filter type the same way; on a short
+  # picture it is the looser of the two, returning the missing rows as whatever was there.
+  # The header promises a size; the data has to be exactly that. Longer, and a picture read as
+  # smaller than it is compares equal to a smaller baseline and says nothing.
+  context "carrying more than the size its header promises", ->
+    it := subject -> -> decode_png png(1, 1, [10, 20, 30, 255], 0, rows: 2)
+    it "says so rather than reading the first of it", (read) ->
+      read should throw_error Error, /rows/
+
+  # A chunk cannot claim more than the file holds and still carry a checksum that agrees, so
+   # the way a real file reaches this is by being cut off partway through one.
+  context "cut off in the middle of a chunk", ->
+    it := subject ->
+      bytes := png 1, 1, [10, 20, 30, 255]
+      -> decode_png bytes.subarray 0, bytes.length - 6
+    it "says so rather than reading what is there", (read) ->
+      read should throw_error Error, /past the end/
+
+  context "with a damaged chunk", ->
+    it := subject ->
+      bytes := png 2, 2, [10, 20, 30, 255]
+      bytes[20] = bytes[20] ^ 0xff      # inside IHDR, so its CRC no longer agrees
+      -> decode_png bytes
+    it "says which chunk rather than reading it", (read) ->
+      read should throw_error Error, /IHDR/
+
   context "with a filter type no PNG defines", ->
     it := subject -> -> decode_png png(3, 2, [10, 20, 30, 255], 7)
     it "says so rather than guessing at Paeth", (read) ->
       read should throw_error Error, /filter/
 
   context "cut short of the rows its header promises", ->
-    it := subject -> -> decode_png png(3, 4, [10, 20, 30, 255], 0, 2)
+    it := subject -> -> decode_png png(3, 4, [10, 20, 30, 255], 0, rows: 2)
     it "says so rather than filling the rest with black", (read) ->
       read should throw_error Error, /rows/
 
-  context "with a bit depth this does not read", ->
+  # The other half of refusing: a picture a browser really writes has to be read. Playwright's
+  # own output carries several IDATs, and a PNG may carry chunks a reader is allowed to skip.
+  context "shaped the way a browser writes one", ->
     it := subject ->
-      bytes := png 1, 1, [0, 0, 0, 255]
-      bytes[24] = 16      # IHDR bit depth
-      -> decode_png bytes
+      whole := png 2, 2, [10, 20, 30, 255]
+      # An ancillary chunk (lowercase) after the header, which a reader may pass over.
+      text := chunk "tEXt", Uint8Array.from [...Buffer.from("Software\u0000civetan")]
+      with_text := new Uint8Array whole.length + text.length
+      with_text.set whole.subarray(0, 33), 0
+      with_text.set text, 33
+      with_text.set whole.subarray(33), 33 + text.length
+      decode_png with_text
+    it "is read past what it may skip", (pixels) ->
+      pixels.width should eq 2
+      [...pixels.data.slice 0, 4] should eq [10, 20, 30, 255]
+
+  context "carrying a chunk a reader has to understand and cannot", ->
+    it := subject ->
+      whole := png 1, 1, [10, 20, 30, 255]
+      unknown := chunk "ABCD", Uint8Array.from [1, 2, 3]
+      both := new Uint8Array whole.length + unknown.length
+      both.set whole.subarray(0, 33), 0
+      both.set unknown, 33
+      both.set whole.subarray(33), 33 + unknown.length
+      -> decode_png both
+    it "refuses rather than reading past it", (read) ->
+      read should throw_error Error, /ABCD/
+
+  context "with a bit depth this does not read", ->
+    it := subject -> -> decode_png png(1, 1, [0, 0, 0, 255], 0, depth: 16)
     it "says so rather than reading it wrongly", (read) ->
       read should throw_error Error, /8-bit/
 

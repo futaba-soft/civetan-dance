@@ -129,11 +129,15 @@ export class BrowserExecutorDiagnostic extends Error
    * that the action failed.
    */
   readonly abandoned: boolean
-  @(code: string, message: string, options?: ErrorOptions, abandoned = false)
+  /** What the expectation wanted and what it found, when it said. */
+  readonly compared?: { readonly actual: unknown, readonly expected: unknown }
+  @(code: string, message: string, options?: ErrorOptions, abandoned = false,
+    compared?: { readonly actual: unknown, readonly expected: unknown })
     super message, options
     @name = "BrowserExecutorDiagnostic"
     @code = code
     @abandoned = abandoned
+    @compared = compared
 
 /**
  * How long work gets to stop of its own accord once its own deadline has passed.
@@ -230,6 +234,8 @@ export interface BrowserExpectationFailure
 export interface BrowserSettleResult
   readonly pass: boolean
   readonly detail?: string
+  readonly actual?: unknown
+  readonly expected?: unknown
   readonly failures: readonly BrowserExpectationFailure[]
   readonly steps: readonly BrowserStepRecord[]
   /** Populated during attempt cleanup, before run_attempt resolves. */
@@ -689,8 +695,17 @@ export settle_browser_run := async (
           result := await await_owned (=> expected.run(runtime, polarity)), expectation_deadline,
             expected.description
           unless result.pass
-            throw new BrowserExecutorDiagnostic "browser-expectation-failed",
+            # What it wanted and what it found travel with the failure, because the runner
+            # turns exactly those two into the diff a reader reads.
+            compared := "actual" in result and "expected" in result
+              and comparable(result.expected)
+              ? { actual: result.actual, expected: result.expected }
+              : undefined
+            throw new BrowserExecutorDiagnostic(
+              "browser-expectation-failed"
               result.detail ?? `raw Playwright expectation did not satisfy ${expected.description}`
+              undefined, false, compared
+            )
           step: BrowserStepRecord := { id, kind: "raw", text: expected.description,
             status: "passed", source, target }
           return { step }
@@ -783,7 +798,15 @@ export settle_browser_run := async (
   # consumer reads, and a verdict with no reason in it is not a verdict. The duplication worth
   # removing was the action failure, which used to say the same sentence twice over.
   detail := failures.length ? failures.map((failure) => failure.step.detail).join("\n") : undefined
-  { pass: failures.length is 0, detail, failures, steps, attachments: prepared.attachments }
+  # One failure that said what it wanted and what it found can pass those on; several cannot,
+  # because a single pair of values would have to speak for all of them.
+  only := failures.length is 1
+    ? (failures.0.error as Partial<BrowserExecutorDiagnostic>).compared
+    : undefined
+  {
+    pass: failures.length is 0, detail, failures, steps, attachments: prepared.attachments
+    ...(only ? { actual: only.actual, expected: only.expected } : {})
+  }
 
 /**
  * Whether anything this attempt started is still running.
@@ -793,6 +816,20 @@ export settle_browser_run := async (
  * that failed, an expectation the backend judged — is an answer, and answers leave nothing
  * running.
  */
+/**
+ * Whether the two sides can be shown side by side.
+ *
+ * A matcher standing in for a value judges its own branch, and the report's diff does not know
+ * that: it would print a field the expectation accepted as a difference. Better no diff than
+ * one that disagrees with the verdict above it.
+ */
+comparable := (value: unknown, depth = 0): boolean =>
+  return true if depth > 6 or not value or typeof value is not "object"
+  return false if typeof (value as { asymmetricMatch?: unknown }).asymmetricMatch is "function"
+  for held of Object.values value as Record<string, unknown>
+    return false unless comparable held, depth + 1
+  true
+
 gave_up := (error: unknown, depth = 0): boolean =>
   return false if depth > 4 or not error or (typeof error is not "object")
   return true if (error as { abandoned?: unknown }).abandoned is true

@@ -1,0 +1,26 @@
+# A raw expectation can say what it wanted and what it got. Those two are what the runner turns
+# into a diff, and they were being dropped on the way — the failure reached the reader as a
+# sentence, with the body it was about nowhere in sight.
+#
+# TDD list:
+# [x] a JSON body that differs reaches the report as a diff, not only as a sentence
+import { describe, given, subject, should, eq, include } from "#civetan"
+import { workspace, once } from "./support.civet"
+
+compared := once ->
+  w := workspace "browser-json"
+  try
+    await w.there "-j", "1", "--setup", "setup.mjs"
+  finally
+    w.dispose()
+
+describe "a JSON body that is not what the spec expected", ->
+  out := given -> await compared()
+  it := subject -> out().lines.find (l: any) => l.type is "case"
+
+  it "shows which field, and both sides of it", (event: any) ->
+    event.status should eq "failed"
+    lines := event.failure.diff.map (line: any) -> `${line.op} ${line.text.trim()}`
+    lines should include "delete id: 8"
+    lines should include "insert id: 7"
+    lines should include "equal saved: true,"
