@@ -53,8 +53,8 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
     context "identity", ->
       it := subject -> make()
 
-      it "uses contract version 4 and has a diagnostic name", (driver) ->
-        driver.contract_version should eq 4
+      it "uses contract version 5 and has a diagnostic name", (driver) ->
+        driver.contract_version should eq 5
         (driver.name.length > 0) should be true
         (typeof driver.validate_configuration is "function") should be true
 

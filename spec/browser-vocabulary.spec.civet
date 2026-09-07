@@ -522,6 +522,7 @@ describe "the canonical vocabulary", ->
         request: send_request(method: "POST").negation
         console: log_console(level: "error").negation
         errors: raise_page_error.negation
+        screenshot: match_screenshot("checkout").negation
       }
 
     it "complements a state and refuses an event or a stream", (policy: any) ->
@@ -530,10 +531,12 @@ describe "the canonical vocabulary", ->
       policy.request.kind should eq "refused"
       policy.console.kind should eq "refused"
       policy.errors.kind should eq "refused"
+      policy.screenshot.kind should eq "refused"
 
     it "says what to write instead of the refused negation", (policy: any) ->
       policy.request.reason should include "assert the event you do expect"
       policy.console.reason should include "never"
+      policy.screenshot.reason should include "does not measure a meaningful opposite"
 
   context "scenario-window absence words", ->
     it := subject ->

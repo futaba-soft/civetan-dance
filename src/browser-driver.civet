@@ -18,7 +18,7 @@ import {
 import { recording_for } from "./snapshot.civet"
 
 /** Internal browser backend contract. It is versioned even though it is not a package export. */
-export BROWSER_DRIVER_CONTRACT_VERSION := 4 as const
+export BROWSER_DRIVER_CONTRACT_VERSION := 5 as const
 
 export type BrowserRunConfiguration = object
 
@@ -32,7 +32,7 @@ export DEFAULT_BROWSER_RUN_CONFIGURATION: BrowserRunConfiguration := Object.free
 export type RunScope = ExecutionRunScope
 
 export interface BrowserDriver<Configuration extends BrowserRunConfiguration = BrowserRunConfiguration>
-  readonly contract_version: 4
+  readonly contract_version: 5
   readonly name: string
   readonly validate_configuration: BrowserConfigurationValidation["validate_configuration"]
   start_run(configuration: Configuration, scope: RunScope,
@@ -229,10 +229,16 @@ export type ResourceReadResult<Q extends ResourceRead> =
   Q["kind"] extends "download-filename" ? string :
   Q["kind"] extends "download-path" ? string | null : unknown
 
+export interface BrowserScreenshotOptions<T>
+  readonly animations?: "disabled" | "allow"
+  readonly caret?: "hide" | "initial"
+  readonly mask?: readonly T[]
+  readonly scale?: "css" | "device"
+
 /** The complete capability surface available to civetan-owned expectation code. */
 export interface ComputedBrowserRuntime
   read_resource<Q extends ResourceRead>(query: Q): Promise<ResourceReadResult<Q>>
-  screenshot(target?: Target): Promise<Uint8Array>
+  screenshot(target?: Target, options?: BrowserScreenshotOptions<Target>): Promise<Uint8Array>
   /** Persist or reference civetan-owned evidence produced while judging this expectation. */
   attach(evidence: BrowserComputedEvidence): Promise<void>
 
@@ -464,7 +470,8 @@ export interface BrowserAttemptDriver
    * A backend takes the picture; comparing it against a baseline is civetan's, because the
    * baseline lives beside the spec and follows the same rules as every other recorded value.
    */
-  screenshot(target: ResolvedTarget | undefined, budget: OperationBudget): Promise<Uint8Array>
+  screenshot(target: ResolvedTarget | undefined, budget: OperationBudget,
+             options?: BrowserScreenshotOptions<ResolvedTarget>): Promise<Uint8Array>
   /** Every value delivered by the observer already satisfies its closed query. */
   arm<T>(observation: EventObservation<T> | StreamObservation<T>,
          registry: ResourceRegistry, budget: OperationBudget): Promise<ArmedObserver<T>>

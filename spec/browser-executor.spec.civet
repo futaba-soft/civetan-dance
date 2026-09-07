@@ -1,5 +1,5 @@
 import { any, describe, context, subject, should, eq, include, refuses_negation } from "#civetan"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve, sep } from "node:path"
 import {
@@ -17,6 +17,8 @@ import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import {
   AllocationTimeoutError, create_case_execution, run_with_execution,
 } from "../dist/execution.js"
+import { encode_png } from "../dist/browser-screenshot.js"
+import { set_case } from "../dist/snapshot.js"
 import {
   browse, by_css, capture_download, capture_popup, capture_response, download_ref, have_filename, have_json, have_status, have_title,
   log_console, match_screenshot, page_ref, remain_hidden, response_ref, send_request,
@@ -26,7 +28,7 @@ import {
 # Fix request A TDD list:
 # [x] default the_page resolves to the Scenario primary page
 # [x] raw runtime bind tags a declared output with its ResourceRef kind
-# [x] captured-resource and screenshot matchers honor should_not
+# [x] captured-resource matchers honor should_not; screenshot negation is refused by contract
 
 # Browser execution-contract review regression list:
 # [x] 1. multi-visitor primary reaches the driver and scenario-default resolution
@@ -686,6 +688,84 @@ describe "browser executor", ->
       result.steps.-1.kind should eq "expectation"
       result.steps.-1.detail should include "still changing"
 
+    context "with stable capture options and a mask", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        selected := by_css "#panel"
+        masked := by_css ".clock"
+        expected := match_screenshot "masked panel",
+          in: selected, animations: "disabled", caret: "hide", mask: [masked], scale: "css"
+        fake := create_fake_browser_driver {
+          screenshots: { [selected.description]: [[1], [2]] }
+        }
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 113, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, []), expected, fake, attempt
+            )
+        await execution.run.close()
+        { result: (completion.outcome as any).value,
+          shots: fake.transcript.filter((entry) -> entry.op is "screenshot") }
+
+      it "passes every option and resolved mask to both captures", (out: any) ->
+        out.result.pass should eq false
+        out.shots should eq [0, 1].map -> ({
+          op: "screenshot", target: 'by_css "#panel"'
+          options: {
+            animations: "disabled", caret: "hide", mask: ['by_css ".clock"'], scale: "css"
+          }
+        })
+
+    context "when a settled image differs from its recorded baseline", ->
+      it := subject async ->
+        root := mkdtempSync join(tmpdir(), "civetan-screenshot-artifacts-")
+        artifact_root := join root, "artifacts"
+        try
+          set_case join(root, "comparison.spec.civet"), ["a settled mismatch"],
+            undefined, undefined, true
+          baseline := encode_png {
+            width: 1, height: 1, data: Uint8Array.from [0, 0, 0, 255]
+          }
+          actual := encode_png {
+            width: 1, height: 1, data: Uint8Array.from [255, 255, 255, 255]
+          }
+          await (match_screenshot("checkout") as any).run({
+            screenshot: async -> baseline, attach: async -> return
+          }, "positive")
+          visitor := visitor_plan "Alice"
+          expected := match_screenshot "checkout"
+          fake := create_fake_browser_driver { screenshots: { page: [[...actual]] } }
+          execution := create_case_execution 1_000
+          completion := await run_with_execution execution, ->
+            execution.run_attempt { ordinal: 115, retry: 0 }, (attempt) ->
+              execute_browser_matcher(
+                (-> scenario [visitor], visitor.page, []), expected, fake, attempt,
+                "positive", { artifacts: artifact_root }
+              )
+          await execution.run.close()
+          result := (completion.outcome as any).value
+          contents := result.attachments.map (attachment: any) ->
+            attachment.role is "expected" ? undefined : [...readFileSync attachment.path]
+          { result, artifact_root, actual, expected_exists: existsSync(result.attachments.0.path),
+            contents }
+        finally
+          set_case "", [], undefined, undefined
+          rmSync root, { recursive: true, force: true }
+
+      it "references expected in place and writes exact actual plus diff below artifacts", (out: any) ->
+        out.result.pass should eq false
+        out.result.attachments.map((item: any) -> item.role) should eq ["expected", "actual", "diff"]
+        expected := out.result.attachments.0
+        out.expected_exists should eq true
+        (resolve(expected.path).startsWith(`${resolve(out.artifact_root)}${sep}`)) should eq false
+        actual := out.result.attachments.1
+        diff := out.result.attachments.2
+        resolve(actual.path).startsWith(`${resolve(out.artifact_root)}${sep}`) should eq true
+        resolve(diff.path).startsWith(`${resolve(out.artifact_root)}${sep}`) should eq true
+        out.contents.1 should eq [...out.actual]
+        (out.contents.2.length > 0) should eq true
+
   context "canonical computed matcher polarity", ->
     it := subject async ->
       response := response_ref "saved response"
@@ -701,20 +781,10 @@ describe "browser executor", ->
         (have_json({ saved: true }, in: response) as any).run runtime, "complement"
         (have_filename("report.csv", in: report) as any).run runtime, "complement"
       ]
-      shots := [Uint8Array.from([1]), Uint8Array.from([2])]
-      screenshot_runtime := {
-        screenshot: async -> shots.shift()!
-      } as any
-      picture := await (match_screenshot("changing under complement") as any).run(
-        screenshot_runtime, "complement"
-      )
-      { captured, picture }
+      { captured }
 
     it "complements captured-resource matches", (result: any) ->
       result.captured.map((verdict: any) -> verdict.pass) should eq [false, false, false]
-
-    it "complements a screenshot mismatch", (result: any) ->
-      result.picture.pass should eq true
 
   context "two browser matchers in one case execution", ->
     it := subject async ->
@@ -1019,12 +1089,14 @@ describe "browser executor", ->
         stream_observation<string[]>(visitor.page, { kind: "page-error" }, "page errors")
         predicate<string[]>("has no page errors", -> true)
       )
-      { event: refuses_negation(event), stream: refuses_negation(stream) }
+      { event: refuses_negation(event), stream: refuses_negation(stream),
+        screenshot: refuses_negation(match_screenshot "checkout") }
 
     it "refuses event and stream should_not with actionable positive alternatives", (reasons: any) ->
       reasons.event.includes("write a positive") should eq true
       reasons.event.includes("explicit") should eq true
       reasons.stream.includes("positive none-expectation") should eq true
+      reasons.screenshot.includes("does not measure a meaningful opposite") should eq true
 
   context "a positive event window", ->
     it := subject async ->

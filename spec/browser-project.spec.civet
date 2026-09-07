@@ -209,9 +209,9 @@ describe "browser configuration snapshots", ->
     catch error
       (error as Error).message
     message should include "contract version 1"
-    message should include "requires 4"
+    message should include "requires 5"
 
-  it "rejects a version-4 driver missing its synchronous validation hook", ->
+  it "rejects a version-5 driver missing its synchronous validation hook", ->
     driver: any := create_fake_browser_driver()
     driver.validate_configuration = undefined
     message := try
@@ -219,7 +219,7 @@ describe "browser configuration snapshots", ->
       "registered"
     catch error
       (error as Error).message
-    message should include "contract version 4"
+    message should include "contract version 5"
     message should include "validate_configuration()"
 
   it "requires only the top-level configuration itself to be plain", ->

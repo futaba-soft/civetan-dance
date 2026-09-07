@@ -8,7 +8,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
-import { inflateSync } from "node:zlib"
+import { deflateSync, inflateSync } from "node:zlib"
 import { createHash } from "node:crypto"
 import { url_for_description } from "./browser-ir.civet"
 
@@ -19,6 +19,23 @@ export interface Pixels
   readonly data: Uint8Array
 
 PNG_SIGNATURE := [137, 80, 78, 71, 13, 10, 26, 10]
+MAX_PNG_WIDTH := 16_384
+MAX_PNG_HEIGHT := 16_384
+MAX_PNG_PIXELS := 16_777_216
+
+checked_pixel_count := (width: number, height: number): number =>
+  unless Number.isSafeInteger(width) and width > 0
+    throw new Error "PNG width needs a positive integer"
+  unless Number.isSafeInteger(height) and height > 0
+    throw new Error "PNG height needs a positive integer"
+  if width > MAX_PNG_WIDTH
+    throw new Error `PNG width ${width} exceeds the ${MAX_PNG_WIDTH} pixel limit`
+  if height > MAX_PNG_HEIGHT
+    throw new Error `PNG height ${height} exceeds the ${MAX_PNG_HEIGHT} pixel limit`
+  pixels := width * height
+  if pixels > MAX_PNG_PIXELS
+    throw new Error `PNG carries ${pixels} pixels, exceeding the ${MAX_PNG_PIXELS} pixel limit`
+  pixels
 
 /**
  * The critical chunks this reads, plus the one it may skip.
@@ -46,6 +63,50 @@ crc32 := (bytes: Uint8Array, from: number, to: number): number =>
   for i of [from...to]
     value = CRC_TABLE[(value ^ bytes[i]) & 255] ^ (value >>> 8)
   (value ^ 0xffffffff) >>> 0
+
+png_chunk := (kind: string, body: Uint8Array): Uint8Array =>
+  out := new Uint8Array 12 + body.length
+  view := new DataView out.buffer
+  view.setUint32 0, body.length
+  for i of [0...4]
+    out[4 + i] = kind.charCodeAt i
+  out.set body, 8
+  view.setUint32 8 + body.length, crc32(out, 4, 8 + body.length)
+  out
+
+/** Write the single deliberately small PNG dialect civetan recommends for its baselines. */
+export encode_png := (pixels: Pixels): Uint8Array =>
+  { width, height, data } := pixels
+  count := checked_pixel_count width, height
+  unless data.length is count * 4
+    throw new Error `RGBA pixels need ${count * 4} bytes, and carry ${data.length}`
+  header := new Uint8Array 13
+  view := new DataView header.buffer
+  view.setUint32 0, width
+  view.setUint32 4, height
+  header[8] = 8       # bit depth
+  header[9] = 6       # RGBA
+  header[10] = 0      # deflate
+  header[11] = 0      # PNG filters
+  header[12] = 0      # non-interlaced
+  stride := width * 4
+  raw := new Uint8Array height * (stride + 1)
+  for y of [0...height]
+    row := y * (stride + 1)
+    raw[row] = 0
+    raw.set data.subarray(y * stride, (y + 1) * stride), row + 1
+  parts := [
+    Uint8Array.from PNG_SIGNATURE
+    png_chunk "IHDR", header
+    png_chunk "IDAT", new Uint8Array deflateSync Buffer.from raw
+    png_chunk "IEND", new Uint8Array
+  ]
+  out := new Uint8Array parts.reduce ((size, part) -> size + part.length), 0
+  at .= 0
+  for part of parts
+    out.set part, at
+    at += part.length
+  out
 
 /**
  * Enough of PNG to read what a browser produces: 8 bits per channel, no interlacing.
@@ -87,6 +148,7 @@ export decode_png := (bytes: Uint8Array): Pixels =>
       header_seen = true
       width = view.getUint32 at + 8
       height = view.getUint32 at + 12
+      checked_pixel_count width, height
       depth = bytes[at + 16]
       colour = bytes[at + 17]
       unless bytes[at + 18] is 0 and bytes[at + 19] is 0
@@ -113,12 +175,18 @@ export decode_png := (bytes: Uint8Array): Pixels =>
   unless channels
     throw new Error `this comparison reads greyscale, RGB and RGBA PNGs, not colour type ${colour}`
   joined := Buffer.concat parts.map (part) => Buffer.from part
-  raw := new Uint8Array inflateSync joined
+  expected_length := height * (1 + width * channels)
+  raw: Uint8Array .= undefined as unknown as Uint8Array
+  try
+    raw = new Uint8Array inflateSync joined, { maxOutputLength: expected_length }
+  catch error
+    if (error as NodeJS.ErrnoException).code is "ERR_BUFFER_TOO_LARGE"
+      throw new Error `this PNG's inflated data exceeds the ${expected_length}-byte size its header allows`
+    throw error
   stride := width * channels
   # What the header promised against what arrived. Short, the reads past the end are undefined,
   # every one of them lands as a black pixel, and the comparison answers about a picture that
   # was never there.
-  expected_length := height * (1 + stride)
   if raw.length is not expected_length
     throw new Error `this PNG says it has ${height} rows and carries ${
       Math.floor(raw.length / (1 + stride))}`
@@ -178,13 +246,31 @@ export interface Difference
   readonly changed: number
   readonly total: number
 
-export interface CompareOptions
+interface CompareChannelOptions
   /** How far apart two channel values may be before the pixel counts as changed. */
   readonly per_channel?: number
+
+export type CompareOptions = CompareChannelOptions & (
   /** How many pixels may differ. */
-  readonly max_changed?: number
+  { readonly max_changed?: number, readonly max_ratio?: never }
   /** …or what fraction of them. */
-  readonly max_ratio?: number
+  | { readonly max_changed?: never, readonly max_ratio?: number }
+)
+
+export validate_compare_options := (options: CompareOptions): void =>
+  supplied := options as { readonly max_changed?: number, readonly max_ratio?: number }
+  if supplied.max_changed is not undefined and supplied.max_ratio is not undefined
+    throw new Error "max_changed and max_ratio cannot be specified together"
+  if options.per_channel is not undefined and
+      (not Number.isInteger(options.per_channel) or options.per_channel < 0 or options.per_channel > 255)
+    throw new Error "per_channel needs an integer from 0 to 255"
+  if supplied.max_changed is not undefined and
+      (not Number.isSafeInteger(supplied.max_changed) or supplied.max_changed < 0)
+    throw new Error "max_changed needs a non-negative integer"
+  if supplied.max_ratio is not undefined and
+      (not Number.isFinite(supplied.max_ratio) or supplied.max_ratio < 0 or supplied.max_ratio > 1)
+    throw new Error "max_ratio needs a number from 0 to 1"
+  return
 
 /**
  * Two pictures, compared with the tolerances the spec named.
@@ -195,6 +281,7 @@ export interface CompareOptions
 export compare_pixels := (
   baseline: Pixels, taken: Pixels, options: CompareOptions = {}
 ): Difference =>
+  validate_compare_options options
   if baseline.width is not taken.width or baseline.height is not taken.height
     reason := `the picture is ${taken.width}×${taken.height} and the baseline is`
       + ` ${baseline.width}×${baseline.height}`
@@ -214,6 +301,30 @@ export compare_pixels := (
   reason := `${changed} of ${total} pixels differ`
     + (allowed ? `, and ${allowed} were allowed to` : "")
   { same: false, reason, changed, total }
+
+/** Transparent where the compared pixels agree; opaque magenta where the measurement changed. */
+export diff_pixels := (baseline: Pixels, taken: Pixels, per_channel = 0): Pixels =>
+  width := taken.width
+  height := taken.height
+  data := new Uint8Array width * height * 4
+  size_changed := baseline.width is not taken.width or baseline.height is not taken.height
+  for y of [0...height]
+    for x of [0...width]
+      changed .= size_changed
+      unless changed
+        baseline_at := (y * baseline.width + x) * 4
+        taken_at := (y * taken.width + x) * 4
+        for channel of [0...4]
+          if Math.abs(baseline.data[baseline_at + channel] - taken.data[taken_at + channel]) >
+              per_channel
+            changed = true
+            break
+      if changed
+        at := (y * width + x) * 4
+        data[at] = 255
+        data[at + 2] = 255
+        data[at + 3] = 255
+  { width, height, data }
 
 # ═══ Where a baseline lives ══════════════════════════════════════════════
 

@@ -16,6 +16,7 @@ import {
   frame_ref,
   iframe,
   log_console,
+  match_screenshot,
   never as never_event,
   open_popup,
   raise_page_error,
@@ -36,6 +37,7 @@ import {
   type Scenario,
   type Target,
   type PlaywrightConfiguration,
+  type ScreenshotOptions,
 } from '../dist/browser-public.js';
 import type { BrowserContextOptions, LaunchOptions } from 'playwright';
 
@@ -77,6 +79,17 @@ route({ matching: '**/*', abort: true, continue: {} });
 // @ts-expect-error route needs an explicit outcome
 route({ matching: '**/*' });
 const expectations: Expectation<boolean>[] = [show(save)];
+const screenshotOptions: ScreenshotOptions = {
+  in: save,
+  animations: 'disabled',
+  caret: 'hide',
+  mask: [button('Account number'), by_role('row', { many: true })],
+  scale: 'css',
+  max_ratio: 0.001,
+};
+const screenshotExpectation: Expectation<unknown> = match_screenshot('checkout', screenshotOptions);
+// @ts-expect-error absolute and ratio thresholds are deliberately exclusive
+match_screenshot('ambiguous threshold', { max_changed: 4, max_ratio: 0.01 });
 const absenceExpectations: Expectation<readonly unknown[]>[] = [
   never_event(send_request({ method: 'POST', url: '/analytics' })),
   never_event(receive_response({ status: 500 })),
@@ -97,6 +110,7 @@ capture_download(download_ref('file'), { in: captureVisitor.plan.context, from: 
 
 void scenario;
 void expectations;
+void screenshotExpectation;
 void absenceExpectations;
 void boundedAction;
 void boundedExpectation;

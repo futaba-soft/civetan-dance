@@ -29,6 +29,7 @@ import {
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type AttemptArtifacts,
   type BrowserArtifactSink,
   type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
+  type BrowserScreenshotOptions,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
   type DriverAssertionResult, type RawBrowserRuntime, type RawRuntimeOptions,
   type ResolvedTarget, type ResourceRead, type ResourceReadResult, type ResourceRegistry, type RunScope,
@@ -701,12 +702,17 @@ attempt_driver := (
         `download path ${JSON.stringify query.ref.label} did not finish in time`
     ) as ResourceReadResult<Q>
   screenshot := async (
-    selected: ResolvedTarget | undefined, budget: OperationBudget
+    selected: ResolvedTarget | undefined, budget: OperationBudget,
+    options: BrowserScreenshotOptions<ResolvedTarget> = {}
   ): Promise<Uint8Array> =>
     open "take a screenshot"
     timeout := delegated_timeout budget
-    return await (selected.native as Locator).screenshot { timeout } if selected
-    await primary.screenshot { timeout }
+    capture_options := {
+      timeout, animations: options.animations, caret: options.caret, scale: options.scale
+      mask: options.mask?.map (masked) => masked.native as Locator
+    }
+    return await (selected.native as Locator).screenshot capture_options if selected
+    await primary.screenshot capture_options
   arm := async <T>(
     observation: EventObservation<T> | StreamObservation<T>, registry_: ResourceRegistry,
     budget: OperationBudget

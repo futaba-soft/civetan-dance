@@ -27,7 +27,7 @@ const unknownAssertion: DriverAssertion = { kind: 'custom-playwright-assertion',
 void unknownAssertion;
 
 declare const driver: BrowserDriver;
-const version: 4 = driver.contract_version;
+const version: 5 = driver.contract_version;
 void version;
 
 // @ts-expect-error a browser driver cannot advertise another contract version
