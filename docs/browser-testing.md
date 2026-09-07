@@ -73,6 +73,11 @@ export default () => () => {
 }
 ```
 
+TypeScript setup helpers can import `BrowserDriver` and
+`BrowserDriverRegistrationHandle` from `civetan-dance/browser`. This makes a reusable custom
+driver and the handle returned by `register_browser_driver` nameable without a deep import;
+the shipped Playwright driver remains the default implementation.
+
 Run it with `npx civetan spec --setup spec/setup.mjs`. `--browser` and `--headed` still belong
 to the command: whichever project runs, they win over what the setup asked for, so a matrix can
 be watched with `--headed` without editing it. Every registration in a matrix needs a
@@ -230,9 +235,13 @@ to the scenario's primary page.
 
 Use `visitor_context(visitor)` when the context belonging to a particular visitor owns the
 capture. The visitor's execution plan is internal and is not a public way to reach that context.
-TypeScript helpers can import `PageRef`, `FrameRef`, `ResponseRef`, `RequestRef`, `DownloadRef`,
-or the generic `ResourceRef<T, Kind>` from `civetan-dance/browser`; the concrete aliases preserve
-their corresponding Playwright object types across `runtime.get` and `runtime.bind`.
+TypeScript helpers can import `PageRef`, `FrameRef`, `RequestRef`, `ResponseRef`, `DownloadRef`,
+`WebSocketRef`, `WorkerRef`, or the generic `ResourceRef<T, Kind>` from
+`civetan-dance/browser`; the concrete aliases preserve their corresponding Playwright object
+types across `runtime.get` and `runtime.bind`. Each concrete name has a matching constructor:
+`page_ref`, `frame_ref`, `request_ref`, `response_ref`, `download_ref`, `websocket_ref`, and
+`worker_ref`. Request, WebSocket, and Worker references are chiefly useful when raw code binds a
+native object for a later raw step.
 
 Popup observation uses the opener page's `popup` event as its single delivery route. The browser
 context's `page` event only discovers new pages and installs listeners on them. Keeping discovery
@@ -495,6 +504,8 @@ it should raw_playwright_expectation "keep the editor's width", (runtime) ->
 The callback receives the page, context, reference registry, signal and deadline. It runs once
 per attempt at its position in the scenario and appears as `raw` in the report, which is what
 the prefix marks: past this point the guarantees above no longer hold.
+Reusable TypeScript callbacks can name this boundary with `RawActionBody`,
+`RawExpectationBody`, or `RawBrowserRuntime`, all exported from `civetan-dance/browser`.
 
 That `raw` provenance is selected only by writing `raw_playwright_action` or
 `raw_playwright_expectation`. Canonical observations, captured-resource matchers, and screenshot

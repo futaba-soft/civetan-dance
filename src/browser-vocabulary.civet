@@ -9,7 +9,9 @@
 import { deep_equal } from "./matcher.civet"
 import { platform } from "node:os"
 import { relative } from "node:path"
-import type { BrowserContext, Download, Frame, Page, Request, Response } from "playwright"
+import type {
+  BrowserContext, Download, Frame, Page, Request, Response, WebSocket, Worker,
+} from "playwright"
 import { recording_for, register_sweeper } from "./snapshot.civet"
 import {
   baseline_path, compare_pixels, create_baseline_store, decode_png, diff_pixels, drop_baselines,
@@ -40,6 +42,8 @@ export type FrameRef = ResourceRef<Frame, "frame">
 export type ResponseRef = ResourceRef<Response, "response">
 export type RequestRef = ResourceRef<Request, "request">
 export type DownloadRef = ResourceRef<Download, "download">
+export type WebSocketRef = ResourceRef<WebSocket, "websocket">
+export type WorkerRef = ResourceRef<Worker, "worker">
 
 # ═══ Visitors and named resources ════════════════════════════════════════
 
@@ -76,9 +80,11 @@ export visitor_context := (visitor: Visitor): ResourceRef<BrowserContext, "conte
 export page_ref := (label: string): PageRef => resource_ref<Page, "page"> "page", label
 export frame_ref := (label: string): FrameRef => resource_ref<Frame, "frame"> "frame", label
 export response_ref := (label: string): ResponseRef => resource_ref<Response, "response"> "response", label
+export request_ref := (label: string): RequestRef => resource_ref<Request, "request"> "request", label
 export download_ref := (label: string): DownloadRef => resource_ref<Download, "download"> "download", label
-export websocket_ref := (label: string) => resource_ref<any, "websocket"> "websocket", label
-export worker_ref := (label: string) => resource_ref<any, "worker"> "worker", label
+export websocket_ref := (label: string): WebSocketRef =>
+  resource_ref<WebSocket, "websocket"> "websocket", label
+export worker_ref := (label: string): WorkerRef => resource_ref<Worker, "worker"> "worker", label
 
 /** The scenario's own page, for the expectations that read a page rather than an element. */
 export the_page := scenario_default_page

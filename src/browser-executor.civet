@@ -5,7 +5,7 @@ import {
   type ObservedExpectation,
   type ResourceRef, type Scenario, type ScopeRecipe,
   browser_base_url, resolve_url_pattern, scenario_default_page, scope_description,
-  type SourceSpan, type Target,
+  scenario_execution, type SourceSpan, type Target,
 } from "./browser-ir.civet"
 import {
   acquire_browser_run, allocate_browser_attempt, DEFAULT_BROWSER_RUN_CONFIGURATION,
@@ -57,6 +57,7 @@ export type BrowserExpectationMatcher = Expectation<any> | AllOfExpectation
 validate_resource_names := (
   planned: Scenario, expectations: readonly Expectation<any>[]
 ): void =>
+  plan := scenario_execution planned
   visited := new Set<symbol>
   named := new Map<string, ResourceRef<unknown>>
   add := (ref: ResourceRef<unknown>): void =>
@@ -104,12 +105,12 @@ validate_resource_names := (
     if action.kind is "raw"
       action.outputs.forEach add
     return
-  for visitor of planned.visitors
+  for visitor of plan.visitors
     add visitor.ref
     add visitor.context
     add visitor.page
-  add planned.primary
-  planned.actions.forEach add_action
+  add plan.primary
+  plan.actions.forEach add_action
   for expected of expectations
     if expected.expectation_kind is "raw" or expected.expectation_kind is "computed"
       expected.resources.forEach add
@@ -127,6 +128,7 @@ validate_resource_names := (
 validate_scenario_urls := (
   planned: Scenario, expectations: readonly Expectation<any>[], configuration: BrowserRunConfiguration
 ): void =>
+  plan := scenario_execution planned
   supplied_base := (configuration as { readonly base_url?: unknown }).base_url
   if supplied_base is not undefined and typeof supplied_base is not "string"
     throw new Error "base_url needs a string"
@@ -135,11 +137,11 @@ validate_scenario_urls := (
   else
     browser_base_url supplied_base, "base_url"
   bases := new Map<symbol, string | undefined>
-  for visitor of planned.visitors
+  for visitor of plan.visitors
     base := visitor.base_url is "" ? undefined : visitor.base_url ?? configured_base
     bases.set visitor.context.id, base
     bases.set visitor.page.id, base
-  bases.set scenario_default_page.id, bases.get(planned.primary.id)
+  bases.set scenario_default_page.id, bases.get(plan.primary.id)
   base_for := (ref: { readonly id: symbol }): string | undefined => bases.get ref.id
   validate := (pattern: BrowserURLPattern | undefined,
                base: string | undefined, label: string): void =>
@@ -147,7 +149,7 @@ validate_scenario_urls := (
     return
   validate_action := (action: Action): void =>
     if action.kind is "atomic"
-      validate action.command.url, base_for(planned.primary), "visit URL" if action.command.kind is "visit"
+      validate action.command.url, base_for(plan.primary), "visit URL" if action.command.kind is "visit"
       return
     if action.kind is "capture"
       validate_action action.trigger
@@ -170,18 +172,18 @@ validate_scenario_urls := (
       return
     if action.kind is "runtime-mutation" and action.mutation.kind is "route"
       mutation := action.mutation
-      validate mutation.pattern.value, base_for(planned.primary), "route exactly: URL" if
+      validate mutation.pattern.value, base_for(plan.primary), "route exactly: URL" if
         mutation.pattern.kind is "exactly"
       outcome := mutation.outcome
-      validate outcome.options.url, base_for(planned.primary), "route continue URL" if
+      validate outcome.options.url, base_for(plan.primary), "route continue URL" if
         outcome.kind is "continue"
     return
-  for action of planned.actions
+  for action of plan.actions
     validate_action action
   for expected of expectations when expected.expectation_kind is "observation"
     observation := expected.observation
     scope := observation.scope
-    base := scope.kind is "resource" ? base_for(scope.ref) : base_for(planned.primary)
+    base := scope.kind is "resource" ? base_for(scope.ref) : base_for(plan.primary)
     query := observation.query
     if query.kind is "request" or query.kind is "response" or query.kind is "popup" or
         query.kind is "websocket"
@@ -409,6 +411,9 @@ export interface BrowserSettleResult
   /** Populated during attempt cleanup, before run_attempt resolves. */
   readonly attachments: readonly BrowserAttachment[]
 
+browser_step_source := (source: SourceSpan, scenario: Scenario): SourceSpan =>
+  source.line > 0 and source.file is not "unknown" ? source : scenario.source
+
 action_target := (action: Action, scenario: Scenario): string | undefined =>
   # Waiting operates nothing, so naming the page beside it would be an invention.
   return undefined if action.kind is "wait"
@@ -422,7 +427,7 @@ action_target := (action: Action, scenario: Scenario): string | undefined =>
       return command.target.description
     if command.kind is "drag"
       return `${command.from.description} -> ${command.to.description}`
-  scenario.primary.label
+  scenario_execution(scenario).primary.label
 
 action_step_kind := (action: Action): BrowserStepRecord["kind"] =>
   return "raw" if action.kind is "raw"
@@ -585,6 +590,7 @@ export prepare_browser_run := async (
   planned := await execution.with_stage "plan", => subject()
   unless planned?.family is "scenario"
     throw new Error "browser subject must return a Scenario"
+  plan := scenario_execution planned
   validate_resource_names planned, expectations
   expected_bindings: ExpectedResourceBinding[] := []
   collect_bindings := (action: Action): void =>
@@ -597,7 +603,7 @@ export prepare_browser_run := async (
       for output of action.outputs
         expected_bindings.push { ref: output, action: action.description }
     return
-  for action of planned.actions
+  for action of plan.actions
     collect_bindings action
   # URL validity is pure plan work. A missing/unsafe base must fail before a browser process,
   # context, page, listener, or action is allocated.
@@ -607,8 +613,8 @@ export prepare_browser_run := async (
     # attempt halves could turn the same expiry into an unrelated "deadline expired" error.
     budget := attempt.deadline.budget()
     run := await acquire_browser_run driver, configuration, execution.run, attempt, budget
-    allocate_browser_attempt run, planned.visitors, planned.primary, attempt, expected_bindings,
-      undefined, [{ ref: scenario_default_page, to: planned.primary }], budget, true
+    allocate_browser_attempt run, plan.visitors, plan.primary, attempt, expected_bindings,
+      undefined, [{ ref: scenario_default_page, to: plan.primary }], budget, true
   steps: BrowserStepRecord[] := []
   failure: PreparedRun["failure"] .= undefined
   observers := new Map<Observation<unknown>, ArmedObserver<unknown>>
@@ -624,7 +630,7 @@ export prepare_browser_run := async (
       observer_index++
       id := `observation-${observer_index}`
       text := observation.description
-      source := observation.source
+      source := browser_step_source observation.source, planned
       target := observation_target observation
       try
         scope := observation.scope
@@ -734,9 +740,9 @@ export prepare_browser_run := async (
         ), (=> armed.dispose()), action_deadline, action.description
         return
       if action.kind is "raw"
-        primary_visitor := planned.visitors.find (visitor) => visitor.page.id is planned.primary.id
+        primary_visitor := plan.visitors.find (visitor) => visitor.page.id is plan.primary.id
         throw new Error "scenario primary page has no visitor context" unless primary_visitor
-        page := planned.primary
+        page := plan.primary
         context := primary_visitor.context
         outputs := action.outputs
         deadline := action_deadline
@@ -761,7 +767,7 @@ export prepare_browser_run := async (
           "browser-action-timeout"
         return
       if action.kind is "runtime-mutation"
-        allocation.registry.get planned.primary
+        allocation.registry.get plan.primary
         await await_owned (=> allocation.driver.mutate(action, budget)), action_deadline,
           action.description, "browser-action-timeout"
         return
@@ -770,14 +776,14 @@ export prepare_browser_run := async (
       command := action.command
       ensure_scope := (scope: ScopeRecipe): void =>
         if scope.kind is "scenario-default"
-          allocation.registry.get planned.primary
+          allocation.registry.get plan.primary
         else if scope.kind is "resource"
           allocation.registry.get scope.ref
         else
           ensure_scope scope.parent
         return
       ensure_target := (target: Target): void => ensure_scope target.scope
-      allocation.registry.get planned.primary
+      allocation.registry.get plan.primary
       operands: ResolvedTarget[] := []
       if command.kind is "click" or command.kind is "check" or command.kind is "uncheck" or
           command.kind is "hover" or command.kind is "fill" or command.kind is "select" or
@@ -800,16 +806,14 @@ export prepare_browser_run := async (
         action.timeout_ms > 0
   # A module-level bare descriptor cannot observe the line where a scenario reuses it. Its
   # unresolved source is honest; the nearest measured location is the Scenario constructor.
-  report_action_source := (action: Action): SourceSpan =>
-    action.source.line > 0 and action.source.file is not "unknown" ? action.source : planned.source
   await execution.with_stage "run", async =>
     index .= 0
-    for action of planned.actions
+    for action of plan.actions
       if failure
         id := `action-${index + 1}`
         kind := action_step_kind action
         text := action.description
-        source := report_action_source action
+        source := browser_step_source action.source, planned
         target := action_target action, planned
         steps.push { id, kind, text, status: "skipped", source, target }
         index++
@@ -819,7 +823,7 @@ export prepare_browser_run := async (
       id := `action-${index + 1}`
       kind := action_step_kind action
       text := action.description
-      source := report_action_source action
+      source := browser_step_source action.source, planned
       target := action_target action, planned
       try
         await perform_action action
@@ -894,6 +898,7 @@ export settle_browser_run := async (
 ): Promise<BrowserSettleResult> =>
   execution := current_execution "settle a browser run"
   parent := deadline ?? execution.deadline
+  plan := scenario_execution prepared.scenario
   failures: BrowserExpectationFailure[] := []
   steps := prepared.steps as BrowserStepRecord[]
   resource_reads := new Map<symbol, Map<ResourceRead["kind"], Promise<unknown>>>
@@ -914,9 +919,9 @@ export settle_browser_run := async (
     expectations.forEach (candidate, index) =>
       expected := candidate as Expectation<unknown>
       target := if expected.expectation_kind is "raw"
-        prepared.scenario.primary.label
+        plan.primary.label
       else if expected.expectation_kind is "computed"
-        expected.targets[0]?.description ?? expected.resources[0]?.label ?? prepared.scenario.primary.label
+        expected.targets[0]?.description ?? expected.resources[0]?.label ?? plan.primary.label
       else
         observation_target expected.observation
       steps.push {
@@ -924,7 +929,7 @@ export settle_browser_run := async (
         kind: expected.expectation_kind is "raw" ? "raw" : "expectation"
         text: expected.description
         status: "skipped"
-        source: expected.source
+        source: browser_step_source(expected.source, prepared.scenario)
         target
         detail: `not judged: ${reason}`
       }
@@ -953,11 +958,11 @@ export settle_browser_run := async (
       expected := candidate as Expectation<unknown>
       registered_attachments: BrowserAttachment[] := []
       id := `expectation-${index + 1}`
-      source := expected.source
+      source := browser_step_source expected.source, prepared.scenario
       target := if expected.expectation_kind is "raw"
-        prepared.scenario.primary.label
+        plan.primary.label
       else if expected.expectation_kind is "computed"
-        expected.targets[0]?.description ?? expected.resources[0]?.label ?? prepared.scenario.primary.label
+        expected.targets[0]?.description ?? expected.resources[0]?.label ?? plan.primary.label
       else
         observation_target expected.observation
       expectation_deadline := prepared.deadlines.get(expected) ?? bounded_deadline(parent, expected.timeout)
@@ -977,11 +982,10 @@ export settle_browser_run := async (
           assert_polarity = "positive"
       try
         if expected.expectation_kind is "raw"
-          scenario := prepared.scenario
-          primary_visitor := scenario.visitors.find (visitor) => visitor.page.id is scenario.primary.id
+          primary_visitor := plan.visitors.find (visitor) => visitor.page.id is plan.primary.id
           throw new Error "scenario primary page has no visitor context" unless primary_visitor
           runtime := prepared.attempt.raw_runtime prepared.registry, {
-            page: scenario.primary, context: primary_visitor.context, deadline: expectation_deadline
+            page: plan.primary, context: primary_visitor.context, deadline: expectation_deadline
           }
           result := await await_owned (=> expected.run(runtime, polarity)), expectation_deadline,
             expected.description

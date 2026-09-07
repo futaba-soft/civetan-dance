@@ -1,9 +1,8 @@
 import { describe, subject, should, eq } from "#civetan"
-import { visitor_plan, does, atomic_action, url_string_pattern } from "../../../dist/browser-ir.js"
+import { browse } from "civetan-dance/browser"
 
 describe "plan as value", ->
   it := subject ->
-    visitor := visitor_plan "alice"
-    does visitor, atomic_action({ kind: "visit", url: url_string_pattern("/") })
+    browse("https://plan-secret.invalid").does()
 
   it should eq("an ordinary value") as any

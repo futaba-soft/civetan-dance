@@ -139,6 +139,39 @@ try {
   asked("browser globals install the collision-free surface", () =>
     run(civetan, ["spec"], { cwd: consumer }).includes("1 passed") || "it did not pass")
 
+  // Exercise the installed CLI's private bridge, not a source import or a registry helper.
+  // The probe driver is registered by setup after the CLI's default Playwright driver, so
+  // start_run receives exactly the configuration selected for the case. It stops there: this
+  // check is about CLI selection, not a fourth browser-engine run inside the package test.
+  put("setup.mjs",
+    'import { writeFileSync } from "node:fs"\n'
+    + 'import { register_browser_driver } from "civetan-dance/browser"\n'
+    + 'const registration = register_browser_driver({\n'
+    + '  contract_version: 5, name: "packed CLI browser flag probe",\n'
+    + '  validate_configuration() {},\n'
+    + '  async start_run(configuration) {\n'
+    + '    writeFileSync(new URL("browser-flags.json", import.meta.url), JSON.stringify(configuration))\n'
+    + '    throw new Error("browser flag probe complete")\n'
+    + '  },\n'
+    + '}, { browser: "chromium", headless: true })\n'
+    + 'export default () => () => registration.cancel()\n')
+  put("civetconfig.json",
+    '{ "parseOptions": { "coffeeComment": true, "operators": ["should", "should_not"] } }\n')
+  put("spec/a.spec.civet",
+    'import { describe, subject, should } from "civetan-dance"\n'
+    + 'import { browse, raise_page_error } from "civetan-dance/browser"\n\n'
+    + 'describe "browser flags", ->\n  it := subject -> browse().does()\n'
+    + '  it should raise_page_error\n')
+  asked("the packed CLI applies --browser and --headed through its private override bridge", () => {
+    try {
+      run(civetan, ["spec", "-j", "1", "--setup", "setup.mjs",
+        "--browser", "firefox", "--headed"], { cwd: consumer })
+    } catch {}
+    const selected = JSON.parse(readFileSync(join(consumer, "browser-flags.json"), "utf8"))
+    return selected.browser === "firefox" && selected.headless === false
+      || `received ${JSON.stringify(selected)}`
+  })
+
   console.log("\n  types")
   // The version this repository typechecks against, so the answer does not change with
   // whatever npm hands out today.
@@ -163,19 +196,34 @@ try {
     // From "types", not from an import: this is the globals entry doing its job.
     + 'describe("global", () => { const it = subject(() => 1); should(it, eq(1)) })\n')
   put("browser.ts",
-    'import { browse, page_ref, raw_playwright_action, visitor_context,\n'
-    + '  type DownloadRef, type FrameRef, type PageRef, type RequestRef,\n'
-    + '  type ResourceRef, type ResponseRef } from "civetan-dance/browser"\n'
-    + 'import type { Page, Request } from "playwright"\n'
+    'import { browse, create_playwright_driver, page_ref, request_ref, raw_playwright_action,\n'
+    + '  register_browser_driver, visitor_context, websocket_ref, worker_ref,\n'
+    + '  type BrowserDriver, type BrowserDriverRegistrationHandle, type DownloadRef,\n'
+    + '  type FrameRef, type PageRef, type PlaywrightConfiguration, type RawActionBody,\n'
+    + '  type RawBrowserRuntime, type RawExpectationBody, type RequestRef, type ResourceRef,\n'
+    + '  type ResponseRef, type WebSocketRef, type WorkerRef } from "civetan-dance/browser"\n'
+    + 'import type { Page, Request, WebSocket, Worker } from "playwright"\n'
     + 'const visitor = browse()\nvisitor_context(visitor)\nbutton("Save")\n'
     + '// @ts-expect-error Visitor does not expose its execution plan\nvisitor.plan\n'
     + 'const page: PageRef = page_ref("typed page")\n'
+    + 'const request: RequestRef = request_ref("typed request")\n'
+    + 'const socket: WebSocketRef = websocket_ref("typed socket")\n'
+    + 'const worker: WorkerRef = worker_ref("typed worker")\n'
     + 'const generic: ResourceRef<Page, "page"> = page\n'
-    + 'declare const request: RequestRef\n'
-    + 'raw_playwright_action("read typed refs", runtime => {\n'
-    + '  const native: Page = runtime.get(page); const nativeRequest: Request = runtime.get(request)\n'
-    + '  void native; void nativeRequest\n},\n'
-    + '  { outputs: [page] })\n'
+    + 'declare const nativeRequest: Request; declare const nativeSocket: WebSocket\n'
+    + 'declare const nativeWorker: Worker\n'
+    + 'const action: RawActionBody = (runtime: RawBrowserRuntime) => {\n'
+    + '  runtime.bind(request, nativeRequest); runtime.bind(socket, nativeSocket)\n'
+    + '  runtime.bind(worker, nativeWorker)\n'
+    + '  const native: Page = runtime.get(page); const readRequest: Request = runtime.get(request)\n'
+    + '  const readSocket: WebSocket = runtime.get(socket); const readWorker: Worker = runtime.get(worker)\n'
+    + '  void native; void readRequest; void readSocket; void readWorker\n}\n'
+    + 'raw_playwright_action("read typed refs", action, { outputs: [page, request, socket, worker] })\n'
+    + 'const expectation: RawExpectationBody = async (_runtime, polarity) => ({ pass: polarity === "positive" })\n'
+    + 'void expectation\n'
+    + 'const driver: BrowserDriver<PlaywrightConfiguration> = create_playwright_driver()\n'
+    + 'const handle: BrowserDriverRegistrationHandle = register_browser_driver(driver, {})\n'
+    + 'handle.cancel()\n'
     + 'void generic\n'
     + 'declare const frame: FrameRef; declare const response: ResponseRef; declare const download: DownloadRef\n'
     + 'void frame; void response; void download\n')
@@ -206,9 +254,10 @@ try {
     return (!missing.length && !extra.length) || `missing ${missing} / extra ${extra}`
   })
   const BROWSER_TYPES = [
-    "Action", "BrowserName", "DownloadRef", "Expectation", "FrameRef", "PageRef",
-    "PlaywrightConfiguration", "RequestRef", "ResourceRef", "ResponseRef", "Scenario",
-    "ScreenshotOptions", "Target", "Visitor",
+    "Action", "BrowserDriver", "BrowserDriverRegistrationHandle", "BrowserName", "DownloadRef",
+    "Expectation", "FrameRef", "PageRef", "PlaywrightConfiguration", "RawActionBody",
+    "RawBrowserRuntime", "RawExpectationBody", "RequestRef", "ResourceRef", "ResponseRef",
+    "Scenario", "ScreenshotOptions", "Target", "Visitor", "WebSocketRef", "WorkerRef",
   ]
   asked("the browser declarations expose only the selected values and types", () => {
     const named = JSON.parse(node(consumer,
