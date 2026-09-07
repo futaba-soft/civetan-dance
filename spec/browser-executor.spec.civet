@@ -25,6 +25,10 @@ import {
   never as never_event,
 } from "../dist/browser-vocabulary.js"
 
+pixel_png := (red: number): number[] => [...encode_png {
+  width: 1, height: 1, data: Uint8Array.from [red, 0, 0, 255]
+}]
+
 # Fix request A TDD list:
 # [x] default the_page resolves to the Scenario primary page
 # [x] raw runtime bind tags a declared output with its ResourceRef kind
@@ -673,7 +677,7 @@ describe "browser executor", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       expected := match_screenshot "changing canonical page"
-      fake := create_fake_browser_driver { screenshots: { page: [[1], [2]] } }
+      fake := create_fake_browser_driver { screenshots: { page: [pixel_png(1), pixel_png(2)] } }
       execution := create_case_execution 1_000
       completion := await run_with_execution execution, ->
         execution.run_attempt { ordinal: 99, retry: 0 }, (attempt) ->
@@ -696,7 +700,7 @@ describe "browser executor", ->
         expected := match_screenshot "masked panel",
           in: selected, animations: "disabled", caret: "hide", mask: [masked], scale: "css"
         fake := create_fake_browser_driver {
-          screenshots: { [selected.description]: [[1], [2]] }
+          screenshots: { [selected.description]: [pixel_png(1), pixel_png(2)] }
         }
         execution := create_case_execution 1_000
         completion := await run_with_execution execution, ->
@@ -716,6 +720,47 @@ describe "browser executor", ->
             animations: "disabled", caret: "hide", mask: ['by_css ".clock"'], scale: "css"
           }
         })
+
+    context "when screenshot masks have different cardinalities", ->
+      it := subject async ->
+        run_mask := async (masked: any, count: number, ordinal: number) ->
+          visitor := visitor_plan "Alice"
+          expected := computed_expectation "capture with a mask", async (runtime) ->
+            await runtime.screenshot undefined, mask: [masked]
+            { pass: true }
+          , targets: [masked]
+          fake := create_fake_browser_driver {
+            screenshots: { page: [[1]] }
+            target_counts: new Map [[masked, count]]
+          }
+          execution := create_case_execution 1_000
+          completion := await run_with_execution execution, ->
+            execution.run_attempt { ordinal, retry: 0 }, (attempt) ->
+              execute_browser_matcher(
+                (-> scenario [visitor], visitor.page, []), expected, fake, attempt
+              )
+          await execution.run.close()
+          (completion.outcome as any).value
+
+        missing := target { kind: "css", selector: ".missing" }, {
+          description: 'by_css ".missing"'
+        }
+        duplicate := target { kind: "css", selector: ".duplicate" }, {
+          description: 'by_css ".duplicate"'
+        }
+        empty_collection := target { kind: "css", selector: ".optional" }, {
+          description: 'all by_css ".optional"', cardinality: "many"
+        }
+        [
+          await run_mask missing, 0, 116
+          await run_mask duplicate, 2, 117
+          await run_mask empty_collection, 0, 118
+        ]
+
+      it "rejects zero and multiple strict-one masks but accepts an empty collection", (out: any[]) ->
+        out.map((result) -> result.pass) should eq [false, false, true]
+        out.0.steps.-1.detail should include "matched no elements"
+        out.1.steps.-1.detail should include "expected exactly one"
 
     context "when a settled image differs from its recorded baseline", ->
       it := subject async ->
