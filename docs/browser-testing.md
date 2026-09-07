@@ -401,11 +401,24 @@ the other.
 ```coffee
 it should match_screenshot "checkout"
 it should match_screenshot "the form", in: by_test_id "form"
+it should match_screenshot "stable form",
+  in: by_test_id("form")
+  animations: "disabled"
+  caret: "hide"
+  mask: [by_test_id("clock")]
+  scale: "css"
 ```
 
 Baselines live under `__screenshots__` beside the spec, named by case, screenshot, project and
 platform, and belong in version control. A platform is part of the name because the same page
 does not render identically on two of them.
+
+Prefer baselines recorded by civetan itself. Its deliberately small PNG reader verifies chunk
+checksums and reads the 8-bit, non-interlaced greyscale/RGB/RGBA forms produced by the supported
+Playwright browsers; it does not promise to read every palette, interlaced, high-bit-depth, or
+otherwise optimized PNG another tool can create. Image dimensions, total pixels, and inflated
+scanline bytes are bounded before allocation so an untrusted baseline cannot request unbounded
+memory.
 
 The first run records and passes, unless `CI` is set, where it fails instead. `-u` re-records,
 and a whole update run also removes the baselines nothing takes any more; any other run only
@@ -420,8 +433,26 @@ it should match_screenshot "chart", max_ratio: 0.001
 it should match_screenshot "chart", per_channel: 2, max_changed: 40
 ```
 
+`max_changed` measures an absolute count and `max_ratio` measures a fraction. Supplying both is
+rejected rather than silently choosing one, so the threshold a reader sees is the threshold the
+matcher measures. `per_channel` may accompany either. `should_not match_screenshot …` is also
+rejected: “different from this baseline” does not describe or measure a meaningful visual state;
+write a positive screenshot expectation for the state the case should have.
+
+The capture options above map to Playwright's screenshot options. `animations`, `caret`, and
+`scale` keep Playwright's names and values. `mask` takes civetan targets (including collection
+targets) rather than Playwright `Locator` objects, preserving planning and scope checks. The same options
+are applied to both consecutive stability captures and work for page and locator screenshots.
+
 Playwright takes the screenshot; civetan stores the baseline and decides what counts as
 different. `toHaveScreenshot` is not used — it belongs to the Playwright runner.
+
+When a settled comparison fails, the matcher registers three screenshots in order: `expected`
+references the version-controlled baseline in place, `actual` is the exact second capture that
+was compared, and `diff` is a civetan-encoded RGBA PNG. Unchanged diff pixels are transparent and
+changed pixels are opaque magenta; a dimension change marks the whole actual-sized diff canvas.
+Recording, updating, a successful match, or an unsettled pair does not create comparison
+artifacts.
 
 ## Reaching past the vocabulary
 

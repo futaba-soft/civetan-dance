@@ -1005,16 +1005,24 @@ export settle_browser_run := async (
                 throw new BrowserExecutorDiagnostic "browser-computed-resource-undeclared",
                   `computed expectation cannot read undeclared resource ${JSON.stringify query.ref?.label}`
               read_resource_once query, expected, expectation_deadline
-            screenshot: async (selected?: Target): Promise<Uint8Array> =>
-              if selected and not available_targets.has selected
-                throw new BrowserExecutorDiagnostic "browser-computed-target-undeclared",
-                  `computed expectation cannot screenshot undeclared target ${JSON.stringify selected.description}`
+            screenshot: async (selected?: Target, screenshot_options = {}): Promise<Uint8Array> =>
+              requested := [selected, ...(screenshot_options.mask ?? [])].filter(
+                (target): target is Target => target is not undefined)
+              for target_ of requested
+                unless available_targets.has target_
+                  throw new BrowserExecutorDiagnostic "browser-computed-target-undeclared",
+                    `computed expectation cannot screenshot undeclared target ${JSON.stringify target_.description}`
               resolved := selected
                 ? await prepared.attempt.resolve(selected,
                     time_left(expectation_deadline, expected.description))
                 : undefined
+              resolved_masks := await Promise.all (screenshot_options.mask ?? []).map (mask) =>
+                prepared.attempt.resolve mask,
+                  time_left(expectation_deadline, expected.description)
               prepared.attempt.screenshot resolved,
-                time_left(expectation_deadline, expected.description)
+                time_left(expectation_deadline, expected.description), {
+                  ...screenshot_options, mask: resolved_masks
+                }
             attach: async (evidence): Promise<void> =>
               attachment := if evidence.role is "expected"
                 prepared.artifacts.reference evidence

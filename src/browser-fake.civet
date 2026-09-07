@@ -16,6 +16,7 @@ import {
   resource_read_key,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type BrowserArtifactSink,
   type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
+  type BrowserScreenshotOptions,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
   type DriverAssertionResult, type RawRuntimeOptions, type ResolvedTarget, type ResourceRead,
   type ResourceReadResult, type ResourceRegistry,
@@ -117,7 +118,8 @@ export type TranscriptEntry =
   | { readonly op: "assert", readonly assertion: string, readonly polarity: string }
   | { readonly op: "read", readonly observation: string }
   | { readonly op: "resource-read", readonly query: string, readonly resource: string }
-  | { readonly op: "screenshot", readonly target: string }
+  | { readonly op: "screenshot", readonly target: string,
+      readonly options?: BrowserScreenshotOptions<string> }
   | { readonly op: "bind", readonly resource: string }
   | { readonly op: "artifact", readonly kind: string,
       readonly role?: BrowserAttachment["role"], readonly name?: string }
@@ -520,13 +522,20 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
                 `fake browser has no scripted resource read result for ${JSON.stringify key}`
             values[0] as ResourceReadResult<Q>
           screenshot: async (
-            selected: ResolvedTarget | undefined, budget: OperationBudget
+            selected: ResolvedTarget | undefined, budget: OperationBudget,
+            options: BrowserScreenshotOptions<ResolvedTarget> = {}
           ): Promise<Uint8Array> =>
             ensure_attempt_open "take a screenshot"
             remember_budget "screenshot", budget
             ensure_target_cardinality selected if selected
             described := selected ? selected.target.description : "page"
-            transcript.push { op: "screenshot", target: described }
+            transcript.push {
+              op: "screenshot", target: described
+              options: {
+                ...options
+                mask: options.mask?.map (masked) => masked.target.description
+              }
+            }
             scripted := script.screenshots?.[described] ?? script.screenshots?.page
             unless scripted
               throw new BrowserDriverDiagnostic "browser-fake-script-missing",

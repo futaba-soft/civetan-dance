@@ -89,6 +89,11 @@ artifact set. `role` describes what the attachment proves:
 - `failure` is general evidence collected after an attempt fails, such as the full-page failure
   screenshot. It is not the matcher's `actual` and must not be interpreted as one.
 
+For `match_screenshot`, a settled mismatch emits `expected`, `actual`, then `diff`. The actual is
+the exact capture used by the comparison, not the later full-page `failure` screenshot. Its diff
+PNG uses transparent pixels for unchanged positions and opaque magenta for changed positions.
+Baseline creation/update, a match, or two unstable consecutive captures emits none of these three.
+
 Trace and ARIA attachments do not pretend to be comparison operands and therefore normally omit
 `role`. Civetan-generated artifact path components remove URL userinfo before both readable text
 and hashing, but retain query text. Generated trace filenames use the same rule.

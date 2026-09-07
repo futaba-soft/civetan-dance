@@ -13,11 +13,11 @@ import { after_all, context, describe, subject, should, should_not, eq, include,
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { deflateSync } from "node:zlib"
+import { deflateSync, inflateSync } from "node:zlib"
 import { set_case } from "../dist/snapshot.js"
 import { match_screenshot } from "../dist/browser-vocabulary.js"
 import {
-  baseline_path, compare_pixels, decode_png,
+  baseline_path, compare_pixels, decode_png, diff_pixels, encode_png,
 } from "../dist/browser-screenshot.js"
 
 paeth := (left: number, up: number, up_left: number): number ->
@@ -52,16 +52,21 @@ interface Damage
   /** Rows of data actually written, against the number the header claims. */
   readonly rows?: number
   readonly depth?: number
+  readonly claimed_width?: number
+  readonly claimed_height?: number
+  readonly colour?: number
+  readonly interlace?: number
 
 png := (
   width: number, height: number, fill: readonly number[], filter = 0, damage: Damage = {}
 ): Uint8Array ->
   header := new Uint8Array 13
   header_view := new DataView header.buffer
-  header_view.setUint32 0, width
-  header_view.setUint32 4, height
+  header_view.setUint32 0, damage.claimed_width ?? width
+  header_view.setUint32 4, damage.claimed_height ?? height
   header[8] = damage.depth ?? 8
-  header[9] = 6      # RGBA
+  header[9] = damage.colour ?? 6      # RGBA
+  header[12] = damage.interlace ?? 0
   written := Math.max height, damage.rows ?? height
   raw := new Uint8Array written * (1 + width * 4)
   at .= 0
@@ -97,12 +102,60 @@ png := (
   joined
 
 describe "a recorded picture", ->
+  context "encoded by civetan", ->
+    it := subject ->
+      original := {
+        width: 2, height: 2
+        data: Uint8Array.from [
+          0, 1, 2, 3, 10, 20, 30, 40
+          50, 60, 70, 80, 250, 251, 252, 253
+        ]
+      }
+      { original, encoded: encode_png original }
+
+    it "round-trips every RGBA byte through the decoder", ({ original, encoded }) ->
+      decoded := decode_png encoded
+      decoded.width should eq original.width
+      decoded.height should eq original.height
+      [...decoded.data] should eq [...original.data]
+
+    it "writes only 8-bit RGBA, no interlace, and filter zero rows", ({ original, encoded }) ->
+      [...encoded.slice(24, 29)] should eq [8, 6, 0, 0, 0]
+      view := new DataView encoded.buffer, encoded.byteOffset, encoded.byteLength
+      idat_length := view.getUint32 33
+      raw := new Uint8Array inflateSync encoded.subarray(41, 41 + idat_length)
+      raw[0] should eq 0
+      raw[1 + original.width * 4] should eq 0
+
+    context "outside the bounded image contract", ->
+      it := subject -> [
+        -> encode_png { width: 16_385, height: 1, data: new Uint8Array }
+        -> encode_png { width: 1, height: 16_385, data: new Uint8Array }
+        -> encode_png { width: 4_097, height: 4_097, data: new Uint8Array }
+      ]
+
+      it "refuses width, height, and total pixels before allocating scanlines", (writes) ->
+        for [index, write] of writes.entries()
+          write should throw_error Error, [ /width/, /height/, /pixels/ ][index]
+
   context "read back", ->
     it := subject -> decode_png png(3, 2, [10, 20, 30, 255])
     it "keeps its size and its pixels", (pixels) ->
       pixels.width should eq 3
       pixels.height should eq 2
       [...pixels.data.slice 0, 4] should eq [10, 20, 30, 255]
+
+    context "with dimensions too large to trust from a baseline", ->
+      it := subject -> [
+        -> decode_png png(1, 1, [0, 0, 0, 255], 0, claimed_width: 16_385)
+        -> decode_png png(1, 1, [0, 0, 0, 255], 0, claimed_height: 16_385)
+        -> decode_png png(1, 1, [0, 0, 0, 255], 0,
+          claimed_width: 4_097, claimed_height: 4_097)
+      ]
+
+      it "refuses width, height, and total pixel limits before inflating", (reads) ->
+        for [index, read] of reads.entries()
+          read should throw_error Error, [ /width/, /height/, /pixels/ ][index]
 
     context "with each adaptive row filter", ->
       it := subject ->
@@ -123,7 +176,7 @@ describe "a recorded picture", ->
   context "carrying more than the size its header promises", ->
     it := subject -> -> decode_png png(1, 1, [10, 20, 30, 255], 0, rows: 2)
     it "says so rather than reading the first of it", (read) ->
-      read should throw_error Error, /rows/
+      read should throw_error Error, /inflated data/
 
   # A chunk cannot claim more than the file holds and still carry a checksum that agrees, so
    # the way a real file reaches this is by being cut off partway through one.
@@ -185,6 +238,16 @@ describe "a recorded picture", ->
     it "says so rather than reading it wrongly", (read) ->
       read should throw_error Error, /8-bit/
 
+  context "with unsupported PNG modes", ->
+    it := subject -> [
+      -> decode_png png(1, 1, [0, 0, 0, 255], 0, colour: 3)
+      -> decode_png png(1, 1, [0, 0, 0, 255], 0, interlace: 1)
+    ]
+
+    it "names colour type and interlacing rather than guessing", (reads) ->
+      reads.0 should throw_error Error, /colour type 3/
+      reads.1 should throw_error Error, /non-interlaced/
+
   context "compared with itself", ->
     it := subject -> compare_pixels decode_png(png 2, 2, [1, 2, 3, 255]),
       decode_png png(2, 2, [1, 2, 3, 255])
@@ -206,6 +269,38 @@ describe "a recorded picture", ->
       it := subject -> compare_pixels decode_png(png 2, 2, [0, 0, 0, 255]),
         decode_png(png 2, 2, [255, 255, 255, 255]), max_ratio: 1
       it "passes", (difference) -> difference.same should eq true
+
+    context "with both absolute and ratio thresholds", ->
+      it := subject -> -> compare_pixels decode_png(png 1, 1, [0, 0, 0, 255]),
+        decode_png(png 1, 1, [255, 255, 255, 255]),
+        { max_changed: 1, max_ratio: 1 } as any
+
+      it "refuses to hide which threshold is being measured", (compare) ->
+        compare should throw_error Error, /max_changed.*max_ratio.*together/
+
+  context "rendered as a difference image", ->
+    it := subject ->
+      baseline := {
+        width: 2, height: 2
+        data: Uint8Array.from [
+          1, 2, 3, 255, 10, 20, 30, 255
+          40, 50, 60, 255, 70, 80, 90, 255
+        ]
+      }
+      taken := {
+        width: 2, height: 2
+        data: Uint8Array.from [
+          1, 2, 3, 255, 11, 20, 30, 255
+          40, 50, 60, 255, 70, 82, 90, 255
+        ]
+      }
+      decode_png encode_png diff_pixels baseline, taken, 1
+
+    it "matches the transparent/magenta pixel golden", (diff) ->
+      [...diff.data] should eq [
+        0, 0, 0, 0, 0, 0, 0, 0
+        0, 0, 0, 0, 255, 0, 255, 255
+      ]
 
   context "compared with a different size", ->
     it := subject -> compare_pixels decode_png(png 2, 2, [0, 0, 0, 255]),
@@ -290,6 +385,54 @@ describe "a recorded picture", ->
         path should_not include "secret"
         path should include "token-visible"
         path should include "variant-kept"
+
+describe "a failed screenshot comparison", ->
+  ROOT := mkdtempSync join(tmpdir(), "civetan-screenshot-evidence-")
+  after_all ->
+    rmSync ROOT, recursive: true, force: true
+    set_case "", [], undefined, undefined
+    return
+
+  it := subject async ->
+    set_case join(ROOT, "evidence.spec.civet"), ["a failed screenshot comparison"],
+      undefined, undefined, true
+    baseline := encode_png {
+      width: 2, height: 1
+      data: Uint8Array.from [0, 0, 0, 255, 0, 0, 0, 255]
+    }
+    actual := encode_png {
+      width: 2, height: 1
+      data: Uint8Array.from [0, 0, 0, 255, 255, 255, 255, 255]
+    }
+    recorded := match_screenshot "checkout"
+    record_evidence: any[] := []
+    await (recorded as any).run({
+      screenshot: async -> baseline
+      attach: async (item: any) -> record_evidence.push item; return
+    }, "positive")
+    match_evidence: any[] := []
+    await (match_screenshot("checkout") as any).run({
+      screenshot: async -> baseline
+      attach: async (item: any) -> match_evidence.push item; return
+    }, "positive")
+    evidence: any[] := []
+    result := await (match_screenshot("checkout") as any).run({
+      screenshot: async -> actual
+      attach: async (item: any) -> evidence.push item; return
+    }, "positive")
+    { result, evidence, baseline, actual, record_evidence, match_evidence }
+
+  it "registers the baseline, exact actual, and a derived diff in semantic order", (out: any) ->
+    out.result.pass should eq false
+    out.record_evidence should eq []
+    out.match_evidence should eq []
+    out.evidence.map((item: any) -> item.role) should eq ["expected", "actual", "diff"]
+    out.evidence.0.baseline should include "__screenshots__"
+    [...out.evidence.1.bytes] should eq [...out.actual]
+    out.evidence.1.file should eq "screenshot.png"
+    out.evidence.2.file should eq "screenshot.png"
+    diff := decode_png out.evidence.2.bytes
+    [...diff.data] should eq [0, 0, 0, 0, 255, 0, 255, 255]
 
 
 # The run decides which browser a picture came from, so the run decides which baseline it

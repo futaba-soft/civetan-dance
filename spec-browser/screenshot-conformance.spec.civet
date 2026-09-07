@@ -1,0 +1,51 @@
+# Conformance for the deliberately small in-house PNG decoder. An unavailable engine is an
+# explicitly named skip, never a silent disappearance from release evidence.
+import { context, describe, subject, should, eq } from "#civetan"
+import { execFileSync } from "node:child_process"
+import { chromium, firefox, webkit, type BrowserType } from "playwright"
+import { decode_png } from "../dist/browser-screenshot.js"
+
+describe "Playwright screenshot PNG conformance", ->
+  engines: readonly [string, BrowserType][] := [
+    ["Chromium", chromium], ["Firefox", firefox], ["WebKit", webkit]
+  ]
+  for [name, engine] of engines
+    context name, ->
+      # Asking the binary for a version is not the same question: WebKit's does not answer it
+      # and still launches. The only honest probe is a launch, so this one launches.
+      available := try
+        engine_name := name.toLowerCase()
+        execFileSync process.execPath, ["--input-type=module", "-e",
+          `import { ${engine_name} } from "playwright";`
+            + `const browser = await ${engine_name}.launch({ headless: true });`
+            + "await browser.close();"
+        ], { stdio: "ignore", cwd: process.cwd() }
+        true
+      catch
+        false
+      unless available
+        unavailable := subject -> undefined
+        unavailable.skip "is not verified because this host lacks the engine or its shared libraries"
+        return
+      picture := subject async ->
+        browser := await engine.launch { headless: true }
+        try
+          page := await browser.newPage { viewport: { width: 160, height: 100 } }
+          await page.setContent '''
+            <!doctype html>
+            <style>*{animation:none!important}body{margin:0}#sample{width:40px;height:20px;background:#17324d}</style>
+            <div id="sample"></div>
+          '''
+          page_pixels := decode_png new Uint8Array await page.screenshot()
+          locator_pixels := decode_png new Uint8Array await page.locator("#sample").screenshot()
+          { page_pixels, locator_pixels }
+        finally
+          await browser.close()
+
+      picture "decodes both page and locator screenshots as complete RGBA pictures", (pixels) ->
+        pixels.page_pixels.width should eq 160
+        pixels.page_pixels.height should eq 100
+        pixels.page_pixels.data.length should eq 160 * 100 * 4
+        pixels.locator_pixels.width should eq 40
+        pixels.locator_pixels.height should eq 20
+        pixels.locator_pixels.data.length should eq 40 * 20 * 4

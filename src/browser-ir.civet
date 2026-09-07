@@ -1528,7 +1528,8 @@ export interface RawExpectationOptions
   readonly resources?: readonly ResourceRef<any>[]
   readonly targets?: readonly Target[]
 
-export type ComputedExpectationOptions = RawExpectationOptions
+export interface ComputedExpectationOptions extends RawExpectationOptions
+  readonly negation?: NegationPolicy
 
 export computed_expectation := (
   description: string, run: ComputedExpectationBody,
@@ -1552,7 +1553,7 @@ export computed_expectation := (
   ): Awaitable<MatchResult> => match_registered_browser_expectation(
     action, base as ComputedExpectation, context
   )
-  negation: NegationPolicy := Object.freeze { kind: "complement" as const }
+  negation := clone_negation(options.negation ?? { kind: "complement" })
   base := {
     family: "expectation" as const
     expectation_kind: "computed" as const
@@ -1568,6 +1569,7 @@ export computed_expectation := (
     test
     [MATCH_WITH_CONTEXT]: contextual
   }
+  mark_refuses_negation base, negation.reason if negation.kind is "refused"
   with_source(base, new Error()) as ComputedExpectation
 
 export raw_playwright_expectation := (

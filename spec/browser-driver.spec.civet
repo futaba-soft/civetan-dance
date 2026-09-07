@@ -786,7 +786,7 @@ describe "browser driver lifecycle", ->
       closes .= 0
       received_budget: any .= undefined
       driver: any := {
-        contract_version: 4
+        contract_version: 5
         name: "shared-run"
         validate_configuration: -> return
         start_run: async (_configuration: any, scope: any, budget: any) ->
@@ -838,7 +838,7 @@ describe "browser driver lifecycle", ->
       closed .= 0
       configuration := Object.freeze { project: "late" }
       driver: any := {
-        contract_version: 4
+        contract_version: 5
         name: "late-run"
         validate_configuration: -> return
         start_run: async ->
@@ -865,7 +865,7 @@ describe "browser driver lifecycle", ->
       execution := create_case_execution 5, undefined, 50
       configuration := Object.freeze { project: "late-close-failure" }
       driver: any := {
-        contract_version: 4
+        contract_version: 5
         name: "late-close-failure"
         validate_configuration: -> return
         start_run: async ->
@@ -1704,6 +1704,56 @@ describe "what the Playwright boundary hands over", ->
     })
     expect := (_subject: unknown) -> Object.assign matchers(false), { not: matchers(true) }
     { calls, expect: expect as any }
+
+  context "screenshot capture options", ->
+    it := subject async ->
+      calls: any[] := []
+      context_: any .= undefined
+      page := {
+        close: async -> return
+        context: -> context_
+        screenshot: async (options: any) -> calls.push { owner: "page", options }; Uint8Array.from [1]
+      }
+      context_ = {
+        tracing: { start: async -> return, stop: async -> return }
+        newPage: async -> page
+        route: -> new Promise<void> -> return
+        close: async -> return
+      }
+      browser := { close: async -> return, isConnected: -> true, newContext: async -> context_ }
+      run := create_playwright_run_driver browser, {}, { trace: "off" }
+      execution := create_case_execution 1_000
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 114, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        mask_native := { kind: "mask locator" }
+        mask := { native: mask_native, target: target({ kind: "css", selector: ".clock" }) } as any
+        selected_native := {
+          screenshot: async (options: any) ->
+            calls.push { owner: "locator", options }; Uint8Array.from [2]
+        }
+        selected := {
+          native: selected_native, target: target({ kind: "css", selector: "#panel" })
+        } as any
+        options := {
+          animations: "disabled" as const, caret: "hide" as const
+          mask: [mask], scale: "css" as const
+        }
+        await allocation.driver.screenshot undefined, scope.deadline.budget(), options
+        await allocation.driver.screenshot selected, scope.deadline.budget(), options
+        allocation.settled "passed"
+      await execution.run.close()
+      throw completion.outcome.reason if completion.outcome.status is "rejected"
+      calls
+
+    it "maps all four options to page and locator screenshot calls", (calls: any[]) ->
+      calls.map((call) -> call.owner) should eq ["page", "locator"]
+      for call of calls
+        call.options.animations should eq "disabled"
+        call.options.caret should eq "hide"
+        call.options.scale should eq "css"
+        call.options.mask should eq [{ kind: "mask locator" }]
+        (call.options.timeout > 0) should eq true
 
   judged := async (limit_ms: number, thrown?: Error) ->
     recording := recorder thrown
