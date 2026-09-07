@@ -9,13 +9,22 @@
 # Fix request A TDD list:
 # [x] PNG filters 1 (Sub), 2 (Up), 3 (Average), and 4 (Paeth) decode exactly
 # [x] baseline case keys cannot collide after joining or readable truncation
+# S8 review TDD list:
+# [x] an unstable update capture still marks its existing baseline as used before measuring
+# [x] strict-one screenshot masks reject zero and multiple matches; empty collections remain valid
+# [x] max_ratio accepts an exact decimal boundary without integer-product rounding
+# [x] stability compares decoded pixels rather than PNG encoding bytes
+# [x] baseline use is scoped to one run across sweep and reset
+# [x] compressed IDAT input is bounded and trailing zlib-stream junk is rejected
+# [x] conformance probes are bounded; assertion launch stays separate so failures cannot become skips
 import { after_all, context, describe, subject, should, should_not, eq, include, throw_error } from "#civetan"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { execFileSync } from "node:child_process"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join, relative } from "node:path"
 import { deflateSync, inflateSync } from "node:zlib"
-import { set_case } from "../dist/snapshot.js"
-import { match_screenshot } from "../dist/browser-vocabulary.js"
+import { set_case, set_update_mode } from "../dist/snapshot.js"
+import { match_screenshot, reached_baselines } from "../dist/browser-vocabulary.js"
 import {
   baseline_path, compare_pixels, decode_png, diff_pixels, encode_png,
 } from "../dist/browser-screenshot.js"
@@ -101,6 +110,17 @@ png := (
     offset += part.length
   joined
 
+with_idat := (original: Uint8Array, body: Uint8Array): Uint8Array ->
+  view := new DataView original.buffer, original.byteOffset, original.byteLength
+  old_length := view.getUint32 33
+  parts := [original.subarray(0, 33), chunk("IDAT", body), original.subarray(45 + old_length)]
+  joined := new Uint8Array parts.reduce ((size, part) -> size + part.length), 0
+  at .= 0
+  for part of parts
+    joined.set part, at
+    at += part.length
+  joined
+
 describe "a recorded picture", ->
   context "encoded by civetan", ->
     it := subject ->
@@ -177,6 +197,25 @@ describe "a recorded picture", ->
     it := subject -> -> decode_png png(1, 1, [10, 20, 30, 255], 0, rows: 2)
     it "says so rather than reading the first of it", (read) ->
       read should throw_error Error, /inflated data/
+
+  context "with excess compressed input", ->
+    it := subject ->
+      original := png 1, 1, [10, 20, 30, 255]
+      view := new DataView original.buffer, original.byteOffset, original.byteLength
+      length := view.getUint32 33
+      stream := original.subarray 41, 41 + length
+      small_junk := new Uint8Array stream.length + 8
+      small_junk.set stream
+      large_junk := new Uint8Array stream.length + 1024 * 1024
+      large_junk.set stream
+      [
+        -> decode_png with_idat(original, large_junk)
+        -> decode_png with_idat(original, small_junk)
+      ]
+
+    it "bounds IDAT bytes and rejects data after the zlib stream", (reads) ->
+      reads.0 should throw_error Error, /compressed image data.*limit/
+      reads.1 should throw_error Error, /after the zlib stream/
 
   # A chunk cannot claim more than the file holds and still carry a checksum that agrees, so
    # the way a real file reaches this is by being cut off partway through one.
@@ -269,6 +308,18 @@ describe "a recorded picture", ->
       it := subject -> compare_pixels decode_png(png 2, 2, [0, 0, 0, 255]),
         decode_png(png 2, 2, [255, 255, 255, 255]), max_ratio: 1
       it "passes", (difference) -> difference.same should eq true
+
+    context "at an exact decimal ratio boundary", ->
+      it := subject ->
+        baseline := { width: 100, height: 1, data: new Uint8Array 100 * 4 }
+        changed := { width: 100, height: 1, data: new Uint8Array 100 * 4 }
+        for pixel of [0...58]
+          changed.data[pixel * 4] = 1
+        compare_pixels baseline, changed, max_ratio: 0.58
+
+      it "accepts exactly the fraction the user wrote", (difference) ->
+        difference.changed should eq 58
+        difference.same should eq true
 
     context "with both absolute and ratio thresholds", ->
       it := subject -> -> compare_pixels decode_png(png 1, 1, [0, 0, 0, 255]),
@@ -386,6 +437,107 @@ describe "a recorded picture", ->
         path should include "token-visible"
         path should include "variant-kept"
 
+describe "an unstable screenshot update", ->
+  ROOT := mkdtempSync join(tmpdir(), "civetan-unstable-update-")
+  FILE := join ROOT, "unstable.spec.civet"
+  IDENTITY := {
+    file: relative(process.cwd(), FILE), path: ["an unstable screenshot update"]
+    name: "checkout", platform: process.platform
+  }
+  BASELINE := baseline_path IDENTITY
+
+  after_all ->
+    set_update_mode false
+    set_case "", [], undefined, undefined
+    rmSync ROOT, recursive: true, force: true
+    return
+
+  it := subject async ->
+    original := encode_png {
+      width: 1, height: 1, data: Uint8Array.from [0, 0, 0, 255]
+    }
+    changed := encode_png {
+      width: 1, height: 1, data: Uint8Array.from [255, 255, 255, 255]
+    }
+    mkdirSync dirname(BASELINE), recursive: true
+    writeFileSync BASELINE, original
+    set_update_mode true
+    set_case FILE, ["an unstable screenshot update"]
+    captures := [original, changed]
+    result := await (match_screenshot("checkout") as any).run({
+      screenshot: async -> captures.shift()!
+      attach: async -> return
+    }, "positive")
+    { result, obsolete: reached_baselines.obsolete [FILE] }
+
+  it "marks the baseline used before a changing page can fail", (out: any) ->
+    out.result.pass should eq false
+    out.result.detail should include "still changing"
+    out.obsolete should eq []
+
+describe "two differently encoded screenshots of the same pixels", ->
+  ROOT := mkdtempSync join(tmpdir(), "civetan-pixel-stability-")
+
+  after_all ->
+    set_case "", [], undefined, undefined
+    rmSync ROOT, recursive: true, force: true
+    return
+
+  it := subject async ->
+    plain := encode_png {
+      width: 1, height: 1, data: Uint8Array.from [12, 34, 56, 255]
+    }
+    text := chunk "tEXt", Uint8Array.from Buffer.from "Comment\u0000same pixels"
+    annotated := new Uint8Array plain.length + text.length
+    annotated.set plain.subarray(0, 33), 0
+    annotated.set text, 33
+    annotated.set plain.subarray(33), 33 + text.length
+    set_update_mode false
+    set_case join(ROOT, "stable.spec.civet"), ["same pixels"]
+    captures := [plain, annotated]
+    result := await (match_screenshot("page") as any).run({
+      screenshot: async -> captures.shift()!
+      attach: async -> return
+    }, "positive")
+    { result, plain, annotated }
+
+  it "treats decoded pixel equality as stability", (out: any) ->
+    Buffer.from(out.plain).equals(Buffer.from(out.annotated)) should eq false
+    out.result.pass should eq true
+    out.result.detail should include "recorded"
+
+describe "baseline usage across programmatic runs", ->
+  ROOT := mkdtempSync join(tmpdir(), "civetan-baseline-runs-")
+
+  after_all ->
+    rmSync ROOT, recursive: true, force: true
+    return
+
+  it := subject ->
+    file := join ROOT, "runs.spec.civet"
+    output := execFileSync process.execPath, ["--input-type=module", "-e", '''
+      import { reset } from "./dist/index.js";
+      import { sweep } from "./dist/snapshot.js";
+      import { reached_baselines } from "./dist/browser-vocabulary.js";
+      const file = process.argv[1];
+      const identity = name => ({ file, path: ["run"], name, platform: process.platform });
+      reached_baselines.write(identity("first"), Uint8Array.from([1]));
+      reached_baselines.write(identity("second"), Uint8Array.from([2]));
+      reached_baselines.used(identity("first"));
+      const firstSweep = sweep([file], false);
+      const nextSweep = sweep([file], false);
+      reached_baselines.used(identity("first"));
+      reset();
+      const afterReset = sweep([file], false);
+      process.stdout.write(JSON.stringify({ firstSweep, nextSweep, afterReset }));
+    ''', file], { cwd: process.cwd(), encoding: "utf8", timeout: 5_000 }
+    JSON.parse output
+
+  it "forgets which baselines only the previous run used", (out: any) ->
+    out.firstSweep.obsolete should eq 1
+    out.nextSweep.obsolete should eq 2
+    out.afterReset.obsolete should eq 2
+
 describe "a failed screenshot comparison", ->
   ROOT := mkdtempSync join(tmpdir(), "civetan-screenshot-evidence-")
   after_all ->
@@ -446,7 +598,9 @@ describe "a picture taken under a project", ->
 
   recorded := async (project: string): Promise<string> ->
     set_case join(ROOT, "shots.spec.civet"), ["under a project"], undefined, project, true
-    shot := Uint8Array.from [137, 80, 78, 71, 13, 10, 26, 10]
+    shot := encode_png {
+      width: 1, height: 1, data: Uint8Array.from [10, 20, 30, 255]
+    }
     runtime := { screenshot: async -> shot } as any
     result := await (match_screenshot("page") as any).run runtime, "positive"
     String result.detail

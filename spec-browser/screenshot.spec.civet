@@ -1,8 +1,10 @@
 # Records baselines beside this spec, in __screenshots__, the way text snapshots are recorded
 # beside theirs. Run with `npm run test:browser`.
-import { context, describe, given, should, subject } from "#civetan"
+import { context, describe, eq, given, include, MATCH_WITH_CONTEXT, should, subject } from "#civetan"
 import { register_browser_driver } from "../dist/browser-composition.js"
 import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { computed_expectation, target } from "../dist/browser-ir.js"
+import { current_execution } from "../dist/execution.js"
 import { browse, by_css, match_screenshot, visit } from "../dist/browser-vocabulary.js"
 
 register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
@@ -12,9 +14,50 @@ STILL := "data:text/html," + encodeURIComponent """
 <div style="width:60px;height:30px;background:#0a0"></div>
 """
 
+MASKS := "data:text/html," + encodeURIComponent """
+<!doctype html><body>
+<div class="duplicate"></div><div class="duplicate"></div>
+"""
+
+capture_with_mask := (masked: any) => computed_expectation(
+  "capture the masked page"
+  async (runtime) ->
+    await runtime.screenshot undefined, mask: [masked]
+    { pass: true }
+  targets: [masked]
+)
+
 describe "a recorded picture", ->
   visitor := given -> browse ""
 
   context "of a page that has settled", ->
     it := subject -> visitor().does visit STILL
     it should match_screenshot "settled", in: by_css "div"
+
+describe "screenshot mask cardinality in Playwright", ->
+  visitor := given -> browse ""
+  measured := (masked: any) ->
+    expected := capture_with_mask masked
+    execution := current_execution "measure screenshot mask cardinality"
+    expected[MATCH_WITH_CONTEXT]((-> visitor().does visit MASKS), {
+      polarity: "positive", execution
+    })
+
+  context "a missing strict-one mask", ->
+    it := subject async -> await measured by_css ".missing"
+    it "is rejected before Playwright can accept the empty locator", (result) ->
+      result.pass should eq false
+      result.detail should include "matched no elements"
+
+  context "a duplicate strict-one mask", ->
+    it := subject async -> await measured by_css ".duplicate"
+    it "is rejected before Playwright can mask both elements", (result) ->
+      result.pass should eq false
+      result.detail should include "expected exactly one"
+
+  context "an empty collection mask", ->
+    masked := target({ kind: "css", selector: ".optional" }, {
+      description: "optional masks", cardinality: "many"
+    })
+    it := subject async -> await measured masked
+    it "remains a valid no-op collection", (result) -> result.pass should eq true

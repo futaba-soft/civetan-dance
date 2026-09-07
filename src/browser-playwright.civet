@@ -707,6 +707,12 @@ attempt_driver := (
   ): Promise<Uint8Array> =>
     open "take a screenshot"
     timeout := delegated_timeout budget
+    for masked of options.mask ?? []
+      continue if masked.target.cardinality is "many"
+      count := await with_budget_timeout (masked.native as Locator).count(), budget, =>
+        new BrowserDriverDiagnostic "browser-target-timeout",
+          `target ${masked.target.description} could not be measured in time`
+      ensure_strict_one_cardinality masked.target.description, count
     capture_options := {
       timeout, animations: options.animations, caret: options.caret, scale: options.scale
       mask: options.mask?.map (masked) => masked.native as Locator

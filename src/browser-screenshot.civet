@@ -22,6 +22,7 @@ PNG_SIGNATURE := [137, 80, 78, 71, 13, 10, 26, 10]
 MAX_PNG_WIDTH := 16_384
 MAX_PNG_HEIGHT := 16_384
 MAX_PNG_PIXELS := 16_777_216
+MAX_PNG_COMPRESSED_BYTES := MAX_PNG_PIXELS * 4 + MAX_PNG_HEIGHT + 65_536
 
 checked_pixel_count := (width: number, height: number): number =>
   unless Number.isSafeInteger(width) and width > 0
@@ -125,6 +126,8 @@ export decode_png := (bytes: Uint8Array): Pixels =>
   colour .= 0
   interlace .= 0
   parts: Uint8Array[] := []
+  compressed_size .= 0
+  compressed_limit .= 0
   header_seen .= false
   data_seen .= false
   end_seen .= false
@@ -149,12 +152,22 @@ export decode_png := (bytes: Uint8Array): Pixels =>
       width = view.getUint32 at + 8
       height = view.getUint32 at + 12
       checked_pixel_count width, height
+      # Browser output and civetan's encoder stay near or below the scanline size even for
+      # incompressible pictures. Leave small files useful headroom, but never let a tiny IHDR
+      # authorize input-sized copies of an arbitrary IDAT payload.
+      scanline_ceiling := height * (1 + width * 4)
+      compressed_limit = Math.min MAX_PNG_COMPRESSED_BYTES, Math.max(1024, scanline_ceiling * 2)
       depth = bytes[at + 16]
       colour = bytes[at + 17]
       unless bytes[at + 18] is 0 and bytes[at + 19] is 0
         throw new Error "this comparison reads PNGs compressed and filtered the standard way"
       interlace = bytes[at + 20]
     else if kind is "IDAT"
+      throw new Error "this PNG carries image data before its header" unless header_seen
+      compressed_size += length
+      if compressed_size > compressed_limit
+        throw new Error `this PNG carries ${compressed_size} bytes of compressed image data, `
+          + `exceeding the ${compressed_limit}-byte limit`
       data_seen = true
       parts.push body
     else if kind is "IEND"
@@ -174,11 +187,19 @@ export decode_png := (bytes: Uint8Array): Pixels =>
   channels := colour is 6 ? 4 : colour is 2 ? 3 : colour is 0 ? 1 : 0
   unless channels
     throw new Error `this comparison reads greyscale, RGB and RGBA PNGs, not colour type ${colour}`
-  joined := Buffer.concat parts.map (part) => Buffer.from part
+  # `parts` are views into the caller's bytes; concatenate once rather than copying every IDAT
+  # separately and then copying all of those copies again.
+  joined := Buffer.concat parts, compressed_size
   expected_length := height * (1 + width * channels)
   raw: Uint8Array .= undefined as unknown as Uint8Array
   try
-    raw = new Uint8Array inflateSync joined, { maxOutputLength: expected_length }
+    inflated := inflateSync(joined, {
+      maxOutputLength: expected_length, info: true
+    }) as unknown as { buffer: Buffer, engine: { bytesWritten: number } }
+    raw = new Uint8Array inflated.buffer
+    if inflated.engine.bytesWritten is not joined.length
+      throw new Error `this PNG carries ${joined.length - inflated.engine.bytesWritten} bytes `
+        + "after the zlib stream"
   catch error
     if (error as NodeJS.ErrnoException).code is "ERR_BUFFER_TOO_LARGE"
       throw new Error `this PNG's inflated data exceeds the ${expected_length}-byte size its header allows`
@@ -296,7 +317,13 @@ export compare_pixels := (
       distance := Math.abs baseline.data[at + c] - taken.data[at + c]
       apart = distance if distance > apart
     changed++ if apart > per_channel
-  allowed := options.max_changed ?? Math.floor((options.max_ratio ?? 0) * total)
+  if options.max_ratio is not undefined
+    return { same: true, changed, total } if changed / total <= options.max_ratio
+    return {
+      same: false, changed, total
+      reason: `${changed} of ${total} pixels differ, exceeding max_ratio ${options.max_ratio}`
+    }
+  allowed := options.max_changed ?? 0
   return { same: true, changed, total } if changed <= allowed
   reason := `${changed} of ${total} pixels differ`
     + (allowed ? `, and ${allowed} were allowed to` : "")
@@ -368,6 +395,8 @@ export interface BaselineStore
   /** Records the run reached, so the ones it did not can be found. */
   used(identity: BaselineIdentity): void
   obsolete(files: readonly string[]): string[]
+  /** Starts a run with no inherited usage observations. */
+  reset(): void
 
 export create_baseline_store := (): BaselineStore =>
   seen := new Set<string>
@@ -397,7 +426,10 @@ export create_baseline_store := (): BaselineStore =>
           path := join directory, picture
           left.push path unless seen.has resolve path
     left
-  { read, write, used, obsolete }
+  reset := (): void =>
+    seen.clear()
+    return
+  { read, write, used, obsolete, reset }
 
 /** Remove the baselines a whole run no longer takes. */
 export drop_baselines := (paths: readonly string[]): number =>

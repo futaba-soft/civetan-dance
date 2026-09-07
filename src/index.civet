@@ -15,7 +15,7 @@ import {
   CleanupTimeoutError, create_case_execution, create_run_scope, current_execution, run_with_execution,
   type Deadline,
 } from "./execution.civet"
-import { flush_snapshots, set_case, set_new_snapshots, set_update_mode, sweep }
+import { flush_snapshots, reset_sweep_state, set_case, set_new_snapshots, set_update_mode, sweep }
   from "./snapshot.civet"
 import {
   reporters, blank, case_id, SCHEMA, stdout, type CaseRef, type Event, type Out,
@@ -1386,6 +1386,7 @@ export reset := (): void =>
   if in_run.getStore()
     throw new Error "reset() was called by work a finished run left behind. It would"
       + " discard what the next run is being given"
+  reset_sweep_state()
   registered = 0
   root.children.length = 0
   root.before.length = 0

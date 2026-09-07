@@ -416,33 +416,41 @@ does not render identically on two of them.
 Prefer baselines recorded by civetan itself. Its deliberately small PNG reader verifies chunk
 checksums and reads the 8-bit, non-interlaced greyscale/RGB/RGBA forms produced by the supported
 Playwright browsers; it does not promise to read every palette, interlaced, high-bit-depth, or
-otherwise optimized PNG another tool can create. Image dimensions, total pixels, and inflated
-scanline bytes are bounded before allocation so an untrusted baseline cannot request unbounded
-memory.
+otherwise optimized PNG another tool can create. Image dimensions, total pixels, inflated
+scanline bytes, and compressed IDAT bytes are bounded before allocation. Bytes after the zlib
+stream are rejected, so an untrusted baseline cannot request input-sized copies or hide an
+unused payload after a valid picture.
 
 The first run records and passes, unless `CI` is set, where it fails instead. `-u` re-records,
 and a whole update run also removes the baselines nothing takes any more; any other run only
 says how many there are. A filtered run cannot tell an untouched baseline from an obsolete one,
-so it says nothing.
+so it says nothing. Reaching a screenshot identity marks its baseline in use before capture: an
+update whose page is still changing, or whose capture fails, does not delete the existing
+version-controlled baseline. Usage belongs only to the current run and is cleared after sweeping
+or an explicit programmatic `reset()`.
 
-Two consecutive screenshots must match before either is compared against the baseline, so a
-page still drawing is not recorded as settled. Tolerances default to zero:
+Two consecutive screenshots must have identical decoded pixels before either is compared against
+the baseline, so a page still drawing is not recorded as settled. PNG compression or ancillary
+chunks do not make an unchanged picture unstable. Tolerances default to zero:
 
 ```coffee
 it should match_screenshot "chart", max_ratio: 0.001
 it should match_screenshot "chart", per_channel: 2, max_changed: 40
 ```
 
-`max_changed` measures an absolute count and `max_ratio` measures a fraction. Supplying both is
-rejected rather than silently choosing one, so the threshold a reader sees is the threshold the
-matcher measures. `per_channel` may accompany either. `should_not match_screenshot …` is also
+`max_changed` measures an absolute count and `max_ratio` compares the changed-pixel fraction
+directly, including equality at the written threshold. Supplying both is rejected rather than
+silently choosing one, so the threshold a reader sees is the threshold the matcher measures.
+`per_channel` may accompany either. `should_not match_screenshot …` is also
 rejected: “different from this baseline” does not describe or measure a meaningful visual state;
 write a positive screenshot expectation for the state the case should have.
 
 The capture options above map to Playwright's screenshot options. `animations`, `caret`, and
 `scale` keep Playwright's names and values. `mask` takes civetan targets (including collection
-targets) rather than Playwright `Locator` objects, preserving planning and scope checks. The same options
-are applied to both consecutive stability captures and work for page and locator screenshots.
+targets) rather than Playwright `Locator` objects, preserving planning and scope checks. A
+`strict-one` mask must resolve to exactly one element; a collection mask may resolve to zero or
+more. The same options are applied to both consecutive stability captures and work for page and
+locator screenshots.
 
 Playwright takes the screenshot; civetan stores the baseline and decides what counts as
 different. `toHaveScreenshot` is not used — it belongs to the Playwright runner.

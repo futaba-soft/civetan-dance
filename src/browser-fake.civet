@@ -528,6 +528,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             ensure_attempt_open "take a screenshot"
             remember_budget "screenshot", budget
             ensure_target_cardinality selected if selected
+            ensure_target_cardinality masked for masked of options.mask ?? []
             described := selected ? selected.target.description : "page"
             transcript.push {
               op: "screenshot", target: described

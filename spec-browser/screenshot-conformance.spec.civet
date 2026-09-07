@@ -6,20 +6,24 @@ import { chromium, firefox, webkit, type BrowserType } from "playwright"
 import { decode_png } from "../dist/browser-screenshot.js"
 
 describe "Playwright screenshot PNG conformance", ->
+  PROBE_TIMEOUT_MS := 10_000
   engines: readonly [string, BrowserType][] := [
     ["Chromium", chromium], ["Firefox", firefox], ["WebKit", webkit]
   ]
   for [name, engine] of engines
     context name, ->
       # Asking the binary for a version is not the same question: WebKit's does not answer it
-      # and still launches. The only honest probe is a launch, so this one launches.
+      # and still launches. The only honest probe is a launch, so this one launches. Keep that
+      # bounded even though definition-time work sits outside the case deadline. It stays
+      # separate from the assertion launch so a decoder/screenshot regression fails rather than
+      # being misreported as an unavailable engine.
       available := try
         engine_name := name.toLowerCase()
         execFileSync process.execPath, ["--input-type=module", "-e",
           `import { ${engine_name} } from "playwright";`
             + `const browser = await ${engine_name}.launch({ headless: true });`
             + "await browser.close();"
-        ], { stdio: "ignore", cwd: process.cwd() }
+        ], { stdio: "ignore", cwd: process.cwd(), timeout: PROBE_TIMEOUT_MS }
         true
       catch
         false

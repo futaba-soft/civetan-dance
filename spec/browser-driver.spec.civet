@@ -1726,7 +1726,7 @@ describe "what the Playwright boundary hands over", ->
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 114, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
-        mask_native := { kind: "mask locator" }
+        mask_native := { kind: "mask locator", count: async -> 1 }
         mask := { native: mask_native, target: target({ kind: "css", selector: ".clock" }) } as any
         selected_native := {
           screenshot: async (options: any) ->
@@ -1752,7 +1752,8 @@ describe "what the Playwright boundary hands over", ->
         call.options.animations should eq "disabled"
         call.options.caret should eq "hide"
         call.options.scale should eq "css"
-        call.options.mask should eq [{ kind: "mask locator" }]
+        call.options.mask.length should eq 1
+        call.options.mask.0.kind should eq "mask locator"
         (call.options.timeout > 0) should eq true
 
   judged := async (limit_ms: number, thrown?: Error) ->

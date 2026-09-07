@@ -40,10 +40,15 @@ whole_run .= true
 export interface Sweeper
   (files: readonly string[], update: boolean): { readonly obsolete: number, readonly dropped: number }
 
-sweepers: Sweeper[] := []
+sweepers: { sweep: Sweeper, reset: () => void }[] := []
 
-export register_sweeper := (sweeper: Sweeper): void =>
-  sweepers.push sweeper
+export register_sweeper := (sweeper: Sweeper, reset: () => void = ->): void =>
+  sweepers.push { sweep: sweeper, reset }
+  return
+
+/** Clear observations owned by the run without unregistering the optional subsystem. */
+export reset_sweep_state := (): void =>
+  registered.reset() for registered of sweepers
   return
 
 export sweep := (
@@ -51,10 +56,13 @@ export sweep := (
 ): { obsolete: number, dropped: number } =>
   obsolete .= 0
   dropped .= 0
-  for sweeper of sweepers
-    counted := sweeper files, update
-    obsolete += counted.obsolete
-    dropped += counted.dropped
+  try
+    for registered of sweepers
+      counted := registered.sweep files, update
+      obsolete += counted.obsolete
+      dropped += counted.dropped
+  finally
+    reset_sweep_state()
   { obsolete, dropped }
 
 export set_update_mode := (on: boolean, whole = true): void =>
