@@ -22,11 +22,85 @@ interface FakeResource
   readonly id: number
   readonly kind: ResourceKind
 
+export interface FakePopupGraphPage
+  readonly id: number
+  url(): string
+
+export interface FakePopupGraphObservation
+  bind_scope(page: FakePopupGraphPage): void
+  freeze(): readonly FakePopupGraphPage[]
+
+export interface FakePopupGraph
+  readonly root: FakePopupGraphPage
+  observe(): FakePopupGraphObservation
+  open_popup(opener: FakePopupGraphPage, url: string): FakePopupGraphPage
+  popup_listener_count(page: FakePopupGraphPage): number
+
+/**
+ * Structural fake for Playwright's popup topology.
+ *
+ * BrowserContext `page` discovers pages so listeners can follow the graph recursively. Only
+ * the opener Page's `popup` event delivers an observation candidate and therefore an owner.
+ */
+export create_fake_popup_graph := (): FakePopupGraph =>
+  next_id .= 0
+  listeners := new WeakMap<object, Map<string, Set<(value: FakePopupGraphPage) => void>>>
+  pages: FakePopupGraphPage[] := []
+  context := {}
+  on := (source: object, event: string, listener: (value: FakePopupGraphPage) => void): void =>
+    by_event: Map<string, Set<(value: FakePopupGraphPage) => void>> | undefined .= listeners.get source
+    unless by_event
+      by_event = new Map
+      listeners.set source, by_event
+    callbacks: Set<(value: FakePopupGraphPage) => void> | undefined .= by_event.get event
+    unless callbacks
+      callbacks = new Set
+      by_event.set event, callbacks
+    callbacks.add listener
+    return
+  emit := (source: object, event: string, value: FakePopupGraphPage): void =>
+    for listener of [...listeners.get(source)?.get(event) ?? []]
+      listener value
+    return
+  make_page := (url: string): FakePopupGraphPage =>
+    value := identify_browser_resource({ id: next_id++, url: -> url }, "page")
+    pages.push value
+    value
+  root := make_page "about:blank"
+  observe := (): FakePopupGraphObservation =>
+    scope: FakePopupGraphPage | undefined .= undefined
+    values: FakePopupGraphPage[] := []
+    attached := new WeakSet<object>
+    attach_page := (page: FakePopupGraphPage): void =>
+      return if attached.has page as object
+      attached.add page as object
+      on page as object, "popup", (popup) =>
+        values.push popup if page is scope
+        return
+      return
+    for page of pages
+      attach_page page
+    on context, "page", (page) => attach_page page
+    bind_scope := (page: FakePopupGraphPage): void =>
+      scope = page
+      attach_page page
+      return
+    freeze := (): readonly FakePopupGraphPage[] => Object.freeze [...values]
+    { bind_scope, freeze }
+  open_popup := (opener: FakePopupGraphPage, url: string): FakePopupGraphPage =>
+    popup := make_page url
+    emit context, "page", popup
+    emit opener as object, "popup", popup
+    popup
+  popup_listener_count := (page: FakePopupGraphPage): number =>
+    listeners.get(page as object)?.get("popup")?.size ?? 0
+  { root, observe, open_popup, popup_listener_count }
+
 export type TranscriptEntry =
   | { readonly op: "start-run" }
   | { readonly op: "start-attempt", readonly attempt: number }
   | { readonly op: "arm", readonly observation: string,
-      readonly mode: "direct-before-scenario" | "ancestor-buffer-before-scenario" | "after-binding" }
+      readonly mode: "direct-before-scenario" | "ancestor-buffer-before-scenario" | "binding-synchronous" }
   | { readonly op: "freeze", readonly observation: string }
   | { readonly op: "capture-arm", readonly action: string }
   | { readonly op: "capture-wait", readonly action: string }
@@ -96,6 +170,8 @@ export interface FakeObserverScript
   readonly fail_arm?: unknown
   /** Contract-fault injection: report a mode different from the fake's actual timing. */
   readonly reported_mode?: ArmedObserver<unknown>["arm"]["mode"]
+  /** Deterministic seam for work which delays later bind callbacks. */
+  readonly on_binding?: () => void
 
 export interface FakeCaptureScript
   readonly value?: unknown
@@ -252,6 +328,10 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           await new Promise<void> (resolve) => setTimeout resolve, allocation_behavior.ms
         contexts: FakeResource[] := []
         pages: FakeResource[] := []
+        initial_refs := new Set visitors.flatMap (visitor) => [
+          visitor.ref.id, visitor.context.id, visitor.page.id
+        ]
+        initial_refs.add scenario_default_page.id
         bases := new Map<symbol, string | undefined>
         attempt_closed .= false
         attempt_closing: Promise<void> | undefined .= undefined
@@ -278,6 +358,13 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           original_bind ref, value
           transcript.push { op: "bind", resource: ref.label }
           return
+        original_stage := registry.stage.bind registry
+        ;(registry as any).stage = <T>(ref: ResourceRef<T>, value: T): void =>
+          registry.on_bind ref, =>
+            transcript.push { op: "bind", resource: ref.label }
+            return
+          original_stage ref, value
+          return
         failure := script.fail_start_attempt
         fail_after := (stage: "context" | "page" | "binding"): void =>
           return unless failure?.attempt is attempt.identity.ordinal and failure.after is stage
@@ -291,9 +378,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             page_value := resource "page"
             pages.push page_value
             fail_after "page"
-            registry.bind visitor.ref, visitor_value
-            registry.bind visitor.context, context_value
-            registry.bind visitor.page, page_value
+            registry.stage visitor.ref, visitor_value
+            registry.stage visitor.context, context_value
+            registry.stage visitor.page, page_value
             base := visitor.base_url is "" ? undefined : visitor.base_url ?? configuration_base
             bases.set visitor.context.id, base
             bases.set visitor.page.id, base
@@ -427,14 +514,14 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             unless scripted
               throw new BrowserDriverDiagnostic "browser-fake-script-missing",
                 `fake browser has no scripted observer result for ${JSON.stringify description}`
-            mode: ArmedObserver<T>["arm"]["mode"] .= "after-binding"
+            mode: ArmedObserver<T>["arm"]["mode"] .= "binding-synchronous"
             scope := observation.scope
             ref := scope.kind is "resource" ? scope.ref : undefined
             if ref and registry.has ref
               mode = "direct-before-scenario"
             else if observation.window.kind is "from-binding"
-              mode = "after-binding"
-            else if script.ancestor_observations?.includes description
+              mode = "binding-synchronous"
+            else if (ref and initial_refs.has(ref.id)) or script.ancestor_observations?.includes description
               mode = "ancestor-buffer-before-scenario"
             actual_mode := mode
             reported_mode := scripted.reported_mode ?? actual_mode
@@ -469,10 +556,11 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
                 `event and stream observation ${JSON.stringify description} needs a resource scope`
             binding := registry.on_bind ref, =>
               binding_seen = true
+              scripted.on_binding?()
               fire() if scripted.fire is "binding" or
-                (scripted.fire is "arm" and actual_mode is "after-binding")
+                (scripted.fire is "arm" and actual_mode is "binding-synchronous")
               return
-            fire() if scripted.fire is "arm" and actual_mode is not "after-binding"
+            fire() if scripted.fire is "arm" and actual_mode is not "binding-synchronous"
             # The contract hands `wait` a budget because only the backend can stop its own
             # waiting, and a fake that returns the bare promise cannot be held to that. It
             # also hid the difference the executor needs: an event that never arrived, where
@@ -480,7 +568,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             wait := (wait_budget: OperationBudget): Promise<T> =>
               ensure_attempt_open "wait for observer"
               remember_budget "wait", wait_budget
-              can_fire := actual_mode is not "after-binding" or binding_seen
+              can_fire := actual_mode is not "binding-synchronous" or binding_seen
               fire() if can_fire and (scripted.fire ?? "wait") is "wait"
               timeout := wait_budget.timeout_ms
               signal := wait_budget.signal
@@ -515,7 +603,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             freeze := (): Promise<T> =>
               ensure_attempt_open "freeze observer"
               transcript.push { op: "freeze", observation: description }
-              can_fire := actual_mode is not "after-binding" or binding_seen
+              can_fire := actual_mode is not "binding-synchronous" or binding_seen
               if can_fire
                 fire() if scripted.fire is "freeze" or
                   (scripted.fire is undefined and observation.temporal is "stream")

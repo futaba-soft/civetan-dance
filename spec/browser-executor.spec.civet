@@ -49,7 +49,7 @@ import {
 # [x] 未 bind ref の action は bind するはずだった capture を診断に出す
 # [x] from_binding も ancestor buffer もない未 bind scope を Prepare が拒否する
 # [x] ancestor buffer の ArmRecord.mode が正しい
-# [x] bind 後 observer は after-binding になり record に理由を残す
+# [x] bind callback observer は binding-synchronous になり record に保証を残す
 # [x] raw action は宣言外 ref を bind できない
 # [x] raw action の例外は action failure の cause になる
 # [x] action timeout override は case deadline を越えない
@@ -958,6 +958,47 @@ describe "browser executor", ->
         first.result.pass should eq true
         first.transcript.some((entry: any) -> entry.op is "freeze") should eq false
 
+      context "when continuation after binding starts late", ->
+        it := subject async ->
+          now .= 0
+          clock := {
+            now: -> now
+            schedule: (callback: () => void, _ms: number) -> { callback }
+            cancel: (_handle: unknown) -> return
+          }
+          visitor := visitor_plan "Alice"
+          response := resource_ref<object, "response"> "response", "timed response"
+          observed := stream_observation<any[]>(
+            response, { kind: "response" }, "timed response stream",
+            from_binding_window(response, { kind: "duration", for_ms: 30 })
+          )
+          expected := expectation observed,
+            predicate<any[]>("has one response", (values) -> values.length is 1)
+          capture := capture_action "response", response, atomic_action({ kind: "reload" })
+          fake := create_fake_browser_driver {
+            observers: {
+              "timed response stream": {
+                value: [], values: ["matched"], fire: "freeze", on_binding: -> now = 50
+              }
+            }
+            captures: { [capture.description]: {} }
+          }
+          execution := create_case_execution 500, undefined, 50, undefined, clock
+          completion := await run_with_execution execution, ->
+            execution.run_attempt { ordinal: 102, retry: 0 }, async (attempt) ->
+              prepared := await prepare_browser_run(
+                (-> scenario [visitor], visitor.page, [capture]), [expected], fake, attempt
+              )
+              frozen_at_completion := fake.transcript.some((entry: any) -> entry.op is "freeze")
+              result := await settle_browser_run prepared, [expected]
+              { frozen_at_completion, result }
+          await execution.run.close()
+          (completion.outcome as any).value
+
+        it "closes at bound_at plus for_ms instead of granting a fresh duration", (result: any) ->
+          result.frozen_at_completion should eq true
+          result.result.pass should eq true
+
   context "a state without a web-first assertion", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
@@ -1611,6 +1652,7 @@ describe "browser executor", ->
       throw result.completion.outcome.reason if result.completion.outcome.reason
       operations := result.transcript.map((entry: any) -> entry.op)
       operations.filter((op: string) -> op is "arm").length should eq 2
+      (operations.lastIndexOf("arm") < operations.indexOf("bind")) should eq true
       (operations.lastIndexOf("arm") < operations.indexOf("act")) should eq true
       steps := result.completion.outcome.value.steps
       steps.every((step: any) -> step.source.file is "spec/browser-executor.spec.civet") should eq true
@@ -2020,9 +2062,47 @@ describe "browser executor", ->
       await execution.run.close()
       { prepared: (completion.outcome as any).value, observation }
 
-    it "records after-binding and explains that boundary in the step", (result: any) ->
-      result.prepared.observers.get(result.observation).arm.mode should eq "after-binding"
-      result.prepared.steps[0].detail.includes("after-binding") should eq true
+    it "records binding-synchronous and explains that boundary in the step", (result: any) ->
+      result.prepared.observers.get(result.observation).arm.mode should eq "binding-synchronous"
+      result.prepared.steps[0].detail.includes("binding-synchronous") should eq true
+
+    context "when a backend publishes the resource during Allocate", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        observed := stream_observation<any[]>(
+          visitor.page, { kind: "page-error" }, "already-bound page errors",
+          from_binding_window(visitor.page, { kind: "scenario-complete" })
+        )
+        expected := expectation observed, predicate<any[]>("none", -> true)
+        fake := create_fake_browser_driver {
+          observers: { "already-bound page errors": { value: [], values: [], fire: "freeze" } }
+        }
+        original_start := fake.start_run
+        unsafe_driver := {
+          ...fake
+          start_run: async (...args: Parameters<typeof original_start>) ->
+            run := await original_start ...args
+            original_attempt := run.start_attempt
+            {
+              ...run
+              start_attempt: async (...attempt_args: Parameters<typeof original_attempt>) ->
+                driver := await original_attempt ...attempt_args
+                registry := attempt_args.3
+                registry.activate_bindings()
+                driver
+            }
+        }
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 101, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, []),
+              [expected], unsafe_driver, attempt
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "rejects the bind-to-arm gap when the backend has no history", (prepared: any) ->
+        prepared.failure.error.code should eq "browser-observation-window-unavailable"
+        prepared.failure.error.message should include "from-binding"
 
     context "when a driver falsely reports an early arm", ->
       it := subject async ->

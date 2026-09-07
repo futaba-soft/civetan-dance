@@ -9,7 +9,8 @@ import { create_playwright_driver } from "../dist/browser-playwright.js"
 import { current_execution } from "../dist/execution.js"
 import {
   all_of, browse, button, capture_popup, capture_response, click, have_status, have_title, have_url,
-  page_ref, receive_response, response_ref, send_request, visit, within,
+  open_popup, page_ref, receive_response, response_ref, send_request, visit, within,
+  never as never_event,
 } from "../dist/browser-vocabulary.js"
 
 unbased_requests .= 0
@@ -84,6 +85,42 @@ describe "canonical origin-relative URLs in Playwright", ->
     it should all_of
       have_url "/popup/parent", in: parent
       have_url "/popup/child", in: child
+
+  context "when absence is observed on a captured popup", ->
+    parent := page_ref "observed parent popup"
+    visitor := browse()
+    child_button := within parent, button "Child"
+    it := subject async ->
+      expected := never_event open_popup url: "/popup/child", "in": parent
+      execution := current_execution "observe a child popup from its captured parent"
+      await expected[MATCH_WITH_CONTEXT]((-> visitor.does
+        visit "/app/start"
+        capture_popup parent, in: visitor.plan.context,
+          from: click(button "Popup"), url: "/popup/parent"
+        click child_button
+      ), { polarity: "positive", execution })
+
+    it "fails when that captured popup opens the matching child", (result) ->
+      result.pass should eq false
+      result.detail should include "1 matching event occurred during scenario window"
+
+    context "without a URL filter", ->
+      unfiltered_parent := page_ref "unfiltered observed parent popup"
+      unfiltered_visitor := browse()
+      unfiltered_child_button := within unfiltered_parent, button "Child"
+      it := subject async ->
+        expected := never_event open_popup "in": unfiltered_parent
+        execution := current_execution "count a child popup from its captured parent"
+        await expected[MATCH_WITH_CONTEXT]((-> unfiltered_visitor.does
+          visit "/app/start"
+          capture_popup unfiltered_parent, in: unfiltered_visitor.plan.context,
+            from: click(button "Popup"), url: "/popup/parent"
+          click unfiltered_child_button
+        ), { polarity: "positive", execution })
+
+      it "counts the child once without counting the parent itself", (result) ->
+        result.pass should eq false
+        result.detail should include "1 matching event occurred during scenario window"
 
   context "when the context deliberately has no base URL", ->
     it := subject async ->
