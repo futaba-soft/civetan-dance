@@ -12,9 +12,11 @@ import {
 import {
   BROWSER_DRIVER_CONTRACT_VERSION, BrowserDriverDiagnostic, browser_capture_matches,
   browser_query_matches, ensure_strict_one_cardinality, identify_browser_resource,
+  resource_read_key,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
-  type DriverAssertionResult, type RawRuntimeOptions, type ResolvedTarget, type ResourceRegistry,
+  type DriverAssertionResult, type RawRuntimeOptions, type ResolvedTarget, type ResourceRead,
+  type ResourceReadResult, type ResourceRegistry,
   type RunScope,
 } from "./browser-driver.civet"
 
@@ -112,6 +114,7 @@ export type TranscriptEntry =
   | { readonly op: "mutate", readonly action: string, readonly detail: string }
   | { readonly op: "assert", readonly assertion: string, readonly polarity: string }
   | { readonly op: "read", readonly observation: string }
+  | { readonly op: "resource-read", readonly query: string, readonly resource: string }
   | { readonly op: "screenshot", readonly target: string }
   | { readonly op: "bind", readonly resource: string }
   | { readonly op: "artifact", readonly kind: string }
@@ -140,6 +143,7 @@ export interface FakeBrowserScript
   readonly assertions_take_their_budget?: boolean
   readonly reads?: Readonly<Record<string, readonly unknown[]>> |
     ReadonlyMap<object, readonly unknown[]>
+  readonly resource_reads?: Readonly<Record<string, readonly unknown[]>>
   /** One entry per capture, so a spec can make two shots differ or agree. */
   readonly screenshots?: Readonly<Record<string, readonly (readonly number[])[]>>
   readonly observers?: Readonly<Record<string, FakeObserverScript>> |
@@ -188,7 +192,7 @@ export interface FakeDialogScript
 
 export interface FakeBudgetEntry
   readonly op: "start-run" | "start-attempt" | "resolve" | "act" | "assert" | "read" |
-    "screenshot" | "arm" | "wait"
+    "resource-read" | "screenshot" | "arm" | "wait"
   readonly budget: OperationBudget
 
 export interface FakeBrowserDriver extends BrowserDriver
@@ -202,6 +206,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
   artifact_reasons: ("passed" | "failed" | "timed-out")[] := []
   assertion_positions := new Map<string, number>
   read_positions := new Map<string | object, number>
+  resource_read_positions := new Map<string, number>
   shots := new Map<string, number>
   next_id .= 0
   resource := (kind: ResourceKind): FakeResource =>
@@ -486,6 +491,15 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             query_key := observation_query_key observation.query
             entry := scripted_entry script.reads, observation, [query_key, observation.description]
             take_entry(entry, read_positions, observation.description, "read") as T
+          read_resource: async <Q extends ResourceRead>(
+            query: Q, budget: OperationBudget
+          ): Promise<ResourceReadResult<Q>> =>
+            ensure_attempt_open "read captured resource"
+            remember_budget "resource-read", budget
+            key := resource_read_key query
+            registry.get query.ref
+            transcript.push { op: "resource-read", query: query.kind, resource: query.ref.label }
+            take(script.resource_reads, resource_read_positions, key, "resource read") as ResourceReadResult<Q>
           screenshot: async (
             selected: ResolvedTarget | undefined, budget: OperationBudget
           ): Promise<Uint8Array> =>

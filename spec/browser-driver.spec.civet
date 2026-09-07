@@ -9,13 +9,45 @@ import { visitor_plan } from "../dist/browser-ir.js"
 import {
   BrowserDriverDiagnostic, acquire_browser_run, allocate_browser_attempt, browser_resource_kind,
   create_resource_registry,
-  identify_browser_resource,
+  identify_browser_resource, resource_read_key,
 } from "../dist/browser-driver.js"
 import { create_fake_browser_driver, create_fake_popup_graph } from "../dist/browser-fake.js"
 import { create_playwright_run_driver } from "../dist/browser-playwright.js"
-import { browser_driver_conformance } from "./browser-driver-conformance.civet"
+import {
+  browser_driver_conformance, manual_deadline_clock,
+} from "./browser-driver-conformance.civet"
 import { successful_node_script } from "./support.civet"
 import { set_case } from "../dist/snapshot.js"
+
+describe "typed captured-resource reads", ->
+  it := subject ->
+    response := resource_ref<unknown, "response"> "response", "save"
+    download := resource_ref<unknown, "download"> "download", "report"
+    diagnose := (query: any) ->
+      try
+        resource_read_key query
+      catch error
+        error as BrowserDriverDiagnostic
+    {
+      keys: [
+        resource_read_key({ kind: "response-status", ref: response })
+        resource_read_key({ kind: "response-json", ref: response })
+        resource_read_key({ kind: "download-filename", ref: download })
+        resource_read_key({ kind: "download-path", ref: download })
+      ]
+      wrong_ref: diagnose { kind: "response-status", ref: download }
+      unknown: diagnose { kind: "response-headers", ref: response }
+    }
+
+  it "accepts only the closed query/ref pairs and gives each fake script a stable key", (out: any) ->
+    out.keys should eq [
+      "response-status|save", "response-json|save",
+      "download-filename|report", "download-path|report"
+    ]
+    out.wrong_ref.code should eq "browser-resource-read-invalid"
+    out.wrong_ref.message should include "response ResourceRef"
+    out.unknown.code should eq "browser-resource-read-invalid"
+    out.unknown.message should include "unsupported resource read"
 
 # S3 TDD list:
 # [x] attempt ごとに新しい registry / context / page になる
@@ -144,6 +176,11 @@ describe "Playwright resource ownership without launching a browser", ->
 
   context "when a context arrives after its allocation deadline", ->
     it := subject async ->
+      { clock, advance_to } := manual_deadline_clock()
+      release_context: (() => void) | undefined .= undefined
+      context_gate := new Promise<void> (resolve) -> release_context = resolve
+      announce_context_start: (() => void) | undefined .= undefined
+      context_started := new Promise<void> (resolve) -> announce_context_start = resolve
       page_calls .= 0
       page := { close: async -> return, context: -> context }
       context := {
@@ -155,15 +192,21 @@ describe "Playwright resource ownership without launching a browser", ->
       browser := {
         isConnected: -> true
         newContext: async ->
-          await new Promise<void> (resolve) -> setTimeout resolve, 10
+          announce_context_start!()
+          await context_gate
           context
         close: async -> return
       }
       run := create_playwright_run_driver browser, {}, { trace: "off" }
-      execution := create_case_execution 5, undefined, 50
+      execution := create_case_execution 5, undefined, 50, undefined, clock
       visitor := visitor_plan "Alice"
-      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+      work := execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
         await allocate_browser_attempt run, [visitor], visitor.page, scope
+      await context_started
+      advance_to 5
+      await new Promise<void> (resolve) -> setImmediate resolve
+      release_context!()
+      completion := await work
       { completion, context, page_calls, left_running: execution.left_work_behind }
 
     it "closes that context without continuing its allocation", (result: any) ->
@@ -175,12 +218,18 @@ describe "Playwright resource ownership without launching a browser", ->
 
   context "when a page arrives after its allocation deadline", ->
     it := subject async ->
+      { clock, advance_to } := manual_deadline_clock()
+      release_page: (() => void) | undefined .= undefined
+      page_gate := new Promise<void> (resolve) -> release_page = resolve
+      announce_page_start: (() => void) | undefined .= undefined
+      page_started := new Promise<void> (resolve) -> announce_page_start = resolve
       page := { closed: 0, close: async -> page.closed++; return, context: -> context }
       context := {
         closed: 0
         tracing: { start: async -> return, stop: async -> return }
         newPage: async ->
-          await new Promise<void> (resolve) -> setTimeout resolve, 10
+          announce_page_start!()
+          await page_gate
           page
         close: async -> context.closed++; return
       }
@@ -190,10 +239,15 @@ describe "Playwright resource ownership without launching a browser", ->
         close: async -> return
       }
       run := create_playwright_run_driver browser, {}, { trace: "off" }
-      execution := create_case_execution 5, undefined, 50
+      execution := create_case_execution 5, undefined, 50, undefined, clock
       visitor := visitor_plan "Alice"
-      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+      work := execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
         await allocate_browser_attempt run, [visitor], visitor.page, scope
+      await page_started
+      advance_to 5
+      await new Promise<void> (resolve) -> setImmediate resolve
+      release_page!()
+      completion := await work
       { completion, context, page, left_running: execution.left_work_behind }
 
     it "closes both resources and confirms that allocation stopped", (result: any) ->
@@ -661,7 +715,7 @@ describe "browser driver lifecycle", ->
       closes .= 0
       received_budget: any .= undefined
       driver: any := {
-        contract_version: 2
+        contract_version: 3
         name: "shared-run"
         validate_configuration: -> return
         start_run: async (_configuration: any, scope: any, budget: any) ->
@@ -713,7 +767,7 @@ describe "browser driver lifecycle", ->
       closed .= 0
       configuration := Object.freeze { project: "late" }
       driver: any := {
-        contract_version: 2
+        contract_version: 3
         name: "late-run"
         validate_configuration: -> return
         start_run: async ->
@@ -740,7 +794,7 @@ describe "browser driver lifecycle", ->
       execution := create_case_execution 5, undefined, 50
       configuration := Object.freeze { project: "late-close-failure" }
       driver: any := {
-        contract_version: 2
+        contract_version: 3
         name: "late-close-failure"
         validate_configuration: -> return
         start_run: async ->

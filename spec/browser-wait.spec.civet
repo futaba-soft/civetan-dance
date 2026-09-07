@@ -18,7 +18,7 @@ import { scenario, visitor_plan } from "../dist/browser-ir.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution, create_deadline, run_with_execution } from "../dist/execution.js"
 import { pause_before_retry, prepare_browser_run, wait_out } from "../dist/browser-executor.js"
-import { visit, wait } from "../dist/browser-vocabulary.js"
+import { visit, wait, within_time } from "../dist/browser-vocabulary.js"
 
 run_actions := async (limit_ms: number, actions: any[]) ->
   visitor := visitor_plan "Alice", base_url: "https://example.test"
@@ -131,3 +131,14 @@ describe "wait", ->
       cause := out.prepared.failure.error.cause
       cause.code should eq "browser-action-timeout"
       (cause.abandoned is true) should eq false
+
+  context "when its explicit step bound runs out first", ->
+    it := subject async -> await run_actions 1_000, [within_time(25, wait(5_000)), visit("/next")]
+
+    it "uses the common action bound and cancels its owned timer", (out: any) ->
+      steps := out.prepared.steps.filter (step: any) => step.kind is "action"
+      steps.0.text should eq "within_time 25ms, wait 5000ms"
+      steps.0.status should eq "failed"
+      steps.1.status should eq "skipped"
+      (out.elapsed < 500) should eq true
+      (out.prepared.failure.error.cause.abandoned is true) should eq false

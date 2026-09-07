@@ -1,10 +1,10 @@
 import { any, describe, context, subject, should, eq, include, refuses_negation } from "#civetan"
 import {
-  atomic_action, capture_action, event_observation, expectation, from_binding_window,
+  atomic_action, capture_action, computed_expectation, event_observation, expectation, from_binding_window,
   all_of, continuous_window,
   handler_action, predicate, raw_action, resource_ref, scenario, visitor_plan, target, text_pattern,
   runtime_mutation_action, state_observation, stream_observation,
-  raw_playwright_expectation, url_pattern, within,
+  raw_playwright_expectation, url_pattern, within, within_time,
 } from "../dist/browser-ir.js"
 import { browser_resource_kind, identify_browser_resource } from "../dist/browser-driver.js"
 import {
@@ -15,7 +15,7 @@ import {
   AllocationTimeoutError, create_case_execution, run_with_execution,
 } from "../dist/execution.js"
 import {
-  browse, by_css, capture_popup, download_ref, have_filename, have_json, have_status, have_title,
+  browse, by_css, capture_download, capture_popup, capture_response, download_ref, have_filename, have_json, have_status, have_title,
   log_console, match_screenshot, page_ref, remain_hidden, response_ref, send_request,
   never as never_event,
 } from "../dist/browser-vocabulary.js"
@@ -403,14 +403,159 @@ describe "browser executor", ->
       result.result.steps.-1.kind should eq "raw"
       result.result.steps.-1.text should eq "inspect raw page"
 
-  context "vocabulary raw matcher polarity", ->
+  context "a civetan-owned captured response expectation", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      response := response_ref "save response"
+      report := download_ref "saved report"
+      captured_response := capture_response response, from: atomic_action({ kind: "reload" })
+      captured_download := capture_download report, from: atomic_action({ kind: "reload" })
+      expectations := [
+        have_status(201, in: response)
+        have_json({ saved: true }, in: response)
+        have_filename("report.csv", in: report)
+        computed_expectation("download path is available", async (runtime) ->
+          actual := await runtime.read_resource { kind: "download-path", ref: report }
+          { pass: actual is "/tmp/report.csv", actual, expected: "/tmp/report.csv" }
+        , resources: [report])
+      ]
+      captures: Record<string, any> := {}
+      captures[captured_response.description] = { value: {} }
+      captures[captured_download.description] = { value: {} }
+      fake := create_fake_browser_driver {
+        captures
+        resource_reads: {
+          "response-status|save response": [201]
+          "response-json|save response": [{ saved: true }]
+          "download-filename|saved report": ["report.csv"]
+          "download-path|saved report": ["/tmp/report.csv"]
+        }
+      } as any
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 97, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, [captured_response, captured_download])
+            expectations, fake, attempt
+          )
+          await settle_browser_run prepared, expectations
+      await execution.run.close()
+      { result: (completion.outcome as any).value, transcript: fake.transcript, budgets: fake.budgets }
+
+    it "reads each typed resource exactly once and records only canonical expectation steps", (out: any) ->
+      out.result.pass should eq true
+      reads := out.transcript.filter((entry: any) -> entry.op is "resource-read")
+      reads should eq [
+        { op: "resource-read", query: "response-status", resource: "save response" }
+        { op: "resource-read", query: "response-json", resource: "save response" }
+        { op: "resource-read", query: "download-filename", resource: "saved report" }
+        { op: "resource-read", query: "download-path", resource: "saved report" }
+      ]
+      out.budgets.filter((entry: any) -> entry.op is "resource-read").length should eq 4
+      out.result.steps.filter((step: any) -> step.id.startsWith("expectation-"))
+        .map((step: any) -> step.kind) should eq [
+          "expectation", "expectation", "expectation", "expectation"
+        ]
+
+    context "when a backend forgets the resource-read budget", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        response := response_ref "slow response"
+        captured := capture_response response, from: atomic_action({ kind: "reload" })
+        expected := within_time 20, have_status(200, in: response)
+        captures: Record<string, any> := {}
+        captures[captured.description] = { value: {} }
+        fake := create_fake_browser_driver {
+          captures
+          resource_reads: { "response-status|slow response": [new Promise<never> => return] }
+        } as any
+        execution := create_case_execution 500
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 100, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, [captured]), expected, fake, attempt
+            )
+        await execution.run.close()
+        { result: (completion.outcome as any).value, budgets: fake.budgets }
+
+      it "cuts off the computed callback at the same local deadline passed to the driver", (out: any) ->
+        out.result.pass should eq false
+        out.result.failures.0.error.code should eq "browser-expectation-timeout"
+        reads := out.budgets.filter((entry: any) -> entry.op is "resource-read")
+        reads.length should eq 1
+        (reads.0.budget.timeout_ms > 0 and reads.0.budget.timeout_ms <= 20) should eq true
+
+    context "when its declared captured resource was never bound", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        response := response_ref "missing response"
+        expected := have_status 200, in: response
+        fake := create_fake_browser_driver {
+          resource_reads: { "response-status|missing response": [200] }
+        } as any
+        execution := create_case_execution 500
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 101, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, []), expected, fake, attempt
+            )
+        await execution.run.close()
+        { result: (completion.outcome as any).value, transcript: fake.transcript }
+
+      it "reports unbound instead of consuming a scripted value", (out: any) ->
+        out.result.pass should eq false
+        out.result.failures.0.error.code should eq "browser-resource-unbound"
+        out.transcript.filter((entry: any) -> entry.op is "resource-read") should eq []
+
+  context "the computed expectation runtime", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      exposed: string[] := []
+      expected := computed_expectation "inspect canonical capabilities", (runtime) ->
+        exposed.push ...Object.keys(runtime).sort()
+        { pass: true }
+      fake := create_fake_browser_driver()
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 98, retry: 0 }, (attempt) ->
+          execute_browser_matcher(
+            (-> scenario [visitor], visitor.page, []), expected, fake, attempt
+          )
+      await execution.run.close()
+      { result: (completion.outcome as any).value, exposed }
+
+    it "offers no Playwright object, registry get, arbitrary resolve, or deadline escape hatch", (out: any) ->
+      out.result.pass should eq true
+      out.exposed should eq ["read_resource", "screenshot"]
+
+  context "a canonical screenshot step", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      expected := match_screenshot "changing canonical page"
+      fake := create_fake_browser_driver { screenshots: { page: [[1], [2]] } }
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 99, retry: 0 }, (attempt) ->
+          execute_browser_matcher(
+            (-> scenario [visitor], visitor.page, []), expected, fake, attempt
+          )
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "reports expectation provenance even when its computed comparison fails", (result: any) ->
+      result.pass should eq false
+      result.steps.-1.kind should eq "expectation"
+      result.steps.-1.detail should include "still changing"
+
+  context "canonical computed matcher polarity", ->
     it := subject async ->
       response := response_ref "saved response"
       report := download_ref "saved report"
       runtime := {
-        get: (ref: any) ->
-          return { suggestedFilename: -> "report.csv" } if ref.id is report.id
-          { status: -> 200, json: async -> { saved: true } }
+        read_resource: (query: any) ->
+          return Promise.resolve("report.csv") if query.kind is "download-filename"
+          return Promise.resolve(200) if query.kind is "response-status"
+          Promise.resolve { saved: true }
       } as any
       captured := await Promise.all [
         (have_status(200, in: response) as any).run runtime, "complement"
@@ -748,7 +893,8 @@ describe "browser executor", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
         observed := event_observation<string> visitor.page, { kind: "request" }, "quick request"
-        expected := expectation observed, predicate<string>("matches", -> true), timeout: 20
+        expected := within_time 20,
+          expectation observed, predicate<string>("matches", -> true)
         slow := raw_action "slow scenario", async ->
           await new Promise<void> (resolve) -> setTimeout resolve, 50
           return
@@ -775,9 +921,8 @@ describe "browser executor", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
         observed := event_observation<string> visitor.page, { kind: "request" }, "pending event predicate"
-        expected := expectation observed,
-          predicate<string>("never returns", -> new Promise<boolean> => return),
-          timeout: 20
+        expected := within_time 20, expectation observed,
+          predicate<string>("never returns", -> new Promise<boolean> => return)
         fake := create_fake_browser_driver {
           observers: { "pending event predicate": { value: "seen", fire: "wait" } }
         }
@@ -1089,8 +1234,7 @@ describe "browser executor", ->
         value is "ok"
       )
       title := state_observation<string> visitor.page, { kind: "title" }, "page title"
-      second := expectation title, predicate<string>("Saved", -> true),
-        timeout: 5_000
+      second := within_time 5_000, expectation title, predicate<string>("Saved", -> true),
         driver_assertion: { kind: "title", expected: "Saved" }
       fake := create_fake_browser_driver {
         observers: { "slow event": { value: "ok", fire: "wait" } }
@@ -1344,7 +1488,7 @@ describe "browser executor", ->
         result.completion.outcome.reason.message should include 'page "receipt"'
         result.transcript should eq []
 
-    context "with duplicate resources referenced only by raw-backed canonical expectations", ->
+    context "with duplicate resources referenced only by computed canonical expectations", ->
       it := subject async ->
         visitor := visitor_plan "expectation resources"
         first := response_ref "save"
@@ -2320,7 +2464,7 @@ describe "browser executor", ->
   context "an action timeout override", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
-      action := atomic_action { kind: "reload" }, timeout_ms: 25
+      action := within_time 25, atomic_action { kind: "reload" }
       fake := create_fake_browser_driver()
       execution := create_case_execution 500
       completion := await run_with_execution execution, ->
@@ -2468,7 +2612,7 @@ describe "an event that never arrives", ->
 # letting through the things a text comparison cannot see.
 describe "a JSON body", ->
   judged := async (actual: unknown, expected: unknown) ->
-    runtime := { get: -> ({ json: async -> actual }) } as any
+    runtime := { read_resource: async -> actual } as any
     await (have_json(expected, in: response_ref "save") as any).run runtime, "positive"
 
   context "with its keys in another order", ->
@@ -2513,7 +2657,7 @@ describe "what a raw expectation found", ->
 # right in the fields a spec cares about and arbitrary in the rest.
 describe "a JSON body asserted with the core's matchers", ->
   judged := async (actual: unknown, expected: unknown) ->
-    runtime := { get: -> ({ json: async -> actual }) } as any
+    runtime := { read_resource: async -> actual } as any
     await (have_json(expected, in: response_ref "save") as any).run runtime, "positive"
 
   it := subject async -> ({

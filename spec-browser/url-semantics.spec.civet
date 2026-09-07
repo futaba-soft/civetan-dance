@@ -7,8 +7,10 @@ import { createServer } from "node:http"
 import { register_browser_driver } from "../dist/browser-composition.js"
 import { create_playwright_driver } from "../dist/browser-playwright.js"
 import { current_execution } from "../dist/execution.js"
+import { computed_expectation } from "../dist/browser-ir.js"
 import {
-  all_of, browse, button, capture_popup, capture_response, click, have_status, have_title, have_url,
+  all_of, browse, button, capture_download, capture_popup, capture_response, click, download_ref,
+  have_filename, have_json, have_status, have_title, have_url, link,
   open_popup, page_ref, receive_response, response_ref, send_request, visit, within,
   never as never_event,
 } from "../dist/browser-vocabulary.js"
@@ -21,6 +23,7 @@ server := createServer (request, response) ->
       <!doctype html><title>relative URLs</title>
       <button onclick="fetch('/api/save', { method: 'POST' })">Save</button>
       <button onclick="window.open('/popup/parent')">Popup</button>
+      <a href="/report" download>Download</a>
     """
     return
   if request.url is "/popup/parent"
@@ -37,6 +40,12 @@ server := createServer (request, response) ->
   if request.url is "/api/save"
     response.writeHead 201, "content-type": "application/json"
     response.end '{"saved":true}'
+    return
+  if request.url is "/report"
+    response.writeHead 200,
+      "content-type": "text/csv"
+      "content-disposition": 'attachment; filename="report.csv"'
+    response.end "id,name\n1,Alice\n"
     return
   unbased_requests++ if request.url is "/should-not-run"
   response.writeHead 404, "content-type": "text/plain"
@@ -59,16 +68,25 @@ after_all ->
 describe "canonical origin-relative URLs in Playwright", ->
   context "with a project base URL", ->
     saved := response_ref "save response"
+    report := download_ref "report download"
+    path_available := computed_expectation "download path is available", async (runtime) ->
+      path := await runtime.read_resource { kind: "download-path", ref: report }
+      { pass: typeof path is "string" and path.length > 0 }
+    , resources: [report]
     it := subject -> browse().does
       visit "/app/start"
       capture_response saved, from: click(button "Save"),
         method: "POST", status: 201, url: "/api/save"
+      capture_download report, from: click(link "Download"), filename: "report.csv"
 
     it should all_of
       have_url "/app/start"
       send_request method: "POST", url: "/api/save"
       receive_response status: 201, url: "/api/save"
       have_status 201, in: saved
+      have_json { saved: true }, in: saved
+      have_filename "report.csv", in: report
+      path_available
 
   context "when a popup opens another popup", ->
     parent := page_ref "parent popup"

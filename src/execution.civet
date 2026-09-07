@@ -610,7 +610,7 @@ export create_deadline := (
   budget := (local_limit_ms?: number): OperationBudget =>
     now := clock.now()
     parent := deadline_at is undefined ? undefined : Math.max(0, deadline_at - now)
-    throw new Error "execution deadline has expired" if parent is not undefined and parent <= 0
+    throw new ExecutionDeadlineReached if parent is not undefined and parent <= 0
     local := local_limit_ms is not undefined and local_limit_ms > 0 ? local_limit_ms : undefined
     timeout_ms: number | undefined .= local
     parent_owns := parent is not undefined and (timeout_ms is undefined or parent <= timeout_ms)

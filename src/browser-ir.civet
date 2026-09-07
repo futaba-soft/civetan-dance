@@ -6,7 +6,7 @@ import {
   type ActionMatcher, type ActionMatchContext,
   type Awaitable, type MatchResult,
 } from "./matcher.civet"
-import type { DriverAssertion, RawBrowserRuntime } from "./browser-driver.civet"
+import type { ComputedBrowserRuntime, DriverAssertion, RawBrowserRuntime } from "./browser-driver.civet"
 import { match_registered_browser_expectation } from "./browser-composition.civet"
 
 /** Browser-test descriptors stay pure; their contextual matcher delegates execution at run time. */
@@ -690,15 +690,15 @@ export interface RawAction
 /**
  * Time passing, as a step of its own.
  *
- * It carries no timeout: the duration is the only thing that finishes it, so a shorter one
- * could only ever fail and a longer one could only ever mean nothing. The case deadline is
- * still the ceiling, and cutting the wait short is reported as the wait failing.
+ * A bare wait carries no second clock: the duration is the thing that finishes it. The shared
+ * `within_time` combinator may still put an explicit upper bound around that action, and the
+ * case deadline remains the ceiling in either form.
  */
 export interface WaitAction
   readonly family: "action"
   readonly kind: "wait"
   readonly duration_ms: number
-  readonly timeout_ms?: undefined
+  readonly timeout_ms?: number
   readonly description: string
   readonly source: SourceSpan
 
@@ -1402,14 +1402,14 @@ export interface ObservedExpectation<T> extends ActionMatcher
     action: () => Awaitable<unknown>, context: ActionMatchContext
   ) => Awaitable<MatchResult>
 
-export type RawPlaywrightExpectationBody = (
+export type RawExpectationBody = (
   runtime: RawBrowserRuntime, polarity: "positive" | "complement"
 ) => Awaitable<MatchResult>
 
-export interface RawPlaywrightExpectation extends ActionMatcher
+export interface RawExpectation extends ActionMatcher
   readonly family: "expectation"
   readonly expectation_kind: "raw"
-  readonly run: RawPlaywrightExpectationBody
+  readonly run: RawExpectationBody
   /** References explicitly reachable through the raw callback's registry reads. */
   readonly resources: readonly ResourceRef<unknown>[]
   /** Targets explicitly reachable through raw resolve/screenshot calls. */
@@ -1423,7 +1423,26 @@ export interface RawPlaywrightExpectation extends ActionMatcher
     action: () => Awaitable<unknown>, context: ActionMatchContext
   ) => Awaitable<MatchResult>
 
-export type Expectation<T> = ObservedExpectation<T> | RawPlaywrightExpectation
+export type ComputedExpectationBody = (
+  runtime: ComputedBrowserRuntime, polarity: "positive" | "complement"
+) => Awaitable<MatchResult>
+
+export interface ComputedExpectation extends ActionMatcher
+  readonly family: "expectation"
+  readonly expectation_kind: "computed"
+  readonly run: ComputedExpectationBody
+  readonly resources: readonly ResourceRef<unknown>[]
+  readonly targets: readonly Target[]
+  readonly timeout?: number
+  readonly negation: NegationPolicy
+  readonly description: string
+  readonly source: SourceSpan
+  readonly [BROWSER_MATCHER]: true
+  readonly [MATCH_WITH_CONTEXT]: (
+    action: () => Awaitable<unknown>, context: ActionMatchContext
+  ) => Awaitable<MatchResult>
+
+export type Expectation<T> = ObservedExpectation<T> | ComputedExpectation | RawExpectation
 
 export interface ExpectationOptions
   readonly timeout?: number
@@ -1504,14 +1523,56 @@ export expectation := <T>(
   mark_refuses_negation base, negation.reason if negation.kind is "refused"
   with_source(base, new Error()) as ObservedExpectation<T>
 
-export interface RawPlaywrightExpectationOptions
+export interface RawExpectationOptions
   readonly timeout?: number
   readonly resources?: readonly ResourceRef<any>[]
   readonly targets?: readonly Target[]
 
+export type ComputedExpectationOptions = RawExpectationOptions
+
+export computed_expectation := (
+  description: string, run: ComputedExpectationBody,
+  options: ComputedExpectationOptions = {}
+): ComputedExpectation =>
+  unless description.trim()
+    throw new Error "computed_expectation needs a description"
+  timeout := options.timeout
+  if timeout is not undefined and (not Number.isFinite(timeout) or timeout < 0)
+    throw new Error "computed_expectation timeout needs a non-negative number"
+  resources := Object.freeze([...(options.resources ?? [])]) as readonly ResourceRef<unknown>[]
+  unless resources.every (ref) => ref?.family is "resource-ref"
+    throw new Error "computed_expectation resources need ResourceRef values"
+  targets := Object.freeze([...(options.targets ?? [])]) as readonly Target[]
+  unless targets.every (selected) => selected?.family is "target"
+    throw new Error "computed_expectation targets need Target values"
+  result := (): MatchResult => ({ pass: false, detail: NO_EXECUTOR })
+  test := (_action: () => Awaitable<unknown>): Awaitable<MatchResult> => result()
+  contextual := (
+    action: () => Awaitable<unknown>, context: ActionMatchContext
+  ): Awaitable<MatchResult> => match_registered_browser_expectation(
+    action, base as ComputedExpectation, context
+  )
+  negation: NegationPolicy := Object.freeze { kind: "complement" as const }
+  base := {
+    family: "expectation" as const
+    expectation_kind: "computed" as const
+    run
+    resources
+    targets
+    timeout
+    negation
+    description
+    [MATCHER]: "action" as const
+    [BROWSER_MATCHER]: true as const
+    desc: description
+    test
+    [MATCH_WITH_CONTEXT]: contextual
+  }
+  with_source(base, new Error()) as ComputedExpectation
+
 export raw_playwright_expectation := (
-  description: string, run: RawPlaywrightExpectationBody,
-  options: RawPlaywrightExpectationOptions = {}
+  description: string, run: RawExpectationBody,
+  options: RawExpectationOptions = {}
 ): Expectation<unknown> =>
   unless description.trim()
     throw new Error "raw_playwright_expectation needs a description"
@@ -1529,7 +1590,7 @@ export raw_playwright_expectation := (
   contextual := (
     action: () => Awaitable<unknown>, context: ActionMatchContext
   ): Awaitable<MatchResult> => match_registered_browser_expectation(
-    action, base as RawPlaywrightExpectation, context
+    action, base as RawExpectation, context
   )
   negation: NegationPolicy := Object.freeze { kind: "complement" as const }
   base := {
@@ -1547,7 +1608,39 @@ export raw_playwright_expectation := (
     test
     [MATCH_WITH_CONTEXT]: contextual
   }
-  with_source(base, new Error()) as RawPlaywrightExpectation
+  with_source(base, new Error()) as RawExpectation
+
+export function within_time<A extends Action>(milliseconds: number, step: A): A
+export function within_time<T>(milliseconds: number, step: Expectation<T>): Expectation<T>
+export function within_time(milliseconds: number, step: Action | Expectation<unknown>)
+  unless typeof milliseconds is "number" and Number.isFinite(milliseconds) and milliseconds > 0
+    throw new Error "within_time needs a positive finite number of milliseconds"
+  if milliseconds > MAXIMUM_WAIT_MS
+    throw new Error `within_time cannot be longer than ${MAXIMUM_WAIT_MS}ms`
+  unless step?.family is "action" or step?.family is "expectation"
+    throw new Error "within_time can wrap only a browser Action or Expectation"
+  existing := step.family is "action" ? step.timeout_ms : step.timeout
+  if existing is not undefined
+    throw new Error "within_time cannot wrap a step that already has a time limit"
+  if step.family is "expectation" and step.expectation_kind is "observation"
+    observed := step.observation
+    if observed.temporal is "stream" and observed.quantifier is "none" and
+        observed.window.kind is "scenario-stream"
+      throw new Error "within_time cannot bound never because never must measure the complete scenario window"
+  description := `within_time ${milliseconds}ms, ${step.description}`
+  draft: any := step.family is "action"
+    ? { ...step, timeout_ms: milliseconds, description }
+    : { ...step, timeout: milliseconds, description, desc: description }
+  delete draft.source
+  if step.family is "expectation"
+    bounded: Expectation<unknown> | undefined .= undefined
+    draft[MATCH_WITH_CONTEXT] = (
+      action: () => Awaitable<unknown>, context: ActionMatchContext
+    ): Awaitable<MatchResult> => match_registered_browser_expectation action, bounded!, context
+    bounded = draft as Expectation<unknown>
+  if step.family is "expectation" and step.negation.kind is "refused"
+    mark_refuses_negation draft, step.negation.reason
+  with_source draft, new Error()
 
 export interface AllOfExpectation extends ActionMatcher
   readonly family: "all-of"

@@ -30,6 +30,7 @@ import {
   visit,
   within,
   within_frame,
+  within_time,
   type Action,
   type Expectation,
   type Scenario,
@@ -61,6 +62,10 @@ void frameField;
 void descendedField;
 void rows;
 const steps: Action[] = [visit('/profile'), click(save)];
+const boundedAction: Action = within_time(500, click(save));
+const boundedExpectation: Expectation<boolean> = within_time(2_000, show(save));
+// @ts-expect-error a time bound wraps executable browser steps, not targets
+within_time(500, save);
 steps.push(route({ matching: '**/api/**', abort: true }));
 steps.push(route({ exactly: '/api/save', fulfill: { status: 200 } }));
 steps.push(route({ matching: /\/api\//, continue: {} }));
@@ -93,6 +98,8 @@ capture_download(download_ref('file'), { in: captureVisitor.plan.context, from: 
 void scenario;
 void expectations;
 void absenceExpectations;
+void boundedAction;
+void boundedExpectation;
 
 const playwrightConfiguration: PlaywrightConfiguration = {
   browser: 'chromium',

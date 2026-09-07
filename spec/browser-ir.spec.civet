@@ -10,7 +10,7 @@ import {
   scenario_event_window, scenario_stream_window, from_binding_window,
   after_scenario_window, continuous_window,
   state_observation, event_observation, stream_observation, none_observation,
-  predicate, expectation, all_of,
+  predicate, expectation, computed_expectation, raw_playwright_expectation, within_time, all_of,
   observation_query_key, scenario_default_page,
   visitor_plan, scenario, does,
 } from "../dist/browser-ir.js"
@@ -400,6 +400,76 @@ describe "browser IR", ->
         }
 
   context "actions", ->
+    context "a shared per-step time bound", ->
+      it := subject ->
+        page := resource_ref<unknown, "page"> "page", "main"
+        action := atomic_action { kind: "reload" }
+        observed := expectation(
+          state_observation<string>(page, { kind: "title" }, "page title")
+          predicate<string>("is Saved", (value) -> value is "Saved")
+        )
+        computed := computed_expectation "computed title", -> ({ pass: true })
+        raw := raw_playwright_expectation "raw title", -> ({ pass: true })
+        bounded := [
+          within_time(500, action)
+          within_time(500, observed)
+          within_time(500, computed)
+          within_time(500, raw)
+        ]
+        { action, observed, computed, raw, bounded }
+
+      it "wraps actions and every expectation provenance without changing the input", (out: any) ->
+        out.bounded.map((step: any) -> step.description) should eq [
+          "within_time 500ms, reload"
+          "within_time 500ms, page title is Saved"
+          "within_time 500ms, computed title"
+          "within_time 500ms, raw title"
+        ]
+        out.bounded[0].timeout_ms should eq 500
+        out.bounded.slice(1).map((step: any) -> step.timeout) should eq [500, 500, 500]
+        [out.action.timeout_ms, out.observed.timeout, out.computed.timeout, out.raw.timeout] should eq [
+          undefined, undefined, undefined, undefined
+        ]
+        out.bounded.map((step: any) -> Object.isFrozen(step)) should eq [true, true, true, true]
+
+      context "with an ambiguous or dishonest bound", ->
+        it := subject ->
+          page := resource_ref<unknown, "page"> "page", "main"
+          action := atomic_action { kind: "reload" }
+          absent := expectation(
+            none_observation(page, { kind: "request" }, "never request during scenario window")
+            predicate<readonly unknown[]>("zero matches", (values) -> values.length is 0)
+          )
+          event := expectation(
+            event_observation(page, { kind: "request" }, "request")
+            predicate("arrived", -> true)
+          )
+          diagnose := (make: () -> unknown) ->
+            try
+              make()
+              "accepted"
+            catch error
+              (error as Error).message
+          bounded_event := within_time 50, event
+          {
+            zero: diagnose -> within_time 0, action
+            negative: diagnose -> within_time -1, action
+            too_long: diagnose -> within_time 2_147_483_648, action
+            non_step: diagnose -> within_time 50, target({ kind: "css", selector: "body" }) as any
+            twice: diagnose -> within_time 50, within_time(25, action)
+            never: diagnose -> within_time 50, absent
+            event_refusal: refuses_negation bounded_event
+          }
+
+        it "rejects invalid, nested, and shortened scenario-absence bounds", (messages: any) ->
+          messages.zero should include "positive finite"
+          messages.negative should include "positive finite"
+          messages.too_long should include "2147483647"
+          messages.non_step should include "Action or Expectation"
+          messages.twice should include "already has a time limit"
+          messages.never should include "complete scenario window"
+          messages.event_refusal should include "write a positive"
+
     it := subject ->
       rows := target { kind: "css", selector: "tr" }, cardinality: "many"
       row := first rows
@@ -558,6 +628,30 @@ describe "browser IR", ->
         result.rejected should include "needs a page in:"
 
   context "observations and expectations", ->
+    context "a civetan-owned computed expectation", ->
+      it := subject ->
+        response := resource_ref<unknown, "response"> "response", "save response"
+        save := target { kind: "role", role: "button", name: text_pattern("Save") }
+        resources := [response]
+        targets := [save]
+        made := computed_expectation "inspect captured output", (runtime, polarity) ->
+          { pass: polarity is "positive" }
+        , { resources, targets }
+        resources.pop()
+        targets.pop()
+        made
+
+      it "records canonical provenance and immutable reachability without exposing evaluation kind", (made: any) ->
+        made.family should eq "expectation"
+        made.expectation_kind should eq "computed"
+        made.description should eq "inspect captured output"
+        made.resources.map((ref: any) -> ref.label) should eq ["save response"]
+        made.targets.map((selected: any) -> selected.description) should eq ['role "button" named "Save"']
+        made.negation should eq { kind: "complement" }
+        Object.isFrozen(made.resources) should be true
+        Object.isFrozen(made.targets) should be true
+        Object.isFrozen(made) should be true
+
     context "closed observation queries", ->
       it := subject ->
         page := resource_ref<unknown, "page"> "page", "main"

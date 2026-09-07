@@ -302,6 +302,12 @@ matcher can stand in for a field — `have_json { id: any(Number), name: "Alice"
 single failing body is reported as a diff of the two, unless a matcher stands in somewhere,
 where a diff would call a field different that the expectation accepted.
 
+Captured response status/body and download filename are immutable, one-shot resource reads.
+Civetan sends the driver a closed typed query and reads each value once; it does not repeatedly
+call a Playwright resource method until a deadline. Screenshot matching is also civetan-owned
+computation, using only the driver's screenshot capability. Neither form receives a Playwright
+`Browser`, `BrowserContext`, `Page`, `Response`, or `Download`, nor a registry `get` escape hatch.
+
 `have_count` accepts only a collection target such as `by_role "row", many: true`. To verify that
 one specifically named element is absent, write `should_not show button "Busy"`; to require that
 absence for an interval, write `remain_hidden banner, for_ms: 500`. A strict-one target with zero
@@ -379,6 +385,10 @@ about everything that did not happen, which no single observation can settle. Sa
 instead — the request you do expect — or quantify its query with `never`. `should_not never …`
 is rejected at runtime as a double negative.
 
+`within_time` cannot wrap `never`. The latter means zero matches across the complete scenario
+window; shortening that window would call the unmeasured remainder “absent”. Keep the scenario
+within its case deadline or choose a positive event expectation with an explicit step bound.
+
 `never` and `remain_hidden banner, for_ms: 500` have different windows. `never` watches events
 from before the scenario through its end. `remain_hidden … for_ms:` starts after the scenario
 and continuously checks element state for the stated duration. Neither spelling substitutes for
@@ -429,6 +439,12 @@ it should raw_playwright_expectation "keep the editor's width", (runtime) ->
 The callback receives the page, context, reference registry, signal and deadline. It runs once
 per attempt at its position in the scenario and appears as `raw` in the report, which is what
 the prefix marks: past this point the guarantees above no longer hold.
+
+That `raw` provenance is selected only by writing `raw_playwright_action` or
+`raw_playwright_expectation`. Canonical observations, captured-resource matchers, and screenshot
+matching appear as `expectation` steps even when civetan implements them with delegated driver
+operations. The report records who chose to cross the trust boundary, not which internal
+evaluation technique happened to be used.
 
 `runtime.bind` may bind only references declared in the action's `outputs`, and that authority
 ends when the callback's returned Awaitable settles. A timer or retained closure that tries to
@@ -495,7 +511,20 @@ configured `artifacts` root (default `node_modules/.cache/civetan/browser`).
 ## Deadlines
 
 Actions and expectations share the case deadline (`-t`), and a per-step timeout can only
-shorten it. A delegated assertion is given the remaining time and does its own waiting.
+shorten it. Put the same `within_time` combinator around either kind of step:
+
+```coffee
+within_time 500, click button "Save"
+within_time 2000, show text exactly: "Saved"
+```
+
+The step is reported as `within_time 500ms, …`, making this temporal bound visibly different
+from `within dialog("Settings"), button "Save"`, which selects a location. The duration must be
+a positive finite number no larger than 2,147,483,647ms. A step that already has a local limit
+cannot be wrapped again. If the case deadline is sooner, it remains the one deadline; civetan
+creates a local timer only when the
+step bound is the earlier instant. A delegated assertion is given that remaining time and does
+its own waiting.
 
 Browser launch, context creation, and page creation spend that same deadline. A run allocation
 is shared, but each case waits with its own remaining budget; one short case cannot impose its

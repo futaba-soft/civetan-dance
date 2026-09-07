@@ -22,18 +22,18 @@ import {
 import {
   BrowserDriverDiagnostic, BROWSER_DRIVER_CONTRACT_VERSION, browser_artifact_path,
   browser_capture_matches, browser_query_matches, ensure_strict_one_cardinality,
-  identify_browser_resource,
+  identify_browser_resource, resource_read_key,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type AttemptArtifacts,
   type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
   type DriverAssertionResult, type RawBrowserRuntime, type RawRuntimeOptions,
-  type ResolvedTarget, type ResourceRegistry, type RunScope,
+  type ResolvedTarget, type ResourceRead, type ResourceReadResult, type ResourceRegistry, type RunScope,
 } from "./browser-driver.civet"
 import { plain_text } from "./browser-executor.civet"
 import { mkdir, writeFile } from "node:fs/promises"
 import { dirname, relative } from "node:path"
 import { recording_for } from "./snapshot.civet"
-import type { LaunchOptions, BrowserContextOptions } from "playwright"
+import type { LaunchOptions, BrowserContextOptions, Download, Response } from "playwright"
 
 /** Playwright's own names, referenced as types only. */
 type Playwright = typeof import("playwright")
@@ -677,6 +677,24 @@ attempt_driver := (
     page := registry.get(scope.ref) as Page
     return page.url() as unknown as T if query.kind is "url"
     (await page.title()) as unknown as T
+  read_resource := async <Q extends ResourceRead>(
+    query: Q, budget: OperationBudget
+  ): Promise<ResourceReadResult<Q>> =>
+    open "read a captured resource"
+    resource_read_key query
+    native := registry.get query.ref
+    return (native as Response).status() as ResourceReadResult<Q> if query.kind is "response-status"
+    if query.kind is "response-json"
+      return await with_budget_timeout((native as Response).json(), budget, =>
+        new BrowserDriverDiagnostic "browser-resource-read-timeout",
+          `response JSON ${JSON.stringify query.ref.label} did not finish in time`
+      ) as ResourceReadResult<Q>
+    return (native as Download).suggestedFilename() as ResourceReadResult<Q> if
+      query.kind is "download-filename"
+    await with_budget_timeout((native as Download).path(), budget, =>
+      new BrowserDriverDiagnostic "browser-resource-read-timeout",
+        `download path ${JSON.stringify query.ref.label} did not finish in time`
+    ) as ResourceReadResult<Q>
   screenshot := async (
     selected: ResolvedTarget | undefined, budget: OperationBudget
   ): Promise<Uint8Array> =>
@@ -1097,6 +1115,6 @@ attempt_driver := (
       closed = true
       return
   {
-    resolve, act, mutate, assert, read, screenshot, arm, arm_capture, arm_dialog, raw_runtime
+    resolve, act, mutate, assert, read, read_resource, screenshot, arm, arm_capture, arm_dialog, raw_runtime
     collect_artifacts, close
   }
