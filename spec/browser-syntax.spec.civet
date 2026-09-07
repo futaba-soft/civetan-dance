@@ -104,6 +104,106 @@ describe "browser syntax corpus", ->
     it := subject -> await compiled source
     it "preserves each target boundary", (js) -> js should eq expected
 
+  context "filtered targets", ->
+    source := [
+      'filtered rows, having: button "Delete"'
+      'filtered rows, not_having: button "Delete"'
+      'filtered rows, text_exactly: "Alice"'
+      'filtered rows, text_containing: "Ali"'
+      'filtered rows, text_matching: /^Alice/'
+      'first filtered(rows, having: button "Delete")'
+      'first filtered(rows, text_matching: /^Alice/)'
+      'item_number 2, in: filtered(rows, text_containing: "Ali")'
+      ""
+    ].join "\n"
+    expected := [
+      'filtered(rows, {having: button("Delete")})'
+      'filtered(rows, {not_having: button("Delete")})'
+      'filtered(rows, {text_exactly: "Alice"})'
+      'filtered(rows, {text_containing: "Ali"})'
+      'filtered(rows, {text_matching: /^Alice/})'
+      'first(filtered(rows, {having: button("Delete")}))'
+      'first(filtered(rows, {text_matching: /^Alice/}))'
+      'item_number(2, {in: filtered(rows, {text_containing: "Ali"})})'
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "preserves filter options through nested composition", (js) -> js should eq expected
+
+  context "route patterns and outcomes", ->
+    source := [
+      'route matching: "**/api/**", abort: true'
+      'route exactly: "https://example.test/api/user", abort: true'
+      'route matching: "**/api/**", fulfill: { status: 200 }'
+      'route matching: "**/api/**", continue: {}'
+      'route matching: /\\/api\\/v\\d+\\//, abort: true'
+      ""
+    ].join "\n"
+    expected := [
+      'route({matching: "**/api/**", abort: true})'
+      'route({exactly: "https://example.test/api/user", abort: true})'
+      'route({matching: "**/api/**", fulfill: { status: 200 }})'
+      'route({matching: "**/api/**", continue: {}})'
+      'route({matching: /\\/api\\/v\\d+\\//, abort: true})'
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "keeps route matching separate from its outcome", (js) -> js should eq expected
+
+  context "clock actions", ->
+    source := [
+      'freeze_time "2026-01-01T00:00:00Z"'
+      "advance_time 250"
+      "resume_time"
+      ""
+    ].join "\n"
+    expected := [
+      'freeze_time("2026-01-01T00:00:00Z")'
+      "advance_time(250)"
+      "resume_time"
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "calls the timed actions and keeps resume_time bare", (js) -> js should eq expected
+
+  context "a never expectation", ->
+    source := 'it should never send_request method: "POST", url: "/analytics"\n'
+    expected := 'should(it, never(send_request({method: "POST", url: "/analytics"})))\n'
+    it := subject -> await compiled source
+    it "nests the observed event under never", (js) -> js should eq expected
+
+  context "the rejected doubly negative expectation", ->
+    source := 'it should_not never send_request method: "POST", url: "/analytics"\n'
+    expected := 'should_not(it, never(send_request({method: "POST", url: "/analytics"})))\n'
+    it := subject -> await compiled source
+    it "cannot be rejected by the Civet grammar", (js) -> js should eq expected
+
+  context "per-step deadlines", ->
+    source := [
+      'within_time 500, click button "Save"'
+      'within_time 500, show text exactly: "Saved"'
+      ""
+    ].join "\n"
+    expected := [
+      'within_time(500, click(button("Save")))'
+      'within_time(500, show(text({exactly: "Saved"})))'
+      ""
+    ].join "\n"
+    it := subject -> await compiled source
+    it "wraps actions and expectations without changing their boundaries", (js) -> js should eq expected
+
+  context "an explicit frame boundary", ->
+    source := 'within_frame iframe(titled: "Payment"), textbox "Card number"\n'
+    expected := 'within_frame(iframe({titled: "Payment"}), textbox("Card number"))\n'
+    it := subject -> await compiled source
+    it "keeps the frame and descendant as separate targets", (js) -> js should eq expected
+
+  context "the rejected parenthesis-free frame target", ->
+    source := 'within_frame iframe titled: "Payment", textbox "Card number"\n'
+    expected := 'within_frame(iframe({titled: "Payment"}, textbox("Card number")))\n'
+    it := subject -> await compiled source
+    it "silently attaches the descendant to iframe", (js) -> js should eq expected
+
   context "one-based and zero-based target indexing", ->
     source := "item_number 3, in: rows\nat_index 2, in: rows\n"
     expected := "item_number(3, {in: rows})\nat_index(2, {in: rows})\n"
