@@ -4,10 +4,9 @@ import { after_all, context, describe, include, MATCH_WITH_CONTEXT, should, subj
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { register_browser_driver } from "../dist/browser-composition.js"
-import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
 import { current_execution } from "../dist/execution.js"
-import { browse, button, click, show, text, visit, within_time } from "../dist/browser-vocabulary.js"
+import { browse, button, click, show, text, visit, within_time } from "civetan-dance/browser"
 
 ROOT := mkdtempSync join(tmpdir(), "civetan-browser-deadline-")
 registration := register_browser_driver create_playwright_driver(), {

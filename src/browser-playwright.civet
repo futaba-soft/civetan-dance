@@ -652,6 +652,17 @@ attempt_driver := (
         page_level ? primary : (subject as ResolvedTarget).native as Locator
       else
         registry.get(subject as ResourceRef<unknown>) as Page
+    if assertion.kind is "aria-snapshot"
+      snapshot := (native as Locator).ariaSnapshot {
+        timeout: delegated_timeout budget
+      }
+      actual := await with_budget_timeout snapshot, budget, => new BrowserDriverDiagnostic(
+        "browser-assertion-timeout", "ARIA snapshot could not be measured in time")
+      matched := actual is assertion.expected
+      pass := polarity is "positive" ? matched : not matched
+      return { pass, actual, ...(pass ? {} : {
+        detail: `expected ARIA snapshot ${JSON.stringify assertion.expected}, got ${JSON.stringify actual}`
+      }) }
     try
       assertion_base := if assertion.kind is "url" and not ("native" in subject)
         base_for_ref subject as ResourceRef<unknown>
@@ -828,7 +839,7 @@ attempt_driver := (
         query_event_name query.kind
       listen native, event, native
     attach_page := (page: Page): void =>
-      if query.kind is "request" or query.kind is "response" or query.kind is "websocket"
+      if query.kind is "request" or query.kind is "response"
         return
       if query.kind is "websocket-frame"
         socket_listener := (socket: unknown): void =>
@@ -844,7 +855,7 @@ attempt_driver := (
       listen page, query_event_name(query.kind), page
       return
     attach_ancestors := (): void =>
-      if query.kind is "request" or query.kind is "response" or query.kind is "websocket"
+      if query.kind is "request" or query.kind is "response"
         for context of contexts.values()
           listen context, query_event_name(query.kind), context
         return

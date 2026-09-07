@@ -6,7 +6,7 @@ import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import type { Page } from "playwright"
 import { allocate_browser_attempt } from "../dist/browser-driver.js"
-import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { create_playwright_driver } from "civetan-dance/browser"
 import { visitor_plan } from "../dist/browser-ir.js"
 import { create_case_execution } from "../dist/execution.js"
 

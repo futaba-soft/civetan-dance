@@ -4,8 +4,7 @@ import {
   after_all, context, describe, eq, include, MATCH_WITH_CONTEXT, should, subject,
 } from "#civetan"
 import { createServer } from "node:http"
-import { register_browser_driver } from "../dist/browser-composition.js"
-import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
 import { current_execution } from "../dist/execution.js"
 import { computed_expectation } from "../dist/browser-ir.js"
 import {
@@ -13,7 +12,7 @@ import {
   have_filename, have_json, have_status, have_title, have_url, link,
   open_popup, page_ref, receive_response, response_ref, send_request, visit, within,
   visitor_context, never as never_event,
-} from "../dist/browser-vocabulary.js"
+} from "civetan-dance/browser"
 
 unbased_requests .= 0
 server := createServer (request, response) ->

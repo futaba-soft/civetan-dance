@@ -1,13 +1,11 @@
 # Real-browser regression for resources created beyond the raw boundary. The review owner runs
 # this suite in the foreground; unit tests must not launch a browser.
-import { describe, should, subject } from "#civetan"
+import { describe, should, subject } from "civetan-dance"
 import type { BrowserContext, Page } from "playwright"
-import { register_browser_driver } from "../dist/browser-composition.js"
-import { create_playwright_driver } from "../dist/browser-playwright.js"
-import { raw_playwright_expectation } from "../dist/browser-ir.js"
 import {
-  browse, page_ref, raw_playwright_action,
-} from "../dist/browser-vocabulary.js"
+  browse, create_playwright_driver, page_ref, raw_playwright_action,
+  raw_playwright_expectation, register_browser_driver,
+} from "civetan-dance/browser"
 
 register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
 

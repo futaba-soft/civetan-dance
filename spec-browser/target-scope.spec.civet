@@ -1,8 +1,7 @@
 # Real-browser proof that target composition crosses the same boundaries its prose names.
 import { after_all, context, describe, eq, given, include, MATCH_WITH_CONTEXT, should, subject } from "#civetan"
 import { createServer } from "node:http"
-import { register_browser_driver } from "../dist/browser-composition.js"
-import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
 import {
   expectation, from_binding_window, predicate, raw_playwright_expectation, stream_observation,
 } from "../dist/browser-ir.js"
@@ -11,7 +10,7 @@ import type { Frame, Page } from "playwright"
 import {
   browse, button, by_css, capture_popup, click, fill, filtered, frame_ref, have_value, iframe,
   page_ref, raw_playwright_action, show, text, textbox, visit, within, within_frame,
-} from "../dist/browser-vocabulary.js"
+} from "civetan-dance/browser"
 
 # S4 Playwright vertical slice:
 # [x] text_exactly filtering is exact in a live page and the filtered target can be acted on
