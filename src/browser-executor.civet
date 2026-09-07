@@ -392,7 +392,7 @@ export prepare_browser_run := async (
   for action of planned.actions
     collect_bindings action
   allocation := await execution.with_stage "allocate", async =>
-    run := await acquire_browser_run driver, configuration, execution.run
+    run := await acquire_browser_run driver, configuration, execution.run, attempt
     allocate_browser_attempt run, planned.visitors, planned.primary, attempt, expected_bindings,
       undefined, [{ ref: scenario_default_page, to: planned.primary }]
   steps: BrowserStepRecord[] := []

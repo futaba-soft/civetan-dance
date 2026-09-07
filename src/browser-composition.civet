@@ -17,9 +17,9 @@ export type { BrowserDriverRegistrationHandle } from "./browser-registry.civet"
 attempt_ordinals := new WeakMap<CaseExecution, number>
 
 /** @internal S9's Playwright backend registers here; tests may install a fake. */
-export register_browser_driver := (
-  driver: BrowserDriver,
-  configuration: BrowserRunConfiguration = DEFAULT_BROWSER_RUN_CONFIGURATION
+export register_browser_driver := <Configuration extends BrowserRunConfiguration>(
+  driver: BrowserDriver<Configuration>,
+  configuration: Configuration = DEFAULT_BROWSER_RUN_CONFIGURATION as Configuration
 ): BrowserDriverRegistrationHandle => register_driver driver, configuration
 
 describe_error := (error: unknown): string =>

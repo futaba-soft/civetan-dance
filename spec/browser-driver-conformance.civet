@@ -11,15 +11,15 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
     context "identity", ->
       it := subject -> make()
 
-      it "uses contract version 1 and has a diagnostic name", (driver) ->
-        driver.contract_version should eq 1
+      it "uses contract version 2 and has a diagnostic name", (driver) ->
+        driver.contract_version should eq 2
         (driver.name.length > 0) should be true
 
     context "attempt isolation", ->
       it := subject async ->
         execution := create_case_execution 1_000
         visitor := visitor_plan "Alice"
-        run := await make().start_run {}, execution.run
+        run := await make().start_run {}, execution.run, execution.deadline.budget()
         first := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
           allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
           context_value := allocation.registry.get visitor.context
@@ -53,7 +53,7 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
         execution := create_case_execution 1_000
         alice := visitor_plan "Alice"
         bob := visitor_plan "Bob"
-        run := await make().start_run {}, execution.run
+        run := await make().start_run {}, execution.run, execution.deadline.budget()
         completion := await execution.run_attempt { ordinal: 2, retry: 0 }, async (scope) ->
           allocation := await allocate_browser_attempt run, [alice, bob], bob.page, scope
           selected := allocation.driver.raw_runtime(allocation.registry).page
@@ -70,7 +70,7 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
       it := subject async ->
         execution := create_case_execution 1_000
         visitor := visitor_plan "Alice"
-        run := await make().start_run {}, execution.run
+        run := await make().start_run {}, execution.run, execution.deadline.budget()
         first := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
           allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
           browser := allocation.driver.raw_runtime(allocation.registry).browser
@@ -92,7 +92,7 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
       it := subject async ->
         execution := create_case_execution 1_000
         visitor := visitor_plan "Alice"
-        run := await make().start_run {}, execution.run
+        run := await make().start_run {}, execution.run, execution.deadline.budget()
         completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
           allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
           allocation.settled "passed"
