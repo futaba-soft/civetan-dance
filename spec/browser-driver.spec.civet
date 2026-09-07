@@ -2,6 +2,7 @@ import { describe, context, subject, should, eq, be, include } from "#civetan"
 import {
   atomic_action, capture_action, event_observation, from_binding_window, resource_ref,
   runtime_mutation_action, state_observation, stream_observation, target, text_pattern,
+  url_pattern, url_string_pattern,
 } from "../dist/browser-ir.js"
 import { create_case_execution, create_run_scope } from "../dist/execution.js"
 import { visitor_plan } from "../dist/browser-ir.js"
@@ -91,6 +92,7 @@ describe "Playwright resource ownership without launching a browser", ->
     scope: any .= undefined
     contexts: any[] := []
     pages: any[] := []
+    operations: any[] := []
     browser := {
       closed: 0
       connected: true
@@ -103,12 +105,22 @@ describe "Playwright resource ownership without launching a browser", ->
           closed: 0
           close: async -> page.closed++; return
           context: -> context
+          clock: {
+            setFixedTime: async (value: unknown) -> operations.push ["freeze", value]; return
+            fastForward: async (value: unknown) -> operations.push ["advance", value]; return
+            resume: async -> operations.push ["resume"]; return
+          }
         }
         context := {
           closed: 0
           tracing: { start: async -> return, stop: async -> return }
           newPage: async -> page
           route: -> new Promise<void> -> return
+          unroute: async -> return
+          grantPermissions: async (permissions: unknown, options: unknown) ->
+            operations.push ["permissions", permissions, options]; return
+          clearPermissions: async -> return
+          setOffline: async (offline: boolean) -> operations.push ["offline", offline]; return
           close: async ->
             context.closed++
             if behavior is "hang"
@@ -120,7 +132,8 @@ describe "Playwright resource ownership without launching a browser", ->
         pages.push page
         context
     }
-    { browser, contexts, pages, set_scope: (value: any) -> scope = value, get_scope: -> scope }
+    { browser, contexts, pages, operations,
+      set_scope: (value: any) -> scope = value, get_scope: -> scope }
 
   context "when a context arrives after its allocation deadline", ->
     it := subject async ->
@@ -254,7 +267,10 @@ describe "Playwright resource ownership without launching a browser", ->
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 85, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
-        action := runtime_mutation_action "route", { url: "**/*" }
+        action := runtime_mutation_action {
+          kind: "route", pattern: { kind: "matching-glob", value: "**/*" }
+          outcome: { kind: "continue", options: {} }
+        }
         work := allocation.driver.mutate(action, scope.deadline.budget(20)).then(
           (-> "resolved"), (-> "rejected")
         )
@@ -266,6 +282,72 @@ describe "Playwright resource ownership without launching a browser", ->
 
     it "stops waiting when a budget-unaware Playwright API stalls", (winner) ->
       winner should eq "rejected"
+
+  context "typed Playwright runtime mutations", ->
+    it := subject async ->
+      owned := resource_set ["close"]
+      native_new_context := owned.browser.newContext
+      owned.browser.newContext = async ->
+        context := await native_new_context()
+        typed_context := context as unknown as {
+          route: (pattern: unknown, handler: (route: unknown) => Promise<void>) => Promise<void>
+        }
+        typed_context.route = async (pattern: unknown, handler: (route: unknown) => Promise<void>) ->
+          calls := {
+            abort: async -> owned.operations.push ["route-outcome", "abort"]; return
+            fulfill: async (options: unknown) -> owned.operations.push ["route-outcome", "fulfill", options]; return
+            continue: async (options: unknown) -> owned.operations.push ["route-outcome", "continue", options]; return
+          }
+          owned.operations.push ["route-pattern", pattern]
+          await handler calls
+          return
+        context
+      run := create_playwright_run_driver owned.browser, {}, { trace: "off" }
+      execution := create_case_execution 1_000
+      visitor := visitor_plan "Alice", base_url: "https://example.test/app/"
+      completion := await execution.run_attempt { ordinal: 97, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        mutations := [
+          runtime_mutation_action {
+            kind: "route", pattern: { kind: "matching-glob", value: "**/api/**" }
+            outcome: { kind: "abort" }
+          }
+          runtime_mutation_action {
+            kind: "route", pattern: { kind: "exactly", value: url_string_pattern("/save") }
+            outcome: { kind: "fulfill", options: { status: 201, body: "ok" } }
+          }
+          runtime_mutation_action {
+            kind: "route", pattern: { kind: "matching-regex", value: /\/v\d+\// }
+            outcome: { kind: "continue", options: { url: url_string_pattern("/next") } }
+          }
+          runtime_mutation_action { kind: "permissions", permissions: ["clipboard-read"],
+            origin: "https://example.test" }
+          runtime_mutation_action { kind: "connectivity", offline: true }
+          runtime_mutation_action { kind: "clock", operation: "freeze", time: "2026-01-01T00:00:00Z" }
+          runtime_mutation_action { kind: "clock", operation: "advance", milliseconds: 250 }
+          runtime_mutation_action { kind: "clock", operation: "resume" }
+        ]
+        for mutation of mutations
+          await allocation.driver.mutate mutation, scope.deadline.budget()
+        allocation.settled "passed"
+        return
+      await execution.run.close()
+      throw completion.outcome.reason if completion.outcome.status is "rejected"
+      owned.operations
+
+    it "resolves exact URLs and covers each closed union branch", (operations: any[]) ->
+      patterns := operations.filter((entry) -> entry.0 is "route-pattern").map((entry) -> entry.1)
+      patterns.0 should eq "**/api/**"
+      patterns.1 should eq "https://example.test/save"
+      patterns.2.source should eq "\\/v\\d+\\/"
+      outcomes := operations.filter((entry) -> entry.0 is "route-outcome")
+      outcomes.map((entry) -> entry.1) should eq ["abort", "fulfill", "continue"]
+      outcomes.2.2.url should eq "https://example.test/next"
+      operations.some((entry) -> entry.0 is "permissions") should eq true
+      operations.filter((entry) -> entry.0 is "offline").map((entry) -> entry.1) should eq [true]
+      operations.filter((entry) -> ["freeze", "advance", "resume"].includes(entry.0)) should eq [
+        ["freeze", "2026-01-01T00:00:00Z"], ["advance", 250], ["resume"]
+      ]
 
   context "failure artifact identity", ->
     it := subject async ->
@@ -981,12 +1063,12 @@ describe "scripted fake browser driver", ->
     context "with values that do not all satisfy the query", ->
       it := subject async ->
         request_values := [
-          { method: -> "GET", url: -> "/save" }
-          { method: -> "POST", url: -> "/save" }
+          { method: -> "GET", url: -> "https://example.test/save" }
+          { method: -> "POST", url: -> "https://example.test/save" }
         ]
         response_values := [
-          { status: -> 500, url: -> "/save" }
-          { status: -> 201, url: -> "/save" }
+          { status: -> 500, url: -> "https://example.test/save" }
+          { status: -> 201, url: -> "https://example.test/save" }
         ]
         console_values := [
           { type: -> "info", text: -> "saved" }
@@ -999,7 +1081,7 @@ describe "scripted fake browser driver", ->
         impossible_capture := {
           request: -> request_values.0
           status: -> 500
-          url: -> "/save"
+          url: -> "https://example.test/save"
         }
         fake := create_fake_browser_driver {
           observers: {
@@ -1011,15 +1093,15 @@ describe "scripted fake browser driver", ->
         }
         execution := create_case_execution 500
         run := await fake.start_run {}, execution.run, execution.deadline.budget()
-        visitor := visitor_plan "Alice"
+        visitor := visitor_plan "Alice", base_url: "https://example.test/app/"
         completion := await execution.run_attempt { ordinal: 87, retry: 0 }, async (scope) ->
           allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
           request := event_observation<any>(
-            visitor.page, { kind: "request", method: "POST", url: text_pattern("/save") },
+            visitor.page, { kind: "request", method: "POST", url: url_pattern("/save") },
             "POST request"
           )
           response := event_observation<any>(
-            visitor.page, { kind: "response", status: 201, url: text_pattern("/save") },
+            visitor.page, { kind: "response", status: 201, url: url_pattern("/save") },
             "created response"
           )
           console := stream_observation<any[]>(

@@ -3,9 +3,13 @@
 import {
   browse,
   button,
+  advance_time,
   click,
   create_playwright_driver,
   register_browser_driver,
+  route,
+  freeze_time,
+  resume_time,
   show,
   visit,
   type Action,
@@ -18,6 +22,16 @@ import type { BrowserContextOptions, LaunchOptions } from 'playwright';
 
 const save: Target<'strict-one'> = button('Save');
 const steps: Action[] = [visit('/profile'), click(save)];
+steps.push(route({ matching: '**/api/**', abort: true }));
+steps.push(route({ exactly: '/api/save', fulfill: { status: 200 } }));
+steps.push(route({ matching: /\/api\//, continue: {} }));
+steps.push(freeze_time('2026-01-01T00:00:00Z'), advance_time(250), resume_time);
+// @ts-expect-error route selectors are exclusive
+route({ matching: '**/*', exactly: '/api', abort: true });
+// @ts-expect-error route outcomes are exclusive
+route({ matching: '**/*', abort: true, continue: {} });
+// @ts-expect-error route needs an explicit outcome
+route({ matching: '**/*' });
 const expectations: Expectation<boolean>[] = [show(save)];
 const scenario: Scenario = browse().does(...steps);
 

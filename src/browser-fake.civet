@@ -8,7 +8,8 @@ import {
   execution_if_any, is_execution_deadline_reached, type AttemptScope, type OperationBudget,
 } from "./execution.civet"
 import {
-  BROWSER_DRIVER_CONTRACT_VERSION, BrowserDriverDiagnostic, identify_browser_resource,
+  BROWSER_DRIVER_CONTRACT_VERSION, BrowserDriverDiagnostic, browser_capture_matches,
+  browser_query_matches, identify_browser_resource,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
   type DriverAssertionResult, type RawRuntimeOptions, type ResolvedTarget, type ResourceRegistry,
@@ -18,59 +19,6 @@ import {
 interface FakeResource
   readonly id: number
   readonly kind: ResourceKind
-
-method_value := (value: any, method: string): any =>
-  member := value?.[method]
-  typeof member is "function" ? member.call(value) : member
-
-matches_text := (pattern: TextPattern | undefined, actual: string): boolean =>
-  return true unless pattern
-  return actual is pattern.value if pattern.kind is "exact"
-  return actual.includes(pattern.value) if pattern.kind is "contains"
-  new RegExp(pattern.value.source, pattern.value.flags).test actual
-
-query_matches := (
-  query: EventObservation<unknown>["query"] | StreamObservation<unknown>["query"], value: any
-): boolean =>
-  if query.kind is "request"
-    method := String method_value(value, "method")
-    url := String method_value(value, "url")
-    return false if query.method is not undefined and
-      method.toUpperCase() is not query.method.toUpperCase()
-    return matches_text query.url, url
-  if query.kind is "response"
-    status := Number method_value(value, "status")
-    return false if query.status is not undefined and status is not query.status
-    return matches_text query.url, String method_value(value, "url")
-  if query.kind is "download"
-    return matches_text query.filename, String method_value(value, "suggestedFilename")
-  if query.kind is "websocket"
-    return matches_text query.url, String method_value(value, "url")
-  if query.kind is "console"
-    return false if query.level is not undefined and String(method_value(value, "type")) is not query.level
-    return matches_text query.message, String method_value(value, "text")
-  true
-
-matches_option := (wanted: unknown, actual: string): boolean =>
-  return true if wanted is undefined
-  return actual.includes(wanted) if typeof wanted is "string"
-  if wanted instanceof RegExp
-    return new RegExp(wanted.source, wanted.flags).test actual
-  matches_text wanted as TextPattern, actual
-
-capture_matches := (action: CaptureAction, value: any): boolean =>
-  options := action.options as Record<string, unknown>
-  if action.event is "response"
-    request := method_value value, "request"
-    method := String method_value(request, "method")
-    status := Number method_value(value, "status")
-    return false if options.method is not undefined and
-      method.toUpperCase() is not String(options.method).toUpperCase()
-    return false if options.status is not undefined and status is not Number(options.status)
-    return matches_option options.url, String method_value(value, "url")
-  if action.event is "download"
-    return matches_option options.filename, String method_value(value, "suggestedFilename")
-  matches_option options.url, String method_value(value, "url")
 
 export type TranscriptEntry =
   | { readonly op: "start-run" }
@@ -196,13 +144,17 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
       if expected.kind is "regex"
         return `text ${expected.value.toString()}`
       return `text ${JSON.stringify expected.value}`
-    if assertion.kind is "value" or assertion.kind is "url" or assertion.kind is "title"
+    if assertion.kind is "url"
+      expected := assertion.expected
+      shown := expected.value instanceof RegExp ? expected.value.toString() : expected.value
+      return `url ${shown}`
+    if assertion.kind is "value" or assertion.kind is "title"
       return `${assertion.kind} ${String assertion.expected}`
     if assertion.kind is "count" or assertion.kind is "checked" or assertion.kind is "enabled"
       return `${assertion.kind} ${String assertion.expected}`
     `aria-snapshot ${JSON.stringify assertion.expected}`
   start_run := async (
-    _configuration: BrowserRunConfiguration, scope: RunScope, budget: OperationBudget
+    configuration: BrowserRunConfiguration, scope: RunScope, budget: OperationBudget
   ): Promise<BrowserRunDriver> =>
     guard_stage "start browser run"
     remember_budget "start-run", budget
@@ -213,6 +165,10 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
     else if run_allocation?.kind is "delay"
       await new Promise<void> (resolve) => setTimeout resolve, run_allocation.ms
     browser: FakeResource .= resource "browser"
+    supplied_base := (configuration as { readonly base_url?: unknown }).base_url
+    configuration_base := if typeof supplied_base is "string" and supplied_base.length
+      supplied_base
+    else undefined
     invalidated .= false
     closed .= false
     closing: Promise<void> | undefined .= undefined
@@ -260,6 +216,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           await new Promise<void> (resolve) => setTimeout resolve, allocation_behavior.ms
         contexts: FakeResource[] := []
         pages: FakeResource[] := []
+        bases := new Map<symbol, string | undefined>
         attempt_closed .= false
         attempt_closing: Promise<void> | undefined .= undefined
         close_attempt := (): Promise<void> =>
@@ -301,6 +258,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             registry.bind visitor.ref, visitor_value
             registry.bind visitor.context, context_value
             registry.bind visitor.page, page_value
+            base := visitor.base_url is "" ? undefined : visitor.base_url ?? configuration_base
+            bases.set visitor.context.id, base
+            bases.set visitor.page.id, base
             fail_after "binding"
         catch error
           try
@@ -337,7 +297,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           mutate: async (action: RuntimeMutationAction, budget: OperationBudget): Promise<void> =>
             ensure_attempt_open "mutate browser runtime"
             remember_budget "act", budget
-            transcript.push { op: "mutate", action: action.mutation }
+            transcript.push { op: "mutate", action: action.mutation.kind }
             return
           assert: async (assertion: DriverAssertion,
                          subject: ResolvedTarget | ResourceRef<unknown>,
@@ -414,7 +374,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
                 scripted.value
               else
                 [scripted.value]
-              matching := candidates.filter (value) => query_matches observation.query, value
+              base := ref ? bases.get(ref.id) : undefined
+              matching := candidates.filter (value) =>
+                browser_query_matches observation.query, value, base
               return if observation.temporal is "event" and not matching.length
               fired = true
               scripted_value := observation.temporal is "event"
@@ -501,10 +463,16 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               remember_budget "wait", wait_budget
               transcript.push { op: "capture-wait", action: description }
               throw scripted.fail_wait if scripted.fail_wait is not undefined
-              value := scripted.value ?? resource(capture_resource_kind action.event)
-              unless capture_matches action, value
+              expected_kind := capture_resource_kind action.event
+              value := if scripted.value and typeof scripted.value is "object"
+                identify_browser_resource scripted.value as object, expected_kind
+              else
+                scripted.value ?? resource(expected_kind)
+              base := bases.get primary.id
+              unless browser_capture_matches action, value, base
                 throw new BrowserDriverDiagnostic "browser-fake-script-mismatch",
                   `fake capture value cannot satisfy ${JSON.stringify description}`
+              bases.set action.ref.id, base if action.event is "popup"
               value as T
             dispose := async (): Promise<void> =>
               return if disposed

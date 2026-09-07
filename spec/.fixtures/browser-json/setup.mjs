@@ -5,7 +5,7 @@ import { identify_browser_resource } from "../../dist/browser-driver.js"
 // Keyed by the action's own words, which is how the fake is scripted.
 // A resource says what kind it is; the registry refuses one that does not.
 const captured = identify_browser_resource({
-  url: () => "/api/save",
+  url: () => "http://example.test/api/save",
   status: () => 200,
   json: async () => ({ saved: true, id: 7 }),
 }, "response")

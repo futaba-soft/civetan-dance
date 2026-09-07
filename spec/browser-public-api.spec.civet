@@ -21,7 +21,7 @@ VALUES := [
   "click", "check", "uncheck", "hover", "fill", "select", "press", "upload", "drag"
   "accept_dialog", "dismiss_dialog", "answer_dialog"
   "capture_popup", "capture_response", "capture_download"
-  "route", "grant_permissions", "go_offline", "go_online", "set_clock"
+  "route", "grant_permissions", "go_offline", "go_online", "freeze_time", "advance_time", "resume_time"
   "show", "remain_hidden", "have_url", "have_title", "have_text", "have_value", "have_count"
   "be_checked", "be_enabled"
   "send_request", "receive_response", "download", "open_popup", "log_console"

@@ -2,9 +2,11 @@ import type { Awaitable } from "./matcher.civet"
 import { createHash } from "node:crypto"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import type {
-  AtomicCommand, CaptureAction, EventObservation, HandlerAction, ResourceKind, ResourceRef, StateObservation,
-  RuntimeMutationAction, StreamObservation, Target, TextPattern, VisitorPlan,
+  AtomicCommand, BrowserURLPattern, CaptureAction, CaptureDownloadFilter, CapturePopupFilter,
+  CaptureResponseFilter, EventObservation, HandlerAction, ResourceKind,
+  ResourceRef, StateObservation, RuntimeMutationAction, StreamObservation, Target, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
+import { matches_url } from "./browser-ir.civet"
 import type {
   AttemptScope, Cleanup, CleanupMetadata, CleanupRegistration, CleanupScope, Deadline,
   OperationBudget, RunScope as ExecutionRunScope, SharedAllocation,
@@ -99,11 +101,73 @@ export type DriverAssertion =
   | { readonly kind: "text", readonly expected: TextPattern }
   | { readonly kind: "value", readonly expected: string | RegExp }
   | { readonly kind: "count", readonly expected: number }
-  | { readonly kind: "url", readonly expected: string | RegExp }
+  | { readonly kind: "url", readonly expected: BrowserURLPattern }
   | { readonly kind: "title", readonly expected: string | RegExp }
   | { readonly kind: "checked", readonly expected: boolean }
   | { readonly kind: "enabled", readonly expected: boolean }
   | { readonly kind: "aria-snapshot", readonly expected: string }
+
+driver_member := (value: any, method: string): any =>
+  member := value?.[method]
+  typeof member is "function" ? member.call(value) : member
+
+matches_text_pattern := (pattern: TextPattern | undefined, actual: string): boolean =>
+  return true unless pattern
+  return actual is pattern.value if pattern.kind is "exact"
+  return actual.includes(pattern.value) if pattern.kind is "contains"
+  new RegExp(pattern.value.source, pattern.value.flags).test actual
+
+/** A backend returns only values already satisfying this closed query. */
+export browser_query_matches := (
+  query: EventObservation<unknown>["query"] | StreamObservation<unknown>["query"],
+  value: any, base_url?: string
+): boolean =>
+  if query.kind is "request"
+    method := String driver_member(value, "method")
+    return false if query.method is not undefined and
+      method.toUpperCase() is not query.method.toUpperCase()
+    return not query.url or matches_url(
+      query.url, String(driver_member(value, "url")), base_url, "request URL")
+  if query.kind is "response"
+    status := Number driver_member(value, "status")
+    return false if query.status is not undefined and status is not query.status
+    return not query.url or matches_url(
+      query.url, String(driver_member(value, "url")), base_url, "response URL")
+  if query.kind is "popup"
+    return not query.url or matches_url(
+      query.url, String(driver_member(value, "url")), base_url, "popup URL")
+  if query.kind is "download"
+    return matches_text_pattern query.filename, String driver_member(value, "suggestedFilename")
+  if query.kind is "websocket"
+    return not query.url or matches_url(
+      query.url, String(driver_member(value, "url")), base_url, "websocket URL")
+  if query.kind is "console"
+    return false if query.level is not undefined and
+      String(driver_member(value, "type")) is not query.level
+    return matches_text_pattern query.message, String driver_member(value, "text")
+  true
+
+export browser_capture_matches := (
+  action: CaptureAction, value: any, base_url?: string
+): boolean =>
+  options := action.options
+  if action.event is "response"
+    response := options as CaptureResponseFilter
+    request := driver_member value, "request"
+    method := String driver_member(request, "method")
+    status := Number driver_member(value, "status")
+    return false if response.method is not undefined and
+      method.toUpperCase() is not response.method.toUpperCase()
+    return false if response.status is not undefined and status is not response.status
+    return not response.url or matches_url(
+      response.url, String(driver_member(value, "url")), base_url, "capture response URL")
+  if action.event is "download"
+    download := options as CaptureDownloadFilter
+    return matches_text_pattern download.filename,
+      String driver_member(value, "suggestedFilename")
+  popup := options as CapturePopupFilter
+  not popup.url or matches_url(
+    popup.url, String(driver_member(value, "url")), base_url, "capture popup URL")
 
 export interface ResolvedTarget
   readonly target: Target
@@ -234,8 +298,10 @@ export interface BrowserAttemptDriver
    * baseline lives beside the spec and follows the same rules as every other recorded value.
    */
   screenshot(target: ResolvedTarget | undefined, budget: OperationBudget): Promise<Uint8Array>
+  /** Every value delivered by the observer already satisfies its closed query. */
   arm<T>(observation: EventObservation<T> | StreamObservation<T>,
          registry: ResourceRegistry, budget: OperationBudget): Promise<ArmedObserver<T>>
+  /** The captured value already satisfies the action's event filter. */
   arm_capture<T>(action: CaptureAction, budget: OperationBudget): Promise<ArmedCapture<T>>
   arm_dialog(action: HandlerAction, budget: OperationBudget): Promise<ArmedDialog>
   raw_runtime(registry: ResourceRegistry, options?: RawRuntimeOptions): RawBrowserRuntime

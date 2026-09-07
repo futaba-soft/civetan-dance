@@ -3,14 +3,16 @@ import {
   MATCH_WITH_CONTEXT,
 } from "#civetan"
 import {
-  all_of, browse, button, by_alt_text, by_css, by_label, by_placeholder, by_role, by_test_id,
-  by_title, by_xpath, checkbox, click, combobox, dialog, go_back, go_forward, go_offline,
-  go_online, have_no_page_errors, have_status, heading, link, log_console, radio, reload,
-  response_ref, searchbox, send_request, set_clock, show, text, textbox, visit,
+  advance_time, all_of, browse, button, by_alt_text, by_css, by_label, by_placeholder, by_role, by_test_id,
+  by_title, by_xpath, capture_popup, capture_response, checkbox, click, combobox, dialog,
+  go_back, go_forward, go_offline, go_online, grant_permissions, have_no_page_errors,
+  have_status, have_url, heading, link, log_console, open_popup, page_ref, radio,
+  receive_response, reload, response_ref, resume_time, route, searchbox, send_request,
+  freeze_time, show, text, textbox, visit,
 } from "../dist/browser-vocabulary.js"
 
 # Fix request A TDD list:
-# [x] set_clock exposes exactly the operations implemented by the driver
+# [x] the public clock exposes only freeze, advance, and resume
 import { register_browser_driver } from "../dist/browser-composition.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
@@ -272,25 +274,88 @@ describe "S8a browser vocabulary", ->
 # [x] captured resources are read through the raw boundary and appear as raw steps
 
 describe "the canonical vocabulary", ->
+  context "URL-bearing words", ->
+    it := subject ->
+      trigger := reload
+      popup := page_ref "popup"
+      response := response_ref "response"
+      makers := [
+        (value: string) -> visit value
+        (value: string) -> have_url value
+        (value: string) -> send_request url: value
+        (value: string) -> receive_response url: value
+        (value: string) -> open_popup url: value
+        (value: string) -> capture_popup popup, from: trigger, url: value
+        (value: string) -> capture_response response, from: trigger, url: value
+      ]
+      bad := ["", "api", "./api", "../api", "?page=2", "#section", "//other.test/x"]
+      bad.flatMap (value) -> makers.map (make) ->
+        try
+          make value
+          "accepted"
+        catch error
+          (error as Error).message
+
+    it "rejects every ambiguous spelling at descriptor construction", (messages) ->
+      messages.includes("accepted") should eq false
+
+    it "does not ask the vocabulary predicate to repeat driver URL matching", async ->
+      expected := send_request url: "/analytics"
+      (await (expected as any).predicate.test({ url: -> "https://wrong.test/" })) should eq true
+
+  context "route mutations", ->
+    it := subject ->
+      aborted := route matching: "**/api/**", abort: true
+      fulfilled := route exactly: "/api/save", fulfill: {
+        status: 200, body: "PRIVATE RESPONSE BODY"
+      }
+      continued := route matching: /\/api\/v\d+\//, continue: {}
+      invalid := [
+        (-> route({ matching: "**/*", exactly: "/x", abort: true } as any))
+        (-> route({ matching: "**/*", abort: true, continue: {} } as any))
+        (-> route({ matching: "**/*" } as any))
+      ].map (make) ->
+        try
+          make()
+          "accepted"
+        catch error
+          (error as Error).message
+      { aborted, fulfilled, continued, invalid }
+
+    it "keeps selectors and outcomes exclusive and reports no response body", (result: any) ->
+      result.aborted.mutation.pattern should eq { kind: "matching-glob", value: "**/api/**" }
+      result.aborted.mutation.outcome should eq { kind: "abort" }
+      result.fulfilled.mutation.pattern.kind should eq "exactly"
+      result.fulfilled.description should eq 'route "/api/save" by fulfilling'
+      result.fulfilled.description.includes("PRIVATE") should eq false
+      result.continued.mutation.pattern.kind should eq "matching-regex"
+      result.continued.mutation.outcome.kind should eq "continue"
+      result.invalid.every((message: string) -> message.includes("exactly one")) should eq true
+
+  context "runtime mutation descriptions", ->
+    it := subject ->
+      permission := grant_permissions ["clipboard-read"], to: "https://name:secret@example.test/path"
+      [permission.description, go_offline.description, go_online.description,
+       advance_time(250).description]
+
+    it "says the operation without exposing credentials", (descriptions) ->
+      descriptions should eq [
+        'grant permissions ["clipboard-read"] to https://example.test'
+        "go offline"
+        "go online"
+        "advance time by 250ms"
+      ]
+
   context "clock operations", ->
     it := subject ->
-      operations := [
-        "install", "set-fixed-time", "set-system-time", "pause-at",
-        "fast-forward", "run-for", "resume"
-      ]
-      exposed := operations.map (operation) ->
-        set_clock({ operation, value: 10 } as any).options.operation
-      invalid := -> set_clock { operation: "pause", value: 10 } as any
-      { exposed, invalid }
+      [freeze_time("2026-01-01T00:00:00Z"), advance_time(250), resume_time]
 
-    it "exposes every driver operation under the same name", (clock) ->
-      clock.exposed should eq [
-        "install", "set-fixed-time", "set-system-time", "pause-at",
-        "fast-forward", "run-for", "resume"
+    it "exposes only the three specification-level operations", (actions) ->
+      actions.map((action: any) -> action.mutation) should eq [
+        { kind: "clock", operation: "freeze", time: "2026-01-01T00:00:00Z" }
+        { kind: "clock", operation: "advance", milliseconds: 250 }
+        { kind: "clock", operation: "resume" }
       ]
-
-    it "rejects the old operation name that no driver implements", (clock) ->
-      clock.invalid should throw_error Error, /unsupported clock operation "pause"/
 
   context "role words", ->
     it := subject ->

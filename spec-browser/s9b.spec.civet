@@ -8,7 +8,8 @@ import { create_playwright_driver } from "../dist/browser-playwright.js"
 import {
   all_of, atomic_action, capture_action, event_observation, expectation, handler_action,
   predicate, raw_playwright_expectation, resource_ref, runtime_mutation_action, scenario,
-  state_observation, stream_observation, target, text_pattern, visitor_plan,
+  state_observation, stream_observation, target, text_pattern, url_pattern, url_string_pattern,
+  visitor_plan,
 } from "../dist/browser-ir.js"
 import { button, click, visit } from "../dist/browser-vocabulary.js"
 
@@ -76,7 +77,7 @@ describe "Playwright S9b", ->
     PAGE := SERVED
     it := subject -> scenario [visitor], visitor.page, [visit PAGE]
     request := event_observation<any> visitor.page,
-      { kind: "request", url: text_pattern(PAGE) }, "document request"
+      { kind: "request", url: url_pattern(PAGE) }, "document request"
     console_messages := stream_observation<any[]> visitor.page,
       { kind: "console", level: "error" }, "console errors"
     title := state_observation<string> visitor.page, { kind: "title" }, "page title"
@@ -94,7 +95,7 @@ describe "Playwright S9b", ->
     # A response capture needs a real one, which a data: URL never produces.
     PAGE := `${SERVED}captures`
     it := subject -> scenario [visitor], visitor.page, [
-      capture_action("response", response, visit(PAGE), url: text_pattern(PAGE))
+      capture_action("response", response, visit(PAGE), url: url_pattern(PAGE))
       capture_action("popup", popup, click(button("Popup")))
       capture_action("download", download, click(button("Download")))
     ]
@@ -120,12 +121,21 @@ describe "Playwright S9b", ->
 
   context "route, permissions, offline, and clock mutations", ->
     it := subject -> scenario [visitor], visitor.page, [
-      runtime_mutation_action("route", url: "https://example.test/s9b",
-        fulfill: { status: 200, contentType: "text/html", body: "<title>routed</title>" })
-      runtime_mutation_action("permissions", permissions: ["geolocation"], origin: "https://example.test")
+      runtime_mutation_action {
+        kind: "route"
+        pattern: { kind: "exactly", value: url_string_pattern("https://example.test/s9b") }
+        outcome: { kind: "fulfill", options: {
+          status: 200, contentType: "text/html", body: "<title>routed</title>"
+        } }
+      }
+      runtime_mutation_action {
+        kind: "permissions", permissions: ["geolocation"], origin: "https://example.test"
+      }
       visit "https://example.test/s9b"
-      runtime_mutation_action("clock", operation: "install", value: { time: "2030-01-02T00:00:00Z" })
-      runtime_mutation_action("offline", enabled: true)
+      runtime_mutation_action {
+        kind: "clock", operation: "freeze", time: "2030-01-02T00:00:00Z"
+      }
+      runtime_mutation_action { kind: "connectivity", offline: true }
     ]
     it should raw_playwright_expectation "mutations changed the live Playwright runtime", async (runtime) ->
       page := runtime.page as Page

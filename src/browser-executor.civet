@@ -1,8 +1,9 @@
 import type { Awaitable } from "./matcher.civet"
 import {
-  type Action, type AllOfExpectation, type Expectation, type Observation, type ObservedExpectation,
+  type Action, type AllOfExpectation, type BrowserURLPattern, type CapturePopupFilter,
+  type CaptureResponseFilter, type Expectation, type Observation, type ObservedExpectation,
   type Scenario, type ScopeRecipe,
-  scenario_default_page, type SourceSpan, type Target,
+  browser_base_url, resolve_url_pattern, scenario_default_page, type SourceSpan, type Target,
 } from "./browser-ir.civet"
 import {
   acquire_browser_run, allocate_browser_attempt, DEFAULT_BROWSER_RUN_CONFIGURATION,
@@ -40,6 +41,71 @@ export interface PreparedRun
 
 export type ScenarioThunk = () => Awaitable<Scenario>
 export type BrowserExpectationMatcher = Expectation<any> | AllOfExpectation
+
+validate_scenario_urls := (
+  planned: Scenario, expectations: readonly Expectation<any>[], configuration: BrowserRunConfiguration
+): void =>
+  supplied_base := (configuration as { readonly base_url?: unknown }).base_url
+  if supplied_base is not undefined and typeof supplied_base is not "string"
+    throw new Error "base_url needs a string"
+  configured_base := if supplied_base is undefined or supplied_base is ""
+    undefined
+  else
+    browser_base_url supplied_base, "base_url"
+  bases := new Map<symbol, string | undefined>
+  for visitor of planned.visitors
+    base := visitor.base_url is "" ? undefined : visitor.base_url ?? configured_base
+    bases.set visitor.context.id, base
+    bases.set visitor.page.id, base
+  bases.set scenario_default_page.id, bases.get(planned.primary.id)
+  base_for := (ref: { readonly id: symbol }): string | undefined => bases.get ref.id
+  validate := (pattern: BrowserURLPattern | undefined,
+               base: string | undefined, label: string): void =>
+    resolve_url_pattern pattern, base, label if pattern
+    return
+  validate_action := (action: Action): void =>
+    if action.kind is "atomic"
+      validate action.command.url, base_for(planned.primary), "visit URL" if action.command.kind is "visit"
+      return
+    if action.kind is "capture"
+      validate_action action.trigger
+      options := action.options
+      if action.event is "response"
+        validate (options as CaptureResponseFilter).url,
+          base_for(planned.primary), "capture response URL"
+      else if action.event is "popup"
+        validate (options as CapturePopupFilter).url,
+          base_for(planned.primary), "capture popup URL"
+        bases.set action.ref.id, base_for(planned.primary)
+      return
+    if action.kind is "handler"
+      validate_action action.trigger
+      return
+    if action.kind is "raw"
+      for output of action.outputs when output.kind is "page" or output.kind is "context"
+        bases.set output.id, undefined
+      return
+    if action.kind is "runtime-mutation" and action.mutation.kind is "route"
+      mutation := action.mutation
+      validate mutation.pattern.value, base_for(planned.primary), "route exactly: URL" if
+        mutation.pattern.kind is "exactly"
+      outcome := mutation.outcome
+      validate outcome.options.url, base_for(planned.primary), "route continue URL" if
+        outcome.kind is "continue"
+    return
+  for action of planned.actions
+    validate_action action
+  for expected of expectations when expected.expectation_kind is "observation"
+    observation := expected.observation
+    scope := observation.scope
+    base := scope.kind is "resource" ? base_for(scope.ref) : base_for(planned.primary)
+    query := observation.query
+    if query.kind is "request" or query.kind is "response" or query.kind is "popup" or
+        query.kind is "websocket"
+      validate query.url, base, `${query.kind} URL`
+    assertion := expected.driver_assertion
+    validate assertion.expected, base, "have_url URL" if assertion?.kind is "url"
+  return
 
 interface BoundedDeadline extends Deadline
   close(): void
@@ -421,6 +487,7 @@ export prepare_browser_run := async (
   frozen := new Map<Observation<unknown>, Promise<unknown>>
   expectation_deadlines := new Map<Expectation<any>, Deadline>
   await execution.with_stage "prepare", async =>
+    validate_scenario_urls planned, expectations, configuration
     observer_index .= 0
     for expected of expectations
       continue if expected.expectation_kind is "raw"

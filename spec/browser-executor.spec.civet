@@ -4,7 +4,7 @@ import {
   all_of, continuous_window,
   handler_action, predicate, raw_action, resource_ref, scenario, visitor_plan, target, text_pattern,
   runtime_mutation_action, state_observation, stream_observation,
-  raw_playwright_expectation,
+  raw_playwright_expectation, url_pattern,
 } from "../dist/browser-ir.js"
 import { browser_resource_kind, identify_browser_resource } from "../dist/browser-driver.js"
 import {
@@ -15,8 +15,8 @@ import {
   AllocationTimeoutError, create_case_execution, run_with_execution,
 } from "../dist/execution.js"
 import {
-  browse, by_css, download_ref, have_filename, have_json, have_status, have_title,
-  match_screenshot, remain_hidden, response_ref, send_request,
+  browse, by_css, capture_popup, download_ref, have_filename, have_json, have_status, have_title,
+  match_screenshot, page_ref, remain_hidden, response_ref, send_request,
 } from "../dist/browser-vocabulary.js"
 
 # Fix request A TDD list:
@@ -311,7 +311,7 @@ describe "browser executor", ->
         else if blocked is "act"
           atomic_action { kind: "reload" }, timeout_ms: 20
         else
-          runtime_mutation_action "offline", { enabled: true, timeout_ms: 20 }
+          runtime_mutation_action({ kind: "connectivity", offline: true }, timeout_ms: 20)
         base := create_fake_browser_driver()
         driver := {
           ...base
@@ -1207,6 +1207,65 @@ describe "browser executor", ->
         result.transcript should eq []
 
   context "Prepare ordering", ->
+    context "with a relative URL scoped to a raw external page", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice", base_url: "https://example.test"
+        external := resource_ref<any, "page"> "page", "external page"
+        bind_external := raw_action "bind an external page", (->), outputs: [external]
+        expected := send_request method: "POST", url: "/analytics", in: external
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 500
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 95, retry: 0 }, (attempt) ->
+            prepare_browser_run(
+              (-> scenario [visitor], visitor.page, [bind_external]), [expected], fake, attempt
+            )
+        await execution.run.close()
+        { completion, transcript: fake.transcript }
+
+      it "rejects it before arming or running because its context base is unknown", (result: any) ->
+        result.completion.outcome.reason.message should include "needs a base URL"
+        result.transcript.some((entry: any) -> entry.op is "arm" or entry.op is "act") should eq false
+
+    context "with a popup captured from a based visitor", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice", base_url: "https://example.test/app/"
+        popup := page_ref "checkout popup"
+        trigger := atomic_action { kind: "reload" }
+        capture := capture_popup popup, from: trigger, url: "/checkout"
+        observation := event_observation<any>(
+          popup, { kind: "request", method: "POST", url: url_pattern("/api/pay") }
+          "POST request from popup"
+          from_binding_window(popup, { kind: "first-match-or-deadline" })
+        )
+        expected := expectation observation, predicate<any>("matched", -> true),
+          description: "send_request POST /api/pay"
+        fake := create_fake_browser_driver {
+          captures: {
+            [capture.description]: { value: identify_browser_resource(
+              { url: -> "https://example.test/checkout" }, "page") }
+          }
+          observers: {
+            [observation.description]: {
+              value: { method: -> "POST", url: -> "https://example.test/api/pay" }
+              fire: "binding"
+            }
+          }
+        }
+        execution := create_case_execution 500
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 96, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, [capture]), expected, fake, attempt, "positive"
+            )
+        await execution.run.close()
+        completion
+
+      it "inherits the parent context base for capture and later observations", (completion: any) ->
+        throw completion.outcome.reason if completion.outcome.reason
+        throw new Error(JSON.stringify completion.outcome.value.steps) unless completion.outcome.value.pass
+        completion.outcome.value.pass should eq true
+
     it := subject async ->
       visitor := visitor_plan "Alice"
       first := event_observation<string> visitor.page, { kind: "request" }, "first event"
@@ -1280,10 +1339,13 @@ describe "browser executor", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
         mutations := [
-          runtime_mutation_action "route", url: "**/api", abort: true
-          runtime_mutation_action "permissions", permissions: ["geolocation"]
-          runtime_mutation_action "offline", enabled: true
-          runtime_mutation_action "clock", operation: "install"
+          runtime_mutation_action {
+            kind: "route", pattern: { kind: "matching-glob", value: "**/api" }
+            outcome: { kind: "abort" }
+          }
+          runtime_mutation_action { kind: "permissions", permissions: ["geolocation"] }
+          runtime_mutation_action { kind: "connectivity", offline: true }
+          runtime_mutation_action { kind: "clock", operation: "resume" }
         ]
         fake := create_fake_browser_driver()
         execution := create_case_execution 1_000
@@ -1298,7 +1360,7 @@ describe "browser executor", ->
           "passed", "passed", "passed", "passed"
         ]
         result.transcript.filter((entry: any) -> entry.op is "mutate")
-          .map((entry: any) -> entry.action) should eq ["route", "permissions", "offline", "clock"]
+          .map((entry: any) -> entry.action) should eq ["route", "permissions", "connectivity", "clock"]
 
   context "an action failure", ->
     it := subject async ->
@@ -1848,7 +1910,7 @@ describe "an expectation that has to hold for a while", ->
 # so the case could not be reported and its file lost every case after it.
 describe "an event that never arrives", ->
   it := subject async ->
-    visitor := visitor_plan "Alice"
+    visitor := visitor_plan "Alice", base_url: "https://example.test"
     expected := send_request { method: "POST", url: "/never" }
     fake := create_fake_browser_driver {
       observers: { "send_request POST /never": { value: undefined, fire: "never" } }

@@ -11,7 +11,7 @@ import type {
   RuntimeMutationAction, ScopeRecipe, StateObservation, StreamObservation, Target,
   TargetRecipe, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
-import { BROWSER_CLOCK_OPERATIONS } from "./browser-ir.civet"
+import { browser_base_url, resolve_url_pattern } from "./browser-ir.civet"
 import type {
   Cleanup, CleanupMetadata, CleanupRegistration, Deadline, OperationBudget, AttemptScope,
   SharedAllocation,
@@ -21,6 +21,7 @@ import {
 } from "./execution.civet"
 import {
   BrowserDriverDiagnostic, BROWSER_DRIVER_CONTRACT_VERSION, browser_artifact_path,
+  browser_capture_matches, browser_query_matches,
   identify_browser_resource,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type AttemptArtifacts,
   type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
@@ -88,6 +89,8 @@ validate_playwright_configuration := (configuration: BrowserRunConfiguration): v
   context := settings.context_options as object | undefined
   if context and has_own context, "baseURL"
     throw new Error "context_options.baseURL is owned by civetan; use top-level base_url"
+  browser_base_url settings.base_url, "base_url" if settings.base_url is not undefined and
+    settings.base_url is not ""
   return
 
 /**
@@ -138,12 +141,6 @@ pattern_of := (pattern: TextPattern): { value: string | RegExp, exact: boolean }
   return { value: pattern.value, exact: false } if pattern.kind is "contains"
   { value: new RegExp(pattern.value.source, pattern.value.flags), exact: false }
 
-matches_text := (pattern: TextPattern | undefined, actual: string): boolean =>
-  return true unless pattern
-  return actual is pattern.value if pattern.kind is "exact"
-  return actual.includes(pattern.value) if pattern.kind is "contains"
-  new RegExp(pattern.value.source, pattern.value.flags).test actual
-
 method_value := (value: any, method: string): any =>
   member := value?.[method]
   typeof member is "function" ? member.call(value) : member
@@ -152,48 +149,6 @@ query_event_name := (kind: string): string =>
   return "pageerror" if kind is "page-error"
   return "framereceived" if kind is "websocket-frame"
   kind
-
-query_matches := (query: EventObservation<unknown>["query"] |
-                  StreamObservation<unknown>["query"], value: any): boolean =>
-  if query.kind is "request"
-    method := String method_value(value, "method")
-    url := String method_value(value, "url")
-    return false if query.method is not undefined and method.toUpperCase() is not query.method.toUpperCase()
-    return matches_text query.url, url
-  if query.kind is "response"
-    status := Number method_value(value, "status")
-    url := String method_value(value, "url")
-    return false if query.status is not undefined and status is not query.status
-    return matches_text query.url, url
-  if query.kind is "download"
-    return matches_text query.filename, String method_value(value, "suggestedFilename")
-  if query.kind is "websocket"
-    return matches_text query.url, String method_value(value, "url")
-  if query.kind is "console"
-    return false if query.level is not undefined and String(method_value(value, "type")) is not query.level
-    return matches_text query.message, String method_value(value, "text")
-  true
-
-matches_option := (wanted: unknown, actual: string): boolean =>
-  return true if wanted is undefined
-  return actual.includes(wanted) if typeof wanted is "string"
-  if wanted instanceof RegExp
-    return new RegExp(wanted.source, wanted.flags).test actual
-  matches_text wanted as TextPattern, actual
-
-capture_matches := (action: CaptureAction, value: any): boolean =>
-  options := action.options as Record<string, unknown>
-  if action.event is "response"
-    request := method_value value, "request"
-    method := String method_value(request, "method")
-    status := Number method_value(value, "status")
-    return false if options.method is not undefined and
-      method.toUpperCase() is not String(options.method).toUpperCase()
-    return false if options.status is not undefined and status is not Number(options.status)
-    return matches_option options.url, String method_value(value, "url")
-  if action.event is "download"
-    return matches_option options.filename, String method_value(value, "suggestedFilename")
-  matches_option options.url, String method_value(value, "url")
 
 /**
  * A budget said the way Playwright says it.
@@ -293,7 +248,7 @@ locator_of := (scope: Scope, recipe: TargetRecipe): Locator =>
  */
 assert_with := async (
   expect: Expect, assertion: DriverAssertion, subject: Locator | Page,
-  polarity: "positive" | "complement", timeout: number | undefined
+  polarity: "positive" | "complement", timeout: number | undefined, base_url?: string
 ): Promise<void> =>
   page_subject := subject as Page
   locator := subject as Locator
@@ -315,7 +270,8 @@ assert_with := async (
     return await check.toHaveCount assertion.expected, wait
   if assertion.kind is "url"
     check := positive ? expect(page_subject) : expect(page_subject).not
-    return await check.toHaveURL assertion.expected, wait
+    expected := resolve_url_pattern assertion.expected, base_url, "have_url URL"
+    return await check.toHaveURL expected, wait
   if assertion.kind is "title"
     check := positive ? expect(page_subject) : expect(page_subject).not
     return await check.toHaveTitle assertion.expected, wait
@@ -394,6 +350,7 @@ run_driver := (
     session := await acquire attempt, budget
     pages := new Map<symbol, Page>
     contexts := new Map<symbol, BrowserContext>
+    context_bases := new Map<BrowserContext, string | undefined>
     traced_contexts: { context: BrowserContext, visitor: string, active: boolean }[] := []
     owned: { cleanup: () => Promise<void>, registration: CleanupRegistration }[] := []
     primary_page: Page | undefined .= undefined
@@ -460,6 +417,7 @@ run_driver := (
           return
         await register_owned close_context, `close playwright context ${visitor.ref.label}`
         contexts.set visitor.context.id, context
+        context_bases.set context, base_url is "" ? undefined : base_url
         if (settings.trace ?? "on-failure") is not "off"
           await context.tracing.start { screenshots: true, snapshots: true, sources: true }
           traced_contexts.push { context, visitor: visitor.ref.label, active: true }
@@ -502,7 +460,7 @@ run_driver := (
       throw new BrowserDriverDiagnostic "browser-primary-page-missing",
         "the scenario's primary page belongs to no visitor in this attempt"
     driver := attempt_driver session, expect, settings, attempt, registry, primary_page!, contexts,
-      pages, traced_contexts, recording_for()
+      pages, context_bases, traced_contexts, recording_for()
     attempt.defer (=> driver.close()), label: "close playwright browser attempt"
     driver
   invalidate: (reason: unknown) =>
@@ -558,7 +516,7 @@ export create_playwright_run_driver := (
 attempt_driver := (
   browser: Browser, expect: Expect, settings: PlaywrightConfiguration, attempt: AttemptScope,
   registry: ResourceRegistry, primary: Page, contexts: Map<symbol, BrowserContext>,
-  pages: Map<symbol, Page>,
+  pages: Map<symbol, Page>, context_bases: Map<BrowserContext, string | undefined>,
   traced_contexts: { context: BrowserContext, visitor: string, active: boolean }[],
   artifact_owner: { file: string, path: string[] }
 ): BrowserAttemptDriver =>
@@ -574,6 +532,15 @@ attempt_driver := (
   page_for := (ref: ResourceRef<unknown, "page"> | undefined): Page =>
     return primary unless ref
     pages.get(ref.id) ?? registry.get(ref) as Page
+  base_for_page := (page: Page): string | undefined => context_bases.get page.context()
+  base_for_native := (native: unknown): string | undefined =>
+    return context_bases.get(native as BrowserContext) if context_bases.has native as BrowserContext
+    page := native as Page
+    return base_for_page(page) if typeof page?.context is "function"
+    undefined
+  base_for_ref := (ref: ResourceRef<unknown>): string | undefined =>
+    native := registry.get ref
+    base_for_native native
   scope_for := (scope: ScopeRecipe): Scope =>
     return primary if scope.kind is "scenario-default"
     if scope.kind is "resource"
@@ -593,7 +560,10 @@ attempt_driver := (
     wait := { timeout }
     first := operands.0?.native as Locator | undefined
     if command.kind is "visit"
-      await primary.goto command.url, { timeout }
+      url := resolve_url_pattern command.url, base_for_page(primary), "visit URL"
+      if url instanceof RegExp
+        throw new BrowserDriverDiagnostic "browser-visit-url-invalid", "visit cannot navigate to a RegExp"
+      await primary.goto url, { timeout }
       return
     if command.kind is "go-back"
       await primary.goBack { timeout }
@@ -642,7 +612,12 @@ attempt_driver := (
       else
         registry.get(subject as ResourceRef<unknown>) as Page
     try
-      await assert_with expect, assertion, native, polarity, delegated_timeout budget
+      assertion_base := if assertion.kind is "url" and not ("native" in subject)
+        base_for_ref subject as ResourceRef<unknown>
+      else if assertion.kind is "url"
+        base_for_page primary
+      else undefined
+      await assert_with expect, assertion, native, polarity, delegated_timeout(budget), assertion_base
       { pass: true }
     catch error
       # Playwright's own rendering names the locator, what was expected and what it found, and
@@ -709,7 +684,11 @@ attempt_driver := (
     belongs := (value: unknown, owner: unknown): boolean =>
       scope_native is undefined or value is scope_native or owner is scope_native
     accept := (value: unknown, owner: unknown): void =>
-      return if disposed or frozen or not query_matches(query, value)
+      base := if scope_native is undefined
+        base_for_native owner
+      else
+        base_for_native scope_native
+      return if disposed or frozen or not browser_query_matches(query, value, base)
       if scope_native is undefined
         candidates.push { value, owner }
         return
@@ -865,7 +844,7 @@ attempt_driver := (
     release: ((value: T) => void) | undefined .= undefined
     pending := new Promise<T> (resolve) => release = resolve
     listener := (value: any): void =>
-      return unless capture_matches action, value
+      return unless browser_capture_matches action, value, base_for_page(primary)
       emitter.off event, listener
       kind := event is "popup" ? "page" as const : event
       release! identify_browser_resource(value, kind) as T
@@ -934,50 +913,47 @@ attempt_driver := (
   mutate := async (action: RuntimeMutationAction, budget: OperationBudget): Promise<void> =>
     open "mutate browser runtime"
     context := primary.context()
-    options := action.options as Record<string, any>
+    mutation := action.mutation
     bounded := (work: Promise<unknown>): Promise<unknown> =>
       with_budget_timeout work, budget, => new BrowserDriverDiagnostic(
         "browser-mutation-timeout", `${action.description} did not finish in time`)
-    if action.mutation is "route"
-      url := options.url ?? "**/*"
-      handler := if typeof options.handler is "function"
-        options.handler
-      else
-        async (route: any): Promise<void> =>
-          if options.abort
-            await route.abort options.abort is true ? undefined : options.abort
-          else if options.fulfill
-            await route.fulfill options.fulfill
-          else
-            await route.continue options.continue ?? {}
-          return
+    if mutation.kind is "route"
+      pattern := mutation.pattern
+      url := if pattern.kind is "exactly"
+        resolve_url_pattern pattern.value, base_for_page(primary), "route exactly: URL"
+      else if pattern.kind is "matching-regex"
+        new RegExp pattern.value.source, pattern.value.flags
+      else pattern.value
+      handler := async (route: any): Promise<void> =>
+        outcome := mutation.outcome
+        if outcome.kind is "abort"
+          await route.abort()
+        else if outcome.kind is "fulfill"
+          await route.fulfill outcome.options
+        else
+          options := outcome.options
+          continued := if options.url
+            { ...options, url: resolve_url_pattern(options.url, base_for_page(primary), "route continue URL") }
+          else options
+          await route.continue continued
+        return
       await bounded context.route(url, handler)
       attempt.defer (=> context.unroute(url, handler)), label: `remove route ${action.description}`
       return
-    if action.mutation is "permissions"
-      await bounded context.grantPermissions(options.permissions ?? [], { origin: options.origin })
+    if mutation.kind is "permissions"
+      await bounded context.grantPermissions(mutation.permissions, { origin: mutation.origin })
       attempt.defer (=> context.clearPermissions()), label: `clear permissions ${action.description}`
       return
-    if action.mutation is "offline"
-      await bounded context.setOffline(!!options.enabled)
+    if mutation.kind is "connectivity"
+      await bounded context.setOffline mutation.offline
       return
-    if action.mutation is "clock"
+    if mutation.kind is "clock"
       page := primary
       clock := page.clock
-      operation := options.operation ?? "install"
-      await bounded(clock.install(options.value ?? {})) if operation is "install"
-      await bounded(clock.setFixedTime(options.value)) if operation is "set-fixed-time"
-      await bounded(clock.setSystemTime(options.value)) if operation is "set-system-time"
-      await bounded(clock.pauseAt(options.value)) if operation is "pause-at"
-      await bounded(clock.fastForward(options.value)) if operation is "fast-forward"
-      await bounded(clock.runFor(options.value)) if operation is "run-for"
-      await bounded(clock.resume()) if operation is "resume"
-      unless BROWSER_CLOCK_OPERATIONS.includes operation
-        throw new BrowserDriverDiagnostic "browser-clock-operation-unsupported",
-          `unsupported clock operation ${JSON.stringify operation}`
+      await bounded(clock.setFixedTime(mutation.time)) if mutation.operation is "freeze"
+      await bounded(clock.fastForward(mutation.milliseconds)) if mutation.operation is "advance"
+      await bounded(clock.resume()) if mutation.operation is "resume"
       return
-    throw new BrowserDriverDiagnostic "browser-mutation-unsupported",
-      `unsupported runtime mutation ${JSON.stringify action.mutation}`
   raw_runtime := (registry_: ResourceRegistry, options?: RawRuntimeOptions): RawBrowserRuntime =>
     open "hand out the raw runtime"
     page := page_for options?.page

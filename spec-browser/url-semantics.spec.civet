@@ -1,0 +1,73 @@
+# Real-browser coverage for canonical origin-relative URLs. This belongs outside `spec/`
+# because its claim depends on the complete URLs emitted by Playwright, not a scripted driver.
+import {
+  after_all, context, describe, eq, include, MATCH_WITH_CONTEXT, should, subject,
+} from "#civetan"
+import { createServer } from "node:http"
+import { register_browser_driver } from "../dist/browser-composition.js"
+import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { current_execution } from "../dist/execution.js"
+import {
+  all_of, browse, button, capture_response, click, have_status, have_title, have_url,
+  receive_response, response_ref, send_request, visit,
+} from "../dist/browser-vocabulary.js"
+
+unbased_requests .= 0
+server := createServer (request, response) ->
+  if request.url is "/app/start"
+    response.writeHead 200, "content-type": "text/html"
+    response.end """
+      <!doctype html><title>relative URLs</title>
+      <button onclick="fetch('/api/save', { method: 'POST' })">Save</button>
+    """
+    return
+  if request.url is "/api/save"
+    response.writeHead 201, "content-type": "application/json"
+    response.end '{"saved":true}'
+    return
+  unbased_requests++ if request.url is "/should-not-run"
+  response.writeHead 404, "content-type": "text/plain"
+  response.end "not found"
+  return
+
+await new Promise<void> (resolve) => server.listen 0, "127.0.0.1", => resolve()
+ORIGIN := `http://127.0.0.1:${(server.address() as { port: number }).port}`
+registration := register_browser_driver create_playwright_driver(), {
+  browser: "chromium"
+  headless: true
+  # A path-bearing base catches an accidental path-relative resolution as well as no resolution.
+  base_url: `${ORIGIN}/project/base/`
+}
+after_all ->
+  registration.cancel()
+  server.close()
+  return
+
+describe "canonical origin-relative URLs in Playwright", ->
+  context "with a project base URL", ->
+    saved := response_ref "save response"
+    it := subject -> browse().does
+      visit "/app/start"
+      capture_response saved, from: click(button "Save"),
+        method: "POST", status: 201, url: "/api/save"
+
+    it should all_of
+      have_url "/app/start"
+      send_request method: "POST", url: "/api/save"
+      receive_response status: 201, url: "/api/save"
+      have_status 201, in: saved
+
+  context "when the context deliberately has no base URL", ->
+    it := subject async ->
+      expected := have_title "unreachable"
+      execution := current_execution "check an unbased relative URL"
+      result := await expected[MATCH_WITH_CONTEXT]((-> browse("").does
+        visit "/should-not-run"
+      ), { polarity: "positive", execution })
+      { result, unbased_requests }
+
+    it "rejects during Prepare before navigation", ({ result, unbased_requests }) ->
+      result.pass should eq false
+      result.detail! should include "visit URL"
+      result.detail! should include "needs a base URL"
+      unbased_requests should eq 0

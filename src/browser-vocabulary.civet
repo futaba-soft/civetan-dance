@@ -15,15 +15,16 @@ import {
   type CompareOptions,
 } from "./browser-screenshot.civet"
 import {
-  atomic_action, BROWSER_CLOCK_OPERATIONS, capture_action, contains_pattern, continuous_window,
+  atomic_action, capture_action, contains_pattern, continuous_window,
   event_observation,
   expectation, handler_action, predicate, raw_action, raw_playwright_expectation, regex_pattern,
   resource_ref, runtime_mutation_action, scenario, state_observation, stream_observation,
-  wait_action,
+  url_pattern, url_string_pattern, wait_action,
   scenario_default_page, target, text_pattern, visitor_plan,
-  type Action, type AtomicAction, type AtomicCommand, type BrowserClockOperation,
+  type Action, type AtomicAction, type AtomicCommand, type BrowserURLPattern,
   type Expectation, type RawActionBody,
-  type ResourceRef, type Scenario, type Target, type TextPattern, type VisitorPlan,
+  type ResourceRef, type RouteContinue, type RouteOutcome, type Scenario, type Target,
+  type TextPattern, type VisitorPlan,
 } from "./browser-ir.civet"
 
 export {
@@ -158,7 +159,7 @@ export type VisitAction = AtomicAction & {
 }
 
 export visit := (url: string): VisitAction =>
-  atomic_action({ kind: "visit", url }) as VisitAction
+  atomic_action({ kind: "visit", url: url_string_pattern(url, "visit URL") }) as VisitAction
 
 # A word that takes no argument is a value, not a call: Civet compiles a bare `go_back` to the
 # identifier itself, so a function here would be handed along unrun and never happen.
@@ -232,8 +233,13 @@ export dismiss_dialog := (options: FromTrigger) => handler_action "dismiss-dialo
 export answer_dialog := (answer: string, options: FromTrigger) =>
   handler_action "answer-dialog", options.from, { answer }
 
-export capture_popup := (into: ResourceRef<any, "page">, options: FromTrigger) =>
-  capture_action "popup", into, options.from
+export interface CapturePopupOptions extends FromTrigger
+  readonly url?: string | RegExp
+
+export capture_popup := (into: ResourceRef<any, "page">, options: CapturePopupOptions) =>
+  capture_action "popup", into, options.from, {
+    url: url_pattern(options.url, "capture popup URL") if options.url is not undefined
+  }
 
 export interface CaptureResponseOptions extends FromTrigger
   readonly method?: string
@@ -244,7 +250,9 @@ export capture_response := (
   into: ResourceRef<any, "response">, options: CaptureResponseOptions
 ) =>
   rest: Record<string, unknown> := {
-    method: options.method, url: options.url, status: options.status
+    method: options.method
+    url: url_pattern(options.url, "capture response URL") if options.url is not undefined
+    status: options.status
   }
   capture_action "response", into, options.from, rest
 
@@ -277,30 +285,78 @@ export raw_playwright_action := (
 
 # ═══ Runtime mutations ═══════════════════════════════════════════════════
 
-export interface RouteOptions
-  readonly fulfill?: {
-    readonly status?: number, readonly contentType?: string, readonly body?: string
-  }
-  readonly abort?: boolean
+export type RouteOptions =
+  & (
+    | { readonly matching: string | RegExp, readonly exactly?: never }
+    | { readonly matching?: never, readonly exactly: string }
+  )
+  & (
+    | { readonly abort: true, readonly fulfill?: never, readonly continue?: never }
+    | { readonly abort?: never, readonly fulfill: {
+        readonly status?: number, readonly contentType?: string, readonly body?: string,
+        readonly headers?: Readonly<Record<string, string>>
+      }, readonly continue?: never }
+    | { readonly abort?: never, readonly fulfill?: never, readonly continue: {
+        readonly url?: string, readonly method?: string,
+        readonly headers?: Readonly<Record<string, string>>, readonly postData?: string
+      } }
+  )
 
-export route := (url: string | RegExp, options: RouteOptions = {}) =>
-  runtime_mutation_action "route", { url, fulfill: options.fulfill, abort: options.abort }
+export route := (options: RouteOptions): Action =>
+  unless options and typeof options is "object"
+    throw new Error "route needs matching: or exactly:, and one outcome"
+  patterns := Number(Object.hasOwn(options, "matching")) + Number(Object.hasOwn(options, "exactly"))
+  unless patterns is 1
+    throw new Error "route needs exactly one of matching: or exactly:"
+  outcomes := Number(Object.hasOwn(options, "abort")) + Number(Object.hasOwn(options, "fulfill")) +
+    Number(Object.hasOwn(options, "continue"))
+  unless outcomes is 1
+    throw new Error "route needs exactly one of abort:, fulfill:, or continue:"
+  if Object.hasOwn(options, "abort") and options.abort is not true
+    throw new Error "route abort: must be true"
+  plain := (value: unknown): boolean =>
+    return false unless value and typeof value is "object" and not Array.isArray value
+    prototype := Object.getPrototypeOf value
+    prototype is Object.prototype or prototype is null
+  if Object.hasOwn(options, "fulfill") and not plain(options.fulfill)
+    throw new Error "route fulfill: needs an options object"
+  if Object.hasOwn(options, "continue") and not plain(options.continue)
+    throw new Error "route continue: needs an options object"
+  pattern := if options.matching instanceof RegExp
+    { kind: "matching-regex" as const, value: options.matching }
+  else if options.matching is not undefined
+    { kind: "matching-glob" as const, value: options.matching }
+  else
+    { kind: "exactly" as const, value: url_string_pattern(options.exactly!, "route exactly: URL") }
+  outcome := if options.abort
+    { kind: "abort" as const }
+  else if options.fulfill
+    { kind: "fulfill" as const, options: options.fulfill }
+  else
+    supplied_continue := options.continue!
+    continued: Readonly<RouteContinue> := {
+      ...supplied_continue
+      url: url_string_pattern(supplied_continue.url, "route continue URL") if supplied_continue.url is not undefined
+    }
+    { kind: "continue" as const, options: continued }
+  runtime_mutation_action { kind: "route", pattern, outcome: outcome as RouteOutcome }
 
 export grant_permissions := (
   permissions: readonly string[], options: { readonly to?: string } = {}
-) => runtime_mutation_action "permissions", { permissions, origin: options.to }
+) => runtime_mutation_action {
+  kind: "permissions", permissions, origin: options.to
+}
 
-export go_offline: Action := runtime_mutation_action "offline", { enabled: true }
-export go_online: Action := runtime_mutation_action "offline", { enabled: false }
+export go_offline: Action := runtime_mutation_action { kind: "connectivity", offline: true }
+export go_online: Action := runtime_mutation_action { kind: "connectivity", offline: false }
 
-export interface ClockOptions
-  readonly operation: BrowserClockOperation
-  readonly value?: unknown
+export freeze_time := (time: string): Action =>
+  runtime_mutation_action { kind: "clock", operation: "freeze", time }
 
-export set_clock := (options: ClockOptions) =>
-  unless BROWSER_CLOCK_OPERATIONS.includes options.operation
-    throw new Error `unsupported clock operation ${JSON.stringify options.operation}`
-  runtime_mutation_action "clock", { operation: options.operation, value: options.value }
+export advance_time := (milliseconds: number): Action =>
+  runtime_mutation_action { kind: "clock", operation: "advance", milliseconds }
+
+export resume_time: Action := runtime_mutation_action { kind: "clock", operation: "resume" }
 
 # ═══ State expectations ══════════════════════════════════════════════════
 
@@ -340,12 +396,15 @@ page_state := (
 ): Expectation<string> =>
   observation := state_observation<string> page, { kind }, `${kind} of ${page.label}`
   shown := expected instanceof RegExp ? expected.toString() : JSON.stringify expected
+  assertion := kind is "url"
+    ? { kind: "url" as const, expected: url_pattern(expected, "have_url URL") }
+    : { kind: "title" as const, expected }
   expectation(
     observation
     predicate<string>(`is ${shown}`, (value) =>
       expected instanceof RegExp ? expected.test(value) : value is expected)
     description: `have_${kind} ${shown}`
-    driver_assertion: { kind, expected }
+    driver_assertion: assertion
   )
 
 export have_url := (expected: string | RegExp, where: OnPage = {}): Expectation<string> =>
@@ -417,6 +476,10 @@ pattern_for := (value: string | RegExp | undefined): TextPattern | undefined =>
   return undefined if value is undefined
   value instanceof RegExp ? regex_pattern(value) : text_pattern(value)
 
+url_for := (value: string | RegExp | undefined, label: string): BrowserURLPattern | undefined =>
+  return undefined if value is undefined
+  url_pattern value, label
+
 said := (value: string | RegExp | undefined): string =>
   return "" if value is undefined
   value instanceof RegExp ? value.toString() : value
@@ -429,14 +492,14 @@ export interface RequestOptions
   readonly "in"?: ResourceRef<any, "page">
 
 export send_request := (options: RequestOptions = {}): Expectation<any> =>
-  url := pattern_for options.url
+  url := url_for options.url, "send_request URL"
   described := tidy `send_request ${options.method ?? ""} ${said options.url}`
   observation := event_observation<any>(
     options["in"] ?? the_page, { kind: "request", method: options.method, url }, described
   )
   expectation(
     observation
-    predicate<any>("matched", (request) => matches_pattern url, String request?.url?.())
+    predicate<any>("matched", => true)
     description: described
     negation: { kind: "refused", reason: REFUSED_EVENT }
   )
@@ -447,14 +510,14 @@ export interface ResponseOptions
   readonly "in"?: ResourceRef<any, "page">
 
 export receive_response := (options: ResponseOptions = {}): Expectation<any> =>
-  url := pattern_for options.url
+  url := url_for options.url, "receive_response URL"
   described := tidy `receive_response ${options.status ?? ""} ${said options.url}`
   observation := event_observation<any>(
     options["in"] ?? the_page, { kind: "response", status: options.status, url }, described
   )
   expectation(
     observation
-    predicate<any>("matched", (response) => matches_pattern url, String response?.url?.())
+    predicate<any>("matched", => true)
     description: described
     negation: { kind: "refused", reason: REFUSED_EVENT }
   )
@@ -482,12 +545,12 @@ export interface PopupOptions
   readonly "in"?: ResourceRef<any, "page">
 
 export open_popup := (options: PopupOptions = {}): Expectation<any> =>
-  url := pattern_for options.url
+  url := url_for options.url, "open_popup URL"
   described := `open_popup ${said(options.url) or "any"}`
-  observation := event_observation<any> options["in"] ?? the_page, { kind: "popup" }, described
+  observation := event_observation<any> options["in"] ?? the_page, { kind: "popup", url }, described
   expectation(
     observation
-    predicate<any>("matched", (page) => matches_pattern url, String page?.url?.())
+    predicate<any>("matched", => true)
     description: described
     negation: { kind: "refused", reason: REFUSED_EVENT }
   )

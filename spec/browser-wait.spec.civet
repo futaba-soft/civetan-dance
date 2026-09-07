@@ -19,7 +19,7 @@ import { prepare_browser_run } from "../dist/browser-executor.js"
 import { visit, wait } from "../dist/browser-vocabulary.js"
 
 run_actions := async (limit_ms: number, actions: any[]) ->
-  visitor := visitor_plan "Alice"
+  visitor := visitor_plan "Alice", base_url: "https://example.test"
   fake := create_fake_browser_driver()
   execution := create_case_execution limit_ms
   started := performance.now()
