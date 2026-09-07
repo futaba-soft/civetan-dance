@@ -1,7 +1,7 @@
 import type { BrowserDriver, BrowserRunConfiguration } from "./browser-driver.civet"
 
 export interface BrowserDriverRegistration
-  readonly driver: BrowserDriver
+  readonly driver: BrowserDriver<any>
   readonly configuration: BrowserRunConfiguration
   readonly project?: string
   active: boolean
@@ -10,6 +10,42 @@ export interface BrowserDriverRegistrationHandle
   cancel(): void
 
 registrations: BrowserDriverRegistration[] := []
+
+snapshot_value := (value: unknown, seen: WeakMap<object, unknown>): unknown =>
+  return value unless value and typeof value is "object"
+  object := value as object
+  prior := seen.get object
+  return prior if prior is not undefined
+  if Buffer.isBuffer value
+    copy := Buffer.from value
+    seen.set object, copy
+    # Node cannot freeze a non-empty Buffer. Copying still breaks the caller's mutable alias.
+    return copy
+  if value instanceof Date
+    copy := new Date value.getTime()
+    seen.set object, copy
+    return Object.freeze copy
+  if value instanceof RegExp
+    copy := new RegExp value.source, value.flags
+    seen.set object, copy
+    return Object.freeze copy
+  if Array.isArray value
+    copy: unknown[] := []
+    seen.set object, copy
+    copy.push snapshot_value(item, seen) for item of value
+    return Object.freeze copy
+  prototype := Object.getPrototypeOf value
+  # Playwright configuration is arrays and data objects. Preserve an opaque driver-specific
+  # instance rather than cloning it into a broken object with none of its private state.
+  return value unless prototype is Object.prototype or prototype is null
+  copy: Record<string, unknown> := Object.create prototype
+  seen.set object, copy
+  for [key, held] of Object.entries value as Record<string, unknown>
+    copy[key] = snapshot_value held, seen
+  Object.freeze copy
+
+snapshot_configuration := (configuration: BrowserRunConfiguration): BrowserRunConfiguration =>
+  snapshot_value(configuration, new WeakMap) as BrowserRunConfiguration
 
 /**
  * What the run says about the browser, over what a setup module said.
@@ -28,14 +64,14 @@ overridden := (registration: BrowserDriverRegistration): BrowserDriverRegistrati
   return registration unless Object.keys(overrides).length
   { ...registration, configuration: Object.freeze { ...registration.configuration, ...overrides } }
 
-export register_browser_driver := (
-  driver: BrowserDriver, configuration: BrowserRunConfiguration
+export register_browser_driver := <Configuration extends BrowserRunConfiguration>(
+  driver: BrowserDriver<Configuration>, configuration: Configuration
 ): BrowserDriverRegistrationHandle =>
-  raw_project := configuration.project
+  raw_project := (configuration as { readonly project?: unknown }).project
   if raw_project is not undefined and (typeof raw_project is not "string" or not raw_project.trim())
     throw new Error "browser project must be a non-empty string"
   project := raw_project as string | undefined
-  stable_configuration := Object.freeze { ...configuration }
+  stable_configuration := snapshot_configuration configuration
   registration: BrowserDriverRegistration := {
     driver, configuration: stable_configuration, project, active: true
   }

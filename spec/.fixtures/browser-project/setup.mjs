@@ -13,7 +13,9 @@ const registrations = [
 }), {
   project,
   browser: "chromium",
-  viewport: project === "mobile" ? { width: 390, height: 844 } : { width: 1280, height: 720 },
+  context_options: {
+    viewport: project === "mobile" ? { width: 390, height: 844 } : { width: 1280, height: 720 },
+  },
 }))
 
 export default () => () => {

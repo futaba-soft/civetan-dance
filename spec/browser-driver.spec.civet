@@ -30,6 +30,14 @@ import { set_case } from "../dist/snapshot.js"
 # [x] wedged close は S1 の attempt cleanup limit で打ち切られる
 # [x] fake transcript と scripted response/event の順序を固定する
 # [x] 全 driver 呼び出しの budget は case deadline を越えない
+# S2 TDD list:
+# [x] start_run と start_attempt は同じ case deadline の budget を受ける
+# [x] deadline 後に返った run driver は閉じられる
+# [x] deadline 後に返った attempt driver は閉じられる
+# [x] Playwright の late context / page は個別に即時 close される
+# [x] unresolved / failed late cleanup は left-running になり retry できない
+# [x] launch_options / context_options は owned fields を除いて Playwright へ届く
+# [x] registration は nested configuration を snapshot する
 # S5 prerequisite:
 # [x] artifact reason is settled only after the final Settle outcome is known
 # Fix request A TDD list:
@@ -72,6 +80,67 @@ describe "Playwright resource ownership without launching a browser", ->
         context
     }
     { browser, contexts, pages, set_scope: (value: any) -> scope = value, get_scope: -> scope }
+
+  context "when a context arrives after its allocation deadline", ->
+    it := subject async ->
+      page_calls .= 0
+      page := { close: async -> return, context: -> context }
+      context := {
+        closed: 0
+        tracing: { start: async -> return, stop: async -> return }
+        newPage: async -> page_calls++; page
+        close: async -> context.closed++; return
+      }
+      browser := {
+        isConnected: -> true
+        newContext: async ->
+          await new Promise<void> (resolve) -> setTimeout resolve, 10
+          context
+        close: async -> return
+      }
+      run := create_playwright_run_driver browser, {}, { trace: "off" }
+      execution := create_case_execution 5, undefined, 50
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+        await allocate_browser_attempt run, [visitor], visitor.page, scope
+      { completion, context, page_calls, left_running: execution.left_work_behind }
+
+    it "closes that context without continuing its allocation", (result: any) ->
+      result.completion.outcome.status should eq "rejected"
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.context.closed should eq 1
+      result.page_calls should eq 0
+      result.left_running should eq false
+
+  context "when a page arrives after its allocation deadline", ->
+    it := subject async ->
+      page := { closed: 0, close: async -> page.closed++; return, context: -> context }
+      context := {
+        closed: 0
+        tracing: { start: async -> return, stop: async -> return }
+        newPage: async ->
+          await new Promise<void> (resolve) -> setTimeout resolve, 10
+          page
+        close: async -> context.closed++; return
+      }
+      browser := {
+        isConnected: -> true
+        newContext: async -> context
+        close: async -> return
+      }
+      run := create_playwright_run_driver browser, {}, { trace: "off" }
+      execution := create_case_execution 5, undefined, 50
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+        await allocate_browser_attempt run, [visitor], visitor.page, scope
+      { completion, context, page, left_running: execution.left_work_behind }
+
+    it "closes both resources and confirms that allocation stopped", (result: any) ->
+      result.completion.outcome.status should eq "rejected"
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.page.closed should eq 1
+      result.context.closed should eq 1
+      result.left_running should eq false
 
   context "when its cleanup scope closes during allocation", ->
     it := subject async ->
@@ -255,7 +324,7 @@ describe "fake browser primary page", ->
     execution := create_case_execution 1_000
     alice := visitor_plan "Alice"
     bob := visitor_plan "Bob"
-    run := await fake.start_run {}, execution.run
+    run := await fake.start_run {}, execution.run, execution.deadline.budget()
     completion := await execution.run_attempt { ordinal: 8, retry: 0 }, async (scope) ->
       allocation := await allocate_browser_attempt run, [alice, bob], bob.page, scope
       save := target { kind: "role", role: "button", name: text_pattern("Save") }
@@ -276,7 +345,7 @@ describe "target resolution contract", ->
     }
     execution := create_case_execution 1_000
     visitor := visitor_plan "Alice"
-    run := await fake.start_run {}, execution.run
+    run := await fake.start_run {}, execution.run, execution.deadline.budget()
     completion := await execution.run_attempt { ordinal: 12, retry: 0 }, async (scope) ->
       allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
       resolved := await allocation.driver.resolve selected, scope.deadline.budget()
@@ -305,7 +374,7 @@ describe "fake capture resource kinds", ->
       [download_capture.description]: {}
     } }
     execution := create_case_execution 1_000
-    run := await fake.start_run {}, execution.run
+    run := await fake.start_run {}, execution.run, execution.deadline.budget()
     visitor := visitor_plan "Alice"
     completion := await execution.run_attempt { ordinal: 7, retry: 0 }, async (scope) ->
       allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
@@ -376,21 +445,95 @@ describe "browser resource registry", ->
       result.seen should eq [result.bound]
 
 describe "browser driver lifecycle", ->
+  context "a run driver returned after its allocation deadline", ->
+    it := subject async ->
+      execution := create_case_execution 5, undefined, 50
+      closed .= 0
+      configuration := Object.freeze { project: "late" }
+      driver: any := {
+        contract_version: 1
+        name: "late-run"
+        start_run: async ->
+          await new Promise<void> (resolve) -> setTimeout resolve, 10
+          {
+            start_attempt: async -> throw new Error "unused"
+            invalidate: async -> return
+            close: async -> closed++; return
+          }
+      }
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        await acquire_browser_run driver, configuration, execution.run, attempt
+      await execution.run.close()
+      { completion, closed, left_running: execution.left_work_behind }
+
+    it "closes it instead of caching it for another attempt", (result: any) ->
+      result.completion.outcome.status should eq "rejected"
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.closed should eq 1
+      result.left_running should eq false
+
+  context "an attempt driver returned after its allocation deadline", ->
+    it := subject async ->
+      execution := create_case_execution 5, undefined, 50
+      closed .= 0
+      visitor := visitor_plan "Alice"
+      run: any := {
+        start_attempt: async ->
+          await new Promise<void> (resolve) -> setTimeout resolve, 10
+          {
+            close: async -> closed++; return
+            collect_artifacts: async -> { attachments: [] }
+          }
+        invalidate: async -> return
+        close: async -> return
+      }
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        await allocate_browser_attempt run, [visitor], visitor.page, attempt
+      { completion, closed, left_running: execution.left_work_behind }
+
+    it "closes it before allowing another attempt", (result: any) ->
+      result.completion.outcome.status should eq "rejected"
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.closed should eq 1
+      result.left_running should eq false
+
+  context "a fake attempt allocation that never answers", ->
+    it := subject async ->
+      fake := create_fake_browser_driver {
+        start_attempts: { 0: { kind: "hang" } }
+      }
+      execution := create_case_execution 5, undefined, 15
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        await allocate_browser_attempt run, [visitor], visitor.page, attempt
+      await execution.run.close()
+      { completion, transcript: fake.transcript, left_running: execution.left_work_behind }
+
+    it "keeps the execution unsafe for retry", (result: any) ->
+      result.completion.outcome.status should eq "rejected"
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.completion.cleanup_failures.0.error.code should eq "cleanup-timeout"
+      result.transcript.map((entry: any) -> entry.op) should eq ["start-run", "start-attempt", "close-run"]
+      result.left_running should eq true
+
   context "coordinator invalidation", ->
     it := subject async ->
       fake := create_fake_browser_driver()
       execution := create_case_execution 1_000
       configuration := { project: "desktop" }
       visitor := visitor_plan "Alice"
-      run := await acquire_browser_run fake, configuration, execution.run
+      run: any .= undefined
       first := await execution.run_attempt { ordinal: 10, retry: 0 }, async (scope) ->
+        run = await acquire_browser_run fake, configuration, execution.run, scope
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
         browser := allocation.driver.raw_runtime(allocation.registry).browser
         allocation.settled "passed"
         browser
       await run.invalidate new Error "browser crashed"
-      acquired_again := await acquire_browser_run fake, configuration, execution.run
+      acquired_again: any .= undefined
       second := await execution.run_attempt { ordinal: 11, retry: 0 }, async (scope) ->
+        acquired_again = await acquire_browser_run fake, configuration, execution.run, scope
         allocation := await allocate_browser_attempt acquired_again, [visitor], visitor.page, scope
         browser := allocation.driver.raw_runtime(allocation.registry).browser
         allocation.settled "passed"
@@ -409,7 +552,7 @@ describe "browser driver lifecycle", ->
         artifacts: [{ kind: "screenshot", path: "failed.png" }]
       }
       execution := create_case_execution 1_000
-      run := await fake.start_run {}, execution.run
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 9, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
@@ -428,7 +571,7 @@ describe "browser driver lifecycle", ->
         artifacts: [{ kind: "screenshot", path: "attempt.png" }]
       }
       execution := create_case_execution 1_000
-      run := await fake.start_run {}, execution.run
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 3, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
@@ -451,7 +594,7 @@ describe "browser driver lifecycle", ->
         fail_start_attempt: { attempt: 4, after: "context", error: new Error("page failed") }
       }
       execution := create_case_execution 1_000
-      run := await fake.start_run {}, execution.run
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 4, retry: 0 }, async (scope) ->
         await allocate_browser_attempt run, [visitor], visitor.page, scope
@@ -474,7 +617,7 @@ describe "browser driver lifecycle", ->
       }
       execution := create_case_execution 1_000
       error := try
-        await fake.start_run {}, execution.run
+        await fake.start_run {}, execution.run, execution.deadline.budget()
         undefined
       catch reason
         reason as Error
@@ -490,7 +633,7 @@ describe "browser driver lifecycle", ->
     it := subject async ->
       fake := create_fake_browser_driver()
       execution := create_case_execution 1_000
-      run := await fake.start_run {}, execution.run
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
@@ -532,7 +675,7 @@ describe "browser driver lifecycle", ->
       }
       execution := create_case_execution 1_000
       continued .= false
-      run := await fake.start_run {}, execution.run
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 2, retry: 0 }, async (scope) ->
         scope.defer (=> continued = true; return), label: "later attempt cleanup"
@@ -556,7 +699,7 @@ describe "browser driver lifecycle", ->
       execution := create_case_execution 1_000
       continued .= false
       execution.run.defer (=> continued = true; return), label: "remaining run cleanup"
-      await fake.start_run {}, execution.run
+      await fake.start_run {}, execution.run, execution.deadline.budget()
       failures := await execution.run.close()
       { failures, continued }
 
@@ -590,7 +733,7 @@ describe "scripted fake browser driver", ->
         }
       }
       execution := create_case_execution 500
-      run := await fake.start_run {}, execution.run
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
@@ -626,7 +769,7 @@ describe "scripted fake browser driver", ->
           }
         }
         execution := create_case_execution 500
-        run := await fake.start_run {}, execution.run
+        run := await fake.start_run {}, execution.run, execution.deadline.budget()
         visitor := visitor_plan "Alice"
         completion := await execution.run_attempt { ordinal: 1, retry: 0 }, async (scope) ->
           allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
@@ -676,7 +819,7 @@ describe "scripted fake browser driver", ->
           captures: { [capture.description]: { value: impossible_capture } }
         }
         execution := create_case_execution 500
-        run := await fake.start_run {}, execution.run
+        run := await fake.start_run {}, execution.run, execution.deadline.budget()
         visitor := visitor_plan "Alice"
         completion := await execution.run_attempt { ordinal: 87, retry: 0 }, async (scope) ->
           allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
@@ -732,7 +875,7 @@ describe "scripted fake browser driver", ->
       artifacts: [{ kind: "log", path: "browser.log" }]
     }
     execution := create_case_execution 500
-    run := await fake.start_run {}, execution.run
+    run := await fake.start_run {}, execution.run, execution.deadline.budget()
     visitor := visitor_plan "Alice"
     completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
       allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope, [], 5_000
@@ -774,10 +917,13 @@ describe "scripted fake browser driver", ->
 
   it "records only budgets capped by the case deadline", (result: any) ->
     result.budgets.map((entry: any) -> entry.op) should eq [
-      "start-attempt", "arm", "resolve", "act", "assert", "read", "wait"
+      "start-run", "start-attempt", "arm", "resolve", "act", "assert", "read", "wait"
     ]
     result.budgets.every((entry: any) -> entry.budget.deadline_at <= result.deadline_at) should be true
     result.budgets.every((entry: any) -> entry.budget.timeout_ms > 0 and entry.budget.timeout_ms <= 500) should be true
+    result.budgets.slice(0, 2).every((entry: any) ->
+      entry.budget.deadline_at is result.deadline_at
+    ) should be true
 
   context "observer arming modes", ->
     it := subject async ->
@@ -791,7 +937,7 @@ describe "scripted fake browser driver", ->
         }
       }
       execution := create_case_execution 500
-      run := await fake.start_run {}, execution.run
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
@@ -830,7 +976,7 @@ describe "scripted fake browser driver", ->
           observers: { "captured response event": { value: "bound", fire: "arm" } }
         }
         execution := create_case_execution 500
-        run := await fake.start_run {}, execution.run
+        run := await fake.start_run {}, execution.run, execution.deadline.budget()
         visitor := visitor_plan "Alice"
         completion := await execution.run_attempt { ordinal: 6, retry: 0 }, async (scope) ->
           allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
@@ -857,7 +1003,7 @@ describe "scripted fake browser driver", ->
         target_counts: { [missing.description]: 0, [duplicate.description]: 2 }
       }
       execution := create_case_execution 500
-      run := await fake.start_run {}, execution.run
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope

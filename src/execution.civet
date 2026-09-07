@@ -101,6 +101,8 @@ export interface AttemptScope extends CleanupScope
   readonly quiescent: boolean
   /** Say that something this attempt started could not be stopped and is still running. */
   report_left_running(): void
+  /** Track owned work until it settles; used when a timed-out allocation is being recovered. */
+  track_left_running(work: Promise<unknown>): void
   readonly left_running: boolean
 
 export interface AttemptCompletion<T>
@@ -179,11 +181,16 @@ create_attempt_scope := (
   frozen_identity := Object.freeze { ...identity }
   quiescent .= false
   left_running .= false
+  pending := new Set<Promise<unknown>>
   confirm_quiescent := (): void =>
     quiescent = true
     return
   report_left_running := (): void =>
     left_running = true
+    return
+  track_left_running := (work: Promise<unknown>): void =>
+    pending.add work
+    work.finally(=> pending.delete work).catch => undefined
     return
   attempt := Object.assign scope, {
     kind: "attempt" as const
@@ -191,10 +198,90 @@ create_attempt_scope := (
     deadline
     confirm_quiescent
     report_left_running
+    track_left_running
   }
   Object.defineProperty attempt, "quiescent", { enumerable: true, get: => quiescent }
-  Object.defineProperty attempt, "left_running", { enumerable: true, get: => left_running }
+  Object.defineProperty attempt, "left_running",
+    { enumerable: true, get: => left_running or pending.size > 0 }
   attempt as AttemptScope
+
+export class AllocationTimeoutError extends Error
+  readonly code: "allocation-timeout"
+  readonly abandoned: true
+  @(label: string)
+    super `${label} ran out of time`
+    @name = "AllocationTimeoutError"
+    @code = "allocation-timeout"
+    @abandoned = true
+
+/**
+ * Await creation of one owned resource without losing it when its deadline wins the race.
+ *
+ * A late value is released as soon as it arrives. The attempt's cleanup scope awaits that
+ * recovery, and the execution reports left-running only while recovery is unresolved or after
+ * a release failure made clean ownership impossible to confirm.
+ */
+export await_owned_allocation := async <T>(
+  attempt: AttemptScope, budget: OperationBudget, label: string,
+  allocate: () => Awaitable<T>, release: (value: T) => Awaitable<void>
+): Promise<T> =>
+  if budget.signal.aborted or budget.timeout_ms is 0
+    throw new AllocationTimeoutError label
+  late .= false
+  # Register recovery before invoking user/backend code. A scope that started closing between
+  # the caller's last await and this one must reject without letting an unowned allocation start.
+  work: Promise<T> | undefined .= undefined
+  recovery := Promise.resolve().then((=> work!)).then(
+    async (value) =>
+      return unless late
+      try
+        await release value
+      catch error
+        attempt.report_left_running()
+        throw error
+      return
+    (=> undefined)
+  )
+  # The scope owns recovery before the timed wait begins. If timeout closes the scope before
+  # allocation answers, this is what waits for and reports the late cleanup.
+  registration := attempt.defer (=> recovery), label: `recover late ${label}`
+  work = Promise.resolve().then allocate
+  timeout := budget.timeout_ms
+  signal := budget.signal
+  timed_out: Promise<never> := new Promise (_resolve, reject) =>
+    done .= false
+    timer: ReturnType<typeof setTimeout> | undefined .= undefined
+    finish := (): void =>
+      return if done
+      done = true
+      clearTimeout timer if timer is not undefined
+      signal.removeEventListener "abort", aborted
+      reject new AllocationTimeoutError label
+      return
+    aborted := (): void => finish()
+    timer = setTimeout finish, Math.ceil(Math.max(0, timeout)) if timeout is not undefined
+    if signal.aborted
+      finish()
+    else
+      signal.addEventListener "abort", aborted, once: true
+    work!.finally(=>
+      return if done
+      done = true
+      clearTimeout timer if timer is not undefined
+      signal.removeEventListener "abort", aborted
+    ).catch => undefined
+    return
+  try
+    value := await Promise.race [work!, timed_out]
+    registration.cancel()
+    value
+  catch error
+    if error instanceof AllocationTimeoutError
+      late = true
+      attempt.track_left_running recovery
+    else
+      registration.cancel()
+    throw error
 
 /** @internal Construct the state shared by one case and its attempts. */
 export create_case_execution := (

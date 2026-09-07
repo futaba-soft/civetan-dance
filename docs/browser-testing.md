@@ -51,17 +51,20 @@ const registrations = [
     project: "chromium",
     browser: "chromium",
     base_url: "http://localhost:6006",
-    viewport: { width: 1280, height: 720 },
+    launch_options: { channel: "chromium" },
+    context_options: { viewport: { width: 1280, height: 720 } },
   }),
   register_browser_driver(create_playwright_driver(), {
     project: "mobile",
     browser: "chromium",
-    viewport: { width: 390, height: 844 },
-    locale: "ja-JP",
-    timezone: "Asia/Tokyo",
-    color_scheme: "dark",
-    permissions: ["clipboard-read"],
-    storage_state: "spec/.auth/user.json",
+    context_options: {
+      viewport: { width: 390, height: 844 },
+      locale: "ja-JP",
+      timezoneId: "Asia/Tokyo",
+      colorScheme: "dark",
+      permissions: ["clipboard-read"],
+      storageState: "spec/.auth/user.json",
+    },
   }),
 ]
 
@@ -77,10 +80,15 @@ unique, non-empty `project`. `--browser-project mobile` selects one; an unknown 
 diagnostic and no case runs. Do not use `--project` for this: that option remains the application
 root used by a module adapter.
 
-`viewport`, `locale`, `timezone`, `color_scheme`, `permissions`, and `storage_state` become the
-corresponding Playwright `newContext` options. A visitor's URL overrides the project's
-`base_url`; `browse()` names none and leaves the project's standing, while `browse ""` refuses
-a base so every visit has to be absolute.
+`launch_options` and `context_options` use Playwright's `LaunchOptions` and
+`BrowserContextOptions` names and behavior. Civetan owns three exceptions: `headless` stays at
+the top level so `--headed` can override it, `base_url` stays at the top level so a visitor can
+override it, and operation timeouts come only from the execution capsule. Consequently
+`headless` and `timeout` are not accepted in `launch_options`, and `baseURL` is not accepted in
+`context_options`. A visitor's URL overrides the project's `base_url`; `browse()` names none and
+leaves the project's standing, while `browse ""` refuses a base so every visit has to be
+absolute. Registration copies and freezes nested option data, so later mutation of a setup
+object cannot change an already registered project.
 The project name is included in case events, snapshot keys, screenshot baselines, artifact paths,
 and failed-case replay. A run with one unnamed driver, such as `--browser chromium`, retains the
 previous project-free output.
@@ -338,6 +346,13 @@ configured `artifacts` root (default `node_modules/.cache/civetan/browser`).
 
 Actions and expectations share the case deadline (`-t`), and a per-step timeout can only
 shorten it. A delegated assertion is given the remaining time and does its own waiting.
+
+Browser launch, context creation, and page creation spend that same deadline. Playwright's
+independent launch timeout is disabled, so a failure is attributed to the case clock rather than
+to a second competing clock. If an allocation answers after its deadline, civetan closes the
+late resource immediately and waits for that recovery during bounded cleanup. A retry starts only
+after recovery is confirmed; if allocation or cleanup never answers, the attempt is left-running
+and no retry is started beside it.
 
 An expectation that is never satisfied therefore answers exactly as the case runs out. When it
 does, the case has the cleanup limit — the same two seconds `after` and `close` get — to stop and

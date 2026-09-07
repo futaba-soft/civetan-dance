@@ -8,7 +8,8 @@ import {
 } from "../dist/browser-registry.js"
 import { create_case_execution } from "../dist/execution.js"
 import { allocate_browser_attempt } from "../dist/browser-driver.js"
-import { create_playwright_run_driver } from "../dist/browser-playwright.js"
+import { create_playwright_run_driver, playwright_launch_options } from "../dist/browser-playwright.js"
+import type { PlaywrightConfiguration } from "../dist/browser-playwright.js"
 
 matrix_run := once ->
   w := workspace "browser-project"
@@ -97,12 +98,15 @@ describe "Playwright project context settings", ->
       trace: "off" as const
       project: "mobile"
       base_url: "http://localhost:6006"
-      viewport: { width: 390, height: 844 }
-      locale: "ja-JP"
-      timezone: "Asia/Tokyo"
-      color_scheme: "dark" as const
-      permissions: ["clipboard-read"]
-      storage_state: { cookies: [], origins: [] }
+      context_options: {
+        viewport: { width: 390, height: 844 }
+        locale: "ja-JP"
+        timezoneId: "Asia/Tokyo"
+        colorScheme: "dark" as const
+        permissions: ["clipboard-read"]
+        storageState: { cookies: [], origins: [] }
+        baseURL: "http://smuggled.test"
+      } as any
     }
     run := create_playwright_run_driver browser, {}, settings
     execution := create_case_execution 1_000
@@ -125,6 +129,68 @@ describe "Playwright project context settings", ->
       storageState: { cookies: [], origins: [] }
     }
 
+describe "Playwright launch settings", ->
+  it := subject -> playwright_launch_options {
+    headless: false
+    launch_options: {
+      channel: "chromium"
+      args: ["--disable-gpu"]
+      headless: true
+      timeout: 99_000
+    } as any
+  }
+
+  it "passes Playwright options while keeping headless and timeout owned", (options: any) ->
+    options should eq {
+      channel: "chromium"
+      args: ["--disable-gpu"]
+      headless: false
+      timeout: 0
+    }
+
+describe "browser configuration snapshots", ->
+  it := subject ->
+    args := ["--first"]
+    permissions := ["clipboard-read"]
+    storage := {
+      cookies: []
+      origins: [{ origin: "https://example.test", localStorage: [{ name: "mode", value: "safe" }] }]
+    }
+    configuration: any := {
+      project: "snapshot"
+      launch_options: { args, proxy: { server: "http://proxy.test:8080" } }
+      context_options: { permissions, storageState: storage }
+    }
+    registration := register_browser_driver create_fake_browser_driver(), configuration
+    try
+      args.push "--mutated"
+      permissions.push "geolocation"
+      storage.origins.0.localStorage.0.value = "mutated"
+      configuration.launch_options.proxy.server = "http://changed.test"
+      held: any := browser_registration("snapshot")!.configuration
+      {
+        args: held.launch_options.args
+        proxy: held.launch_options.proxy
+        permissions: held.context_options.permissions
+        storage: held.context_options.storageState
+        frozen: [held, held.launch_options, held.launch_options.args,
+          held.context_options.storageState.origins.0.localStorage.0].every Object.isFrozen
+      }
+    finally
+      registration.cancel()
+
+  it "deeply copies and freezes caller-owned option trees", (held: any) ->
+    held should eq {
+      args: ["--first"]
+      proxy: { server: "http://proxy.test:8080" }
+      permissions: ["clipboard-read"]
+      storage: {
+        cookies: []
+        origins: [{ origin: "https://example.test", localStorage: [{ name: "mode", value: "safe" }] }]
+      }
+      frozen: true
+    }
+
 # Which browser answers is the run's to decide, the same way the module adapter is. A named
 # matrix belongs to the setup module, but `--headed` and `--browser` belong to the command, and
 # a matrix that ignored them left both flags doing nothing at all.
@@ -139,7 +205,8 @@ describe "the run's browser flags against a setup's matrix", ->
     try
       set_browser_overrides { headless: false, browser: "firefox" }
       chosen := browser_registration "mobile"
-      { headless: chosen!.configuration.headless, browser: chosen!.configuration.browser,
+      configuration := chosen!.configuration as PlaywrightConfiguration
+      { headless: configuration.headless, browser: configuration.browser,
         project: chosen!.project }
     finally
       set_browser_overrides {}

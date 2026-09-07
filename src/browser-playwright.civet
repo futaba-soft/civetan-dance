@@ -15,6 +15,7 @@ import { BROWSER_CLOCK_OPERATIONS } from "./browser-ir.civet"
 import type {
   Cleanup, CleanupMetadata, CleanupRegistration, Deadline, OperationBudget, AttemptScope,
 } from "./execution.civet"
+import { await_owned_allocation } from "./execution.civet"
 import {
   BrowserDriverDiagnostic, BROWSER_DRIVER_CONTRACT_VERSION, browser_artifact_path,
   identify_browser_resource,
@@ -28,6 +29,7 @@ import { plain_text } from "./browser-executor.civet"
 import { mkdir, writeFile } from "node:fs/promises"
 import { dirname, relative } from "node:path"
 import { recording_for } from "./snapshot.civet"
+import type { LaunchOptions, BrowserContextOptions } from "playwright"
 
 /** Playwright's own names, referenced as types only. */
 type Playwright = typeof import("playwright")
@@ -50,12 +52,8 @@ export interface PlaywrightConfiguration extends BrowserRunConfiguration
   readonly browser?: BrowserName
   readonly headless?: boolean
   readonly base_url?: string
-  readonly viewport?: { readonly width: number, readonly height: number } | null
-  readonly locale?: string
-  readonly timezone?: string
-  readonly color_scheme?: "light" | "dark" | "no-preference" | null
-  readonly permissions?: readonly string[]
-  readonly storage_state?: string | Readonly<Record<string, unknown>>
+  readonly launch_options?: Omit<LaunchOptions, "headless" | "timeout">
+  readonly context_options?: Omit<BrowserContextOptions, "baseURL">
   /** Where screenshots and other attachments are written. */
   readonly artifacts?: string
   /** Record every trace, only failed-attempt traces, or no traces. */
@@ -84,9 +82,22 @@ load_playwright := async (): Promise<{ playwright: Playwright, expect: Expect }>
 
 MISSING_EXECUTABLE := /Executable doesn't exist|please run the following command/i
 
-launched := async (playwright: Playwright, name: BrowserName, headless: boolean): Promise<Browser> =>
+/** @internal The effective launch boundary, exposed only for structural tests. */
+export playwright_launch_options := (settings: PlaywrightConfiguration): LaunchOptions =>
+  options: LaunchOptions := { ...(settings.launch_options ?? {}) }
+  # Omit owns the typed boundary; these deletes keep the same promise to plain JavaScript.
+  delete options.headless
+  delete options.timeout
+  options.headless = settings.headless ?? true
+  # Disable Playwright's independent 30-second clock. The execution capsule is the one clock.
+  options.timeout = 0
+  options
+
+launched := async (
+  playwright: Playwright, name: BrowserName, settings: PlaywrightConfiguration
+): Promise<Browser> =>
   try
-    await playwright[name].launch { headless }
+    await playwright[name].launch playwright_launch_options settings
   catch cause
     message := cause instanceof Error ? cause.message : String cause
     if MISSING_EXECUTABLE.test message
@@ -294,16 +305,16 @@ assert_with := async (
 
 # ═══ The driver ══════════════════════════════════════════════════════════
 
-export create_playwright_driver := (): BrowserDriver =>
+export create_playwright_driver := (): BrowserDriver<PlaywrightConfiguration> =>
   contract_version: BROWSER_DRIVER_CONTRACT_VERSION
   name: "playwright"
-  start_run: (configuration: BrowserRunConfiguration, scope: RunScope) =>
+  start_run: (configuration: BrowserRunConfiguration, scope: RunScope, budget: OperationBudget) =>
     settings := configuration as PlaywrightConfiguration
+    void budget
     { playwright, expect } := await load_playwright()
     name := settings.browser ?? "chromium"
-    headless := settings.headless ?? true
-    browser := await launched playwright, name, headless
-    run := run_driver browser, expect, settings, => launched(playwright, name, headless)
+    browser := await launched playwright, name, settings
+    run := run_driver browser, expect, settings, => launched(playwright, name, settings)
     try
       scope.defer (=> run.close()), label: `close ${name}`
     catch registration_error
@@ -342,7 +353,6 @@ run_driver := (
     attempt: AttemptScope, registry: ResourceRegistry, budget: OperationBudget
   ) =>
     session := await acquire()
-    void budget
     pages := new Map<symbol, Page>
     contexts := new Map<symbol, BrowserContext>
     traced_contexts: { context: BrowserContext, visitor: string, active: boolean }[] := []
@@ -378,16 +388,20 @@ run_driver := (
     try
       for visitor of visitors
         base_url := visitor.base_url ?? settings.base_url
-        context_options := {
-          ...(base_url ? { baseURL: base_url } : {})
-          ...(settings.viewport is not undefined ? { viewport: settings.viewport } : {})
-          ...(settings.locale is not undefined ? { locale: settings.locale } : {})
-          ...(settings.timezone is not undefined ? { timezoneId: settings.timezone } : {})
-          ...(settings.color_scheme is not undefined ? { colorScheme: settings.color_scheme } : {})
-          ...(settings.permissions is not undefined ? { permissions: [...settings.permissions] } : {})
-          ...(settings.storage_state is not undefined ? { storageState: settings.storage_state } : {})
-        }
-        context := await session.newContext context_options as any
+        context_options: BrowserContextOptions := { ...(settings.context_options ?? {}) }
+        # The type excludes this key. Deleting it as well keeps civetan's ownership true for
+        # untyped JavaScript callers instead of allowing a spread to smuggle it through.
+        delete context_options.baseURL
+        context_options.baseURL = base_url if base_url
+        context := await await_owned_allocation attempt, budget,
+          `create playwright context ${visitor.ref.label}`,
+          (=> session.newContext context_options as any), (async (late_context) =>
+            try
+              await late_context.close()
+            catch error
+              throw error unless already_closed error
+            return
+          )
         close_context := once async =>
           trace_failure: unknown .= undefined
           traced := traced_contexts.find (candidate) => candidate.context is context
@@ -413,7 +427,15 @@ run_driver := (
         if (settings.trace ?? "on-failure") is not "off"
           await context.tracing.start { screenshots: true, snapshots: true, sources: true }
           traced_contexts.push { context, visitor: visitor.ref.label, active: true }
-        page := await context.newPage()
+        page := await await_owned_allocation attempt, budget,
+          `create playwright page ${visitor.ref.label}`, (=> context.newPage()),
+          (async (late_page) =>
+            try
+              await late_page.close()
+            catch error
+              throw error unless already_closed error
+            return
+          )
         close_page := once async =>
           try
             await page.close()

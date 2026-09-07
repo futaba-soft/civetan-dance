@@ -9,22 +9,23 @@ import type {
   AttemptScope, Cleanup, CleanupMetadata, CleanupRegistration, CleanupScope, Deadline,
   OperationBudget,
 } from "./execution.civet"
+import { await_owned_allocation } from "./execution.civet"
 
 /** Internal browser backend contract. It is versioned even though it is not a package export. */
-export BROWSER_DRIVER_CONTRACT_VERSION := 1 as const
+export BROWSER_DRIVER_CONTRACT_VERSION := 2 as const
 
-export interface BrowserRunConfiguration
-  readonly [key: string]: unknown
+export type BrowserRunConfiguration = object
 
 /** The shared identity used when no project-specific browser configuration was selected. */
 export DEFAULT_BROWSER_RUN_CONFIGURATION: BrowserRunConfiguration := Object.freeze {}
 
 export type RunScope = CleanupScope & { readonly kind: "run" }
 
-export interface BrowserDriver
-  readonly contract_version: 1
+export interface BrowserDriver<Configuration extends BrowserRunConfiguration = BrowserRunConfiguration>
+  readonly contract_version: 2
   readonly name: string
-  start_run(configuration: BrowserRunConfiguration, scope: RunScope): Promise<BrowserRunDriver>
+  start_run(configuration: Configuration, scope: RunScope,
+            budget: OperationBudget): Promise<BrowserRunDriver>
 
 export interface BrowserRunDriver
   start_attempt(visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
@@ -34,7 +35,7 @@ export interface BrowserRunDriver
   close(): Awaitable<void>
 
 run_drivers := new WeakMap<RunScope,
-  WeakMap<BrowserDriver, WeakMap<BrowserRunConfiguration, Promise<BrowserRunDriver>>>>
+  WeakMap<BrowserDriver<any>, WeakMap<BrowserRunConfiguration, Promise<BrowserRunDriver>>>>
 
 /**
  * Acquire the run-owned driver for one backend/configuration pair.
@@ -43,10 +44,11 @@ run_drivers := new WeakMap<RunScope,
  * configuration object, and two separately selected configurations must never share a
  * browser merely because their enumerable fields happen to look alike.
  */
-export acquire_browser_run := async (
-  driver: BrowserDriver, configuration: BrowserRunConfiguration, scope: RunScope
+export acquire_browser_run := async <Configuration extends BrowserRunConfiguration>(
+  driver: BrowserDriver<Configuration>, configuration: Configuration, scope: RunScope,
+  attempt: AttemptScope
 ): Promise<BrowserRunDriver> =>
-  by_driver: WeakMap<BrowserDriver,
+  by_driver: WeakMap<BrowserDriver<any>,
     WeakMap<BrowserRunConfiguration, Promise<BrowserRunDriver>>> | undefined .= run_drivers.get scope
   unless by_driver
     by_driver = new WeakMap
@@ -57,8 +59,12 @@ export acquire_browser_run := async (
     by_configuration = new WeakMap
     by_driver.set driver, by_configuration
   pending := by_configuration.get configuration
-  return await pending if pending
-  started := Promise.resolve().then => driver.start_run configuration, scope
+  if pending
+    return await await_owned_allocation attempt, attempt.deadline.budget(),
+      `wait for ${driver.name} browser run`, (=> pending!), (async => return)
+  budget := attempt.deadline.budget()
+  started := await_owned_allocation attempt, budget, `start ${driver.name} browser run`,
+    (=> driver.start_run configuration, scope, budget), (async (run) => await run.close())
   by_configuration.set configuration, started
   try
     return await started
@@ -343,7 +349,14 @@ export allocate_browser_attempt := async (
 ): Promise<BrowserAttemptAllocation> =>
   registry := create_resource_registry(expected, aliases) as ManagedResourceRegistry
   budget := attempt.deadline.budget local_limit_ms
-  driver := await run.start_attempt visitors, primary, attempt, registry, budget
+  driver: BrowserAttemptDriver .= undefined as unknown as BrowserAttemptDriver
+  try
+    driver = await await_owned_allocation attempt, budget, "start browser attempt",
+      (=> run.start_attempt visitors, primary, attempt, registry, budget),
+      (async (late) => await late.close())
+  catch error
+    registry[REGISTRY_DISPOSE]()
+    throw error
   attachments: BrowserAttachment[] := []
   attempt.defer (=> registry[REGISTRY_DISPOSE]()), label: "release browser resource bindings"
   outcome: "passed" | "failed" .= "failed"

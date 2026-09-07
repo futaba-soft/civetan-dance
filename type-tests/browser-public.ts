@@ -4,12 +4,15 @@ import {
   browse,
   button,
   click,
+  create_playwright_driver,
+  register_browser_driver,
   show,
   visit,
   type Action,
   type Expectation,
   type Scenario,
   type Target,
+  type PlaywrightConfiguration,
 } from '../dist/browser-public.js';
 
 const save: Target<'strict-one'> = button('Save');
@@ -19,3 +22,47 @@ const scenario: Scenario = browse().does(...steps);
 
 void scenario;
 void expectations;
+
+const playwrightConfiguration: PlaywrightConfiguration = {
+  browser: 'chromium',
+  launch_options: { channel: 'chromium', args: ['--disable-gpu'] },
+  context_options: {
+    viewport: { width: 1280, height: 720 },
+    locale: 'ja-JP',
+    timezoneId: 'Asia/Tokyo',
+    colorScheme: 'dark',
+    permissions: ['clipboard-read'],
+    storageState: { cookies: [], origins: [] },
+  },
+};
+void playwrightConfiguration;
+
+const forbiddenLaunchHeadless: PlaywrightConfiguration = {
+  // @ts-expect-error headless belongs to the civetan configuration, not launch_options
+  launch_options: { headless: false },
+};
+const forbiddenLaunchTimeout: PlaywrightConfiguration = {
+  // @ts-expect-error timeout belongs to the execution capsule, not Playwright
+  launch_options: { timeout: 500 },
+};
+const forbiddenContextBase: PlaywrightConfiguration = {
+  // @ts-expect-error base_url belongs to the civetan configuration, not context_options
+  context_options: { baseURL: 'https://example.test' },
+};
+// @ts-expect-error context settings no longer have a second top-level spelling
+const forbiddenTopLevelViewport: PlaywrightConfiguration = { viewport: { width: 390, height: 844 } };
+void forbiddenLaunchHeadless;
+void forbiddenLaunchTimeout;
+void forbiddenContextBase;
+void forbiddenTopLevelViewport;
+
+const registeredPlaywright = register_browser_driver(create_playwright_driver(), {
+  browser: 'chromium',
+  context_options: { locale: 'ja-JP' },
+});
+registeredPlaywright.cancel();
+
+register_browser_driver(create_playwright_driver(), {
+  // @ts-expect-error registration infers PlaywrightConfiguration and keeps owned fields out
+  launch_options: { headless: false },
+});

@@ -182,8 +182,8 @@ describe "browser executor", ->
         base := create_fake_browser_driver()
         driver := {
           ...base
-          start_run: async (configuration: any, scope: any) ->
-            owned := await base.start_run configuration, scope
+          start_run: async (configuration: any, scope: any, budget: any) ->
+            owned := await base.start_run configuration, scope, budget
             {
               ...owned
               start_attempt: async (visitors: any, primary: any, attempt: any,
@@ -1062,7 +1062,7 @@ describe "browser executor", ->
         completion := await run_with_execution execution, ->
           execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
             prepare_browser_run (async ->
-              await fake.start_run {}, execution.run
+              await fake.start_run {}, execution.run, execution.deadline.budget()
               scenario [visitor], visitor.page, []
             ), [], fake, attempt
         await execution.run.close()

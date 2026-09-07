@@ -116,6 +116,9 @@ export interface FakeBrowserScript
     readonly after: "context" | "page" | "binding"
     readonly error?: unknown
   }
+  /** Contract-fault injection for testing ownership of a backend that misses its budget. */
+  readonly start_attempts?: Readonly<Record<number,
+    { readonly kind: "delay", readonly ms: number } | { readonly kind: "hang" }>>
   readonly close_attempts?: Readonly<Record<number, FakeCloseBehavior>>
   readonly close_run?: FakeCloseBehavior
 
@@ -146,7 +149,8 @@ export interface FakeDialogScript
   readonly fail_dispose?: unknown
 
 export interface FakeBudgetEntry
-  readonly op: "start-attempt" | "resolve" | "act" | "assert" | "read" | "screenshot" | "arm" | "wait"
+  readonly op: "start-run" | "start-attempt" | "resolve" | "act" | "assert" | "read" |
+    "screenshot" | "arm" | "wait"
   readonly budget: OperationBudget
 
 export interface FakeBrowserDriver extends BrowserDriver
@@ -194,9 +198,10 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
       return `${assertion.kind} ${String assertion.expected}`
     `aria-snapshot ${JSON.stringify assertion.expected}`
   start_run := async (
-    _configuration: BrowserRunConfiguration, scope: RunScope
+    _configuration: BrowserRunConfiguration, scope: RunScope, budget: OperationBudget
   ): Promise<BrowserRunDriver> =>
     guard_stage "start browser run"
+    remember_budget "start-run", budget
     transcript.push { op: "start-run" }
     browser: FakeResource .= resource "browser"
     invalidated .= false
@@ -239,6 +244,11 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           browser = resource "browser"
           invalidated = false
         transcript.push { op: "start-attempt", attempt: attempt.identity.ordinal }
+        allocation_behavior := script.start_attempts?.[attempt.identity.ordinal]
+        if allocation_behavior?.kind is "hang"
+          await new Promise<void> => return
+        else if allocation_behavior?.kind is "delay"
+          await new Promise<void> (resolve) => setTimeout resolve, allocation_behavior.ms
         contexts: FakeResource[] := []
         pages: FakeResource[] := []
         attempt_closed .= false
