@@ -200,6 +200,10 @@ A reference is a name, not a page. What it stands for exists only while one atte
 | `download filename: "report.csv"`, `open_popup url: "/receipt"` | One event |
 | `log_console level: "error", message: /failed/`, `have_no_page_errors` | A stream |
 | `have_status`, `have_json`, `have_filename` | A captured resource |
+
+`have_json` compares the body the way `eq` compares anything, so key order does not matter and
+the core's matchers work inside it — `have_json { id: any(Number), name: "Alice" }, in: saved`.
+A body that differs is reported as a diff of the two.
 | `match_screenshot "checkout"` | The screenshot, against its baseline |
 
 Separate `should` statements are separate cases and run the scenario separately. `all_of` runs

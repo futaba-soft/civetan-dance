@@ -1,4 +1,4 @@
-import { describe, context, subject, should, eq, include, refuses_negation } from "#civetan"
+import { any, describe, context, subject, should, eq, include, refuses_negation } from "#civetan"
 import {
   atomic_action, capture_action, event_observation, expectation, from_binding_window,
   all_of, continuous_window,
@@ -1758,3 +1758,43 @@ describe "a JSON body", ->
     it := subject async ->
       await judged { outer: { y: [1, 2], x: 1 } }, { outer: { x: 1, y: [1, 2] } }
     it "is compared all the way down", (result: any) -> result.pass should eq true
+
+# A raw expectation can say what it wanted and what it got, and the runner turns those into the
+# diff a reader reads. The failure was reaching the runner as a sentence and nothing else.
+describe "what a raw expectation found", ->
+  it := subject async ->
+    visitor := visitor_plan "Alice"
+    expected := raw_playwright_expectation "compare the body", ->
+      { pass: false, actual: { a: 1 }, expected: { a: 2 } }
+    fake := create_fake_browser_driver()
+    execution := create_case_execution 1_000
+    completion := await run_with_execution execution, ->
+      execution.run_attempt { ordinal: 95, retry: 0 }, (attempt) ->
+        execute_browser_matcher(
+          (-> scenario [visitor], visitor.page, []), expected, fake, attempt, "positive"
+        )
+    await execution.run.close()
+    (completion.outcome as any).value
+
+  it "reaches the result, not only its sentence", (result: any) ->
+    result.pass should eq false
+    result.actual should eq { a: 1 }
+    result.expected should eq { a: 2 }
+
+# Delegating to the core brought its matchers with it. Worth saying out loud: a body is often
+# right in the fields a spec cares about and arbitrary in the rest.
+describe "a JSON body asserted with the core's matchers", ->
+  judged := async (actual: unknown, expected: unknown) ->
+    runtime := { get: -> ({ json: async -> actual }) } as any
+    await (have_json(expected, in: response_ref "save") as any).run runtime, "positive"
+
+  it := subject async -> ({
+    matched: await judged { user: { id: 7, name: "Alice" } },
+      { user: { id: any(Number), name: "Alice" } }
+    refused: await judged { user: { id: "7", name: "Alice" } },
+      { user: { id: any(Number), name: "Alice" } }
+  })
+
+  it "judges a field by its matcher, wherever it sits", (out: any) ->
+    out.matched.pass should eq true
+    out.refused.pass should eq false
