@@ -127,6 +127,10 @@ Everything below comes from `civetan-dance/browser`. They are a separate import 
 `civetan-dance/browser/globals` to a tsconfig makes them global for specs that want that
 (`npx civetan --init --browser-globals`).
 
+The one exception is `status`: the DOM library already declares that global as a string, and
+Playwright's declarations require the DOM library. Import the `status` target factory explicitly
+from `civetan-dance/browser`; the globals entry intentionally does not redeclare or install it.
+
 ### Targets
 
 | | |
@@ -175,6 +179,11 @@ click target: button("Menu"), mouse_button: "right"
 wait 250
 ```
 
+The argument-free words `go_back`, `go_forward`, `reload`, `go_offline`, `go_online`, and
+`resume_time` are module-level descriptor values. They cannot carry the line where a scenario
+reuses them. Their report source therefore falls back to the scenario-construction line; a
+library definition is never presented as the user's step line.
+
 `wait` is for the things that happen after a while and not because of anything — a debounce, an
 animation, a cooldown — where the passing of time is itself a step. It does **not** wait for a
 condition: an expectation already waits, and says what it was waiting for when it never arrives.
@@ -218,6 +227,12 @@ A reference is a name, not a page. What it stands for exists only while one atte
 A capture listens to the scenario page unless `in:` names another page or context. The owner is
 part of the capture itself, so a popup can open and capture a second popup without falling back
 to the scenario's primary page.
+
+Use `visitor_context(visitor)` when the context belonging to a particular visitor owns the
+capture. The visitor's execution plan is internal and is not a public way to reach that context.
+TypeScript helpers can import `PageRef`, `FrameRef`, `ResponseRef`, `RequestRef`, `DownloadRef`,
+or the generic `ResourceRef<T, Kind>` from `civetan-dance/browser`; the concrete aliases preserve
+their corresponding Playwright object types across `runtime.get` and `runtime.bind`.
 
 Popup observation uses the opener page's `popup` event as its single delivery route. The browser
 context's `page` event only discovers new pages and installs listeners on them. Keeping discovery

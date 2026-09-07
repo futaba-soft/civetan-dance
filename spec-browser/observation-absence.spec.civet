@@ -10,7 +10,7 @@ import {
 } from "../dist/browser-ir.js"
 import {
   all_of, browse, log_console, open_popup, raise_page_error, receive_response, send_request, visit,
-  never as never_event,
+  the_page, never as never_event,
 } from "../dist/browser-vocabulary.js"
 
 register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
@@ -47,8 +47,8 @@ describe "never over a real scenario window", ->
   context "a from-binding window whose visitor page is staged during Allocate", ->
     visitor := browse "https://example.test"
     observed_errors := stream_observation<any[]>(
-      visitor.plan.page, { kind: "page-error" }, "errors from the visitor page binding",
-      from_binding_window(visitor.plan.page, { kind: "scenario-complete" })
+      the_page, { kind: "page-error" }, "errors from the visitor page binding",
+      from_binding_window(the_page, { kind: "scenario-complete" })
     )
     expected := expectation observed_errors,
       predicate<any[]>("no errors", (values) -> values.length is 0)

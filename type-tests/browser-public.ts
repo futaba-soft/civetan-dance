@@ -20,7 +20,9 @@ import {
   never as never_event,
   open_popup,
   raise_page_error,
+  raw_playwright_action,
   receive_response,
+  response_ref,
   download,
   download_ref,
   page_ref,
@@ -29,6 +31,7 @@ import {
   show,
   textbox,
   visit,
+  visitor_context,
   within,
   within_frame,
   within_time,
@@ -38,12 +41,27 @@ import {
   type Target,
   type PlaywrightConfiguration,
   type ScreenshotOptions,
+  type ResourceRef,
+  type PageRef,
+  type FrameRef,
+  type ResponseRef,
+  type RequestRef,
+  type DownloadRef,
 } from '../dist/browser-public.js';
-import type { BrowserContextOptions, LaunchOptions } from 'playwright';
+import type {
+  BrowserContextOptions, Download, Frame, LaunchOptions, Page, Request, Response,
+} from 'playwright';
 
 const save: Target<'strict-one'> = button('Save');
-const receipt = page_ref('receipt');
-const payment = frame_ref('payment');
+const receipt: PageRef = page_ref('receipt');
+const payment: FrameRef = frame_ref('payment');
+const response: ResponseRef = response_ref('save response');
+const downloaded: DownloadRef = download_ref('report');
+declare const requested: RequestRef;
+const genericRequest: ResourceRef<Request, 'request'> = requested;
+void response;
+void downloaded;
+void genericRequest;
 const popupButton: Target<'strict-one'> = within(receipt, button('Print'));
 const frameField: Target<'strict-one'> = within(payment, textbox('Card number'));
 const descendedField: Target<'strict-one'> = within_frame(iframe({ titled: 'Payment' }), textbox('Card number'));
@@ -104,9 +122,33 @@ const scenario: Scenario = browse().does(...steps);
 
 const captureVisitor = browse();
 const capturedPage = page_ref('popup');
-capture_popup(capturedPage, { in: captureVisitor.plan.context, from: click(button('Open')) });
-// @ts-expect-error downloads belong to page event streams, not browser contexts
-capture_download(download_ref('file'), { in: captureVisitor.plan.context, from: click(button('Download')) });
+capture_popup(capturedPage, { in: visitor_context(captureVisitor), from: click(button('Open')) });
+// @ts-expect-error the execution plan is not part of the public Visitor contract
+captureVisitor.plan;
+capture_download(download_ref('file'), {
+  // @ts-expect-error downloads belong to page event streams, not browser contexts
+  in: visitor_context(captureVisitor), from: click(button('Download')),
+});
+
+declare const nativePage: Page;
+declare const nativeFrame: Frame;
+declare const nativeResponse: Response;
+declare const nativeDownload: Download;
+declare const typedPage: PageRef;
+declare const typedFrame: FrameRef;
+declare const typedResponse: ResponseRef;
+declare const typedDownload: DownloadRef;
+raw_playwright_action('bind typed resources', (runtime) => {
+  runtime.bind(typedPage, nativePage);
+  runtime.bind(typedFrame, nativeFrame);
+  runtime.bind(typedResponse, nativeResponse);
+  runtime.bind(typedDownload, nativeDownload);
+  const page: Page = runtime.get(typedPage);
+  const frame: Frame = runtime.get(typedFrame);
+  const response: Response = runtime.get(typedResponse);
+  const download: Download = runtime.get(typedDownload);
+  void page; void frame; void response; void download;
+}, { outputs: [typedPage, typedFrame, typedResponse, typedDownload] });
 
 void scenario;
 void expectations;

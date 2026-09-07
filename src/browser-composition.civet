@@ -9,14 +9,13 @@ import {
   DEFAULT_BROWSER_RUN_CONFIGURATION, type BrowserDriver, type BrowserRunConfiguration,
 } from "./browser-driver.civet"
 import {
-  browser_registration, register_browser_driver as register_driver, set_browser_overrides,
+  browser_registration, register_browser_driver as register_driver,
   type BrowserDriverRegistrationHandle,
 } from "./browser-registry.civet"
-export { set_browser_overrides } from "./browser-registry.civet"
 export type { BrowserDriverRegistrationHandle } from "./browser-registry.civet"
 attempt_ordinals := new WeakMap<CaseExecution, number>
 
-/** @internal S9's Playwright backend registers here; tests may install a fake. */
+/** Setup API for the shipped Playwright backend or another driver meeting the contract. */
 export register_browser_driver := <Configuration extends BrowserRunConfiguration>(
   driver: BrowserDriver<Configuration>,
   configuration: Configuration = DEFAULT_BROWSER_RUN_CONFIGURATION as Configuration

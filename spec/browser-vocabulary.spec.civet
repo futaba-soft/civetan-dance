@@ -9,7 +9,7 @@ import {
   download_ref, have_count, have_filename, have_json, have_status, have_url, heading, link, log_console, open_popup, page_ref, radio, status,
   raise_page_error, receive_response, reload, response_ref, resume_time, route, searchbox, send_request,
   filtered, first, freeze_time, iframe, item_number, match_screenshot, show, text, textbox, visit, within, within_frame,
-  within_time,
+  within_time, visitor_context,
   never as never_event,
 } from "../dist/browser-vocabulary.js"
 
@@ -47,14 +47,29 @@ describe "S8a browser vocabulary", ->
 
     it "does not allocate a browser while browse builds a visitor", ({ visitor, transcript }: any) ->
       transcript should eq []
-      visitor.plan.base_url should eq "https://example.test"
-      visitor.plan.ref.kind should eq "visitor"
+      plan := visitor.does()
+      plan.visitors[0].base_url should eq "https://example.test"
+      plan.visitors[0].ref.kind should eq "visitor"
+
+    context "its canonical context reference", ->
+      it := subject ->
+        visitor := browse "https://example.test"
+        scenario := visitor.does()
+        { visitor, context: visitor_context(visitor), scenario }
+
+      it "names the same context held by the scenario without exposing the plan", (made: any) ->
+        made.context.kind should eq "context"
+        made.context should eq made.scenario.visitors[0].context
+        Object.keys(made.visitor).sort() should eq ["does", "family"]
 
     # A registered project can carry the base URL, and the driver falls back to it only when
     # the visitor names none. `browse ""` is the way to say "no base at all", so saying nothing
     # has to be spelled differently — otherwise a project's base_url is unreachable.
     context "a visitor that names no URL of its own", ->
-      it := subject -> { named: browse().plan.base_url, none: browse("").plan.base_url }
+      it := subject -> {
+        named: browse().does().visitors[0].base_url
+        none: browse("").does().visitors[0].base_url
+      }
       it "leaves the base URL to the project, while an empty string refuses one", (urls: any) ->
         (urls.named is undefined) should eq true
         urls.none should eq ""
@@ -205,7 +220,7 @@ describe "S8a browser vocabulary", ->
 
       it "points every descriptor at the calling spec", (made: any) ->
         for descriptor of [
-          made.visitor.plan, made.first, made.second, made.target,
+          made.plan.visitors[0], made.first, made.second, made.target,
           made.visible, made.visible.observation, made.plan,
         ]
           descriptor.source.file should eq "spec/browser-vocabulary.spec.civet"

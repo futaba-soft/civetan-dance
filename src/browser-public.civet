@@ -6,7 +6,7 @@
 # take them from anyone who never writes a browser test.
 export {
   # ── the visitor and the scenario ──────────────────────────────
-  browse
+  browse, visitor_context
 
   # ── named resources ───────────────────────────────────────────
   page_ref, frame_ref, response_ref, download_ref, websocket_ref, worker_ref, the_page
@@ -56,11 +56,13 @@ export {
 
 # Registering a backend is how a project says which browser its specs run in. The Playwright
 # one is the only backend that ships; a project may register another that meets the contract.
-export { register_browser_driver, set_browser_overrides } from "./browser-composition.civet"
+export { register_browser_driver } from "./browser-composition.civet"
 export { create_playwright_driver } from "./browser-playwright.civet"
 
-export type { ScreenshotOptions, Visitor } from "./browser-vocabulary.civet"
+export type {
+  DownloadRef, FrameRef, PageRef, RequestRef, ResponseRef, ScreenshotOptions, Visitor,
+} from "./browser-vocabulary.civet"
 # The names a spec's own helpers need: a table of steps, a shared target, a list of
 # expectations. Without them the only way to write one down is surgery on Visitor["does"].
-export type { Action, Expectation, Scenario, Target } from "./browser-ir.civet"
+export type { Action, Expectation, ResourceRef, Scenario, Target } from "./browser-ir.civet"
 export type { PlaywrightConfiguration, BrowserName } from "./browser-playwright.civet"

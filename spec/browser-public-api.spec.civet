@@ -9,7 +9,7 @@ import * as browser from "civetan-dance/browser"
 import * as core from "civetan-dance"
 
 VALUES := [
-  "browse"
+  "browse", "visitor_context"
   "page_ref", "frame_ref", "response_ref", "download_ref", "websocket_ref", "worker_ref"
   "the_page"
   "button", "link", "textbox", "combobox", "searchbox", "checkbox", "radio", "dialog"
@@ -31,7 +31,7 @@ VALUES := [
   "match_screenshot"
   "all_of"
   "raw_playwright_action", "raw_playwright_expectation"
-  "register_browser_driver", "create_playwright_driver", "set_browser_overrides"
+  "register_browser_driver", "create_playwright_driver"
 ]
 
 # Named so that an accidental export fails with a reason rather than a diff.
@@ -42,6 +42,7 @@ HIDDEN := [
   "text_pattern", "contains_pattern", "regex_pattern", "resource_ref"
   "prepare_browser_run", "settle_browser_run", "execute_browser_matcher"   # the executor
   "create_fake_browser_driver", "create_resource_registry"
+  "set_browser_overrides"
 ]
 
 describe "browser API", ->
