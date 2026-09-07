@@ -465,7 +465,7 @@ describe "browser IR", ->
           messages.zero should include "positive finite"
           messages.negative should include "positive finite"
           messages.too_long should include "2147483647"
-          messages.non_step should include "Action or Expectation"
+          messages.non_step should include "Action, Expectation, or all_of"
           messages.twice should include "already has a time limit"
           messages.never should include "complete scenario window"
           messages.event_refusal should include "write a positive"
@@ -852,3 +852,35 @@ describe "browser IR", ->
       result.empty.includes("at least one") should eq true
       result.nested.includes("nested all_of") should eq true
       result.ordinary.includes("browser Expectation") should eq true
+
+  context "within_time around all_of", ->
+    it := subject ->
+      page := resource_ref<unknown, "page"> "page", "main"
+      title := expectation state_observation(page, { kind: "title" }, "title"),
+        predicate("is Saved", -> true)
+      url := expectation state_observation(page, { kind: "url" }, "url"),
+        predicate("is dashboard", -> true)
+      absent := expectation(
+        none_observation(page, { kind: "request" }, "never request during scenario window")
+        predicate<readonly unknown[]>("zero matches", (values) -> values.length is 0)
+      )
+      combined := all_of title, url
+      bounded := within_time 50, combined
+      diagnose := (make: () -> unknown) ->
+        try
+          make()
+          "accepted"
+        catch error
+          (error as Error).message
+      {
+        combined, bounded
+        never: diagnose -> within_time 50, all_of(title, absent)
+      }
+
+    it "gives the unchanged compound one deadline and refuses an incomplete never window", (out: any) ->
+      out.bounded.family should eq "all-of"
+      out.bounded.timeout should eq 50
+      out.bounded.description should eq "within_time 50ms, all of (title is Saved, url is dashboard)"
+      out.combined.timeout should eq undefined
+      out.combined.description should eq "all of (title is Saved, url is dashboard)"
+      out.never should include "complete scenario window"
