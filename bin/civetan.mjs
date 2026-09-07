@@ -13,6 +13,7 @@ import { applyEdits, modify, parse } from "jsonc-parser"
 import { install_module_warning } from "../dist/warnings.js"
 import { memo_path } from "../dist/memo.js"
 import { RESOLVE as RESERVED_RESOLVE, ORIGINAL as RESERVED_ORIGINAL } from "../dist/reserved.js"
+import { browser_global_values } from "./browser-global-surface.mjs"
 
 // Stack traces must point to the original .civet source.
 process.setSourceMapsEnabled(true)
@@ -624,8 +625,9 @@ const colored = reporter === "json" || output ? false
  */
 const use_browser = async () => {
   if (!browser_name && !headed) return
-  const { register_browser_driver, create_playwright_driver, set_browser_overrides } =
+  const { register_browser_driver, create_playwright_driver } =
     await import("civetan-dance/browser")
+  const { set_browser_overrides } = await import("../dist/browser-registry.js")
   // A setup module may register a named matrix, and that matrix is the setup's. Which browser
   // answers, and whether it is on screen, stay the run's — so these travel with the selection
   // rather than as a default nothing selects.
@@ -645,7 +647,7 @@ const spread_globals = async (dirs) => {
   // Asked for separately: `text`, `click` and `select` are words a project may already use,
   // so core globals never bring them along.
   if (asked.some((s) => s.browserGlobals)) {
-    Object.assign(globalThis, await import("civetan-dance/browser"))
+    Object.assign(globalThis, browser_global_values(await import("civetan-dance/browser")))
   }
 }
 

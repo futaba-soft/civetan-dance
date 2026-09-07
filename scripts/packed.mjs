@@ -14,6 +14,7 @@ import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSyn
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
+import { browser_global_names } from "../bin/browser-global-surface.mjs"
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 // `npm publish` puts its own settings in the environment, and a publish that is only
@@ -70,6 +71,9 @@ try {
     listed.includes("package/THIRD_PARTY_NOTICES.md") || "THIRD_PARTY_NOTICES.md is missing")
   asked("no Civet source", () =>
     listed.every((f) => !f.endsWith(".civet")) || `shipped: ${listed.filter((f) => f.endsWith(".civet"))}`)
+  asked("no src directory", () =>
+    listed.every((f) => !f.startsWith("package/src/"))
+      || `shipped: ${listed.filter((f) => f.startsWith("package/src/"))}`)
   asked("no source maps", () => {
     const mapped = walk(join(installed, "dist"))
       .filter((f) => readFileSync(f, "utf8").includes("//# sourceMappingURL="))
@@ -85,11 +89,21 @@ try {
   // public.civet is spec/public-api.spec.civet's question. This one is whether `files` and
   // `exports` deliver them.
   const ours = Object.keys(await import(pathToFileURL(join(ROOT, "dist/public.js")).href)).sort()
+  const browserOurs = Object.keys(
+    await import(pathToFileURL(join(ROOT, "dist/browser-public.js")).href)
+  ).sort()
   asked("the root export is what this repository built", () => {
     const names = JSON.parse(node(consumer,
       'const m = await import("civetan-dance"); console.log(JSON.stringify(Object.keys(m).sort()))'))
     const missing = ours.filter((n) => !names.includes(n))
     const extra = names.filter((n) => !ours.includes(n))
+    return (!missing.length && !extra.length) || `missing ${missing} / extra ${extra}`
+  })
+  asked("the browser export is what this repository built", () => {
+    const names = JSON.parse(node(consumer,
+      'const m = await import("civetan-dance/browser"); console.log(JSON.stringify(Object.keys(m).sort()))'))
+    const missing = browserOurs.filter((n) => !names.includes(n))
+    const extra = names.filter((n) => !browserOurs.includes(n))
     return (!missing.length && !extra.length) || `missing ${missing} / extra ${extra}`
   })
   for (const deep of ["civetan-dance/dist/index.js", "civetan-dance/src/index.civet"]) {
@@ -116,19 +130,30 @@ try {
   asked("globals let a spec drop its imports", () =>
     run(civetan, ["spec"], { cwd: consumer }).includes("1 passed") || "it did not pass")
 
+  put("civetconfig.json",
+    '{ "parseOptions": { "coffeeComment": true, "operators": ["should", "should_not"] },\n'
+    + '  "civetan": { "globals": true, "browserGlobals": true } }\n')
+  put("spec/a.spec.civet",
+    'describe "browser globals", ->\n  it := subject -> [button("Save").description, "status" in globalThis]\n'
+    + '  it should eq [\'button "Save"\', false]\n')
+  asked("browser globals install the collision-free surface", () =>
+    run(civetan, ["spec"], { cwd: consumer }).includes("1 passed") || "it did not pass")
+
   console.log("\n  types")
   // The version this repository typechecks against, so the answer does not change with
   // whatever npm hands out today.
   const { devDependencies } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"))
-  run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock",
-    "-D", `typescript@${devDependencies.typescript}`], { cwd: consumer })
+  run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock", "-D",
+    `typescript@${devDependencies.typescript}`, `playwright@${devDependencies.playwright}`,
+    `@types/node@${devDependencies["@types/node"]}`], { cwd: consumer })
   put("tsconfig.json", JSON.stringify({
     compilerOptions: {
       strict: true, target: "ES2023", module: "preserve", moduleResolution: "bundler",
       // Not skipped: the point is whether the shipped declarations stand up on their own.
-      noEmit: true, skipLibCheck: false, lib: ["ES2023"], types: ["civetan-dance/globals"],
+      noEmit: true, skipLibCheck: false, lib: ["ES2023", "DOM"],
+      types: ["node", "civetan-dance/globals", "civetan-dance/browser/globals"],
     },
-    files: ["use.ts"],
+    files: ["use.ts", "browser.ts"],
   }, null, 2) + "\n")
   put("use.ts",
     'import { subject, should, eq, type Subject, type Spy, type Awaitable } from "civetan-dance"\n'
@@ -137,6 +162,23 @@ try {
     + 'void spied; void later\n'
     // From "types", not from an import: this is the globals entry doing its job.
     + 'describe("global", () => { const it = subject(() => 1); should(it, eq(1)) })\n')
+  put("browser.ts",
+    'import { browse, page_ref, raw_playwright_action, visitor_context,\n'
+    + '  type DownloadRef, type FrameRef, type PageRef, type RequestRef,\n'
+    + '  type ResourceRef, type ResponseRef } from "civetan-dance/browser"\n'
+    + 'import type { Page, Request } from "playwright"\n'
+    + 'const visitor = browse()\nvisitor_context(visitor)\nbutton("Save")\n'
+    + '// @ts-expect-error Visitor does not expose its execution plan\nvisitor.plan\n'
+    + 'const page: PageRef = page_ref("typed page")\n'
+    + 'const generic: ResourceRef<Page, "page"> = page\n'
+    + 'declare const request: RequestRef\n'
+    + 'raw_playwright_action("read typed refs", runtime => {\n'
+    + '  const native: Page = runtime.get(page); const nativeRequest: Request = runtime.get(request)\n'
+    + '  void native; void nativeRequest\n},\n'
+    + '  { outputs: [page] })\n'
+    + 'void generic\n'
+    + 'declare const frame: FrameRef; declare const response: ResponseRef; declare const download: DownloadRef\n'
+    + 'void frame; void response; void download\n')
   asked("the declarations and the globals entry typecheck", () => {
     run(join(consumer, "node_modules/.bin/tsc"), ["-p", "tsconfig.json"], { cwd: consumer })
     return true
@@ -163,12 +205,39 @@ try {
     const extra = named.filter((n) => !want.includes(n))
     return (!missing.length && !extra.length) || `missing ${missing} / extra ${extra}`
   })
+  const BROWSER_TYPES = [
+    "Action", "BrowserName", "DownloadRef", "Expectation", "FrameRef", "PageRef",
+    "PlaywrightConfiguration", "RequestRef", "ResourceRef", "ResponseRef", "Scenario",
+    "ScreenshotOptions", "Target", "Visitor",
+  ]
+  asked("the browser declarations expose only the selected values and types", () => {
+    const named = JSON.parse(node(consumer,
+      'const held = await import("typescript")\n'
+      + 'const ts = held.ModuleKind ? held : held.default\n'
+      + 'const file = "node_modules/civetan-dance/dist/browser-public.d.ts"\n'
+      + 'const program = ts.createProgram([file], { module: ts.ModuleKind.ESNext,\n'
+      + '  moduleResolution: ts.ModuleResolutionKind.Bundler })\n'
+      + 'const checker = program.getTypeChecker()\n'
+      + 'const symbol = checker.getSymbolAtLocation(program.getSourceFile(file))\n'
+      + 'console.log(JSON.stringify(checker.getExportsOfModule(symbol)\n'
+      + '  .map((s) => s.getName()).sort()))'))
+    const want = [...browserOurs, ...BROWSER_TYPES].sort()
+    const missing = want.filter((n) => !named.includes(n))
+    const extra = named.filter((n) => !want.includes(n))
+    return (!missing.length && !extra.length) || `missing ${missing} / extra ${extra}`
+  })
   // The names are generated from the public entry rather than kept by hand, so this only
   // has to catch them drifting apart.
   asked("the globals entry declares exactly what the package exports", () => {
     const text = readFileSync(join(installed, "dist/globals.d.ts"), "utf8")
     const named = [...text.matchAll(/^  const (\w+):/gm)].map((m) => m[1]).sort()
     return named.join() === ours.join() || `globals: ${named}`
+  })
+  asked("the browser globals entry declares exactly the collision-free browser surface", () => {
+    const text = readFileSync(join(installed, "dist/browser-globals.d.ts"), "utf8")
+    const named = [...text.matchAll(/^  const (\w+):/gm)].map((m) => m[1]).sort()
+    const wanted = browser_global_names(Object.fromEntries(browserOurs.map((name) => [name, true])))
+    return named.join() === wanted.join() || `browser globals: ${named}`
   })
 
   console.log("\n  civetan --init")

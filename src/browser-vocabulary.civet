@@ -9,6 +9,7 @@
 import { deep_equal } from "./matcher.civet"
 import { platform } from "node:os"
 import { relative } from "node:path"
+import type { BrowserContext, Download, Frame, Page, Request, Response } from "playwright"
 import { recording_for, register_sweeper } from "./snapshot.civet"
 import {
   baseline_path, compare_pixels, create_baseline_store, decode_png, diff_pixels, drop_baselines,
@@ -34,13 +35,20 @@ export {
   within, within_frame, within_time,
 } from "./browser-ir.civet"
 
+export type PageRef = ResourceRef<Page, "page">
+export type FrameRef = ResourceRef<Frame, "frame">
+export type ResponseRef = ResourceRef<Response, "response">
+export type RequestRef = ResourceRef<Request, "request">
+export type DownloadRef = ResourceRef<Download, "download">
+
 # ═══ Visitors and named resources ════════════════════════════════════════
 
-/** The user-facing visitor is a pure plan plus the canonical Scenario constructor. */
+/** The user-facing visitor is a pure descriptor with the canonical Scenario constructor. */
 export interface Visitor
   readonly family: "visitor"
-  readonly plan: VisitorPlan
   does(...actions: Action[]): Scenario
+
+visitor_plans := new WeakMap<Visitor, VisitorPlan>
 
 /**
  * A visitor, optionally with the URL its pages are relative to.
@@ -51,16 +59,24 @@ export interface Visitor
 export browse := (url?: string): Visitor =>
   plan := visitor_plan "primary", { base_url: url }
   does := (...actions: Action[]): Scenario => scenario [plan], plan.page, actions
-  Object.freeze { family: "visitor" as const, plan, does }
+  visitor := Object.freeze { family: "visitor" as const, does }
+  visitor_plans.set visitor, plan
+  visitor
+
+/** The browser context owned by a visitor, for context-scoped captures. */
+export visitor_context := (visitor: Visitor): ResourceRef<BrowserContext, "context"> =>
+  plan := visitor_plans.get visitor
+  throw new Error "visitor_context needs a Visitor returned by browse" unless plan
+  plan.context as ResourceRef<BrowserContext, "context">
 
 /**
  * A reference is a name, not a thing. What it stands for exists only while one attempt runs,
  * which is why a spec can hold one at its top level and never hold a page.
  */
-export page_ref := (label: string) => resource_ref<any, "page"> "page", label
-export frame_ref := (label: string) => resource_ref<any, "frame"> "frame", label
-export response_ref := (label: string) => resource_ref<any, "response"> "response", label
-export download_ref := (label: string) => resource_ref<any, "download"> "download", label
+export page_ref := (label: string): PageRef => resource_ref<Page, "page"> "page", label
+export frame_ref := (label: string): FrameRef => resource_ref<Frame, "frame"> "frame", label
+export response_ref := (label: string): ResponseRef => resource_ref<Response, "response"> "response", label
+export download_ref := (label: string): DownloadRef => resource_ref<Download, "download"> "download", label
 export websocket_ref := (label: string) => resource_ref<any, "websocket"> "websocket", label
 export worker_ref := (label: string) => resource_ref<any, "worker"> "worker", label
 

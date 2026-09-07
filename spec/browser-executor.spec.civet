@@ -20,8 +20,9 @@ import {
 import { encode_png } from "../dist/browser-screenshot.js"
 import { set_case } from "../dist/snapshot.js"
 import {
-  browse, by_css, capture_download, capture_popup, capture_response, download_ref, have_filename, have_json, have_status, have_title,
-  log_console, match_screenshot, page_ref, remain_hidden, response_ref, send_request,
+  browse, by_css, capture_download, capture_popup, capture_response, download_ref, go_back, go_forward,
+  go_offline, go_online, have_filename, have_json, have_status, have_title,
+  log_console, match_screenshot, page_ref, reload, remain_hidden, response_ref, resume_time, send_request,
   never as never_event,
 } from "../dist/browser-vocabulary.js"
 
@@ -2125,6 +2126,27 @@ describe "browser executor", ->
       throw result.completion.outcome.reason if result.completion.outcome.reason
       calls := result.transcript.filter((entry: any) -> entry.op is "act")
       calls.map((entry: any) -> entry.action) should eq ["reload", "go-back", "go-forward"]
+
+    context "module-level bare descriptors", ->
+      it := subject async ->
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> browse().does(
+              reload, go_back, go_forward, go_offline, go_online, resume_time
+            )), [], fake, attempt
+        await execution.run.close()
+        completion
+
+      it "reports the scenario line instead of a library definition", (completion: any) ->
+        throw completion.outcome.reason if completion.outcome.reason
+        prepared := completion.outcome.value
+        prepared.steps.length should eq 6
+        prepared.steps.every((step: any) ->
+          step.source.file is "spec/browser-executor.spec.civet" and
+          step.source.text.includes "prepare_browser_run"
+        ) should eq true
 
     context "with a runtime mutation", ->
       it := subject async ->

@@ -219,10 +219,10 @@ export interface RawBrowserRuntime
   screenshot(target?: ResolvedTarget): Promise<Uint8Array>
 
 export type ResourceRead =
-  | { readonly kind: "response-status", readonly ref: ResourceRef<unknown, "response"> }
-  | { readonly kind: "response-json", readonly ref: ResourceRef<unknown, "response"> }
-  | { readonly kind: "download-filename", readonly ref: ResourceRef<unknown, "download"> }
-  | { readonly kind: "download-path", readonly ref: ResourceRef<unknown, "download"> }
+  | { readonly kind: "response-status", readonly ref: ResourceRef<any, "response"> }
+  | { readonly kind: "response-json", readonly ref: ResourceRef<any, "response"> }
+  | { readonly kind: "download-filename", readonly ref: ResourceRef<any, "download"> }
+  | { readonly kind: "download-path", readonly ref: ResourceRef<any, "download"> }
 
 export type ResourceReadResult<Q extends ResourceRead> =
   Q["kind"] extends "response-status" ? number :
