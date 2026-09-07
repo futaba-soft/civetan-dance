@@ -10,7 +10,7 @@ import * as core from "civetan-dance"
 
 VALUES := [
   "browse", "visitor_context"
-  "page_ref", "frame_ref", "response_ref", "download_ref", "websocket_ref", "worker_ref"
+  "page_ref", "frame_ref", "response_ref", "request_ref", "download_ref", "websocket_ref", "worker_ref"
   "the_page"
   "button", "link", "textbox", "combobox", "searchbox", "checkbox", "radio", "dialog"
   "heading", "status", "iframe"
@@ -42,7 +42,7 @@ HIDDEN := [
   "text_pattern", "contains_pattern", "regex_pattern", "resource_ref"
   "prepare_browser_run", "settle_browser_run", "execute_browser_matcher"   # the executor
   "create_fake_browser_driver", "create_resource_registry"
-  "set_browser_overrides"
+  "set_browser_overrides", "scenario_execution"
 ]
 
 describe "browser API", ->

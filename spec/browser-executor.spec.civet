@@ -23,6 +23,7 @@ import {
   browse, by_css, capture_download, capture_popup, capture_response, download_ref, go_back, go_forward,
   go_offline, go_online, have_filename, have_json, have_status, have_title,
   log_console, match_screenshot, page_ref, reload, remain_hidden, response_ref, resume_time, send_request,
+  raise_page_error,
   never as never_event,
 } from "../dist/browser-vocabulary.js"
 
@@ -109,6 +110,8 @@ pixel_png := (red: number): number[] => [...encode_png {
 # [x] action failure skips expectations without an additional unbound-resource diagnostic
 # [x] raw bind authority expires when the returned Awaitable settles
 # [x] planning rejects all reachable duplicate/empty resource names before allocation
+# Public-boundary review TDD list:
+# [x] bare expectation descriptors, including all_of members, fall back to the Scenario source
 
 # Fix request B TDD list:
 # [x] 1. action local timeout races resolve / act / mutate awaits
@@ -2147,6 +2150,34 @@ describe "browser executor", ->
           step.source.file is "spec/browser-executor.spec.civet" and
           step.source.text.includes "prepare_browser_run"
         ) should eq true
+
+      context "when they are expectations", ->
+        it := subject async ->
+          run := async (matcher: any, ordinal: number) ->
+            fake := create_fake_browser_driver observers: {
+              raise_page_error: { value: new Error("measured page error"), fire: "arm" }
+            }
+            execution := create_case_execution 1_000
+            completion := await run_with_execution execution, ->
+              execution.run_attempt { ordinal, retry: 0 }, (attempt) ->
+                execute_browser_matcher(
+                  (-> browse().does()), matcher, fake, attempt, "positive"
+                )
+            await execution.run.close()
+            throw completion.outcome.reason if completion.outcome.status is "rejected"
+            completion.outcome.value.steps.filter(
+              (step: any) -> step.id is "observation-1" or step.id is "expectation-1"
+            )
+          [await run(raise_page_error, 1), await run(all_of(raise_page_error), 2)]
+
+        it "reports the scenario line for a singleton and the same singleton inside all_of", (steps: any[]) ->
+          steps.flat().map((step) -> [step.source.file, step.source.line > 0,
+            step.source.text.includes("browse().does")]) should eq [
+            ["spec/browser-executor.spec.civet", true, true]
+            ["spec/browser-executor.spec.civet", true, true]
+            ["spec/browser-executor.spec.civet", true, true]
+            ["spec/browser-executor.spec.civet", true, true]
+          ]
 
     context "with a runtime mutation", ->
       it := subject async ->

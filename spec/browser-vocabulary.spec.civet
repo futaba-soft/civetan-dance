@@ -17,6 +17,7 @@ import {
 # [x] the public clock exposes only freeze, advance, and resume
 import { register_browser_driver } from "../dist/browser-composition.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { scenario_execution } from "../dist/browser-ir.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
 import { documentation, type CaseEvent } from "../dist/reporter.js"
 
@@ -37,6 +38,9 @@ import { documentation, type CaseEvent } from "../dist/reporter.js"
 # [x] filtered validates its options object and Target/string/RegExp values at construction
 # [x] exact filter normalization follows Playwright whitespace, U+200B, and U+00AD semantics
 # [x] have_count is restricted to many targets; strict-one absence uses visibility semantics
+# Public-boundary review TDD list:
+# [x] Visitor and Scenario expose no runtime path back to VisitorPlan while visitor_context still works
+# [x] reporter output and value-matcher diagnostics do not reveal the hidden VisitorPlan
 
 describe "S8a browser vocabulary", ->
   context "pure descriptors", ->
@@ -48,27 +52,34 @@ describe "S8a browser vocabulary", ->
     it "does not allocate a browser while browse builds a visitor", ({ visitor, transcript }: any) ->
       transcript should eq []
       plan := visitor.does()
-      plan.visitors[0].base_url should eq "https://example.test"
-      plan.visitors[0].ref.kind should eq "visitor"
+      execution := scenario_execution plan
+      execution.visitors[0].base_url should eq "https://example.test"
+      execution.visitors[0].ref.kind should eq "visitor"
 
     context "its canonical context reference", ->
       it := subject ->
-        visitor := browse "https://example.test"
+        visitor := browse "https://plan-secret.invalid"
         scenario := visitor.does()
         { visitor, context: visitor_context(visitor), scenario }
 
-      it "names the same context held by the scenario without exposing the plan", (made: any) ->
+      it "keeps the context stable without a runtime path back to the plan", (made: any) ->
         made.context.kind should eq "context"
-        made.context should eq made.scenario.visitors[0].context
+        (made.context is visitor_context(made.visitor)) should eq true
         Object.keys(made.visitor).sort() should eq ["does", "family"]
+        Object.keys(made.scenario).sort() should eq ["description", "family", "source"]
+        ("visitors" in made.scenario) should eq false
+        ("primary" in made.scenario) should eq false
+        ("actions" in made.scenario) should eq false
+        (Object.getPrototypeOf(made.scenario) is Object.prototype) should eq true
+        JSON.stringify(made.scenario).includes("plan-secret") should eq false
 
     # A registered project can carry the base URL, and the driver falls back to it only when
     # the visitor names none. `browse ""` is the way to say "no base at all", so saying nothing
     # has to be spelled differently — otherwise a project's base_url is unreachable.
     context "a visitor that names no URL of its own", ->
       it := subject -> {
-        named: browse().does().visitors[0].base_url
-        none: browse("").does().visitors[0].base_url
+        named: scenario_execution(browse().does()).visitors[0].base_url
+        none: scenario_execution(browse("").does()).visitors[0].base_url
       }
       it "leaves the base URL to the project, while an empty string refuses one", (urls: any) ->
         (urls.named is undefined) should eq true
@@ -82,11 +93,12 @@ describe "S8a browser vocabulary", ->
           click button "Save"
 
       it "creates a Scenario with actions in source order", (scenario: any) ->
+        execution := scenario_execution scenario
         scenario.family should eq "scenario"
-        scenario.visitors.length should eq 1
-        scenario.visitors[0].base_url should eq "https://example.test"
-        scenario.actions.map((action: any) -> action.command.kind) should eq ["visit", "click"]
-        scenario.actions.map((action: any) -> action.description) should eq [
+        execution.visitors.length should eq 1
+        execution.visitors[0].base_url should eq "https://example.test"
+        execution.actions.map((action: any) -> action.command.kind) should eq ["visit", "click"]
+        execution.actions.map((action: any) -> action.description) should eq [
           'visit "/dashboard"'
           'click button "Save"'
         ]
@@ -219,8 +231,9 @@ describe "S8a browser vocabulary", ->
         { visitor, first, second, target: second.command.target, visible, plan }
 
       it "points every descriptor at the calling spec", (made: any) ->
+        execution := scenario_execution made.plan
         for descriptor of [
-          made.plan.visitors[0], made.first, made.second, made.target,
+          execution.visitors[0], made.first, made.second, made.target,
           made.visible, made.visible.observation, made.plan,
         ]
           descriptor.source.file should eq "spec/browser-vocabulary.spec.civet"
@@ -321,7 +334,7 @@ describe "S8a browser vocabulary", ->
       }
       registration := register_browser_driver fake
       execution := create_case_execution 1_000
-      visitor := browse "https://example.test"
+      visitor := browse "https://report-plan-secret.invalid"
       expected := show text exactly: "Saved"
       result := await run_with_execution execution, ->
         expected[MATCH_WITH_CONTEXT]((->
@@ -360,6 +373,7 @@ describe "S8a browser vocabulary", ->
     it "prints the words the user wrote in When and Then", (output) ->
       output should include 'When\n    ✓ visit "/dashboard"\n    ✓ click button "Save"'
       output should include 'Then\n    ✗ show text exactly: "Saved"\n        Saved was not visible'
+      output should_not include "report-plan-secret"
 
 # S8b TDD list:
 # [x] every role word builds its role recipe and matches the accessible name exactly

@@ -1733,11 +1733,22 @@ export visitor_plan := (label: string, options: VisitorPlanOptions = {}): Visito
 export interface Scenario
   readonly family: "scenario"
   readonly [EXECUTION_PLAN]: true
+  readonly description: string
+  readonly source: SourceSpan
+
+/** @internal Execution data kept out of the public Scenario descriptor. */
+export interface ScenarioExecution
   readonly visitors: readonly VisitorPlan[]
   readonly primary: ResourceRef<unknown, "page">
   readonly actions: readonly Action[]
-  readonly description: string
-  readonly source: SourceSpan
+
+scenario_executions := new WeakMap<Scenario, ScenarioExecution>
+
+/** @internal Read by the executor; package exports do not expose this capability. */
+export scenario_execution := (value: Scenario): ScenarioExecution =>
+  execution := scenario_executions.get value
+  throw new Error "browser subject must return a Scenario created by civetan-dance" unless execution
+  execution
 
 valid_visitor := (visitor: VisitorPlan): boolean =>
   visitor?.ref?.kind is "visitor" and visitor?.context?.kind is "context" and
@@ -1757,15 +1768,19 @@ export scenario := (
   stable_visitors := Object.freeze [...visitors]
   stable_actions := Object.freeze [...actions]
   description := `scenario for ${stable_visitors.map((visitor) => visitor.ref.label).join ", "}`
-  base := {
-    family: "scenario" as const
-    [EXECUTION_PLAN]: true as const
+  execution := Object.freeze {
     visitors: stable_visitors
     primary
     actions: stable_actions
+  }
+  base := {
+    family: "scenario" as const
+    [EXECUTION_PLAN]: true as const
     description
   }
-  with_source base, new Error()
+  result := with_source base, new Error()
+  scenario_executions.set result, execution
+  result
 
 export does := (visitor: VisitorPlan, ...actions: Action[]): Scenario =>
   scenario [visitor], visitor.page, actions

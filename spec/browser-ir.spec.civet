@@ -12,7 +12,7 @@ import {
   state_observation, event_observation, stream_observation, none_observation,
   predicate, expectation, computed_expectation, raw_playwright_expectation, within_time, all_of,
   observation_query_key, scenario_default_page,
-  visitor_plan, scenario, does,
+  visitor_plan, scenario, scenario_execution, does,
 } from "../dist/browser-ir.js"
 
 # S2 TDD list:
@@ -798,24 +798,27 @@ describe "browser IR", ->
       shorthand_actions := [atomic_action({ kind: "go-back" })]
       shorthand := does bob, ...shorthand_actions
       shorthand_actions.push atomic_action({ kind: "go-forward" })
-      { alice, plan, shorthand }
+      { alice, plan, execution: scenario_execution(plan), shorthand,
+        shorthand_execution: scenario_execution(shorthand) }
 
-    it "owns readonly visitor and action snapshots", ({ alice, plan, shorthand }) ->
+    it "owns readonly visitor and action snapshots", ({ alice, plan, execution, shorthand,
+                                                          shorthand_execution }) ->
       alice.ref.kind should eq "visitor"
       alice.context.kind should eq "context"
       alice.page.kind should eq "page"
       alice.base_url should eq "https://example.test"
       Object.isFrozen(alice) should be true
       plan.family should eq "scenario"
-      plan.visitors.map((visitor) -> visitor.ref.label) should eq ["alice", "bob"]
-      plan.actions.map((action) -> action.kind) should eq ["atomic"]
-      plan.primary.id should eq alice.page.id
+      execution.visitors.map((visitor) -> visitor.ref.label) should eq ["alice", "bob"]
+      execution.actions.map((action) -> action.kind) should eq ["atomic"]
+      execution.primary.id should eq alice.page.id
       Object.isFrozen(plan) should be true
-      Object.isFrozen(plan.visitors) should be true
-      Object.isFrozen(plan.actions) should be true
+      Object.isFrozen(execution) should be true
+      Object.isFrozen(execution.visitors) should be true
+      Object.isFrozen(execution.actions) should be true
       plan.source.file should eq "spec/browser-ir.spec.civet"
-      shorthand.visitors.map((visitor) -> visitor.ref.label) should eq ["bob"]
-      shorthand.primary.id should eq shorthand.visitors[0].page.id
+      shorthand_execution.visitors.map((visitor) -> visitor.ref.label) should eq ["bob"]
+      shorthand_execution.primary.id should eq shorthand_execution.visitors[0].page.id
 
   context "a scenario passed to a value matcher", ->
     it := subject -> cli "-r", "json", "spec/.fixtures/browser-ir/plan-as-value.spec.civet"
@@ -825,6 +828,7 @@ describe "browser IR", ->
       run.code should eq 1
       failure.failure.message.includes("execution plan") should be true
       failure.failure.message.includes("browser matcher") should be true
+      failure.failure.message.includes("plan-secret") should be false
 
   context "all_of diagnostics", ->
     it := subject ->

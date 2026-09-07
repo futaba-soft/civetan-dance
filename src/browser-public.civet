@@ -9,7 +9,7 @@ export {
   browse, visitor_context
 
   # ── named resources ───────────────────────────────────────────
-  page_ref, frame_ref, response_ref, download_ref, websocket_ref, worker_ref, the_page
+  page_ref, frame_ref, response_ref, request_ref, download_ref, websocket_ref, worker_ref, the_page
 
   # ── targets by role ───────────────────────────────────────────
   button, link, textbox, combobox, searchbox, checkbox, radio, dialog, heading, status, iframe
@@ -61,8 +61,13 @@ export { create_playwright_driver } from "./browser-playwright.civet"
 
 export type {
   DownloadRef, FrameRef, PageRef, RequestRef, ResponseRef, ScreenshotOptions, Visitor,
+  WebSocketRef, WorkerRef,
 } from "./browser-vocabulary.civet"
 # The names a spec's own helpers need: a table of steps, a shared target, a list of
 # expectations. Without them the only way to write one down is surgery on Visitor["does"].
-export type { Action, Expectation, ResourceRef, Scenario, Target } from "./browser-ir.civet"
+export type {
+  Action, Expectation, RawActionBody, RawExpectationBody, ResourceRef, Scenario, Target,
+} from "./browser-ir.civet"
+export type { BrowserDriver, RawBrowserRuntime } from "./browser-driver.civet"
+export type { BrowserDriverRegistrationHandle } from "./browser-composition.civet"
 export type { PlaywrightConfiguration, BrowserName } from "./browser-playwright.civet"

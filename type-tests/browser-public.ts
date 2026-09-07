@@ -26,12 +26,15 @@ import {
   download,
   download_ref,
   page_ref,
+  request_ref,
   resume_time,
   send_request,
   show,
   textbox,
   visit,
   visitor_context,
+  websocket_ref,
+  worker_ref,
   within,
   within_frame,
   within_time,
@@ -47,9 +50,17 @@ import {
   type ResponseRef,
   type RequestRef,
   type DownloadRef,
+  type WebSocketRef,
+  type WorkerRef,
+  type BrowserDriver,
+  type BrowserDriverRegistrationHandle,
+  type RawBrowserRuntime,
+  type RawActionBody,
+  type RawExpectationBody,
 } from '../dist/browser-public.js';
 import type {
   BrowserContextOptions, Download, Frame, LaunchOptions, Page, Request, Response,
+  WebSocket, Worker,
 } from 'playwright';
 
 const save: Target<'strict-one'> = button('Save');
@@ -57,11 +68,15 @@ const receipt: PageRef = page_ref('receipt');
 const payment: FrameRef = frame_ref('payment');
 const response: ResponseRef = response_ref('save response');
 const downloaded: DownloadRef = download_ref('report');
-declare const requested: RequestRef;
+const requested: RequestRef = request_ref('save request');
+const connected: WebSocketRef = websocket_ref('updates');
+const background: WorkerRef = worker_ref('calculator');
 const genericRequest: ResourceRef<Request, 'request'> = requested;
 void response;
 void downloaded;
 void genericRequest;
+void connected;
+void background;
 const popupButton: Target<'strict-one'> = within(receipt, button('Print'));
 const frameField: Target<'strict-one'> = within(payment, textbox('Card number'));
 const descendedField: Target<'strict-one'> = within_frame(iframe({ titled: 'Payment' }), textbox('Card number'));
@@ -134,21 +149,37 @@ declare const nativePage: Page;
 declare const nativeFrame: Frame;
 declare const nativeResponse: Response;
 declare const nativeDownload: Download;
+declare const nativeRequest: Request;
+declare const nativeWebSocket: WebSocket;
+declare const nativeWorker: Worker;
 declare const typedPage: PageRef;
 declare const typedFrame: FrameRef;
 declare const typedResponse: ResponseRef;
 declare const typedDownload: DownloadRef;
-raw_playwright_action('bind typed resources', (runtime) => {
+const reusableRawAction: RawActionBody = (runtime: RawBrowserRuntime) => {
   runtime.bind(typedPage, nativePage);
   runtime.bind(typedFrame, nativeFrame);
   runtime.bind(typedResponse, nativeResponse);
   runtime.bind(typedDownload, nativeDownload);
+  runtime.bind(requested, nativeRequest);
+  runtime.bind(connected, nativeWebSocket);
+  runtime.bind(background, nativeWorker);
   const page: Page = runtime.get(typedPage);
   const frame: Frame = runtime.get(typedFrame);
   const response: Response = runtime.get(typedResponse);
   const download: Download = runtime.get(typedDownload);
-  void page; void frame; void response; void download;
-}, { outputs: [typedPage, typedFrame, typedResponse, typedDownload] });
+  const request: Request = runtime.get(requested);
+  const socket: WebSocket = runtime.get(connected);
+  const worker: Worker = runtime.get(background);
+  void page; void frame; void response; void download; void request; void socket; void worker;
+};
+raw_playwright_action('bind typed resources', reusableRawAction, {
+  outputs: [typedPage, typedFrame, typedResponse, typedDownload, requested, connected, background],
+});
+const reusableRawExpectation: RawExpectationBody = async (_runtime, polarity) => ({
+  pass: polarity === 'positive',
+});
+void reusableRawExpectation;
 
 void scenario;
 void expectations;
@@ -202,7 +233,16 @@ void forbiddenAliasedLaunchTimeout;
 void forbiddenAliasedContextBase;
 void forbiddenTopLevelViewport;
 
-const registeredPlaywright = register_browser_driver(create_playwright_driver(), {
+const typedDriver: BrowserDriver<PlaywrightConfiguration> = create_playwright_driver();
+const customDriver: BrowserDriver<PlaywrightConfiguration> = {
+  contract_version: 5,
+  name: 'custom wrapper',
+  validate_configuration: typedDriver.validate_configuration,
+  start_run(configuration, scope, budget) {
+    return typedDriver.start_run(configuration, scope, budget);
+  },
+};
+const registeredPlaywright: BrowserDriverRegistrationHandle = register_browser_driver(customDriver, {
   browser: 'chromium',
   context_options: { locale: 'ja-JP' },
 });
