@@ -697,7 +697,8 @@ export settle_browser_run := async (
           unless result.pass
             # What it wanted and what it found travel with the failure, because the runner
             # turns exactly those two into the diff a reader reads.
-            compared := "actual" in result or "expected" in result
+            compared := "actual" in result and "expected" in result
+              and comparable(result.expected)
               ? { actual: result.actual, expected: result.expected }
               : undefined
             throw new BrowserExecutorDiagnostic(
@@ -815,6 +816,20 @@ export settle_browser_run := async (
  * that failed, an expectation the backend judged — is an answer, and answers leave nothing
  * running.
  */
+/**
+ * Whether the two sides can be shown side by side.
+ *
+ * A matcher standing in for a value judges its own branch, and the report's diff does not know
+ * that: it would print a field the expectation accepted as a difference. Better no diff than
+ * one that disagrees with the verdict above it.
+ */
+comparable := (value: unknown, depth = 0): boolean =>
+  return true if depth > 6 or not value or typeof value is not "object"
+  return false if typeof (value as { asymmetricMatch?: unknown }).asymmetricMatch is "function"
+  for held of Object.values value as Record<string, unknown>
+    return false unless comparable held, depth + 1
+  true
+
 gave_up := (error: unknown, depth = 0): boolean =>
   return false if depth > 4 or not error or (typeof error is not "object")
   return true if (error as { abandoned?: unknown }).abandoned is true

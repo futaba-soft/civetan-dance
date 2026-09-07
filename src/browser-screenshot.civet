@@ -19,8 +19,14 @@ export interface Pixels
 
 PNG_SIGNATURE := [137, 80, 78, 71, 13, 10, 26, 10]
 
-/** The four chunks PNG says a reader must understand. Anything else critical, it must refuse. */
-CRITICAL := new Set ["IHDR", "PLTE", "IDAT", "IEND"]
+/**
+ * The critical chunks this reads, plus the one it may skip.
+ *
+ * A palette is critical, and legal beside truecolour as a suggestion a reader may ignore —
+ * which this does, since it refuses the colour type that would need one. Any other critical
+ * chunk is one a reader must understand, so not understanding it means refusing the file.
+ */
+SKIPPABLE := new Set ["PLTE"]
 
 crc_table := (): Uint32Array =>
   table := new Uint32Array 256
@@ -91,9 +97,9 @@ export decode_png := (bytes: Uint8Array): Pixels =>
     else if kind is "IEND"
       end_seen = true
       break
-    else if CRITICAL.has(kind) or kind.charCodeAt(0) < 97
-      # Critical means a reader that does not understand it must not pretend to.
-      throw new Error `this comparison does not read the ${kind} a PNG chunk it must understand`
+    else if kind.charCodeAt(0) < 97 and not SKIPPABLE.has kind
+      # Uppercase means critical: a reader that does not understand it must not pretend to.
+      throw new Error `this PNG has a ${kind} chunk, which this comparison cannot read past`
     at += 12 + length
   throw new Error "this PNG has no IHDR" unless header_seen
   throw new Error "this PNG has no image data" unless data_seen

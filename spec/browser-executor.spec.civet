@@ -1798,3 +1798,26 @@ describe "a JSON body asserted with the core's matchers", ->
   it "judges a field by its matcher, wherever it sits", (out: any) ->
     out.matched.pass should eq true
     out.refused.pass should eq false
+
+# A matcher standing in for a value judges its own branch, and a diff does not know that: it
+# would print a field the expectation accepted as a difference. No diff beats one that
+# disagrees with the verdict above it.
+describe "a failure whose expected side holds a matcher", ->
+  it := subject async ->
+    visitor := visitor_plan "Alice"
+    expected := raw_playwright_expectation "compare the body", ->
+      { pass: false, actual: { id: 7, name: "Alice" }, expected: { id: any(Number), name: "Bob" } }
+    fake := create_fake_browser_driver()
+    execution := create_case_execution 1_000
+    completion := await run_with_execution execution, ->
+      execution.run_attempt { ordinal: 96, retry: 0 }, (attempt) ->
+        execute_browser_matcher(
+          (-> scenario [visitor], visitor.page, []), expected, fake, attempt, "positive"
+        )
+    await execution.run.close()
+    (completion.outcome as any).value
+
+  it "offers no pair to diff", (result: any) ->
+    result.pass should eq false
+    ("expected" in result) should eq false
+    ("actual" in result) should eq false
