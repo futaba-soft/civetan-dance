@@ -1064,21 +1064,21 @@ attempt_driver := (
     # that could still be photographed.
     return { attachments } if closed
     root := settings.artifacts ?? "node_modules/.cache/civetan/browser"
-    artifact_path := (name: string): string =>
+    artifact_path := (name: string, role?: BrowserAttachment["role"]): string =>
       browser_artifact_path root, {
         # Relative, so an artifact path names a spec rather than the machine that ran it.
         file: relative(process.cwd(), artifact_owner.file)
         path: artifact_owner.path
         retry: attempt.identity.retry, attempt: attempt.identity.ordinal
         ordinal: ordinal++, project: attempt.identity.project
-      }, name
+      }, name, role
     failed := reason is not "passed"
     if failed
       try
-        path := artifact_path "failure.png"
+        path := artifact_path "page.png", "failure"
         await mkdir dirname(path), recursive: true
         await primary.screenshot { path }
-        attachments.push { kind: "screenshot", path, mime: "image/png" }
+        attachments.push { kind: "screenshot", role: "failure", path, mime: "image/png" }
       catch
         # A screenshot that cannot be taken is not the failure being reported.
       if (settings.aria_snapshot ?? "on-failure") is not "off"

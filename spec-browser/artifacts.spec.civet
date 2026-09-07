@@ -61,15 +61,19 @@ describe "Playwright failure artifacts", ->
 
     it "keeps the diagnostics inside the artifact root", (result) ->
       result.action_failed should eq true
+      screenshots := result.attachments.filter (attachment) -> attachment.kind is "screenshot"
       traces := result.attachments.filter (attachment) -> attachment.kind is "trace"
       snapshots := result.attachments.filter (attachment) -> attachment.kind is "aria-snapshot"
+      screenshots.map((attachment) -> attachment.role) should eq ["failure"]
+      traces.map((attachment) -> attachment.role) should eq [undefined, undefined]
+      snapshots.map((attachment) -> attachment.role) should eq [undefined]
       traces.length should eq 2
       new Set(traces.map((attachment) -> attachment.path)).size should eq 2
       traces.some((attachment) -> attachment.path.includes "Alice") should eq true
       traces.some((attachment) -> attachment.path.includes "Bob") should eq true
       snapshots.length should eq 1
       readFileSync(snapshots.0.path, "utf8") should include '- button "Save"'
-      for attachment of [...traces, ...snapshots]
+      for attachment of [...screenshots, ...traces, ...snapshots]
         existsSync(attachment.path) should eq true
         (statSync(attachment.path).size > 0) should eq true
       for attachment of result.attachments

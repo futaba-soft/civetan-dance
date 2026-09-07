@@ -6,7 +6,7 @@ import type {
   CaptureResponseFilter, EventObservation, HandlerAction, ResourceKind,
   ResourceRef, StateObservation, RuntimeMutationAction, StreamObservation, Target, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
-import { matches_url } from "./browser-ir.civet"
+import { matches_url, url_for_description } from "./browser-ir.civet"
 import type {
   AttemptScope, Cleanup, CleanupMetadata, CleanupRegistration, CleanupScope, Deadline,
   OperationBudget, RunScope as ExecutionRunScope, SharedAllocation,
@@ -228,6 +228,8 @@ export type ResourceReadResult<Q extends ResourceRead> =
 export interface ComputedBrowserRuntime
   read_resource<Q extends ResourceRead>(query: Q): Promise<ResourceReadResult<Q>>
   screenshot(target?: Target): Promise<Uint8Array>
+  /** Register civetan-owned evidence produced while judging this exact expectation. */
+  attach(attachment: BrowserAttachment): void
 
 export resource_read_key := (query: ResourceRead): string =>
   unless query and typeof query is "object"
@@ -253,6 +255,8 @@ export interface RawRuntimeOptions
 
 export interface BrowserAttachment
   readonly kind: "screenshot" | "trace" | "video" | "download" | "log" | "aria-snapshot"
+  readonly role?: "expected" | "actual" | "diff" | "failure"
+  readonly name?: string
   readonly path: string
   readonly mime?: string
 
@@ -270,7 +274,7 @@ export interface BrowserArtifactIdentity
   readonly project?: string
 
 safe_artifact_part := (value: string): string =>
-  readable .= value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
+  readable .= url_for_description(value).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
   readable ||= "unnamed"
   readable.slice 0, 40
 
@@ -282,7 +286,8 @@ artifact_hash := (value: string): string =>
  * Backends use this before writing so an untrusted download name can never select a directory.
  */
 export browser_artifact_path := (
-  root: string, identity: BrowserArtifactIdentity, name: string
+  root: string, identity: BrowserArtifactIdentity, name: string,
+  role?: BrowserAttachment["role"]
 ): string =>
   unless root
     throw new Error "browser artifact root must not be empty"
@@ -293,6 +298,9 @@ export browser_artifact_path := (
   if not name or name is "." or name is ".." or name.includes("/") or name.includes("\\") or
       name.includes("\0")
     throw new Error `browser artifact name must be one path segment: ${JSON.stringify name}`
+  if role is not undefined and
+      not ["expected", "actual", "diff", "failure"].includes role
+    throw new Error `unknown browser artifact role: ${JSON.stringify role}`
   root_path := resolve root
   # One readable segment per thing a reader would look for, and a hash only where two of them
   # could collide after being made safe for a filesystem. The default project adds no segment:
@@ -306,7 +314,7 @@ export browser_artifact_path := (
   # The retry leads, because a case tried twice writes twice and the second must not land on
   # the evidence of the first.
   candidate := join root_path, ...segments,
-    `${identity.retry}-${identity.attempt}-${identity.ordinal}-${name}`
+    `${identity.retry}-${identity.attempt}-${identity.ordinal}-${role ? `${role}-` : ""}${name}`
   below := relative root_path, candidate
   if not below or below is ".." or below.startsWith(`..${sep}`) or isAbsolute below
     throw new Error "browser artifact path escaped its artifact root"

@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync
 import { basename, dirname, join, resolve } from "node:path"
 import { inflateSync } from "node:zlib"
 import { createHash } from "node:crypto"
+import { url_for_description } from "./browser-ir.civet"
 
 export interface Pixels
   readonly width: number
@@ -226,7 +227,7 @@ export interface BaselineIdentity
   readonly platform: string
 
 safe := (value: string): string =>
-  cleaned := value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
+  cleaned := url_for_description(value).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
   (cleaned or "unnamed").slice 0, 60
 
 baseline_hash := (value: string): string =>
@@ -240,7 +241,8 @@ baseline_hash := (value: string): string =>
  */
 # Readable, then a hash of what it was made from. `a/b` and `a b` read the same once a
 # filesystem has had them, and two pictures answering to one file is worse than a long name.
-keyed := (value: string): string => `${safe value}-${baseline_hash value}`
+keyed := (value: string): string =>
+  `${safe value}-${baseline_hash value}`
 
 export baseline_path := (identity: BaselineIdentity): string =>
   parts := [keyed(identity.name), identity.project ? keyed(identity.project) : "", identity.platform]

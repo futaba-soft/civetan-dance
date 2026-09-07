@@ -40,6 +40,8 @@ export interface BrowserStepRecord
 
 export interface BrowserAttachment
   readonly kind: "screenshot" | "trace" | "video" | "download" | "log" | "aria-snapshot"
+  readonly role?: "expected" | "actual" | "diff" | "failure"
+  readonly name?: string
   /** Relative to the working directory. */
   readonly path: string
   readonly mime?: string
@@ -268,7 +270,9 @@ browser_attachment_ok := (v: unknown): boolean =>
   return false unless v and typeof v is "object"
   attachment := v as BrowserAttachment
   one_of(["screenshot", "trace", "video", "download", "log", "aria-snapshot"])(attachment.kind) and
-    str(attachment.path) and (attachment.mime is undefined or str attachment.mime)
+    (attachment.role is undefined or one_of(["expected", "actual", "diff", "failure"])(attachment.role)) and
+    (attachment.name is undefined or str attachment.name) and str(attachment.path) and
+    (attachment.mime is undefined or str attachment.mime)
 
 browser_ok := (v: unknown): boolean =>
   return true if v is undefined
@@ -471,8 +475,13 @@ export documentation := (out: Out, style: Style): Reporter =>
       if browser.attachments.length
         out.line `${p}  Artifacts`
         for attachment of browser.attachments
-          # Wide enough for the longest kind, so the paths line up under each other.
-          out.line `${p}    ${attachment.kind.padEnd 13}  ${attachment.path}`
+          if attachment.role or attachment.name
+            meaning := `${attachment.role ? `${attachment.role} ` : ""}${attachment.kind}` +
+              (attachment.name ? ` ${JSON.stringify attachment.name}` : "")
+            out.line `${p}    ${meaning}  ${attachment.path}`
+          else
+            # Wide enough for the longest kind, so legacy role-less paths line up.
+            out.line `${p}    ${attachment.kind.padEnd 13}  ${attachment.path}`
     # The `Then` label names the line the assertion was written on. A browser story has already
     # said `Then` about the expectations themselves, and two of the same word next to each other
     # naming different things is worse than not repeating the source line, which the location

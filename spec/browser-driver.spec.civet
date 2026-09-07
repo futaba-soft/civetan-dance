@@ -413,6 +413,7 @@ describe "Playwright resource ownership without launching a browser", ->
   context "failure artifact identity", ->
     it := subject async ->
       paths: string[] := []
+      evidence: [string, string | undefined][] := []
       run_case := async (ordinal: number, name: string) ->
         owned := resource_set ["close"]
         owned.browser.newContext = async ->
@@ -426,25 +427,35 @@ describe "Playwright resource ownership without launching a browser", ->
           context
         set_case "spec/workers/a.spec.civet", [name]
         driver := create_playwright_run_driver owned.browser, {}, {
-          trace: "off", aria_snapshot: "off", artifacts: "/tmp/civetan-artifact-identity"
+          trace: "on", aria_snapshot: "on-failure", artifacts: "/tmp/civetan-artifact-identity"
         }
         execution := create_case_execution 1_000
         visitor := visitor_plan name
+        allocation: any .= undefined
         await execution.run_attempt { ordinal, retry: 0 }, async (scope) ->
-          allocation := await allocate_browser_attempt driver, [visitor], visitor.page, scope
+          allocation = await allocate_browser_attempt driver, [visitor], visitor.page, scope
           allocation.settled "failed"
           return
+        evidence.push ...allocation.attachments.map((attachment: any) ->
+          [attachment.kind, attachment.role] as [string, string | undefined]
+        )
       await run_case 7, "case one"
       await run_case 8, "case two"
-      paths
+      { paths, evidence }
 
-    it "uses the case path and attempt ordinal instead of one fixed browser/attempt path", (paths) ->
+    it "uses the case path and attempt ordinal instead of one fixed browser/attempt path", ({ paths }) ->
       paths.length should eq 2
       (paths.0 is not paths.1) should eq true
       paths.0 should include "case-one"
-      paths.0 should include "/0-7-0-failure.png"
+      paths.0 should include "/0-7-0-failure-page.png"
       paths.1 should include "case-two"
-      paths.1 should include "/0-8-0-failure.png"
+      paths.1 should include "/0-8-0-failure-page.png"
+
+    it "calls only the post-failure page picture failure, never actual", ({ evidence }) ->
+      evidence should eq [
+        ["screenshot", "failure"], ["aria-snapshot", undefined], ["trace", undefined]
+        ["screenshot", "failure"], ["aria-snapshot", undefined], ["trace", undefined]
+      ]
 
   context "Playwright run invalidation", ->
     it := subject async ->
@@ -949,7 +960,7 @@ describe "browser driver lifecycle", ->
   context "a failed final outcome", ->
     it := subject async ->
       fake := create_fake_browser_driver {
-        artifacts: [{ kind: "screenshot", path: "failed.png" }]
+        artifacts: [{ kind: "screenshot", role: "failure", name: "primary page", path: "failed.png" }]
       }
       execution := create_case_execution 1_000
       run := await fake.start_run {}, execution.run, execution.deadline.budget()
@@ -959,11 +970,14 @@ describe "browser driver lifecycle", ->
         allocation.settled "failed"
         return
       await execution.run.close()
-      { completion, reasons: fake.artifact_reasons }
+      { completion, reasons: fake.artifact_reasons, transcript: fake.transcript }
 
     it "collects the failure screenshot with a failed reason", (result: any) ->
       result.completion.cleanup_failures should eq []
       result.reasons should eq ["failed"]
+      result.transcript.find((entry: any) -> entry.op is "artifact") should eq {
+        op: "artifact", kind: "screenshot", role: "failure", name: "primary page"
+      }
 
   context "normal cleanup", ->
     it := subject async ->
