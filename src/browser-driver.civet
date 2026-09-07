@@ -1,6 +1,7 @@
 import type { Awaitable } from "./matcher.civet"
-import { createHash } from "node:crypto"
-import { isAbsolute, join, relative, resolve, sep } from "node:path"
+import { createHash, randomUUID } from "node:crypto"
+import { mkdir, rename, rm, writeFile } from "node:fs/promises"
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import type {
   AtomicCommand, BrowserURLPattern, CaptureAction, CaptureDownloadFilter, CapturePopupFilter,
   CaptureResponseFilter, EventObservation, HandlerAction, ResourceKind,
@@ -14,9 +15,10 @@ import type {
 import {
   await_owned_allocation, create_shared_allocation,
 } from "./execution.civet"
+import { recording_for } from "./snapshot.civet"
 
 /** Internal browser backend contract. It is versioned even though it is not a package export. */
-export BROWSER_DRIVER_CONTRACT_VERSION := 3 as const
+export BROWSER_DRIVER_CONTRACT_VERSION := 4 as const
 
 export type BrowserRunConfiguration = object
 
@@ -30,16 +32,19 @@ export DEFAULT_BROWSER_RUN_CONFIGURATION: BrowserRunConfiguration := Object.free
 export type RunScope = ExecutionRunScope
 
 export interface BrowserDriver<Configuration extends BrowserRunConfiguration = BrowserRunConfiguration>
-  readonly contract_version: 3
+  readonly contract_version: 4
   readonly name: string
   readonly validate_configuration: BrowserConfigurationValidation["validate_configuration"]
   start_run(configuration: Configuration, scope: RunScope,
             budget: OperationBudget): Promise<BrowserRunDriver>
 
 export interface BrowserRunDriver
+  /** Shared by backend artifacts and computed expectation evidence for this configuration. */
+  readonly artifact_root?: string
   start_attempt(visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
                 attempt: AttemptScope,
-                registry: ResourceRegistry, budget: OperationBudget): Promise<BrowserAttemptDriver>
+                registry: ResourceRegistry, budget: OperationBudget,
+                artifacts?: BrowserArtifactSink): Promise<BrowserAttemptDriver>
   invalidate(reason: unknown): Awaitable<void>
   /** Concurrent and later calls share one Promise outcome and one underlying close effect. */
   close(): Promise<void>
@@ -228,8 +233,8 @@ export type ResourceReadResult<Q extends ResourceRead> =
 export interface ComputedBrowserRuntime
   read_resource<Q extends ResourceRead>(query: Q): Promise<ResourceReadResult<Q>>
   screenshot(target?: Target): Promise<Uint8Array>
-  /** Register civetan-owned evidence produced while judging this exact expectation. */
-  attach(attachment: BrowserAttachment): void
+  /** Persist or reference civetan-owned evidence produced while judging this expectation. */
+  attach(evidence: BrowserComputedEvidence): Promise<void>
 
 export resource_read_key := (query: ResourceRead): string =>
   unless query and typeof query is "object"
@@ -273,13 +278,61 @@ export interface BrowserArtifactIdentity
   readonly ordinal: number
   readonly project?: string
 
+export type BrowserComputedEvidence =
+  | {
+      readonly kind: BrowserAttachment["kind"]
+      readonly role: "expected"
+      readonly name?: string
+      /** The baseline itself. It is referenced in place and never copied under artifacts. */
+      readonly baseline: string
+      readonly mime?: string
+    }
+  | {
+      readonly kind: BrowserAttachment["kind"]
+      readonly role: "actual" | "diff" | "failure"
+      readonly name?: string
+      /** One safe filename segment; matcher prose belongs in `name`, not here. */
+      readonly file: string
+      readonly bytes: Uint8Array
+      readonly mime?: string
+    }
+
+export interface BrowserArtifactWrite
+  readonly kind: BrowserAttachment["kind"]
+  readonly role?: Exclude<BrowserAttachment["role"], "expected">
+  readonly name?: string
+  readonly file: string
+  readonly bytes: Uint8Array
+  readonly mime?: string
+
+export interface BrowserArtifactReservation
+  readonly kind: BrowserAttachment["kind"]
+  readonly role?: Exclude<BrowserAttachment["role"], "expected">
+  readonly name?: string
+  readonly file: string
+  readonly mime?: string
+
+export interface BrowserArtifactSink
+  /** Allocate and atomically write bytes below the configured artifact root. */
+  write(evidence: BrowserArtifactWrite): Promise<BrowserAttachment>
+  /** Allocate a path for an API, such as Playwright tracing, that must write it itself. */
+  reserve(evidence: BrowserArtifactReservation): BrowserAttachment
+  /** Register the baseline itself, refusing an `expected` path below the artifact root. */
+  reference(evidence: Extract<BrowserComputedEvidence, { readonly role: "expected" }>): BrowserAttachment
+
+export DEFAULT_BROWSER_ARTIFACT_ROOT := "node_modules/.cache/civetan/browser"
+
 safe_artifact_part := (value: string): string =>
-  readable .= url_for_description(value).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
+  readable .= value.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "")
   readable ||= "unnamed"
   readable.slice 0, 40
 
 artifact_hash := (value: string): string =>
-  createHash("sha256").update(value).digest("hex").slice 0, 8
+  createHash("sha256").update(value).digest("hex").slice 0, 24
+
+artifact_key := (value: string): string =>
+  public_value := url_for_description value
+  `${safe_artifact_part public_value}-${artifact_hash public_value}`
 
 /**
  * Reserve a deterministic, collision-resistant artifact name without touching the filesystem.
@@ -305,11 +358,12 @@ export browser_artifact_path := (
   # One readable segment per thing a reader would look for, and a hash only where two of them
   # could collide after being made safe for a filesystem. The default project adds no segment:
   # a path is read far more often than a matrix is run.
-  file_key := `${safe_artifact_part identity.file}-${artifact_hash identity.file}`
-  joined_path := identity.path.join "-"
-  path_key := `${safe_artifact_part joined_path}-${artifact_hash JSON.stringify identity.path}`
+  file_key := artifact_key identity.file
+  public_path := identity.path.map url_for_description
+  joined_path := public_path.join "-"
+  path_key := `${safe_artifact_part joined_path}-${artifact_hash JSON.stringify public_path}`
   segments := identity.project
-    ? [file_key, path_key, `${safe_artifact_part identity.project}-${artifact_hash identity.project}`]
+    ? [file_key, path_key, artifact_key(identity.project)]
     : [file_key, path_key]
   # The retry leads, because a case tried twice writes twice and the second must not land on
   # the evidence of the first.
@@ -320,6 +374,76 @@ export browser_artifact_path := (
     throw new Error "browser artifact path escaped its artifact root"
   # Reporter paths are stable, publishable cwd-relative paths on every platform.
   relative(process.cwd(), candidate).split(sep).join "/"
+
+inside_root := (root: string, candidate: string): boolean =>
+  below := relative resolve(root), resolve(candidate)
+  not (below is ".." or below.startsWith(`..${sep}`) or isAbsolute below)
+
+/** One attempt-wide allocator shared by matcher evidence and backend diagnostics. */
+export create_browser_artifact_sink := (
+  root: string, identity: Omit<BrowserArtifactIdentity, "ordinal">
+): BrowserArtifactSink =>
+  unless root
+    throw new Error "browser artifact root must not be empty"
+  next_ordinal .= 0
+  reserve := (evidence: BrowserArtifactReservation): BrowserAttachment =>
+    if (evidence as { readonly role?: BrowserAttachment["role"] }).role is "expected"
+      throw new Error "expected browser evidence must reference its baseline outside the artifact root"
+    path := browser_artifact_path root, { ...identity, ordinal: next_ordinal++ },
+      evidence.file, evidence.role
+    Object.freeze {
+      kind: evidence.kind
+      ...(evidence.role ? { role: evidence.role } : {})
+      ...(evidence.name is undefined ? {} : { name: evidence.name })
+      path
+      ...(evidence.mime is undefined ? {} : { mime: evidence.mime })
+    } as BrowserAttachment
+  write := async (evidence: BrowserArtifactWrite): Promise<BrowserAttachment> =>
+    unless evidence.bytes instanceof Uint8Array
+      throw new Error "browser artifact bytes must be a Uint8Array"
+    if "path" in evidence or "baseline" in evidence
+      throw new Error "produced browser evidence accepts bytes, not a completed path"
+    # Snapshot before the first await, so a matcher cannot mutate evidence after registration.
+    bytes := Uint8Array.from evidence.bytes
+    attachment := reserve evidence
+    destination := resolve attachment.path
+    await mkdir dirname(destination), recursive: true
+    # Publish only a complete file. The random, exclusive temporary name also keeps workers
+    # from sharing partial writes if a caller accidentally duplicates an attempt identity.
+    temporary := join dirname(destination),
+      `.${basename(destination)}.${process.pid}.${randomUUID()}.tmp`
+    try
+      await writeFile temporary, bytes, flag: "wx"
+      await rename temporary, destination
+    catch error
+      await rm temporary, force: true
+      throw error
+    attachment
+  reference := (
+    evidence: Extract<BrowserComputedEvidence, { readonly role: "expected" }>
+  ): BrowserAttachment =>
+    unless evidence.baseline
+      throw new Error "expected browser evidence needs its baseline path"
+    if "bytes" in evidence or "file" in evidence or "path" in evidence
+      throw new Error "expected browser evidence must reference its baseline, not copied bytes"
+    if inside_root root, evidence.baseline
+      throw new Error "expected browser evidence must reference its baseline outside the artifact root"
+    Object.freeze {
+      kind: evidence.kind, role: "expected", path: evidence.baseline
+      ...(evidence.name is undefined ? {} : { name: evidence.name })
+      ...(evidence.mime is undefined ? {} : { mime: evidence.mime })
+    } as BrowserAttachment
+  { write, reserve, reference }
+
+export create_attempt_artifact_sink := (
+  root: string, attempt: AttemptScope
+): BrowserArtifactSink =>
+  owner := recording_for()
+  create_browser_artifact_sink root, {
+    file: relative(process.cwd(), owner.file), path: owner.path
+    retry: attempt.identity.retry, attempt: attempt.identity.ordinal
+    project: attempt.identity.project ?? owner.project
+  }
 
 export interface AttemptArtifacts
   readonly attachments: readonly BrowserAttachment[]
@@ -384,6 +508,7 @@ export interface ResourceAlias
 export interface BrowserAttemptAllocation
   readonly driver: BrowserAttemptDriver
   readonly registry: ResourceRegistry
+  readonly artifacts: BrowserArtifactSink
   /** Filled by attempt cleanup before run_attempt resolves. */
   readonly attachments: readonly BrowserAttachment[]
   settled(outcome: "passed" | "failed"): void
@@ -542,13 +667,16 @@ export allocate_browser_attempt := async (
   defer_initial_bindings = false
 ): Promise<BrowserAttemptAllocation> =>
   budget := allocation_budget ?? attempt.deadline.budget(local_limit_ms)
+  artifacts := create_attempt_artifact_sink(
+    run.artifact_root ?? DEFAULT_BROWSER_ARTIFACT_ROOT, attempt
+  )
   registry := create_resource_registry(expected, aliases, {
     defer_bindings: defer_initial_bindings, now: budget.now
   }) as ManagedResourceRegistry
   driver: BrowserAttemptDriver .= undefined as unknown as BrowserAttemptDriver
   try
     driver = await await_owned_allocation attempt, budget, "start browser attempt",
-      (=> run.start_attempt visitors, primary, attempt, registry, budget),
+      (=> run.start_attempt visitors, primary, attempt, registry, budget, artifacts),
       (async (late) => await late.close())
   catch error
     registry[REGISTRY_DISPOSE]()
@@ -565,4 +693,4 @@ export allocate_browser_attempt := async (
   settled := (final_outcome: "passed" | "failed"): void =>
     outcome = final_outcome
     return
-  { driver, registry, attachments, settled }
+  { driver, registry, artifacts, attachments, settled }

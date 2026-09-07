@@ -474,7 +474,7 @@ When
 Then
   - remaining expectations were not judged
 Artifacts
-  failure screenshot  node_modules/.cache/civetan/browser/…/0-0-0-failure-failure.png
+  failure screenshot "primary page"  node_modules/.cache/civetan/browser/…/0-0-0-failure-page.png
 ```
 
 `When` lists the actions in the order they ran. `Then` lists the observations that were armed
@@ -521,16 +521,26 @@ reported as the matcher's `actual`. Traces and ARIA snapshots normally have no r
 are neither side of a matcher comparison.
 
 Civetan-owned computed expectations can register such evidence through their narrow internal
-runtime. Registrations from concurrent expectations are merged into the attempt in expectation
-source order, before backend-collected attempt artifacts. `raw_playwright_expectation` deliberately
-does not receive this attachment sink. Raw code can inspect Playwright and return a verdict, but it
-cannot make an author-selected callback look like canonical evidence with civetan-owned
-provenance.
+runtime. For `actual`, `diff`, and `failure`, that boundary accepts bytes and writes them atomically
+below the configured artifact root; it does not accept a caller-completed path. For `expected`, it
+accepts the baseline path and references that file in place, refusing a supposed baseline below
+the artifact root. One attempt-wide allocator gives concurrent expectations and backend-collected
+artifacts distinct ordinals. Registrations from concurrent expectations are merged into the
+attempt in expectation source order, before backend-collected attempt artifacts.
+`raw_playwright_expectation` deliberately does not receive this attachment sink. Raw code can
+inspect Playwright and return a verdict, but it cannot make an author-selected callback look like
+canonical evidence with civetan-owned provenance.
 
-Generated baseline and artifact path components follow the same secrecy rule as generated URL
-descriptions: URL username and password are removed, while query text is retained. This does not
-redact source excerpts, trace contents, or tokens in a query. Treat those as sensitive when a
-report or trace may be shared.
+Generated readable baseline components and complete artifact path components, including generated
+trace filenames, follow the same secrecy rule as generated URL descriptions: URL username and
+password are removed, while query text is retained. Both the readable artifact component and its
+adjacent hash use the userinfo-free value.
+
+Strings written by the user are a different boundary. Case `name`, `full`, and `path`, project
+names, `match_screenshot` names, and `source.text` appear in JSON and documentation output exactly
+as written. Civetan does not guess which parts of those strings are secret: changing case identity
+would also change `--grep` behavior and snapshot keys. Trace contents and query tokens are likewise
+not redacted. Treat user-authored names, reports, and traces as sensitive when they may be shared.
 
 ## Deadlines
 

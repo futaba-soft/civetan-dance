@@ -90,9 +90,18 @@ artifact set. `role` describes what the attachment proves:
   screenshot. It is not the matcher's `actual` and must not be interpreted as one.
 
 Trace and ARIA attachments do not pretend to be comparison operands and therefore normally omit
-`role`. Civetan-generated readable path components remove URL userinfo but retain query text, by
-the same rule as generated step descriptions. Source excerpts, trace content, and query tokens are
-not redacted.
+`role`. Civetan-generated artifact path components remove URL userinfo before both readable text
+and hashing, but retain query text. Generated trace filenames use the same rule.
+
+User-authored strings are not URL-redacted. In particular, case `name`, `full`, and `path`, project
+names, screenshot matcher names, and `source.text` are emitted exactly as written. Case identity,
+`--grep`, and snapshot keys depend on that boundary. Trace content and query tokens are also not
+redacted.
+
+The internal evidence sink enforces role placement before an attachment reaches this payload:
+`expected` references its baseline outside the artifact root, while bytes for `actual`, `diff`, and
+`failure` are written below that root. This hardening does not increment schema 9 because the
+serialized `BrowserAttachment` shape and meaning are unchanged.
 
 S7 does not increment the event schema: `role` and `name` are optional fields inside the already
 additive `failure.browser` payload, which schema-9 consumers are explicitly allowed to ignore.

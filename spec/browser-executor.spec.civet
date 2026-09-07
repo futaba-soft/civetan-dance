@@ -1,4 +1,7 @@
 import { any, describe, context, subject, should, eq, include, refuses_negation } from "#civetan"
+import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve, sep } from "node:path"
 import {
   atomic_action, capture_action, computed_expectation, event_observation, expectation, from_binding_window,
   all_of, continuous_window,
@@ -580,62 +583,89 @@ describe "browser executor", ->
 
     context "when canonical computation registers evidence", ->
       it := subject async ->
+        root := mkdtempSync join(tmpdir(), "civetan-computed-evidence-")
         visitor := visitor_plan "Alice"
         expected := computed_expectation "compare recorded evidence", (runtime) ->
-          runtime.attach {
+          bytes := Uint8Array.from [1, 2, 3]
+          writing := runtime.attach {
             kind: "screenshot", role: "actual", name: "checkout"
-            path: ".civetan/artifacts/checkout-actual.png", mime: "image/png"
+            file: "page.png", bytes, mime: "image/png"
           }
+          bytes[0] = 9
+          await writing
           { pass: false, detail: "checkout changed" }
         fake := create_fake_browser_driver()
         execution := create_case_execution 1_000
-        completion := await run_with_execution execution, ->
-          execution.run_attempt { ordinal: 109, retry: 0 }, (attempt) ->
-            execute_browser_matcher(
-              (-> scenario [visitor], visitor.page, []), expected, fake, attempt
-            )
-        await execution.run.close()
-        (completion.outcome as any).value
+        try
+          completion := await run_with_execution execution, ->
+            execution.run_attempt { ordinal: 109, retry: 0 }, (attempt) ->
+              execute_browser_matcher(
+                (-> scenario [visitor], visitor.page, []), expected, fake, attempt,
+                "positive", { artifacts: root }
+              )
+          await execution.run.close()
+          result := (completion.outcome as any).value
+          attachment := result.attachments.0
+          { result, attachment, bytes: [...readFileSync attachment.path], root }
+        finally
+          rmSync root, { recursive: true, force: true }
 
-      it "keeps the exact matcher attachment on the failed attempt", (result: any) ->
-        result.pass should eq false
-        result.attachments should eq [{
-          kind: "screenshot", role: "actual", name: "checkout"
-          path: ".civetan/artifacts/checkout-actual.png", mime: "image/png"
-        }]
+      it "writes actual bytes below the configured root and registers that evidence", (out: any) ->
+        out.result.pass should eq false
+        out.attachment.kind should eq "screenshot"
+        out.attachment.role should eq "actual"
+        out.attachment.name should eq "checkout"
+        out.attachment.mime should eq "image/png"
+        resolve(out.attachment.path).startsWith(`${resolve(out.root)}${sep}`) should eq true
+        out.attachment.path should include "0-109-0-actual-page.png"
+        out.bytes should eq [1, 2, 3]
 
     context "when concurrent computations and the backend register evidence", ->
       it := subject async ->
+        root := mkdtempSync join(tmpdir(), "civetan-concurrent-evidence-")
         visitor := visitor_plan "Alice"
-        first_attachment: any := {
-          kind: "screenshot", role: "expected", name: "first", path: "first.png"
-        }
         first := computed_expectation "first comparison", (runtime) ->
           await new Promise<void> (resolve) -> setTimeout resolve, 10
-          runtime.attach first_attachment
-          first_attachment.path = "changed-after-registration.png"
+          await runtime.attach {
+            kind: "screenshot", role: "actual", name: "first"
+            file: "page.png", bytes: Uint8Array.from([1])
+          }
           { pass: true }
         second := computed_expectation "second comparison", (runtime) ->
-          runtime.attach { kind: "screenshot", role: "diff", name: "second", path: "second.png" }
+          await runtime.attach {
+            kind: "screenshot", role: "actual", name: "second"
+            file: "page.png", bytes: Uint8Array.from([2])
+          }
           { pass: false, detail: "second changed" }
         fake := create_fake_browser_driver {
           artifacts: [{ kind: "screenshot", role: "failure", path: "failure.png" }]
         }
         execution := create_case_execution 1_000
-        completion := await run_with_execution execution, ->
-          execution.run_attempt { ordinal: 110, retry: 0 }, (attempt) ->
-            execute_browser_matcher(
-              (-> scenario [visitor], visitor.page, []), all_of(first, second), fake, attempt
-            )
-        await execution.run.close()
-        (completion.outcome as any).value
+        try
+          completion := await run_with_execution execution, ->
+            execution.run_attempt { ordinal: 110, retry: 0 }, (attempt) ->
+              execute_browser_matcher(
+                (-> scenario [visitor], visitor.page, []), all_of(first, second), fake, attempt,
+                "positive", { artifacts: root }
+              )
+          await execution.run.close()
+          result := (completion.outcome as any).value
+          matcher_attachments := result.attachments.slice 0, 2
+          { result, matcher_attachments,
+            contents: matcher_attachments.map((attachment: any) -> [...readFileSync attachment.path]) }
+        finally
+          rmSync root, { recursive: true, force: true }
 
-      it "keeps matcher source order, snapshots registration, and appends collected artifacts", (result: any) ->
-        result.attachments.map((attachment: any) -> [attachment.role, attachment.path]) should eq [
-          ["expected", "first.png"]
-          ["diff", "second.png"]
-          ["failure", "failure.png"]
-        ]
+      it "shares collision-free ordinals while merging attachments in source order", (out: any) ->
+        paths := out.matcher_attachments.map((attachment: any) -> attachment.path)
+        (paths.0 is paths.1) should eq false
+        paths.0 should include "0-110-1-actual-page.png"
+        paths.1 should include "0-110-0-actual-page.png"
+        out.matcher_attachments.map((attachment: any) -> attachment.name) should eq ["first", "second"]
+        out.contents should eq [[1], [2]]
+        out.result.attachments.-1 should eq {
+          kind: "screenshot", role: "failure", path: "failure.png"
+        }
 
   context "a canonical screenshot step", ->
     it := subject async ->

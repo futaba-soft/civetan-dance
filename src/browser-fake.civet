@@ -10,10 +10,12 @@ import {
   execution_if_any, is_execution_deadline_reached, type AttemptScope, type OperationBudget,
 } from "./execution.civet"
 import {
-  BROWSER_DRIVER_CONTRACT_VERSION, BrowserDriverDiagnostic, browser_capture_matches,
+  BROWSER_DRIVER_CONTRACT_VERSION, DEFAULT_BROWSER_ARTIFACT_ROOT,
+  BrowserDriverDiagnostic, browser_capture_matches,
   browser_query_matches, ensure_strict_one_cardinality, identify_browser_resource,
   resource_read_key,
-  type ArmedCapture, type ArmedDialog, type ArmedObserver, type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
+  type ArmedCapture, type ArmedDialog, type ArmedObserver, type BrowserArtifactSink,
+  type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
   type DriverAssertionResult, type RawRuntimeOptions, type ResolvedTarget, type ResourceRead,
   type ResourceReadResult, type ResourceRegistry,
@@ -326,10 +328,12 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           "fake browser run allocation and cleanup failed"
       throw script.fail_start_run
     run: BrowserRunDriver := {
+      artifact_root: (configuration as { readonly artifacts?: string }).artifacts ??
+        DEFAULT_BROWSER_ARTIFACT_ROOT
       start_attempt: async (
         visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
         attempt: AttemptScope,
-        registry: ResourceRegistry, _budget: OperationBudget
+        registry: ResourceRegistry, _budget: OperationBudget, _artifacts?: BrowserArtifactSink
       ): Promise<BrowserAttemptDriver> =>
         ensure_run_open "start attempt"
         remember_budget "start-attempt", _budget

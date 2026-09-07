@@ -10,7 +10,8 @@ import {
 import {
   acquire_browser_run, allocate_browser_attempt, DEFAULT_BROWSER_RUN_CONFIGURATION,
   type ArmedObserver, type BrowserAttemptDriver,
-  type BrowserAttachment, type BrowserDriver, type BrowserRunConfiguration, type ExpectedResourceBinding,
+  type BrowserArtifactSink, type BrowserAttachment, type BrowserDriver,
+  type BrowserRunConfiguration, type ExpectedResourceBinding,
   type ComputedBrowserRuntime, type DriverAssertion, type RawBrowserRuntime, type ResolvedTarget,
   type ResourceRead, type ResourceReadResult, type ResourceRegistry,
 } from "./browser-driver.civet"
@@ -32,6 +33,7 @@ export interface BrowserStepRecord
 export interface PreparedRun
   readonly scenario: Scenario
   readonly attempt: BrowserAttemptDriver
+  readonly artifacts: BrowserArtifactSink
   readonly registry: ResourceRegistry
   readonly observers: ReadonlyMap<Observation<unknown>, ArmedObserver<unknown>>
   readonly frozen: ReadonlyMap<Observation<unknown>, Promise<unknown>>
@@ -876,7 +878,8 @@ export prepare_browser_run := async (
     allocation.settled outcome
     return
   {
-    scenario: planned, attempt: allocation.driver, registry: allocation.registry, observers, frozen, unbound,
+    scenario: planned, attempt: allocation.driver, artifacts: allocation.artifacts,
+    registry: allocation.registry, observers, frozen, unbound,
     scenario_completed_at, steps, attachments: allocation.attachments, failure, settled,
     deadlines: expectation_deadlines
   }
@@ -1012,8 +1015,12 @@ export settle_browser_run := async (
                 : undefined
               prepared.attempt.screenshot resolved,
                 time_left(expectation_deadline, expected.description)
-            attach: (attachment: BrowserAttachment): void =>
-              registered_attachments.push Object.freeze { ...attachment }
+            attach: async (evidence): Promise<void> =>
+              attachment := if evidence.role is "expected"
+                prepared.artifacts.reference evidence
+              else
+                await prepared.artifacts.write evidence
+              registered_attachments.push attachment
               return
           }
           result := await await_owned (=> expected.run(runtime, polarity)), expectation_deadline,
