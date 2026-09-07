@@ -3,7 +3,8 @@ import {
 } from "#civetan"
 import { cli } from "./support.civet"
 import {
-  resource_ref, text_pattern, regex_pattern, target,
+  resource_ref, text_pattern, regex_pattern, url_pattern, url_string_pattern,
+  resolve_url_pattern, matches_url, target,
   within, same_element, one_of, first, last, item_number, at_index,
   atomic_action, capture_action, handler_action, runtime_mutation_action, raw_action,
   scenario_event_window, scenario_stream_window, from_binding_window,
@@ -29,7 +30,70 @@ import {
 # [x] all_of is a contextual ActionMatcher and refuses should_not
 # [x] empty, nested, and non-browser members have stable diagnostics
 
+# S3: URL and runtime mutation semantics
+# Contract
+# [x] URL descriptors accept only absolute, origin-relative, and RegExp forms
+# [x] origin-relative URLs resolve from a visitor/context origin and require a known base
+# [x] route pattern and outcome are closed, exclusive unions separate from canonical URL matching
+# [x] RuntimeMutation is a discriminated union with immutable owned data
+# Test list
+# [x] visit, state, event, popup, capture, and websocket URL inputs share descriptor validation
+# [x] Prepare rejects a relative URL whose page/context base is unknown before observers or actions run
+# [x] vocabulary predicates trust the driver's already-matched event exactly once
+# fake
+# [x] fake uses the shared URL matcher and records typed mutation kinds
+# Playwright
+# [x] Playwright uses the shared URL matcher and executes every typed mutation branch
+# report・public docs
+# [x] descriptions identify route outcome, permission scope, connectivity, and clock without bodies or credentials
+# [x] public exports/types and browser docs contain only the canonical route and clock words
+
 describe "browser IR", ->
+  context "a canonical URL pattern", ->
+    it := subject ->
+      absolute := url_pattern "https://example.test/a?x=1", "example URL"
+      relative := url_pattern "/api/users", "example URL"
+      expression := url_pattern /^https:\/\/example\.test\//, "example URL"
+      {
+        kinds: [absolute.kind, relative.kind, expression.kind]
+        resolved: resolve_url_pattern relative, "https://example.test/app/", "example URL"
+        exact: matches_url absolute, "https://example.test/a?x=1", undefined, "example URL"
+        regex: matches_url expression, "https://example.test/a", undefined, "example URL"
+      }
+
+    it "keeps classification, resolution, and matching in one contract", (result) ->
+      result should eq {
+        kinds: ["absolute", "origin-relative", "regex"]
+        resolved: "https://example.test/api/users"
+        exact: true
+        regex: true
+      }
+
+    context "with an ambiguous or network-path string", ->
+      it := subject ->
+        ["", "api", "./api", "../api", "?page=2", "#section", "//other.example/path",
+         "/\\other.example/path"]
+          .map (value) ->
+            try
+              url_pattern value, "request url"
+              "accepted"
+            catch error
+              (error as Error).message
+
+      it "rejects every spelling at descriptor construction", (messages) ->
+        messages.every((message) -> message.includes "request url") should eq true
+        messages.every((message) -> message !== "accepted") should eq true
+
+    context "without a base for an origin-relative value", ->
+      it := subject ->
+        try
+          resolve_url_pattern url_pattern("/api", "request url"), undefined, "request url"
+          "accepted"
+        catch error
+          (error as Error).message
+
+      it "names the missing context base", (message) -> message should include "needs a base URL"
+
   context "a resource reference", ->
     it := subject ->
       first := resource_ref<unknown, "page"> "page", "main page"
@@ -156,13 +220,12 @@ describe "browser IR", ->
       selected := ["Admin", "Owner"]
       atomic := atomic_action { kind: "select", target: row, values: selected }
       selected.push "Changed"
-      capture_options: any := { url: /receipt/g, tags: ["network"] }
+      capture_options: any := { url: /receipt/g }
       popup := resource_ref<unknown, "page"> "page", "popup"
       capture := capture_action "popup", popup, atomic, capture_options
       capture_options.url.compile "changed", "g"
-      capture_options.tags.push "changed"
       handler := handler_action "accept-dialog", atomic, answer: "yes"
-      mutation := runtime_mutation_action "offline", enabled: true
+      mutation := runtime_mutation_action { kind: "connectivity", offline: true }
       calls .= 0
       raw := raw_action "inspect the page", => calls++; return
       rejected := try
@@ -183,11 +246,12 @@ describe "browser IR", ->
       result.atomic.command.values should eq ["Admin", "Owner"]
       Object.isFrozen(result.atomic.command.values) should be true
       result.capture.kind should eq "capture"
-      result.capture.options.url.source should eq "receipt"
-      result.capture.options.tags should eq ["network"]
+      result.capture.options.url.kind should eq "regex"
+      result.capture.options.url.value.source should eq "receipt"
       Object.isFrozen(result.capture.options) should be true
       result.handler.kind should eq "handler"
       result.mutation.kind should eq "runtime-mutation"
+      result.mutation.mutation should eq { kind: "connectivity", offline: true }
       result.raw.kind should eq "raw"
       result.calls should eq 0
       result.rejected.includes("strict-one") should be true
@@ -198,6 +262,30 @@ describe "browser IR", ->
         (action.description.length > 0) should be true
         action.source.file should eq "spec/browser-ir.spec.civet"
       return
+
+    context "typed route data", ->
+      it := subject ->
+        expression := /\/api\//g
+        expression.lastIndex = 2
+        headers := { "x-result": "original" }
+        action := runtime_mutation_action {
+          kind: "route"
+          pattern: { kind: "matching-regex", value: expression }
+          outcome: { kind: "fulfill", options: {
+            status: 200, body: "private", headers
+          } }
+        }
+        expression.compile "changed", "g"
+        headers["x-result"] = "changed"
+        action
+
+      it "owns and freezes its discriminated-union data", (action: any) ->
+        action.mutation.pattern.value.source should eq "\\/api\\/"
+        action.mutation.pattern.value.lastIndex should eq 2
+        action.mutation.outcome.options.headers should eq { "x-result": "original" }
+        Object.isFrozen(action.mutation) should eq true
+        Object.isFrozen(action.mutation.outcome.options.headers) should eq true
+        action.description.includes("private") should eq false
 
     context "a capture event and resource-kind mismatch", ->
       it := subject ->
@@ -353,7 +441,7 @@ describe "browser IR", ->
     it := subject ->
       alice := visitor_plan "alice", base_url: "https://example.test"
       bob := visitor_plan "bob"
-      actions := [atomic_action({ kind: "visit", url: "/dashboard" })]
+      actions := [atomic_action({ kind: "visit", url: url_string_pattern("/dashboard") })]
       visitors := [alice, bob]
       plan := scenario visitors, alice.page, actions
       actions.push atomic_action({ kind: "reload" })

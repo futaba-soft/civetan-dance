@@ -21,15 +21,6 @@ export type ResourceKind =
   "visitor" | "browser" | "context" | "page" | "frame"
   | "download" | "request" | "response" | "websocket" | "worker" | "api-response"
 
-export BROWSER_CLOCK_OPERATIONS := Object.freeze [
-  "install", "set-fixed-time", "set-system-time", "pause-at",
-  "fast-forward", "run-for", "resume"
-] as readonly string[]
-
-export type BrowserClockOperation =
-  "install" | "set-fixed-time" | "set-system-time" | "pause-at" |
-  "fast-forward" | "run-for" | "resume"
-
 export RESOURCE_REF_TYPE: unique symbol := Symbol "civetan.browser-resource-type"
 
 export interface ResourceRef<T, K extends ResourceKind = ResourceKind>
@@ -61,6 +52,14 @@ export type TextPattern =
   { readonly kind: "exact", readonly value: string }
   | { readonly kind: "contains", readonly value: string }
   | { readonly kind: "regex", readonly value: RegExp }
+
+export type BrowserURLPattern =
+  { readonly kind: "absolute", readonly value: string }
+  | { readonly kind: "origin-relative", readonly value: string }
+  | { readonly kind: "regex", readonly value: RegExp }
+
+/** String URLs are either complete or origin-relative; no path-relative interpretation exists. */
+export type BrowserURLStringPattern = Exclude<BrowserURLPattern, { readonly kind: "regex" }>
 
 export type TargetRecipe =
   { readonly kind: "role", readonly role: string, readonly name?: TextPattern }
@@ -163,6 +162,81 @@ export contains_pattern := (value: string): TextPattern =>
 export regex_pattern := (value: RegExp): TextPattern =>
   copy := clone_regex value
   Object.freeze { kind: "regex" as const, value: copy }
+
+ABSOLUTE_URL := /^[A-Za-z][A-Za-z0-9+.-]*:/
+
+export url_pattern := (value: string | RegExp, label = "URL"): BrowserURLPattern =>
+  if value instanceof RegExp
+    return Object.freeze { kind: "regex" as const, value: clone_regex(value) }
+  unless typeof value is "string"
+    throw new Error `${label} needs an absolute URL, an origin-relative /path, or a RegExp`
+  if ABSOLUTE_URL.test value
+    try
+      new URL value
+    catch
+      throw new Error `${label} is not a valid absolute URL: ${JSON.stringify value}`
+    return Object.freeze { kind: "absolute" as const, value }
+  # WHATWG treats a backslash after the leading slash as another slash for special schemes.
+  # Accepting it would turn an apparently relative path into a network-path reference.
+  if value.startsWith("/") and not value.startsWith("//") and not value.startsWith("/\\")
+    return Object.freeze { kind: "origin-relative" as const, value }
+  throw new Error `${label} needs an absolute URL, an origin-relative /path, or a RegExp; received ${JSON.stringify value}`
+
+export url_string_pattern := (value: string, label = "URL"): BrowserURLStringPattern =>
+  url_pattern(value, label) as BrowserURLStringPattern
+
+clone_url_pattern := (pattern: BrowserURLPattern, label: string): BrowserURLPattern =>
+  kind := (pattern as { kind?: unknown })?.kind
+  value := (pattern as { value?: unknown })?.value
+  if kind is "regex"
+    unless value instanceof RegExp
+      throw new Error `${label} needs a RegExp value`
+    return url_pattern value, label
+  if kind is "absolute" or kind is "origin-relative"
+    unless typeof value is "string"
+      throw new Error `${label} needs a string value`
+    parsed := url_pattern value, label
+    unless parsed.kind is kind
+      throw new Error `${label} has an inconsistent ${kind} classification`
+    return parsed
+  throw new Error `${label} needs an absolute, origin-relative, or regex URL pattern`
+
+export resolve_url_pattern := (
+  pattern: BrowserURLPattern, base_url: string | undefined, label = "URL"
+): string | RegExp =>
+  stable := clone_url_pattern pattern, label
+  return clone_regex(stable.value) if stable.kind is "regex"
+  return stable.value if stable.kind is "absolute"
+  unless base_url
+    throw new Error `${label} ${JSON.stringify stable.value} needs a base URL from its browser context`
+  base: URL? .= undefined
+  try
+    base = new URL base_url
+  catch
+    throw new Error `${label} cannot use invalid base URL ${JSON.stringify base_url}`
+  if base.origin is "null"
+    throw new Error `${label} needs an HTTP-style base URL with an origin; received ${JSON.stringify base_url}`
+  new URL(stable.value, base.origin).href
+
+export matches_url := (
+  pattern: BrowserURLPattern, actual: string, base_url: string | undefined, label = "URL"
+): boolean =>
+  resolved := resolve_url_pattern pattern, base_url, label
+  if resolved instanceof RegExp
+    expression := new RegExp resolved.source, resolved.flags
+    return expression.test actual
+  actual is resolved
+
+export browser_base_url := (value: string, label = "base URL"): string =>
+  unless typeof value is "string" and value.length
+    throw new Error `${label} needs a non-empty absolute URL`
+  pattern := url_pattern value, label
+  unless pattern.kind is "absolute"
+    throw new Error `${label} needs an absolute URL`
+  parsed := new URL pattern.value
+  if parsed.origin is "null"
+    throw new Error `${label} needs an HTTP-style URL with an origin`
+  pattern.value
 
 clone_pattern := (pattern: TextPattern): TextPattern =>
   if pattern.kind is "exact"
@@ -378,7 +452,7 @@ export at_index := (index: number, options: IndexedTargetOptions): Target<"stric
   target recipe, { scope: base_target.scope, cardinality: "strict-one", description }, new Error()
 
 export type AtomicCommand =
-  { readonly kind: "visit", readonly url: string }
+  { readonly kind: "visit", readonly url: BrowserURLStringPattern }
   | { readonly kind: "go-back" | "go-forward" | "reload" }
   | { readonly kind: "click", readonly target: Target<"strict-one">,
       readonly mouse_button?: "left" | "right" | "middle" }
@@ -413,13 +487,29 @@ export capture_resource_kind := <E extends CaptureEvent>(event: E): CaptureResou
   return "response" as CaptureResourceKinds[E] if event is "response"
   "download" as CaptureResourceKinds[E]
 
+export interface CaptureResponseFilter
+  readonly method?: string
+  readonly url?: BrowserURLPattern
+  readonly status?: number
+
+export interface CapturePopupFilter
+  readonly url?: BrowserURLPattern
+
+export interface CaptureDownloadFilter
+  readonly filename?: TextPattern
+
+export type CaptureOptions<E extends CaptureEvent = CaptureEvent> =
+  E extends "response" ? Readonly<CaptureResponseFilter> :
+  E extends "popup" ? Readonly<CapturePopupFilter> :
+  Readonly<CaptureDownloadFilter>
+
 export interface CaptureAction<E extends CaptureEvent = CaptureEvent>
   readonly family: "action"
   readonly kind: "capture"
   readonly event: E
   readonly ref: ResourceRef<unknown, CaptureResourceKinds[E]>
   readonly trigger: Action
-  readonly options: Readonly<Record<string, unknown>>
+  readonly options: CaptureOptions<E>
   readonly timeout_ms?: number
   readonly description: string
   readonly source: SourceSpan
@@ -436,11 +526,54 @@ export interface HandlerAction
   readonly description: string
   readonly source: SourceSpan
 
+export type RoutePattern =
+  | { readonly kind: "matching-glob", readonly value: string }
+  | { readonly kind: "matching-regex", readonly value: RegExp }
+  | { readonly kind: "exactly", readonly value: BrowserURLStringPattern }
+
+export interface RouteFulfill
+  readonly status?: number
+  readonly contentType?: string
+  readonly body?: string
+  readonly headers?: Readonly<Record<string, string>>
+
+export interface RouteContinue
+  readonly url?: BrowserURLStringPattern
+  readonly method?: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly postData?: string
+
+export type RouteOutcome =
+  | { readonly kind: "abort" }
+  | { readonly kind: "fulfill", readonly options: Readonly<RouteFulfill> }
+  | { readonly kind: "continue", readonly options: Readonly<RouteContinue> }
+
+export interface RouteMutation
+  readonly kind: "route"
+  readonly pattern: RoutePattern
+  readonly outcome: RouteOutcome
+
+export interface PermissionMutation
+  readonly kind: "permissions"
+  readonly permissions: readonly string[]
+  readonly origin?: string
+
+export interface ConnectivityMutation
+  readonly kind: "connectivity"
+  readonly offline: boolean
+
+export type ClockMutation =
+  | { readonly kind: "clock", readonly operation: "freeze", readonly time: string }
+  | { readonly kind: "clock", readonly operation: "advance", readonly milliseconds: number }
+  | { readonly kind: "clock", readonly operation: "resume" }
+
+export type RuntimeMutation =
+  RouteMutation | PermissionMutation | ConnectivityMutation | ClockMutation
+
 export interface RuntimeMutationAction
   readonly family: "action"
   readonly kind: "runtime-mutation"
-  readonly mutation: string
-  readonly options: Readonly<Record<string, unknown>>
+  readonly mutation: RuntimeMutation
   readonly timeout_ms?: number
   readonly description: string
   readonly source: SourceSpan
@@ -527,7 +660,7 @@ action_timeout := (value: unknown, label: string): number | undefined =>
 
 clone_command := (command: AtomicCommand): AtomicCommand =>
   if command.kind is "visit"
-    url := command.url
+    url := clone_url_pattern(command.url, "visit URL") as BrowserURLStringPattern
     return Object.freeze { kind: "visit" as const, url }
   if command.kind is "go-back" or command.kind is "go-forward" or command.kind is "reload"
     kind := command.kind
@@ -569,7 +702,7 @@ clone_command := (command: AtomicCommand): AtomicCommand =>
 
 command_description := (command: AtomicCommand): string =>
   if command.kind is "visit"
-    return `visit ${JSON.stringify command.url}`
+    return `visit ${JSON.stringify command.url.value}`
   if command.kind is "go-back" or command.kind is "go-forward" or command.kind is "reload"
     return command.kind
   if command.kind is "click"
@@ -605,7 +738,36 @@ export capture_action := <E extends CaptureEvent>(
   expected_kind := capture_resource_kind event
   unless ref.kind is expected_kind
     throw new Error `capture ${event} needs a ${expected_kind} resource ref, but received ${ref.kind}`
-  stable_options := snapshot_options options
+  stable_options: CaptureOptions<E> .= undefined as unknown as CaptureOptions<E>
+  if event is "response"
+    method := options.method
+    unless method is undefined or typeof method is "string"
+      throw new Error "capture response method needs a string"
+    status := options.status as number | undefined
+    if status is not undefined and (not Number.isInteger(status) or status < 100 or status > 999)
+      throw new Error "capture response status needs an integer from 100 through 999"
+    url := if options.url is undefined
+      undefined
+    else if typeof options.url is "string" or options.url instanceof RegExp
+      url_pattern options.url, "capture response URL"
+    else clone_url_pattern options.url as BrowserURLPattern, "capture response URL"
+    stable_options = Object.freeze({ method, status, url }) as unknown as CaptureOptions<E>
+  else if event is "popup"
+    url := if options.url is undefined
+      undefined
+    else if typeof options.url is "string" or options.url instanceof RegExp
+      url_pattern options.url, "capture popup URL"
+    else clone_url_pattern options.url as BrowserURLPattern, "capture popup URL"
+    stable_options = Object.freeze({ url }) as unknown as CaptureOptions<E>
+  else
+    filename := if options.filename is undefined
+      undefined
+    else
+      value := options.filename
+      unless typeof value is "string" or value instanceof RegExp
+        throw new Error "capture download filename needs a string or RegExp"
+      value instanceof RegExp ? regex_pattern(value) : text_pattern(value)
+    stable_options = Object.freeze({ filename }) as unknown as CaptureOptions<E>
   timeout_ms := action_timeout options.timeout_ms, "capture action"
   description := `capture ${event} as ${ref.label} from ${trigger.description}`
   base := {
@@ -638,16 +800,129 @@ export handler_action := (
   with_source base, new Error()
 
 export runtime_mutation_action := (
-  mutation: string, options: Record<string, unknown> = {}
+  mutation: RuntimeMutation, options: ActionOptions = {}
 ): RuntimeMutationAction =>
-  stable_options := snapshot_options options
+  unless mutation and typeof mutation is "object"
+    throw new Error "runtime mutation needs a typed mutation object"
+  stable: RuntimeMutation .= undefined as unknown as RuntimeMutation
+  if mutation.kind is "route"
+    pattern: RoutePattern .= undefined as unknown as RoutePattern
+    if mutation.pattern.kind is "matching-glob"
+      value := mutation.pattern.value
+      unless typeof value is "string" and value.length
+        throw new Error "route matching: needs a non-empty glob string"
+      pattern = Object.freeze { kind: "matching-glob" as const, value }
+    else if mutation.pattern.kind is "matching-regex"
+      value := mutation.pattern.value
+      unless value instanceof RegExp
+        throw new Error "route matching: needs a glob string or RegExp"
+      pattern = Object.freeze { kind: "matching-regex" as const, value: clone_regex(value) }
+    else if mutation.pattern.kind is "exactly"
+      copied_url := clone_url_pattern mutation.pattern.value, "route exactly: URL"
+      if copied_url.kind is "regex"
+        throw new Error "route exactly: needs an absolute or origin-relative string"
+      pattern = Object.freeze {
+        kind: "exactly" as const
+        value: copied_url
+      }
+    else
+      throw new Error `unsupported route pattern ${JSON.stringify (mutation.pattern as any)?.kind}`
+    outcome: RouteOutcome .= undefined as unknown as RouteOutcome
+    if mutation.outcome.kind is "abort"
+      outcome = Object.freeze { kind: "abort" as const }
+    else if mutation.outcome.kind is "fulfill" or mutation.outcome.kind is "continue"
+      supplied_options := mutation.outcome.options
+      prototype := Object.getPrototypeOf(supplied_options) if supplied_options and
+        typeof supplied_options is "object"
+      unless supplied_options and typeof supplied_options is "object" and
+          not Array.isArray(supplied_options) and
+          (prototype is Object.prototype or prototype is null)
+        throw new Error `route ${mutation.outcome.kind}: needs an options object`
+      continued := supplied_options as Readonly<RouteContinue> if mutation.outcome.kind is "continue"
+      copied := if continued?.url
+        copied_url := clone_url_pattern continued.url, "route continue URL"
+        if copied_url.kind is "regex"
+          throw new Error "route continue URL needs an absolute or origin-relative string"
+        snapshot_value { ...supplied_options, url: copied_url }
+      else snapshot_value supplied_options
+      outcome = Object.freeze {
+        kind: mutation.outcome.kind
+        options: copied
+      } as RouteOutcome
+    else
+      throw new Error `unsupported route outcome ${JSON.stringify (mutation.outcome as any)?.kind}`
+    stable = Object.freeze { kind: "route" as const, pattern, outcome }
+  else if mutation.kind is "permissions"
+    unless Array.isArray mutation.permissions
+      throw new Error "grant_permissions needs an array of permission names"
+    permissions := Object.freeze mutation.permissions.map (permission) =>
+      unless typeof permission is "string" and permission.length
+        throw new Error "grant_permissions needs non-empty permission names"
+      permission
+    origin: string? .= mutation.origin
+    if origin is not undefined
+      accepted := browser_base_url origin, "permission origin"
+      origin = new URL(accepted).origin
+    stable = Object.freeze { kind: "permissions" as const, permissions, origin }
+  else if mutation.kind is "connectivity"
+    unless typeof mutation.offline is "boolean"
+      throw new Error "connectivity mutation needs an offline boolean"
+    stable = Object.freeze { kind: "connectivity" as const, offline: mutation.offline }
+  else if mutation.kind is "clock"
+    if mutation.operation is "freeze"
+      unless typeof mutation.time is "string" and mutation.time.length
+        throw new Error "freeze_time needs a non-empty date-time string"
+      stable = Object.freeze {
+        kind: "clock" as const, operation: "freeze" as const, time: mutation.time
+      }
+    else if mutation.operation is "advance"
+      unless Number.isFinite(mutation.milliseconds) and mutation.milliseconds >= 0
+        throw new Error "advance_time needs a non-negative number of milliseconds"
+      stable = Object.freeze {
+        kind: "clock" as const, operation: "advance" as const, milliseconds: mutation.milliseconds
+      }
+    else if mutation.operation is "resume"
+      stable = Object.freeze { kind: "clock" as const, operation: "resume" as const }
+    else
+      throw new Error `unsupported clock operation ${JSON.stringify (mutation as any)?.operation}`
+  else
+    throw new Error `unsupported runtime mutation ${JSON.stringify (mutation as any)?.kind}`
   timeout_ms := action_timeout options.timeout_ms, "runtime mutation action"
-  description := `runtime mutation ${mutation}`
+  report_url := (value: string): string =>
+    return JSON.stringify value unless ABSOLUTE_URL.test value
+    try
+      parsed := new URL value
+      parsed.username = ""
+      parsed.password = ""
+      JSON.stringify parsed.href
+    catch
+      JSON.stringify value
+  description := if stable.kind is "route"
+    pattern := stable.pattern
+    shown := if pattern.kind is "exactly"
+      report_url pattern.value.value
+    else
+      pattern.value instanceof RegExp ? pattern.value.toString() : report_url(pattern.value)
+    outcome := stable.outcome.kind is "abort" ? "aborting" :
+      stable.outcome.kind is "fulfill" ? "fulfilling" : "continuing"
+    `route ${shown} by ${outcome}`
+  else if stable.kind is "permissions"
+    destination := if stable.origin
+      try new URL(stable.origin).origin catch stable.origin
+    else "this context"
+    `grant permissions ${JSON.stringify stable.permissions} to ${destination}`
+  else if stable.kind is "connectivity"
+    stable.offline ? "go offline" : "go online"
+  else if stable.operation is "freeze"
+    `freeze time at ${JSON.stringify stable.time}`
+  else if stable.operation is "advance"
+    `advance time by ${stable.milliseconds}ms`
+  else
+    "resume time"
   base := {
     family: "action" as const
     kind: "runtime-mutation" as const
-    mutation
-    options: stable_options
+    mutation: stable
     timeout_ms
     description
   }
@@ -768,19 +1043,19 @@ export type StateQuery =
       "checked" | "enabled" | "aria-snapshot" }
 
 export type EventQuery =
-  | { readonly kind: "request", readonly method?: string, readonly url?: TextPattern }
-  | { readonly kind: "response", readonly status?: number, readonly url?: TextPattern }
-  | { readonly kind: "popup" }
+  | { readonly kind: "request", readonly method?: string, readonly url?: BrowserURLPattern }
+  | { readonly kind: "response", readonly status?: number, readonly url?: BrowserURLPattern }
+  | { readonly kind: "popup", readonly url?: BrowserURLPattern }
   | { readonly kind: "download", readonly filename?: TextPattern }
   | { readonly kind: "dialog" }
-  | { readonly kind: "websocket", readonly url?: TextPattern }
+  | { readonly kind: "websocket", readonly url?: BrowserURLPattern }
   | { readonly kind: "worker" }
 
 export type StreamQuery =
   | { readonly kind: "console", readonly level?: string, readonly message?: TextPattern }
   | { readonly kind: "page-error" }
-  | { readonly kind: "request", readonly method?: string, readonly url?: TextPattern }
-  | { readonly kind: "response", readonly status?: number, readonly url?: TextPattern }
+  | { readonly kind: "request", readonly method?: string, readonly url?: BrowserURLPattern }
+  | { readonly kind: "response", readonly status?: number, readonly url?: BrowserURLPattern }
   | { readonly kind: "websocket-frame" }
 
 export type ObservationQuery = StateQuery | EventQuery | StreamQuery
@@ -847,16 +1122,20 @@ clone_event_query := (query: EventQuery): EventQuery =>
     method := supplied.method
     if method is not undefined and typeof method is not "string"
       throw new Error "a request event query method needs a string"
-    url := clone_observation_pattern(supplied.url, "a request event query url") if supplied.url
+    url := clone_url_pattern(supplied.url, "a request event query URL") if supplied.url
     return Object.freeze { kind, method, url }
   if kind is "response"
     supplied := query as Extract<EventQuery, { readonly kind: "response" }>
     status := supplied.status
     if status is not undefined and (not Number.isInteger(status) or status < 100 or status > 999)
       throw new Error "a response event query status needs an integer from 100 through 999"
-    url := clone_observation_pattern(supplied.url, "a response event query url") if supplied.url
+    url := clone_url_pattern(supplied.url, "a response event query URL") if supplied.url
     return Object.freeze { kind, status, url }
-  if kind is "popup" or kind is "dialog" or kind is "worker"
+  if kind is "popup"
+    supplied := query as Extract<EventQuery, { readonly kind: "popup" }>
+    url := clone_url_pattern(supplied.url, "a popup event query URL") if supplied.url
+    return Object.freeze { kind, url }
+  if kind is "dialog" or kind is "worker"
     return Object.freeze { kind }
   if kind is "download"
     supplied := query as Extract<EventQuery, { readonly kind: "download" }>
@@ -864,7 +1143,7 @@ clone_event_query := (query: EventQuery): EventQuery =>
     return Object.freeze { kind, filename }
   if kind is "websocket"
     supplied := query as Extract<EventQuery, { readonly kind: "websocket" }>
-    url := clone_observation_pattern(supplied.url, "a websocket event query url") if supplied.url
+    url := clone_url_pattern(supplied.url, "a websocket event query URL") if supplied.url
     return Object.freeze { kind, url }
   throw new Error `unsupported event observation query ${JSON.stringify kind ?? "unknown"}`
 
@@ -884,14 +1163,14 @@ clone_stream_query := (query: StreamQuery): StreamQuery =>
     method := supplied.method
     if method is not undefined and typeof method is not "string"
       throw new Error "a request stream query method needs a string"
-    url := clone_observation_pattern(supplied.url, "a request stream query url") if supplied.url
+    url := clone_url_pattern(supplied.url, "a request stream query URL") if supplied.url
     return Object.freeze { kind, method, url }
   if kind is "response"
     supplied := query as Extract<StreamQuery, { readonly kind: "response" }>
     status := supplied.status
     if status is not undefined and (not Number.isInteger(status) or status < 100 or status > 999)
       throw new Error "a response stream query status needs an integer from 100 through 999"
-    url := clone_observation_pattern(supplied.url, "a response stream query url") if supplied.url
+    url := clone_url_pattern(supplied.url, "a response stream query URL") if supplied.url
     return Object.freeze { kind, status, url }
   throw new Error `unsupported stream observation query ${JSON.stringify kind ?? "unknown"}`
 
@@ -900,18 +1179,23 @@ pattern_key := (pattern: TextPattern): string =>
   return `contains:${JSON.stringify pattern.value}` if pattern.kind is "contains"
   `regex:${pattern.value.toString()}`
 
+url_pattern_key := (pattern: BrowserURLPattern): string =>
+  return `absolute:${JSON.stringify pattern.value}` if pattern.kind is "absolute"
+  return `origin-relative:${JSON.stringify pattern.value}` if pattern.kind is "origin-relative"
+  `regex:${pattern.value.toString()}`
+
 export observation_query_key := (query: ObservationQuery): string =>
   parts: string[] := [query.kind]
   if query.kind is "request"
     parts.push `method=${query.method}` if query.method is not undefined
-    parts.push `url=${pattern_key query.url}` if query.url
+    parts.push `url=${url_pattern_key query.url}` if query.url
   else if query.kind is "response"
     parts.push `status=${query.status}` if query.status is not undefined
-    parts.push `url=${pattern_key query.url}` if query.url
+    parts.push `url=${url_pattern_key query.url}` if query.url
   else if query.kind is "download"
     parts.push `filename=${pattern_key query.filename}` if query.filename
-  else if query.kind is "websocket"
-    parts.push `url=${pattern_key query.url}` if query.url
+  else if query.kind is "websocket" or query.kind is "popup"
+    parts.push `url=${url_pattern_key query.url}` if query.url
   else if query.kind is "console"
     parts.push `level=${query.level}` if query.level is not undefined
     parts.push `message=${pattern_key query.message}` if query.message
@@ -1033,7 +1317,10 @@ clone_driver_assertion := (assertion: DriverAssertion | undefined): DriverAssert
   if assertion.kind is "text"
     expected := clone_pattern assertion.expected
     return Object.freeze { kind: "text" as const, expected }
-  if assertion.kind is "value" or assertion.kind is "url" or assertion.kind is "title"
+  if assertion.kind is "url"
+    expected := clone_url_pattern assertion.expected, "URL assertion"
+    return Object.freeze { kind: "url" as const, expected }
+  if assertion.kind is "value" or assertion.kind is "title"
     kind := assertion.kind
     supplied := assertion.expected
     expected := supplied instanceof RegExp ? clone_regex(supplied) : supplied
@@ -1188,7 +1475,10 @@ export visitor_plan := (label: string, options: VisitorPlanOptions = {}): Visito
   ref := options.ref ?? resource_ref<unknown, "visitor">("visitor", label)
   context := options.context ?? resource_ref<unknown, "context">("context", `${label} context`)
   page := options.page ?? resource_ref<unknown, "page">("page", `${label} page`)
-  base_url := options.base_url
+  base_url := if options.base_url is undefined or options.base_url is ""
+    options.base_url
+  else
+    browser_base_url options.base_url, `visitor ${JSON.stringify label} base URL`
   description := `visitor ${JSON.stringify label}`
   base := { ref, context, page, base_url, description }
   with_source base, options.source ?? new Error()

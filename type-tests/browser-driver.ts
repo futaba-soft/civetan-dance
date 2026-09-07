@@ -5,6 +5,7 @@ import type {
   RawBrowserRuntime,
 } from '../dist/browser-driver.js';
 import type { ResourceRef, Target } from '../dist/browser-ir.js';
+import { url_pattern } from '../dist/browser-ir.js';
 
 const assertions: DriverAssertion[] = [
   { kind: 'visible' },
@@ -12,7 +13,7 @@ const assertions: DriverAssertion[] = [
   { kind: 'text', expected: { kind: 'exact', value: 'Saved' } },
   { kind: 'value', expected: /alice/ },
   { kind: 'count', expected: 3 },
-  { kind: 'url', expected: '/dashboard' },
+  { kind: 'url', expected: url_pattern('/dashboard') },
   { kind: 'title', expected: /Checkout/ },
   { kind: 'checked', expected: true },
   { kind: 'enabled', expected: false },

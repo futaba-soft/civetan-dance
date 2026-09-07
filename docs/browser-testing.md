@@ -169,7 +169,7 @@ to make a flaky assertion pass.
 
 The scenario's clock is the case's, so a wait spends the case deadline and leaves that much less
 for what follows. If the case runs out mid-wait, the wait is the step that failed and says so.
-It does not move `set_clock`'s virtual time; use the clock's own operations for that. Events and
+It does not move virtual time; use `freeze_time`, `advance_time`, and `resume_time` for that. Events and
 streams are watched across it, and state is only read once the whole scenario, wait included, has
 finished.
 
@@ -191,7 +191,7 @@ it := subject ->
   visitor().does
     accept_dialog from: click button "Delete"
     answer_dialog "Alice", from: click button "Ask name"
-    capture_popup receipt, from: click link "Receipt"
+    capture_popup receipt, url: "/receipt", from: click link "Receipt"
     capture_response saved, method: "POST", url: "/api/save", from: click button "Confirm"
 
 it should all_of
@@ -200,6 +200,45 @@ it should all_of
 ```
 
 A reference is a name, not a page. What it stands for exists only while one attempt runs.
+
+### URLs
+
+A canonical URL argument has one of three forms: an absolute URL with a scheme, a path beginning
+with exactly one slash, or a `RegExp`. A slash path is resolved against the origin of the visitor's
+browser context, so `/api/save` means the same thing whether `base_url` ends in a slash or contains
+a path. A `RegExp` is tested against the complete URL.
+
+Bare relative and network-path spellings are rejected when the descriptor is made: `api`,
+`./api`, `../api`, `?page=2`, `#section`, the empty string, and `//other.example/path`. A slash
+path also needs a known context base when the scenario is prepared. A popup inherits its parent's
+context base. A page supplied through `raw_playwright_action` has no inferred base, so canonical
+operations on that page must use an absolute URL or `RegExp`.
+
+These rules apply to `visit`, `have_url`, request and response observations, popup captures and
+observations, and every other canonical URL field. URL matching happens once at the driver
+boundary; an event handed to an expectation has already satisfied its query.
+
+### Runtime mutations
+
+Routes describe interception, not an URL assertion. `matching:` takes a Playwright glob or
+`RegExp`; `exactly:` takes a canonical exact URL. Exactly one behavior is required:
+
+```coffee
+route matching: "**/api/**", abort: true
+route exactly: "/api/save", fulfill: { status: 200 }
+route matching: /\/api\/v\d+\//, continue: {}
+grant_permissions ["clipboard-read"], to: "https://example.test"
+go_offline
+go_online
+freeze_time "2026-01-01T00:00:00Z"
+advance_time 250
+resume_time
+```
+
+The report names the selector and whether the route aborts, fulfills, or continues, but does not
+print response bodies, headers, or URL credentials. Advanced Playwright clock operations remain
+available through `raw_playwright_action`; the canonical vocabulary names only the three
+specification-level behaviors above.
 
 ### Expectations
 

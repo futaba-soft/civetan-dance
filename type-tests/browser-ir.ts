@@ -8,6 +8,7 @@ import {
   state_observation,
   predicate,
   expectation,
+  url_string_pattern,
   type ResourceRef,
   type Target,
   type AtomicCommand,
@@ -42,7 +43,7 @@ atomic_action({ kind: 'click', target: rows });
 const unknownCommand: AtomicCommand = { kind: 'double-click', target: row };
 void unknownCommand;
 
-const plan = does(visitor_plan('alice'), atomic_action({ kind: 'visit', url: '/' }));
+const plan = does(visitor_plan('alice'), atomic_action({ kind: 'visit', url: url_string_pattern('/') }));
 // @ts-expect-error Scenario collections are readonly
 plan.actions.push(atomic_action({ kind: 'reload' }));
 // @ts-expect-error Scenario visitors are readonly

@@ -29,7 +29,7 @@ export {
   capture_popup, capture_response, capture_download
 
   # ── runtime mutations ─────────────────────────────────────────
-  route, grant_permissions, go_offline, go_online, set_clock
+  route, grant_permissions, go_offline, go_online, freeze_time, advance_time, resume_time
 
   # ── state expectations ────────────────────────────────────────
   show, remain_hidden, have_url, have_title, have_text, have_value, have_count
