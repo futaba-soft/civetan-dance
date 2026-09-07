@@ -1,0 +1,6 @@
+import { describe, subject, should } from "#civetan"
+import { browse, button, show } from "civetan-dance/browser"
+
+describe "a recovered browser allocation", ->
+  it := subject -> browse().does()
+  it should show button "Save"

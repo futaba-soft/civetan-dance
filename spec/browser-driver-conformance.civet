@@ -1,19 +1,33 @@
 import { describe, context, subject, should, eq, be } from "#civetan"
-import { create_case_execution } from "../dist/execution.js"
+import { create_case_execution, create_run_scope } from "../dist/execution.js"
 import { visitor_plan } from "../dist/browser-ir.js"
-import { allocate_browser_attempt, type BrowserDriver } from "../dist/browser-driver.js"
+import {
+  acquire_browser_run, allocate_browser_attempt, type BrowserDriver,
+} from "../dist/browser-driver.js"
 
-export type BrowserDriverFactory = () => BrowserDriver
+export interface BrowserDriverConformanceScenario
+  readonly start_run_delay_ms?: number
+  readonly start_attempt_delay_ms?: number
+  readonly run_close_error?: Error
+  readonly attempt_close_error?: Error
+
+export type BrowserDriverFactory = (scenario?: BrowserDriverConformanceScenario) => BrowserDriver
 
 /** Shared contract corpus. S9 applies this same function to the Playwright driver. */
 export browser_driver_conformance := (implementation: string, make: BrowserDriverFactory): void =>
   describe `browser driver conformance: ${implementation}`, ->
+    # Contract v2 hardening list:
+    # [x] run close is single-flight after success and failure
+    # [x] attempt close is single-flight after success and failure
+    # [x] a waiter deadline does not become the shared run deadline
+    # [x] late run and attempt ownership is recovered
     context "identity", ->
       it := subject -> make()
 
       it "uses contract version 2 and has a diagnostic name", (driver) ->
         driver.contract_version should eq 2
         (driver.name.length > 0) should be true
+        (typeof driver.validate_configuration is "function") should be true
 
     context "attempt isolation", ->
       it := subject async ->
@@ -114,3 +128,113 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
       it "closes attempt and run drivers with their corresponding scopes", (result: any) ->
         result.attempt_error.code should eq "browser-driver-closed"
         result.run_error.code should eq "browser-driver-closed"
+
+    context "single-flight close", ->
+      it := subject async ->
+        execution := create_case_execution 1_000
+        visitor := visitor_plan "Alice"
+        run := await make().start_run {}, execution.run, execution.deadline.budget()
+        completion := await execution.run_attempt { ordinal: 91, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          first := allocation.driver.close()
+          second := allocation.driver.close()
+          await Promise.all [first, second]
+          third := allocation.driver.close()
+          await third
+          { concurrent: first is second, later: first is third }
+        run_first := run.close()
+        run_second := run.close()
+        await Promise.all [run_first, run_second]
+        run_third := run.close()
+        await run_third
+        { attempt: (completion.outcome as any).value,
+          run: { concurrent: run_first is run_second, later: run_first is run_third } }
+
+      it "shares one close outcome across concurrent and later callers", (result: any) ->
+        result.attempt should eq { concurrent: true, later: true }
+        result.run should eq { concurrent: true, later: true }
+
+    context "single-flight close failure", ->
+      it := subject async ->
+        run_error := new Error `${implementation} run close failed`
+        attempt_error := new Error `${implementation} attempt close failed`
+        execution := create_case_execution 1_000
+        visitor := visitor_plan "Alice"
+        run := await make({ run_close_error: run_error, attempt_close_error: attempt_error })
+          .start_run {}, execution.run, execution.deadline.budget()
+        completion := await execution.run_attempt { ordinal: 94, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          first := allocation.driver.close()
+          second := allocation.driver.close()
+          concurrent := await Promise.allSettled [first, second]
+          third := allocation.driver.close()
+          later := await Promise.allSettled [third]
+          { same: first is second and first is third, concurrent, later }
+        first := run.close()
+        second := run.close()
+        concurrent := await Promise.allSettled [first, second]
+        third := run.close()
+        later := await Promise.allSettled [third]
+        { attempt: (completion.outcome as any).value,
+          run: { same: first is second and first is third, concurrent, later } }
+
+      it "shares the same rejection across concurrent and later callers", (result: any) ->
+        result.attempt.same should eq true
+        result.attempt.concurrent.map((entry: any) -> entry.reason.message) should eq [
+          `${implementation} attempt close failed`, `${implementation} attempt close failed`
+        ]
+        result.attempt.later.0.reason.message should eq `${implementation} attempt close failed`
+        result.run.same should eq true
+        result.run.concurrent.map((entry: any) -> entry.reason.message) should eq [
+          `${implementation} run close failed`, `${implementation} run close failed`
+        ]
+        result.run.later.0.reason.message should eq `${implementation} run close failed`
+
+    context "independently budgeted run waiters", ->
+      it := subject async ->
+        scope := create_run_scope 50
+        driver := make { start_run_delay_ms: 20 }
+        configuration := {}
+        short := create_case_execution 5, scope, 50
+        long := create_case_execution 100, scope, 50
+        first := short.run_attempt { ordinal: 95, retry: 0 }, (attempt) ->
+          acquire_browser_run driver, configuration, scope, attempt
+        await Promise.resolve()
+        second := long.run_attempt { ordinal: 96, retry: 0 }, (attempt) ->
+          acquire_browser_run driver, configuration, scope, attempt
+        [short_result, long_result] := await Promise.all [first, second]
+        await scope.close()
+        { short_result, long_result }
+
+      it "does not let one waiter turn its deadline into the run deadline", (result: any) ->
+        result.short_result.outcome.reason.code should eq "allocation-timeout"
+        result.long_result.outcome.status should eq "fulfilled"
+
+    context "late ownership", ->
+      it := subject async ->
+        run_scope := create_run_scope 50
+        driver := make { start_run_delay_ms: 15 }
+        execution := create_case_execution 5, run_scope, 50
+        completion := await execution.run_attempt { ordinal: 97, retry: 0 }, (attempt) ->
+          acquire_browser_run driver, {}, run_scope, attempt
+        await run_scope.close()
+
+        attempt_execution := create_case_execution 1_000, undefined, 50
+        attempt_driver := make { start_attempt_delay_ms: 15 }
+        run := await attempt_driver.start_run {}, attempt_execution.run,
+          attempt_execution.deadline.budget()
+        visitor := visitor_plan "Alice"
+        short_attempt := create_case_execution 5, attempt_execution.run, 50
+        attempt_completion := await short_attempt.run_attempt { ordinal: 98, retry: 0 }, (scope) ->
+          allocate_browser_attempt run, [visitor], visitor.page, scope
+        await attempt_execution.run.close()
+        {
+          run: { completion, left: execution.left_work_behind }
+          attempt: { completion: attempt_completion, left: short_attempt.left_work_behind }
+        }
+
+      it "recovers run and attempt values that arrive after their last waiter", (result: any) ->
+        result.run.completion.outcome.reason.code should eq "allocation-timeout"
+        result.run.left should eq false
+        result.attempt.completion.outcome.reason.code should eq "allocation-timeout"
+        result.attempt.left should eq false

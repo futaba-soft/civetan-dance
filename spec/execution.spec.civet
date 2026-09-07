@@ -1,8 +1,8 @@
 import { describe, context, subject, should, eq, be_greater_than, be, include,
          include_properties } from "#civetan"
 import {
-  await_owned_allocation, create_deadline, create_cleanup_scope, create_case_execution,
-  current_execution, run_with_execution,
+  await_owned_allocation, create_shared_allocation, create_deadline, create_cleanup_scope,
+  create_case_execution, current_execution, run_with_execution,
 } from "../dist/execution.js"
 import { successful_node_script, once } from "./support.civet"
 
@@ -11,6 +11,14 @@ describe "core execution capsule", ->
   # [x] a resource returned after its deadline is closed before the attempt finishes
   # [x] an allocation that never returns remains left-running after bounded cleanup
   # [x] a late resource whose close rejects remains left-running and reports cleanup failure
+  # S2 hardening list:
+  # [x] an absolute deadline caps a stale relative timeout
+  # [x] an already expired budget never invokes allocation
+  # [x] an initially aborted budget never invokes allocation
+  # [x] an unlimited timeout still responds to abort
+  # [x] a synchronous allocation throw cancels recovery ownership
+  # [x] a late rejection settles recovery without calling release
+  # [x] quiescence means an explicit claim plus no work left after cleanup
 
   context "an owned allocation that returns after its deadline", ->
     it := subject async ->
@@ -29,6 +37,162 @@ describe "core execution capsule", ->
       result.completion.outcome.reason.code should eq "allocation-timeout"
       result.released should eq 1
       result.left_running should eq false
+
+  context "an owned allocation with a stale relative timeout", ->
+    it := subject async ->
+      execution := create_case_execution 1_000, undefined, 50
+      released .= 0
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        budget := {
+          timeout_ms: 500
+          deadline_at: performance.now() + 5
+          signal: attempt.deadline.signal
+        }
+        await await_owned_allocation attempt, budget, "create stale resource",
+          (async ->
+            await new Promise<void> (resolve) -> setTimeout resolve, 15
+            { kind: "resource" }
+          ), (async -> released++; return)
+      { completion, released }
+
+    it "uses the absolute deadline and recovers the late value", (result: any) ->
+      result.completion.outcome.status should eq "rejected"
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.released should eq 1
+
+  context "an owned allocation whose budget is already unusable", ->
+    it := subject async ->
+      results: any[] := []
+      for kind of ["expired", "aborted"]
+        execution := create_case_execution 1_000, undefined, 20
+        controller := new AbortController()
+        controller.abort() if kind is "aborted"
+        called .= 0
+        completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+          await await_owned_allocation attempt, {
+            timeout_ms: 500
+            deadline_at: kind is "expired" ? performance.now() - 1 : performance.now() + 500
+            signal: controller.signal
+          }, `create ${kind} resource`, (-> called++; {}), (-> return)
+        results.push { completion, called }
+      results
+
+    it "rejects before invoking backend code", (results: any[]) ->
+      for result of results
+        result.completion.outcome.status should eq "rejected"
+        result.completion.outcome.reason.code should eq "allocation-timeout"
+        result.called should eq 0
+
+  context "a shared allocation whose first waiter is already expired", ->
+    it := subject async ->
+      execution := create_case_execution 1_000, undefined, 20
+      called .= 0
+      released .= 0
+      allocation := create_shared_allocation "shared resource", (-> called++; {}),
+        (-> released++; return)
+      completion := await execution.run_attempt { ordinal: 4, retry: 0 }, (attempt) ->
+        allocation.wait attempt, {
+          timeout_ms: 500, deadline_at: performance.now() - 1,
+          signal: attempt.deadline.signal
+        }
+      { completion, called, released, status: allocation.status }
+
+    it "does not start backend work that no live waiter can own", (result: any) ->
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.called should eq 0
+      result.released should eq 0
+      result.status should eq "closed"
+
+  context "an expired waiter after a shared value was published", ->
+    it := subject async ->
+      released .= 0
+      allocation := create_shared_allocation "published resource", (-> { value: 1 }),
+        (-> released++; return)
+      first_execution := create_case_execution 1_000
+      first := await first_execution.run_attempt { ordinal: 5, retry: 0 }, (attempt) ->
+        allocation.wait attempt, attempt.deadline.budget()
+      expired_execution := create_case_execution 1_000
+      expired := await expired_execution.run_attempt { ordinal: 6, retry: 0 }, (attempt) ->
+        allocation.wait attempt, {
+          timeout_ms: 500, deadline_at: performance.now() - 1,
+          signal: attempt.deadline.signal
+        }
+      before_close := { released, status: allocation.status }
+      await allocation.close()
+      { first, expired, before_close, released }
+
+    it "does not let a later waiter abandon the already adopted run", (result: any) ->
+      result.first.outcome.status should eq "fulfilled"
+      result.expired.outcome.reason.code should eq "allocation-timeout"
+      result.before_close should eq { released: 0, status: "ready" }
+      result.released should eq 1
+
+  context "a shared allocation whose attempt scope closes first", ->
+    it := subject async ->
+      execution := create_case_execution 1_000, undefined, 50
+      released .= 0
+      allocation := create_shared_allocation "closing waiter", (async ->
+        await new Promise<void> (resolve) -> setTimeout resolve, 10
+        { value: 1 }
+      ), (-> released++; return)
+      completion := await execution.run_attempt { ordinal: 7, retry: 0 }, async (attempt) ->
+        waiting := allocation.wait attempt, attempt.deadline.budget()
+        await attempt.close()
+        await waiting
+      { completion, released, status: allocation.status }
+
+    it "never hands the recovered value back to the withdrawn waiter", (result: any) ->
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.released should eq 1
+      result.status should eq "closed"
+
+  context "an unlimited owned allocation that is aborted", ->
+    it := subject async ->
+      execution := create_case_execution 1_000, undefined, 20
+      controller := new AbortController()
+      completion := execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        setTimeout (-> controller.abort()), 5
+        await await_owned_allocation attempt, {
+          timeout_ms: undefined, deadline_at: undefined, signal: controller.signal
+        }, "create unlimited resource", ((async -> await new Promise<void> -> return) as any),
+          (-> return)
+      await completion
+
+    it "uses the signal even without a timer", (completion: any) ->
+      completion.outcome.status should eq "rejected"
+      completion.outcome.reason.code should eq "allocation-timeout"
+      completion.cleanup_failures.0.error.code should eq "cleanup-timeout"
+
+  context "an owned allocation that throws synchronously", ->
+    it := subject async ->
+      execution := create_case_execution 1_000, undefined, 20
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        await await_owned_allocation attempt, attempt.deadline.budget(), "throwing allocation",
+          (-> throw new Error "allocation broke"), (-> throw new Error "release must not run")
+      { completion, left: execution.left_work_behind }
+
+    it "preserves the error without retaining recovery ownership", (result: any) ->
+      result.completion.outcome.reason.message should eq "allocation broke"
+      result.completion.cleanup_failures should eq []
+      result.left should eq false
+
+  context "an owned allocation that rejects after its deadline", ->
+    it := subject async ->
+      execution := create_case_execution 5, undefined, 50
+      released .= 0
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        await await_owned_allocation attempt, attempt.deadline.budget(), "rejecting allocation",
+          (async ->
+            await new Promise<void> (resolve) -> setTimeout resolve, 10
+            throw new Error "late rejection"
+          ), (-> released++; return)
+      { completion, released, left: execution.left_work_behind }
+
+    it "settles recovery without trying to release a missing value", (result: any) ->
+      result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.completion.cleanup_failures should eq []
+      result.released should eq 0
+      result.left should eq false
 
   context "an owned allocation that never returns", ->
     it := subject async ->
@@ -214,6 +378,27 @@ describe "core execution capsule", ->
         completion.outcome should eq { status: "fulfilled", value: 42 }
         completion.cleanup_failures.map((failure) -> failure.label) should eq ["context"]
         completion.quiescent should be true
+
+    context "when claimed work is still running after cleanup", ->
+      it := subject async ->
+        execution := create_case_execution 1_000
+        release: (() => void) | undefined .= undefined
+        pending := new Promise<void> (resolve) -> release = resolve
+        completion := await execution.run_attempt { ordinal: 3, retry: 0 }, (attempt) ->
+          attempt.track_left_running pending
+          attempt.confirm_quiescent()
+          return
+        result := {
+          completion, settled: execution.settled_cleanly, left: execution.left_work_behind
+        }
+        release!()
+        await pending
+        result
+
+      it "does not turn an ownership claim into a clean retry boundary", (result: any) ->
+        result.completion.quiescent should eq false
+        result.settled should eq false
+        result.left should eq true
 
   context "stage guards", ->
     it := subject ->

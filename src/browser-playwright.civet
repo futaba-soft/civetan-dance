@@ -14,8 +14,11 @@ import type {
 import { BROWSER_CLOCK_OPERATIONS } from "./browser-ir.civet"
 import type {
   Cleanup, CleanupMetadata, CleanupRegistration, Deadline, OperationBudget, AttemptScope,
+  SharedAllocation,
 } from "./execution.civet"
-import { await_owned_allocation } from "./execution.civet"
+import {
+  await_owned_allocation, create_shared_allocation, is_execution_deadline_reached,
+} from "./execution.civet"
 import {
   BrowserDriverDiagnostic, BROWSER_DRIVER_CONTRACT_VERSION, browser_artifact_path,
   identify_browser_resource,
@@ -47,13 +50,22 @@ already_closed := (error: unknown): boolean =>
 
 export type BrowserName = "chromium" | "firefox" | "webkit"
 
+export type CivetanLaunchOptions = Omit<LaunchOptions, "headless" | "timeout"> & {
+  readonly headless?: never
+  readonly timeout?: never
+}
+
+export type CivetanContextOptions = Omit<BrowserContextOptions, "baseURL"> & {
+  readonly baseURL?: never
+}
+
 export interface PlaywrightConfiguration extends BrowserRunConfiguration
   readonly project?: string
   readonly browser?: BrowserName
   readonly headless?: boolean
   readonly base_url?: string
-  readonly launch_options?: Omit<LaunchOptions, "headless" | "timeout">
-  readonly context_options?: Omit<BrowserContextOptions, "baseURL">
+  readonly launch_options?: CivetanLaunchOptions
+  readonly context_options?: CivetanContextOptions
   /** Where screenshots and other attachments are written. */
   readonly artifacts?: string
   /** Record every trace, only failed-attempt traces, or no traces. */
@@ -63,6 +75,20 @@ export interface PlaywrightConfiguration extends BrowserRunConfiguration
 
 INSTALL := "npm i -D playwright"
 DOWNLOAD := "npx playwright install"
+
+has_own := (value: object, key: PropertyKey): boolean => Object.hasOwn value, key
+
+validate_playwright_configuration := (configuration: BrowserRunConfiguration): void =>
+  settings := configuration as PlaywrightConfiguration
+  launch := settings.launch_options as object | undefined
+  if launch and has_own launch, "headless"
+    throw new Error "launch_options.headless is owned by civetan; use top-level headless"
+  if launch and has_own launch, "timeout"
+    throw new Error "launch_options.timeout is owned by the civetan execution capsule"
+  context := settings.context_options as object | undefined
+  if context and has_own context, "baseURL"
+    throw new Error "context_options.baseURL is owned by civetan; use top-level base_url"
+  return
 
 /**
  * Two failures a reader must be able to tell apart: the package is not installed, and the
@@ -84,10 +110,8 @@ MISSING_EXECUTABLE := /Executable doesn't exist|please run the following command
 
 /** @internal The effective launch boundary, exposed only for structural tests. */
 export playwright_launch_options := (settings: PlaywrightConfiguration): LaunchOptions =>
+  validate_playwright_configuration settings
   options: LaunchOptions := { ...(settings.launch_options ?? {}) }
-  # Omit owns the typed boundary; these deletes keep the same promise to plain JavaScript.
-  delete options.headless
-  delete options.timeout
   options.headless = settings.headless ?? true
   # Disable Playwright's independent 30-second clock. The execution capsule is the one clock.
   options.timeout = 0
@@ -196,7 +220,8 @@ with_budget_timeout := <T>(promise: Promise<T>, budget: OperationBudget,
       body()
       return
     aborted := (): void => finish => reject failure()
-    timer = setTimeout((=> finish => reject failure()), Math.max(0, timeout)) if timeout is not undefined
+    timer = setTimeout((=> finish => reject failure()), Math.max(0, timeout)) if
+      timeout is not undefined and not budget.deadline_is_signaled
     if signal.aborted
       aborted()
     else
@@ -308,8 +333,10 @@ assert_with := async (
 export create_playwright_driver := (): BrowserDriver<PlaywrightConfiguration> =>
   contract_version: BROWSER_DRIVER_CONTRACT_VERSION
   name: "playwright"
+  validate_configuration: validate_playwright_configuration
   start_run: (configuration: BrowserRunConfiguration, scope: RunScope, budget: OperationBudget) =>
     settings := configuration as PlaywrightConfiguration
+    validate_playwright_configuration settings
     void budget
     { playwright, expect } := await load_playwright()
     name := settings.browser ?? "chromium"
@@ -331,9 +358,16 @@ run_driver := (
   relaunch: () => Promise<Browser>
 ): BrowserRunDriver =>
   browser: Browser | undefined .= initial_browser
-  launching: Promise<Browser> | undefined .= undefined
+  launching: SharedAllocation<Browser> | undefined .= undefined
   closed .= false
-  acquire := async (): Promise<Browser> =>
+  closing: Promise<void> | undefined .= undefined
+  close_browser := async (held: Browser): Promise<void> =>
+    try
+      await held.close()
+    catch error
+      throw error unless already_closed error
+    return
+  acquire := async (attempt: AttemptScope, budget: OperationBudget): Promise<Browser> =>
     if closed
       throw new BrowserDriverDiagnostic "browser-driver-closed",
         "playwright run driver is closed; cannot start attempt"
@@ -342,17 +376,22 @@ run_driver := (
     # contract provides cannot wait for someone to notice and call invalidate.
     browser = undefined if browser and not browser.isConnected()
     return browser if browser
-    launching ??= relaunch()
-    try
-      browser = await launching
-      browser
-    finally
-      launching = undefined
+    launching = undefined if launching?.status is "failed" or launching?.status is "closed"
+    allocation := launching ??= create_shared_allocation "relaunch playwright browser",
+      relaunch, close_browser
+    candidate := await allocation.wait attempt, budget
+    if closed
+      await allocation.close()
+      throw new BrowserDriverDiagnostic "browser-driver-closed",
+        "playwright run driver closed while relaunching"
+    browser = candidate
+    launching = undefined if launching is allocation
+    browser
   start_attempt: async (
     visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
     attempt: AttemptScope, registry: ResourceRegistry, budget: OperationBudget
   ) =>
-    session := await acquire()
+    session := await acquire attempt, budget
     pages := new Map<symbol, Page>
     contexts := new Map<symbol, BrowserContext>
     traced_contexts: { context: BrowserContext, visitor: string, active: boolean }[] := []
@@ -389,9 +428,6 @@ run_driver := (
       for visitor of visitors
         base_url := visitor.base_url ?? settings.base_url
         context_options: BrowserContextOptions := { ...(settings.context_options ?? {}) }
-        # The type excludes this key. Deleting it as well keeps civetan's ownership true for
-        # untyped JavaScript callers instead of allowing a spread to smuggle it through.
-        delete context_options.baseURL
         context_options.baseURL = base_url if base_url
         context := await await_owned_allocation attempt, budget,
           `create playwright context ${visitor.ref.label}`,
@@ -475,24 +511,41 @@ run_driver := (
         "playwright run driver is closed; cannot invalidate"
     invalidated := browser
     browser = undefined
+    pending_launch := launching
+    launching = undefined
     void reason
-    if invalidated
-      try
-        await invalidated.close()
-      catch error
-        throw error unless already_closed error
+    failures: unknown[] := []
+    try
+      await pending_launch.close() if pending_launch
+    catch error
+      failures.push error
+    try
+      await close_browser invalidated if invalidated
+    catch error
+      failures.push error
+    throw failures.0 if failures.length is 1
+    throw new AggregateError(failures, "Playwright browser invalidation failed") if failures.length
     return
-  close: async =>
-    return if closed
-    closed = true
-    active := browser
-    browser = undefined
-    if active
+  close: (): Promise<void> =>
+    closing ??= Promise.resolve().then async =>
+      return if closed
+      closed = true
+      active := browser
+      browser = undefined
+      pending_launch := launching
+      launching = undefined
+      failures: unknown[] := []
       try
-        await active.close()
+        await pending_launch.close() if pending_launch
       catch error
-        throw error unless already_closed error
-    return
+        failures.push error
+      try
+        await close_browser active if active
+      catch error
+        failures.push error
+      throw failures.0 if failures.length is 1
+      throw new AggregateError(failures, "Playwright browser run cleanup failed") if failures.length
+      return
 
 /** @internal Structural seam for lifecycle tests; it never launches a real browser. */
 export create_playwright_run_driver := (
@@ -510,6 +563,7 @@ attempt_driver := (
   artifact_owner: { file: string, path: string[] }
 ): BrowserAttemptDriver =>
   closed .= false
+  closing: Promise<void> | undefined .= undefined
   attachments: BrowserAttachment[] := []
   ordinal .= 0
   open := (what: string): void =>
@@ -770,8 +824,13 @@ attempt_driver := (
           reject new BrowserDriverDiagnostic("browser-observation-timeout",
             `${observation.description} ${why}`)
           return
-        aborted := (): void => give_up "was abandoned before it matched"
-        timer = setTimeout (=> give_up "did not match in time"), timeout if timeout is not undefined
+        aborted := (): void => give_up(
+          is_execution_deadline_reached(wait_budget.signal.reason)
+            ? "did not match in time"
+            : "was abandoned before it matched"
+        )
+        timer = setTimeout (=> give_up "did not match in time"), timeout if
+          timeout is not undefined and not wait_budget.deadline_is_signaled
         signal?.addEventListener "abort", aborted, once: true
         result.then (value) =>
           return if done
@@ -1001,10 +1060,11 @@ attempt_driver := (
       catch
         # Trace collection is diagnostic and cannot replace the case's primary result.
     { attachments }
-  close := async (): Promise<void> =>
-    return if closed
-    closed = true
-    return
+  close := (): Promise<void> =>
+    closing ??= Promise.resolve().then =>
+      return if closed
+      closed = true
+      return
   {
     resolve, act, mutate, assert, read, screenshot, arm, arm_capture, arm_dialog, raw_runtime
     collect_artifacts, close

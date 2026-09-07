@@ -1,4 +1,6 @@
-import type { BrowserDriver, BrowserRunConfiguration } from "./browser-driver.civet"
+import {
+  BROWSER_DRIVER_CONTRACT_VERSION, type BrowserDriver, type BrowserRunConfiguration,
+} from "./browser-driver.civet"
 
 export interface BrowserDriverRegistration
   readonly driver: BrowserDriver<any>
@@ -14,8 +16,7 @@ registrations: BrowserDriverRegistration[] := []
 snapshot_value := (value: unknown, seen: WeakMap<object, unknown>): unknown =>
   return value unless value and typeof value is "object"
   object := value as object
-  prior := seen.get object
-  return prior if prior is not undefined
+  return seen.get object if seen.has object
   if Buffer.isBuffer value
     copy := Buffer.from value
     seen.set object, copy
@@ -24,24 +25,40 @@ snapshot_value := (value: unknown, seen: WeakMap<object, unknown>): unknown =>
   if value instanceof Date
     copy := new Date value.getTime()
     seen.set object, copy
-    return Object.freeze copy
+    return copy
   if value instanceof RegExp
     copy := new RegExp value.source, value.flags
+    copy.lastIndex = value.lastIndex
     seen.set object, copy
-    return Object.freeze copy
+    return copy
   if Array.isArray value
-    copy: unknown[] := []
+    copy: unknown[] := new Array value.length
     seen.set object, copy
-    copy.push snapshot_value(item, seen) for item of value
+    for key of Reflect.ownKeys value
+      continue if key is "length"
+      descriptor := Object.getOwnPropertyDescriptor(value, key)!
+      held := Reflect.get value, key
+      Object.defineProperty copy, key, {
+        value: snapshot_value(held, seen), enumerable: descriptor.enumerable,
+        writable: true, configurable: true
+      }
     return Object.freeze copy
   prototype := Object.getPrototypeOf value
-  # Playwright configuration is arrays and data objects. Preserve an opaque driver-specific
-  # instance rather than cloning it into a broken object with none of its private state.
+  # Instances and behavior-bearing plain objects (notably Playwright loggers) are opaque.
   return value unless prototype is Object.prototype or prototype is null
+  for key of Reflect.ownKeys value
+    descriptor := Object.getOwnPropertyDescriptor(value, key)!
+    return value if Object.hasOwn(descriptor, "value") and typeof descriptor.value is "function"
   copy: Record<string, unknown> := Object.create prototype
   seen.set object, copy
-  for [key, held] of Object.entries value as Record<string, unknown>
-    copy[key] = snapshot_value held, seen
+  for key of Reflect.ownKeys value
+    descriptor := Object.getOwnPropertyDescriptor(value, key)!
+    # Accessors are deliberately evaluated once at registration and become stable data.
+    held := Reflect.get value, key
+    Object.defineProperty copy, key, {
+      value: snapshot_value(held, seen), enumerable: descriptor.enumerable,
+      writable: true, configurable: true
+    }
   Object.freeze copy
 
 snapshot_configuration := (configuration: BrowserRunConfiguration): BrowserRunConfiguration =>
@@ -67,11 +84,23 @@ overridden := (registration: BrowserDriverRegistration): BrowserDriverRegistrati
 export register_browser_driver := <Configuration extends BrowserRunConfiguration>(
   driver: BrowserDriver<Configuration>, configuration: Configuration
 ): BrowserDriverRegistrationHandle =>
-  raw_project := (configuration as { readonly project?: unknown }).project
+  unless driver.contract_version is BROWSER_DRIVER_CONTRACT_VERSION
+    throw new Error `browser driver ${JSON.stringify driver.name} uses contract version `
+      + `${driver.contract_version}; civetan requires ${BROWSER_DRIVER_CONTRACT_VERSION}`
+  unless typeof driver.validate_configuration is "function"
+    throw new Error `browser driver ${JSON.stringify driver.name} contract version `
+      + `${BROWSER_DRIVER_CONTRACT_VERSION} must provide validate_configuration()`
+  if not configuration or typeof configuration is not "object" or Array.isArray configuration
+    throw new Error "browser configuration must be a plain object"
+  prototype := Object.getPrototypeOf configuration
+  unless prototype is Object.prototype or prototype is null
+    throw new Error "browser configuration must be a plain object"
+  stable_configuration := snapshot_configuration configuration
+  driver.validate_configuration stable_configuration
+  raw_project := (stable_configuration as { readonly project?: unknown }).project
   if raw_project is not undefined and (typeof raw_project is not "string" or not raw_project.trim())
     throw new Error "browser project must be a non-empty string"
   project := raw_project as string | undefined
-  stable_configuration := snapshot_configuration configuration
   registration: BrowserDriverRegistration := {
     driver, configuration: stable_configuration, project, active: true
   }

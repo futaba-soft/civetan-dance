@@ -11,7 +11,8 @@ import {
   type DriverAssertion, type ResolvedTarget, type ResourceRegistry,
 } from "./browser-driver.civet"
 import {
-  current_execution, type AttemptScope, type Deadline, type OperationBudget,
+  current_execution, ExecutionDeadlineReached, is_owned_allocation_timeout,
+  type AttemptScope, type Deadline, type OperationBudget,
 } from "./execution.civet"
 
 export interface BrowserStepRecord
@@ -58,8 +59,9 @@ bounded_deadline := (parent: Deadline, local_limit_ms?: number): Deadline | Boun
   else
     parent.signal.addEventListener "abort", parent_aborted, once: true
   timer: ReturnType<typeof setTimeout> | undefined .= undefined
-  if deadline_at is not undefined
-    timer = setTimeout (=> controller.abort() unless signal.aborted),
+  # When the parent is the tighter bound its signal owns the only timer for that instant.
+  if deadline_at is not undefined and deadline_at !== parent.deadline_at
+    timer = setTimeout (=> controller.abort(new ExecutionDeadlineReached) unless signal.aborted),
       Math.ceil(Math.max(0, deadline_at - performance.now()))
   remaining_ms := (): number | undefined =>
     local := deadline_at is undefined ? undefined : Math.max(0, deadline_at - performance.now())
@@ -86,12 +88,19 @@ bounded_deadline := (parent: Deadline, local_limit_ms?: number): Deadline | Boun
         deadline_at < child_deadline_at
       child_deadline_at = deadline_at
       timeout_ms = Math.max 0, deadline_at - now
-    { timeout_ms, deadline_at: child_deadline_at, signal }
+    {
+      timeout_ms, deadline_at: child_deadline_at, signal
+      deadline_is_signaled: child_deadline_at is deadline_at
+      now: -> performance.now()
+    }
   close := (): void =>
     clearTimeout timer if timer is not undefined
     parent.signal.removeEventListener "abort", parent_aborted
     return
-  { started_at, deadline_at, signal, remaining_ms, budget, expired, close }
+  {
+    started_at, deadline_at, signal, signal_drives_deadline: true
+    remaining_ms, budget, expired, close
+  }
 
 close_bounded_deadline := (deadline: Deadline): void =>
   ;(deadline as Partial<BoundedDeadline>).close?.()
@@ -148,14 +157,20 @@ export class BrowserExecutorDiagnostic extends Error
  */
 STOPPING_GRACE_MS := 25
 
-stopped_within := (work: Promise<unknown>, ms: number): Promise<boolean> =>
-  # Either way it settled; only whether it did is the question here.
-  done := work.then((=> true), (=> true))
+settled_within := async <T>(work: Promise<T>, ms: number): Promise<
+  | { readonly status: "fulfilled", readonly value: T }
+  | { readonly status: "rejected", readonly reason: unknown }
+  | { readonly status: "pending" }
+> =>
+  done := work.then(
+    (value) => ({ status: "fulfilled" as const, value })
+    (reason) => ({ status: "rejected" as const, reason })
+  )
   let timer: ReturnType<typeof setTimeout>
-  Promise.race [
+  await Promise.race [
     done.finally => clearTimeout timer
-    new Promise<boolean> (resolve) =>
-      timer = setTimeout((() => resolve(false)), ms)
+    new Promise<{ readonly status: "pending" }> (resolve) =>
+      timer = setTimeout((() => resolve { status: "pending" }), ms)
   ]
 
 await_owned := async <T>(
@@ -176,7 +191,7 @@ await_owned := async <T>(
   remaining := deadline.remaining_ms()
   timer: ReturnType<typeof setTimeout> | undefined .= undefined
   timed := new Promise<never> (_resolve, reject) =>
-    if remaining is not undefined
+    unless deadline.signal_drives_deadline or remaining is undefined
       timer = setTimeout (=> reject new BrowserExecutorDiagnostic(
         code, `${what} ran out of time`, undefined, true)), Math.ceil(Math.max(0, remaining))
     return
@@ -187,8 +202,10 @@ await_owned := async <T>(
     # The backend was given this same budget, so it is stopping too. Wait a moment to see it
     # stop before saying it is still running: an event that never arrived is the ordinary
     # browser failure, and calling it stray work would cost the rest of the file.
-    throw error unless await stopped_within work, STOPPING_GRACE_MS
-    throw new BrowserExecutorDiagnostic code, `${what} ran out of time`
+    answer := await settled_within work, STOPPING_GRACE_MS
+    throw error if answer.status is "pending"
+    throw answer.reason if answer.status is "rejected"
+    answer.value
   finally
     # Both in the finally, so the listener and the timer go whichever of the three wins.
     deadline.signal.removeEventListener "abort", on_abort! if on_abort
@@ -392,9 +409,12 @@ export prepare_browser_run := async (
   for action of planned.actions
     collect_bindings action
   allocation := await execution.with_stage "allocate", async =>
-    run := await acquire_browser_run driver, configuration, execution.run, attempt
+    # Allocate is one ownership boundary. Reading the deadline again between its run and
+    # attempt halves could turn the same expiry into an unrelated "deadline expired" error.
+    budget := attempt.deadline.budget()
+    run := await acquire_browser_run driver, configuration, execution.run, attempt, budget
     allocate_browser_attempt run, planned.visitors, planned.primary, attempt, expected_bindings,
-      undefined, [{ ref: scenario_default_page, to: planned.primary }]
+      undefined, [{ ref: scenario_default_page, to: planned.primary }], budget
   steps: BrowserStepRecord[] := []
   failure: PreparedRun["failure"] .= undefined
   observers := new Map<Observation<unknown>, ArmedObserver<unknown>>
@@ -855,7 +875,14 @@ export execute_browser_matcher := async (
     if matcher.family is "all-of" and polarity is "complement"
       throw new BrowserExecutorDiagnostic "browser-negation-refused",
         "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
-    prepared := await prepare_browser_run subject, expectations, driver, attempt, configuration
+    prepared: PreparedRun .= undefined as unknown as PreparedRun
+    try
+      prepared = await prepare_browser_run subject, expectations, driver, attempt, configuration
+    catch error
+      # Planning has no effects. During allocation every external operation is ownership-managed,
+      # so cleanup can turn this claim into quiescence only after all recovery has settled.
+      attempt.confirm_quiescent() if is_owned_allocation_timeout error
+      throw error
     settled := await settle_browser_run prepared, expectations, polarity, attempt.deadline
     if left_running prepared, settled
       attempt.report_left_running()

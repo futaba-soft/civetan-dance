@@ -14,6 +14,13 @@ retried := once ->
   finally
     w.dispose()
 
+allocation_retried := once ->
+  w := workspace "browser-allocation-retry"
+  try
+    await w.there "-j", "1", "-t", "10", "--retries", "1", "--setup", "setup.mjs"
+  finally
+    w.dispose()
+
 describe "a browser attempt that left work running", ->
   out := given -> await retried()
   it := subject -> out().lines.filter (l: any) => l.type is "case"
@@ -22,3 +29,12 @@ describe "a browser attempt that left work running", ->
     cases should eq cases.slice 0, 1
     cases.0.status should eq "failed"
     (cases.0.attempts ?? [{}]).length should eq 1
+
+describe "a browser allocation recovered after its deadline", ->
+  out := given -> await allocation_retried()
+  it := subject -> out().lines.find (line: any) => line.type is "case"
+
+  it "retries only after the late run has been closed", (result: any) ->
+    result.status should eq "passed"
+    result.flaky should eq true
+    result.attempts.map((attempt: any) -> attempt.status) should eq ["failed", "passed"]
