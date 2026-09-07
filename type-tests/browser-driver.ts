@@ -27,7 +27,7 @@ const unknownAssertion: DriverAssertion = { kind: 'custom-playwright-assertion',
 void unknownAssertion;
 
 declare const driver: BrowserDriver;
-const version: 3 = driver.contract_version;
+const version: 4 = driver.contract_version;
 void version;
 
 // @ts-expect-error a browser driver cannot advertise another contract version
@@ -63,11 +63,25 @@ const jsonRead: Promise<unknown> = computed.read_resource({ kind: 'response-json
 const filenameRead: Promise<string> = computed.read_resource({ kind: 'download-filename', ref: downloadRef });
 const pathRead: Promise<string | null> = computed.read_resource({ kind: 'download-path', ref: downloadRef });
 const screenshotRead: Promise<Uint8Array> = computed.screenshot(target);
+const actualWrite: Promise<void> = computed.attach({
+  kind: 'screenshot', role: 'actual', name: 'checkout', file: 'page.png',
+  bytes: Uint8Array.from([1, 2, 3]), mime: 'image/png',
+});
+const expectedReference: Promise<void> = computed.attach({
+  kind: 'screenshot', role: 'expected', name: 'checkout',
+  baseline: 'spec/__screenshots__/checkout.png', mime: 'image/png',
+});
 void statusRead;
 void jsonRead;
 void filenameRead;
 void pathRead;
 void screenshotRead;
+void actualWrite;
+void expectedReference;
+// @ts-expect-error produced evidence accepts bytes and a safe filename, not a completed path
+computed.attach({ kind: 'screenshot', role: 'actual', path: 'actual.png' });
+// @ts-expect-error expected evidence references its baseline and is not copied from bytes
+computed.attach({ kind: 'screenshot', role: 'expected', file: 'expected.png', bytes: new Uint8Array() });
 // @ts-expect-error a response query requires a response ref
 computed.read_resource({ kind: 'response-status', ref: downloadRef });
 // @ts-expect-error canonical computation receives no Playwright page

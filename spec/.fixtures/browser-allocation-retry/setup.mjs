@@ -6,7 +6,7 @@ const fake = create_fake_browser_driver({
 })
 let starts = 0
 const driver = {
-  contract_version: 3,
+  contract_version: 4,
   name: "delayed-once",
   validate_configuration: () => {},
   start_run: async (configuration, scope, budget) => {

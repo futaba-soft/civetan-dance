@@ -11,7 +11,9 @@ import type {
   RuntimeMutationAction, ScopeRecipe, StateObservation, StreamObservation, Target,
   TargetRecipe, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
-import { browser_base_url, resolve_url_pattern, scope_description } from "./browser-ir.civet"
+import {
+  browser_base_url, resolve_url_pattern, scope_description, url_for_description,
+} from "./browser-ir.civet"
 import type {
   Cleanup, CleanupMetadata, CleanupRegistration, Deadline, OperationBudget, AttemptScope,
   SharedAllocation,
@@ -20,19 +22,20 @@ import {
   await_owned_allocation, create_shared_allocation, is_execution_deadline_reached,
 } from "./execution.civet"
 import {
-  BrowserDriverDiagnostic, BROWSER_DRIVER_CONTRACT_VERSION, browser_artifact_path,
+  BrowserDriverDiagnostic, BROWSER_DRIVER_CONTRACT_VERSION, DEFAULT_BROWSER_ARTIFACT_ROOT,
+  create_attempt_artifact_sink,
   browser_capture_matches, browser_query_matches, ensure_strict_one_cardinality,
   identify_browser_resource, resource_read_key,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type AttemptArtifacts,
+  type BrowserArtifactSink,
   type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
   type DriverAssertionResult, type RawBrowserRuntime, type RawRuntimeOptions,
   type ResolvedTarget, type ResourceRead, type ResourceReadResult, type ResourceRegistry, type RunScope,
 } from "./browser-driver.civet"
 import { plain_text } from "./browser-executor.civet"
-import { mkdir, writeFile } from "node:fs/promises"
-import { dirname, relative } from "node:path"
-import { recording_for } from "./snapshot.civet"
+import { mkdir } from "node:fs/promises"
+import { dirname } from "node:path"
 import type { LaunchOptions, BrowserContextOptions, Download, Response } from "playwright"
 
 /** Playwright's own names, referenced as types only. */
@@ -366,9 +369,11 @@ run_driver := (
     browser = candidate
     launching = undefined if launching is allocation
     browser
+  artifact_root: settings.artifacts ?? DEFAULT_BROWSER_ARTIFACT_ROOT
   start_attempt: async (
     visitors: readonly VisitorPlan[], primary: ResourceRef<unknown, "page">,
-    attempt: AttemptScope, registry: ResourceRegistry, budget: OperationBudget
+    attempt: AttemptScope, registry: ResourceRegistry, budget: OperationBudget,
+    artifacts?: BrowserArtifactSink
   ) =>
     session := await acquire attempt, budget
     pages := new Map<symbol, Page>
@@ -483,7 +488,8 @@ run_driver := (
       throw new BrowserDriverDiagnostic "browser-primary-page-missing",
         "the scenario's primary page belongs to no visitor in this attempt"
     driver := attempt_driver session, expect, settings, attempt, registry, primary_page!, contexts,
-      pages, context_bases, traced_contexts, recording_for()
+      pages, context_bases, traced_contexts,
+      artifacts ?? create_attempt_artifact_sink(settings.artifacts ?? DEFAULT_BROWSER_ARTIFACT_ROOT, attempt)
     attempt.defer (=> driver.close()), label: "close playwright browser attempt"
     driver
   invalidate: (reason: unknown) =>
@@ -541,12 +547,11 @@ attempt_driver := (
   registry: ResourceRegistry, primary: Page, contexts: Map<symbol, BrowserContext>,
   pages: Map<symbol, Page>, context_bases: Map<BrowserContext, string | undefined>,
   traced_contexts: { context: BrowserContext, visitor: string, active: boolean }[],
-  artifact_owner: { file: string, path: string[] }
+  artifact_sink: BrowserArtifactSink
 ): BrowserAttemptDriver =>
   closed .= false
   closing: Promise<void> | undefined .= undefined
   attachments: BrowserAttachment[] := []
-  ordinal .= 0
   open := (what: string): void =>
     if closed
       throw new BrowserDriverDiagnostic "browser-attempt-closed",
@@ -1063,22 +1068,15 @@ attempt_driver := (
     # Before anything closes: a download does not survive its context, and neither does a page
     # that could still be photographed.
     return { attachments } if closed
-    root := settings.artifacts ?? "node_modules/.cache/civetan/browser"
-    artifact_path := (name: string, role?: BrowserAttachment["role"]): string =>
-      browser_artifact_path root, {
-        # Relative, so an artifact path names a spec rather than the machine that ran it.
-        file: relative(process.cwd(), artifact_owner.file)
-        path: artifact_owner.path
-        retry: attempt.identity.retry, attempt: attempt.identity.ordinal
-        ordinal: ordinal++, project: attempt.identity.project
-      }, name, role
     failed := reason is not "passed"
     if failed
       try
-        path := artifact_path "page.png", "failure"
-        await mkdir dirname(path), recursive: true
-        await primary.screenshot { path }
-        attachments.push { kind: "screenshot", role: "failure", path, mime: "image/png" }
+        bytes := await primary.screenshot { fullPage: true }
+        attachment := await artifact_sink.write {
+          kind: "screenshot", role: "failure", name: "primary page"
+          file: "page.png", bytes, mime: "image/png"
+        }
+        attachments.push attachment
       catch
         # A screenshot that cannot be taken is not the failure being reported.
       if (settings.aria_snapshot ?? "on-failure") is not "off"
@@ -1087,10 +1085,11 @@ attempt_driver := (
           # as `button "Save" matched 2 elements`. Beside that failure this is far shorter and
           # more immediately readable than the page's complete HTML.
           snapshot := await primary.ariaSnapshot()
-          path := artifact_path "aria-snapshot.txt"
-          await mkdir dirname(path), recursive: true
-          await writeFile path, snapshot, "utf8"
-          attachments.push { kind: "aria-snapshot", path, mime: "text/plain" }
+          attachment := await artifact_sink.write {
+            kind: "aria-snapshot", file: "aria-snapshot.txt"
+            bytes: Buffer.from(snapshot, "utf8"), mime: "text/plain"
+          }
+          attachments.push attachment
         catch
           # An unavailable accessibility tree must not replace the failure being diagnosed.
     keep_traces := settings.trace is "on" or
@@ -1100,12 +1099,14 @@ attempt_driver := (
       traced.active = false
       try
         if keep_traces
-          visitor := traced.visitor.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") ||
-            "visitor"
-          path := artifact_path `trace-${index + 1}-${visitor}.zip`
-          await mkdir dirname(path), recursive: true
-          await traced.context.tracing.stop { path }
-          attachments.push { kind: "trace", path, mime: "application/zip" }
+          visitor := url_for_description(traced.visitor)
+            .replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "visitor"
+          attachment := artifact_sink.reserve {
+            kind: "trace", file: `trace-${index + 1}-${visitor}.zip`, mime: "application/zip"
+          }
+          await mkdir dirname(attachment.path), recursive: true
+          await traced.context.tracing.stop { path: attachment.path }
+          attachments.push attachment
         else
           await traced.context.tracing.stop()
       catch

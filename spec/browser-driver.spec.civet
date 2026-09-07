@@ -1,4 +1,7 @@
-import { describe, context, subject, should, eq, be, include } from "#civetan"
+import { describe, context, subject, should, should_not, eq, be, include } from "#civetan"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import {
   atomic_action, capture_action, event_observation, from_binding_window, handler_action, resource_ref,
   runtime_mutation_action, state_observation, stream_observation, target, text_pattern,
@@ -413,35 +416,47 @@ describe "Playwright resource ownership without launching a browser", ->
   context "failure artifact identity", ->
     it := subject async ->
       paths: string[] := []
-      evidence: [string, string | undefined][] := []
-      run_case := async (ordinal: number, name: string) ->
+      trace_paths: string[] := []
+      screenshots: any[] := []
+      evidence: any[] := []
+      root := mkdtempSync join(tmpdir(), "civetan-artifact-identity-")
+      run_case := async (ordinal: number, name: string, visitor_name = name) ->
         owned := resource_set ["close"]
         owned.browser.newContext = async ->
           context := (await resource_set(["close"]).browser.newContext()) as any
           context.newPage = async ->
             page := await (resource_set(["close"]).browser.newContext()).then((value: any) -> value.newPage())
-            page.screenshot = async (options: any) -> paths.push options.path; return
+            page.screenshot = async (options: any) ->
+              screenshots.push options
+              Uint8Array.from [1, 2, 3]
             page.ariaSnapshot = async -> ""
             page.context = -> context
             page
           context
         set_case "spec/workers/a.spec.civet", [name]
         driver := create_playwright_run_driver owned.browser, {}, {
-          trace: "on", aria_snapshot: "on-failure", artifacts: "/tmp/civetan-artifact-identity"
+          trace: "on", aria_snapshot: "on-failure", artifacts: root
         }
         execution := create_case_execution 1_000
-        visitor := visitor_plan name
+        visitor := visitor_plan visitor_name
         allocation: any .= undefined
         await execution.run_attempt { ordinal, retry: 0 }, async (scope) ->
           allocation = await allocate_browser_attempt driver, [visitor], visitor.page, scope
           allocation.settled "failed"
           return
+        paths.push allocation.attachments.find((attachment: any) ->
+          attachment.role is "failure").path
+        trace_paths.push allocation.attachments.find((attachment: any) ->
+          attachment.kind is "trace").path
         evidence.push ...allocation.attachments.map((attachment: any) ->
-          [attachment.kind, attachment.role] as [string, string | undefined]
+          [attachment.kind, attachment.role, attachment.name]
         )
-      await run_case 7, "case one"
-      await run_case 8, "case two"
-      { paths, evidence }
+      try
+        await run_case 7, "case one", "https://alice:hunter2@example.test/?token=visible"
+        await run_case 8, "case two"
+        { paths, trace_paths, evidence, screenshots }
+      finally
+        rmSync root, { recursive: true, force: true }
 
     it "uses the case path and attempt ordinal instead of one fixed browser/attempt path", ({ paths }) ->
       paths.length should eq 2
@@ -451,10 +466,24 @@ describe "Playwright resource ownership without launching a browser", ->
       paths.1 should include "case-two"
       paths.1 should include "/0-8-0-failure-page.png"
 
+    it "takes a named full-page diagnostic screenshot", ({ screenshots, evidence }) ->
+      screenshots should eq [{ fullPage: true }, { fullPage: true }]
+      evidence.filter((entry) -> entry.0 is "screenshot") should eq [
+        ["screenshot", "failure", "primary page"]
+        ["screenshot", "failure", "primary page"]
+      ]
+
+    it "redacts URL userinfo from a generated trace filename but keeps its query", ({ trace_paths }) ->
+      trace_paths.0 should_not include "alice"
+      trace_paths.0 should_not include "hunter2"
+      trace_paths.0 should include "token-visible"
+
     it "calls only the post-failure page picture failure, never actual", ({ evidence }) ->
       evidence should eq [
-        ["screenshot", "failure"], ["aria-snapshot", undefined], ["trace", undefined]
-        ["screenshot", "failure"], ["aria-snapshot", undefined], ["trace", undefined]
+        ["screenshot", "failure", "primary page"], ["aria-snapshot", undefined, undefined]
+        ["trace", undefined, undefined]
+        ["screenshot", "failure", "primary page"], ["aria-snapshot", undefined, undefined]
+        ["trace", undefined, undefined]
       ]
 
   context "Playwright run invalidation", ->
@@ -757,7 +786,7 @@ describe "browser driver lifecycle", ->
       closes .= 0
       received_budget: any .= undefined
       driver: any := {
-        contract_version: 3
+        contract_version: 4
         name: "shared-run"
         validate_configuration: -> return
         start_run: async (_configuration: any, scope: any, budget: any) ->
@@ -809,7 +838,7 @@ describe "browser driver lifecycle", ->
       closed .= 0
       configuration := Object.freeze { project: "late" }
       driver: any := {
-        contract_version: 3
+        contract_version: 4
         name: "late-run"
         validate_configuration: -> return
         start_run: async ->
@@ -836,7 +865,7 @@ describe "browser driver lifecycle", ->
       execution := create_case_execution 5, undefined, 50
       configuration := Object.freeze { project: "late-close-failure" }
       driver: any := {
-        contract_version: 3
+        contract_version: 4
         name: "late-close-failure"
         validate_configuration: -> return
         start_run: async ->

@@ -1,5 +1,5 @@
 import { describe, context, subject, should, should_not, eq, include, throw_error } from "#civetan"
-import { browser_artifact_path } from "../dist/browser-driver.js"
+import { browser_artifact_path, create_browser_artifact_sink } from "../dist/browser-driver.js"
 import { documentation, json, type CaseEvent } from "../dist/reporter.js"
 
 lines_for := (event: CaseEvent): string[] ->
@@ -208,6 +208,23 @@ describe "browser artifact paths", ->
     it "cannot collide at the same attempt and ordinal", (paths) ->
       (paths.0 === paths.1) should eq false
 
+  context "two case names with the same legacy 32-bit digest", ->
+    # These distinct names share sha256(JSON.stringify([name])).slice(0, 8). Their first 40
+    # readable characters also agree, so the old allocator produced exactly one path for both.
+    it := subject ->
+      prefix := "x".repeat 40
+      [
+        browser_artifact_path(".civetan/artifacts", {
+          ...identity, path: [`${prefix}73950`]
+        }, "failure.png")
+        browser_artifact_path(".civetan/artifacts", {
+          ...identity, path: [`${prefix}112897`]
+        }, "failure.png")
+      ]
+
+    it "does not let readable truncation and a digest collision overwrite evidence", (paths) ->
+      (paths.0 === paths.1) should eq false
+
   context "the same case in two browser projects", ->
     it := subject -> [
       browser_artifact_path(".civetan/artifacts", { ...identity, project: "chromium" },
@@ -232,6 +249,25 @@ describe "browser artifact paths", ->
       paths.0 should include "0-1-2-actual-page.png"
       paths.1 should include "0-1-2-diff-page.png"
 
+  context "the expected/produced evidence boundary", ->
+    sink := create_browser_artifact_sink("/tmp/civetan-artifact-placement", {
+      file: identity.file, path: identity.path, retry: identity.retry, attempt: identity.attempt
+    })
+
+    it "references a baseline in place and rejects one presented from the artifact root", ->
+      expected := sink.reference {
+        kind: "screenshot", role: "expected", name: "checkout"
+        baseline: "/tmp/civetan-baselines/checkout.png", mime: "image/png"
+      }
+      expected should eq {
+        kind: "screenshot", role: "expected", name: "checkout"
+        path: "/tmp/civetan-baselines/checkout.png", mime: "image/png"
+      }
+      (-> sink.reference {
+        kind: "screenshot", role: "expected", name: "checkout"
+        baseline: "/tmp/civetan-artifact-placement/copied-baseline.png", mime: "image/png"
+      }) should throw_error Error, /outside the artifact root/
+
   context "userinfo written into a case name", ->
     private_identity := {
       ...identity, path: ["visits https://alice:hunter2@example.test/?token=visible"]
@@ -244,6 +280,18 @@ describe "browser artifact paths", ->
       path should_not include "alice"
       path should_not include "hunter2"
       path should include "token-visible"
+
+    it "does not retain a credential fingerprint in the adjacent hash", ->
+      public_identity := {
+        ...private_identity, path: ["visits https://example.test/?token=visible"]
+      }
+      public_path := browser_artifact_path(
+        ".civetan/artifacts", public_identity, "failure.png", "failure"
+      )
+      subject_path := browser_artifact_path(
+        ".civetan/artifacts", private_identity, "failure.png", "failure"
+      )
+      subject_path should eq public_path
 
   # Every retry builds a fresh case execution, so the matcher's own numbering starts again.
   # Only the retry number tells the second failure's evidence from the first's.
