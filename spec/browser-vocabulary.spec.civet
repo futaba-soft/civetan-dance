@@ -6,9 +6,9 @@ import {
   advance_time, all_of, browse, button, by_alt_text, by_css, by_label, by_placeholder, by_role, by_test_id,
   by_title, by_xpath, capture_popup, capture_response, checkbox, click, combobox, dialog,
   download, go_back, go_forward, go_offline, go_online, grant_permissions, have_no_page_errors,
-  have_status, have_url, heading, link, log_console, open_popup, page_ref, radio,
+  have_status, have_url, heading, link, log_console, open_popup, page_ref, radio, status,
   receive_response, reload, response_ref, resume_time, route, searchbox, send_request,
-  freeze_time, show, text, textbox, visit,
+  filtered, first, freeze_time, iframe, item_number, show, text, textbox, visit, within, within_frame,
 } from "../dist/browser-vocabulary.js"
 
 # Fix request A TDD list:
@@ -28,6 +28,9 @@ import { documentation, type CaseEvent } from "../dist/reporter.js"
 # [x] canonical should/should_not/all_of syntax executes through the composition root
 # [x] wrapper-created descriptors retain the calling spec source
 # [x] real failed fake execution reaches reporter When/Then using canonical wording
+# S4 target vocabulary:
+# [x] filtered maps having/not_having and three explicit text modes without changing scope/cardinality
+# [x] iframe plus within_frame keeps the frame boundary visible in prose
 
 describe "S8a browser vocabulary", ->
   context "pure descriptors", ->
@@ -98,6 +101,58 @@ describe "S8a browser vocabulary", ->
           'text containing: "Sav"'
           "text matching: /^Sav(?:ed)?$/i"
         ]
+
+    context "filtered targets", ->
+      it := subject ->
+        rows := by_role "row", many: true
+        [
+          filtered rows, having: button "Delete"
+          filtered rows, not_having: status
+          filtered rows, text_exactly: "Alice"
+          filtered rows, text_containing: "Ali"
+          filtered rows, text_matching: /^Alice/
+        ]
+
+      it "maps every named condition without changing collection cardinality", (targets: any[]) ->
+        targets.map((made) -> made.cardinality) should eq ["many", "many", "many", "many", "many"]
+        targets[0].recipe.has.kind should eq "role"
+        targets[1].recipe.has_not.kind should eq "role"
+        targets.slice(2).map((made) -> made.recipe.has_text.kind) should eq [
+          "exact", "contains", "regex"
+        ]
+        targets.map((made) -> made.description) should eq [
+          'filtered by_role "row", having: button "Delete"'
+          'filtered by_role "row", not_having: status'
+          'filtered by_role "row", text_exactly: "Alice"'
+          'filtered by_role "row", text_containing: "Ali"'
+          'filtered by_role "row", text_matching: /^Alice/'
+        ]
+
+      it "rejects an empty filter or two text meanings at runtime", ->
+        rows := by_role "row", many: true
+        (-> filtered rows, {} as any) should throw_error Error, /needs/
+        (-> filtered rows, {
+          text_exactly: "Alice", text_containing: "Ali"
+        } as any) should throw_error Error, /exactly one/
+        scoped_child := within page_ref("other page"), button("Delete")
+        (-> filtered rows, having: scoped_child) should throw_error Error, /relative target/
+
+      it "composes with a resource scope and explicit indexing", ->
+        receipt := page_ref "receipt"
+        rows := within receipt, by_role("row", many: true)
+        narrowed := filtered rows, text_containing: "Ali"
+        (first(narrowed).scope as any).ref.id should eq receipt.id
+        (item_number(2, in: narrowed).scope as any).ref.id should eq receipt.id
+
+    context "an explicit frame boundary", ->
+      it := subject -> within_frame iframe(titled: "Payment"), textbox "Card number"
+
+      it "keeps the element lookup and frame descent separate in IR and prose", (made: any) ->
+        made.scope.kind should eq "frame-element"
+        made.scope.iframe should eq {
+          kind: "iframe", titled: { kind: "exact", value: "Payment" }
+        }
+        made.description should eq 'textbox "Card number" within frame "Payment"'
 
     context "show", ->
       it := subject -> show button "Save"

@@ -5,7 +5,7 @@ import { cli } from "./support.civet"
 import {
   resource_ref, text_pattern, regex_pattern, url_pattern, url_string_pattern,
   resolve_url_pattern, matches_url, target,
-  within, same_element, one_of, first, last, item_number, at_index,
+  within, within_frame, same_element, one_of, first, last, item_number, at_index,
   atomic_action, capture_action, handler_action, runtime_mutation_action, raw_action,
   scenario_event_window, scenario_stream_window, from_binding_window,
   after_scenario_window, continuous_window,
@@ -18,6 +18,11 @@ import {
 # [x] ResourceRef identity, kind, source capture, and construction purity
 # [x] Text patterns and targets defensively copy and freeze every input
 # [x] within/same_element/one_of/indexing normalize scope and cardinality
+# S4 target and scope reachability:
+# [x] within accepts page/frame refs, preserves child cardinality, and names kind plus label
+# [x] same_element/one_of compare resource scopes by ref identity
+# [x] frame descent is a distinct scope and requires a strict-one iframe target
+# [x] filter preserves base scope/cardinality and maps every explicit text pattern
 # [x] The five Action variants are immutable and AtomicCommand is closed
 # [x] Observation windows, observations, and expectations preserve temporal policy
 # [x] VisitorPlan and Scenario own immutable snapshots of their inputs
@@ -268,6 +273,65 @@ describe "browser IR", ->
       result.last.cardinality should eq "strict-one"
       result.mismatch.includes("same_element") should be true
       result.nested_mismatch.includes("same_element") should be true
+
+    context "within a named browser resource", ->
+      it := subject ->
+        receipt := resource_ref<unknown, "page"> "page", "receipt"
+        payment := resource_ref<unknown, "frame"> "frame", "payment"
+        rows := target { kind: "role", role: "row" }, cardinality: "many",
+          description: "rows"
+        {
+          page: within receipt, rows
+          frame: within payment, target(
+            { kind: "role", role: "textbox" }, { description: 'textbox "Card number"' })
+        }
+
+      it "keeps the child cardinality and says which resource boundary it crosses", (result: any) ->
+        result.page.scope.kind should eq "resource"
+        result.page.scope.ref.kind should eq "page"
+        result.page.cardinality should eq "many"
+        result.page.description should eq 'rows within page "receipt"'
+        result.frame.scope.kind should eq "resource"
+        result.frame.scope.ref.kind should eq "frame"
+        result.frame.description should eq 'textbox "Card number" within frame "payment"'
+
+      it "compares scopes by reference identity rather than a repeated label", ->
+        first_page := resource_ref<unknown, "page"> "page", "receipt"
+        same_label := resource_ref<unknown, "page"> "page", "receipt"
+        left := within first_page, target({ kind: "role", role: "button" })
+        right := within first_page, target({ kind: "title", text: text_pattern("Print") })
+        other := within same_label, target({ kind: "title", text: text_pattern("Print") })
+        (same_element(left, right).scope as any).ref.id should eq first_page.id
+        (one_of(left, right).scope as any).ref.id should eq first_page.id
+        (-> same_element left, other) should throw_error Error, /same scope/
+        (-> one_of left, other) should throw_error Error, /same scope/
+
+      it "rejects a non-page resource even when JavaScript bypasses the public type", ->
+        report := resource_ref<unknown, "download"> "download", "report"
+        child := target { kind: "role", role: "button" }
+        (-> within report as any, child) should throw_error Error, /page or frame/
+
+    context "through an iframe element", ->
+      it := subject ->
+        payment := target(
+          { kind: "iframe", titled: text_pattern("Payment") }
+          { description: 'iframe titled: "Payment"' }
+        )
+        fields := target { kind: "role", role: "textbox" },
+          cardinality: "many", description: 'textbox "Card number"'
+        descended := within_frame payment, fields
+        many_frames := target payment.recipe,
+          cardinality: "many", description: payment.description
+        rejected := -> within_frame many_frames as any, fields
+        { descended, rejected }
+
+      it "records an explicit frame boundary apart from child cardinality", (result: any) ->
+        result.descended.scope.kind should eq "frame-element"
+        result.descended.scope.parent should eq { kind: "scenario-default" }
+        result.descended.scope.iframe.kind should eq "iframe"
+        result.descended.cardinality should eq "many"
+        result.descended.description should eq 'textbox "Card number" within frame "Payment"'
+        result.rejected should throw_error Error, /strict-one/
 
   context "actions", ->
     it := subject ->

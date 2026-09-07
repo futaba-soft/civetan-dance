@@ -136,6 +136,11 @@ Everything below comes from `civetan-dance/browser`. They are a separate import 
 | `by_label`, `by_placeholder`, `by_alt_text`, `by_title`, `by_test_id`, `by_css`, `by_xpath` | The mechanism is in the name |
 | `text exactly: "Saved"`, `text containing:`, `text matching: /re/` | How the text matches is said, not defaulted |
 | `within dialog("Settings"), button "Save"` | A target inside another |
+| `within receipt, button "Print"` | A target in a captured page or raw-bound frame |
+| `within_frame iframe(titled: "Payment"), textbox "Card number"` | Cross an iframe boundary explicitly |
+| `filtered rows, having: button "Delete"` | Keep targets with a descendant target |
+| `filtered rows, not_having: status` | Keep targets without a descendant target |
+| `filtered rows, text_exactly: "Alice"` | Text modes are explicit; `text_containing:` and `text_matching:` are also available |
 | `same_element button("Subscribe"), by_title "Subscribe"` | One element satisfying both |
 | `one_of button("Continue"), dialog("Security")` | Exactly one of them resolves |
 | `first link "Result"`, `last link "Result"` | |
@@ -144,6 +149,12 @@ Everything below comes from `civetan-dance/browser`. They are a separate import 
 
 Every string matches **exactly**. Playwright's own default differs per API; inheriting that
 would make one word mean something another does not.
+
+`within` stays inside one DOM tree. Its first argument may be a target, a captured page, or a
+raw-bound frame; resource descriptions retain both the kind and label, such as `button "Print"
+within page "receipt"`. `within_frame` is deliberately separate because it crosses a browsing
+context boundary. Its iframe target must resolve strictly to one element, while the child keeps
+its own cardinality.
 
 ### Actions
 
@@ -192,6 +203,7 @@ it := subject ->
     accept_dialog from: click button "Delete"
     answer_dialog "Alice", from: click button "Ask name"
     capture_popup receipt, url: "/receipt", from: click link "Receipt"
+    click within receipt, button "Print"
     capture_response saved, method: "POST", url: "/api/save", from: click button "Confirm"
 
 it should all_of
@@ -203,6 +215,12 @@ A reference is a name, not a page. What it stands for exists only while one atte
 A capture listens to the scenario page unless `in:` names another page or context. The owner is
 part of the capture itself, so a popup can open and capture a second popup without falling back
 to the scenario's primary page.
+
+There is no canonical `capture_frame`. A `frameattached` event occurs before a frame's name or
+URL is necessarily final, so selecting the frame at that instant would make a readable-looking
+spec silently miss the frame it meant. `within_frame` descends through a stable iframe element.
+When a native `Frame` itself is required, create a `frame_ref` and bind it through
+`raw_playwright_action`; that reference can then be the parent of canonical `within` targets.
 
 ### URLs
 

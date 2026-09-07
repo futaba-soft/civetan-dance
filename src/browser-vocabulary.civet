@@ -20,8 +20,8 @@ import {
   expectation, handler_action, predicate, raw_action, raw_playwright_expectation, regex_pattern,
   resource_ref, runtime_mutation_action, scenario, state_observation, stream_observation,
   url_for_description, url_pattern, url_string_pattern, wait_action,
-  scenario_default_page, target, text_pattern, visitor_plan,
-  type Action, type AtomicAction, type AtomicCommand, type BrowserURLPattern,
+  scenario_default_page, target, text_pattern, visitor_plan, within_frame,
+  type Action, type AtomicAction, type AtomicCommand, type BrowserURLPattern, type Cardinality,
   type Expectation, type RawActionBody,
   type ResourceRef, type RouteContinue, type RouteOutcome, type Scenario, type Target,
   type TextPattern, type VisitorPlan,
@@ -29,7 +29,7 @@ import {
 
 export {
   all_of, at_index, first, item_number, last, one_of, raw_playwright_expectation, same_element,
-  within,
+  within, within_frame,
 } from "./browser-ir.civet"
 
 # ═══ Visitors and named resources ════════════════════════════════════════
@@ -94,20 +94,26 @@ export heading := (name: string): Target<"strict-one"> => role_target "heading",
 export status: Target<"strict-one"> :=
   target { kind: "role", role: "status" }, { description: "status" }
 
-export interface ByRoleOptions
+export interface ByRoleOptions<M extends boolean | undefined = boolean | undefined>
   readonly name?: string
   /** A collection rather than one element, for the expectations that count. */
-  readonly many?: boolean
+  readonly many?: M
 
-export by_role := (role: string, options: ByRoleOptions = {}): Target =>
+export type RoleCardinality<M extends boolean | undefined> =
+  M extends true ? "many" : "strict-one"
+
+export by_role := <M extends boolean | undefined = undefined>(
+  role: string, options: ByRoleOptions<M> = {} as ByRoleOptions<M>
+): Target<RoleCardinality<M>> =>
   recipe := options.name is undefined
     ? { kind: "role" as const, role }
     : { kind: "role" as const, role, name: text_pattern options.name }
   described := options.name is undefined
     ? `by_role ${JSON.stringify role}`
     : `by_role ${JSON.stringify role} named ${JSON.stringify options.name}`
-  return target(recipe, { description: described, cardinality: "many" }) if options.many
-  target recipe, { description: described }
+  if options.many
+    return target(recipe, { description: described, cardinality: "many" }) as Target<RoleCardinality<M>>
+  target(recipe, { description: described }) as Target<RoleCardinality<M>>
 
 named_target := (
   kind: "label" | "placeholder" | "alt-text" | "title", value: string, word: string
@@ -151,6 +157,69 @@ export text := (options: TextTargetOptions): Target<"strict-one"> =>
     description := `text matching: ${options.matching.toString()}`
     return target { kind: "text", text: pattern }, { description }
   throw new Error "text needs exactly one of exactly:, containing:, or matching:"
+
+export type FilterTextCondition =
+  | { readonly text_exactly: string, readonly text_containing?: never,
+      readonly text_matching?: never }
+  | { readonly text_exactly?: never, readonly text_containing: string,
+      readonly text_matching?: never }
+  | { readonly text_exactly?: never, readonly text_containing?: never,
+      readonly text_matching: RegExp }
+
+export type FilterTextOptions =
+  | FilterTextCondition
+  | { readonly text_exactly?: never, readonly text_containing?: never,
+      readonly text_matching?: never }
+
+export type FilterOptions =
+  | ({ readonly having: Target, readonly not_having?: Target } & FilterTextOptions)
+  | ({ readonly having?: Target, readonly not_having: Target } & FilterTextOptions)
+  | ({ readonly having?: never, readonly not_having?: never } & FilterTextCondition)
+
+/** Narrow a collection while keeping both its scope and its cardinality. */
+export filtered := <C extends Cardinality>(
+  base: Target<C>, options: FilterOptions
+): Target<C> =>
+  for relative of [options.having, options.not_having]
+    if relative and relative.scope.kind is not "scenario-default"
+      throw new Error "filtered having:/not_having: needs a relative target without its own scope"
+  text_modes := [
+    options.text_exactly is not undefined
+    options.text_containing is not undefined
+    options.text_matching is not undefined
+  ].filter(Boolean).length
+  throw new Error "filtered needs exactly one text matching mode" if text_modes > 1
+  has := options.having?.recipe
+  has_not := options.not_having?.recipe
+  has_text: TextPattern | undefined .= undefined
+  text_description: string | undefined .= undefined
+  if options.text_exactly is not undefined
+    has_text = text_pattern options.text_exactly
+    text_description = `text_exactly: ${JSON.stringify options.text_exactly}`
+  else if options.text_containing is not undefined
+    has_text = contains_pattern options.text_containing
+    text_description = `text_containing: ${JSON.stringify options.text_containing}`
+  else if options.text_matching instanceof RegExp
+    has_text = regex_pattern options.text_matching
+    text_description = `text_matching: ${options.text_matching.toString()}`
+  unless has or has_not or has_text
+    throw new Error "filtered needs having:, not_having:, or one explicit text condition"
+  parts := [`filtered ${base.description}`]
+  parts.push `having: ${options.having!.description}` if has
+  parts.push `not_having: ${options.not_having!.description}` if has_not
+  parts.push text_description! if has_text
+  target {
+    kind: "filter", base: base.recipe, has, has_not, has_text
+  }, { scope: base.scope, cardinality: base.cardinality, description: parts.join(", ") }, new Error()
+
+export interface IframeOptions
+  readonly titled: string
+
+/** An iframe element is named before `within_frame` crosses its browsing-context boundary. */
+export iframe := (options: IframeOptions): Target<"strict-one"> =>
+  title := text_pattern options.titled
+  target { kind: "iframe", titled: title },
+    { description: `iframe titled: ${JSON.stringify options.titled}` }
 
 # ═══ Actions ═════════════════════════════════════════════════════════════
 

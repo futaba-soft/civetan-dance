@@ -40,7 +40,9 @@ type Playwright = typeof import("playwright")
 type Browser = Awaited<ReturnType<Playwright["chromium"]["launch"]>>
 type BrowserContext = Awaited<ReturnType<Browser["newContext"]>>
 type Page = Awaited<ReturnType<BrowserContext["newPage"]>>
+type Frame = ReturnType<Page["mainFrame"]>
 type Locator = ReturnType<Page["locator"]>
+type FrameLocator = ReturnType<Locator["contentFrame"]>
 type Expect = (typeof import("playwright/test"))["expect"]
 type Emitter = { on(event: string, listener: (...args: any[]) => void): unknown,
   off(event: string, listener: (...args: any[]) => void): unknown }
@@ -141,6 +143,20 @@ pattern_of := (pattern: TextPattern): { value: string | RegExp, exact: boolean }
   return { value: pattern.value, exact: false } if pattern.kind is "contains"
   { value: new RegExp(pattern.value.source, pattern.value.flags), exact: false }
 
+regex_escape := (value: string): string => value.replace /[.*+?^${}()|[\]\\]/g, "\\$&"
+
+exact_filter_regex := (value: string): RegExp =>
+  normalized := value.trim()
+  body := normalized
+    ? normalized.split(/\s+/).map(regex_escape).join("\\s+")
+    : ""
+  new RegExp `^\\s*(?:${body})\\s*$`
+
+filter_text_of := (pattern: TextPattern): string | RegExp =>
+  return exact_filter_regex pattern.value if pattern.kind is "exact"
+  return pattern.value if pattern.kind is "contains"
+  new RegExp pattern.value.source, pattern.value.flags
+
 method_value := (value: any, method: string): any =>
   member := value?.[method]
   typeof member is "function" ? member.call(value) : member
@@ -187,7 +203,7 @@ with_budget_timeout := <T>(promise: Promise<T>, budget: OperationBudget,
     )
     return
 
-type Scope = Page | Locator
+type Scope = Page | Frame | Locator | FrameLocator
 
 unsupported := (what: string): never =>
   throw new BrowserDriverDiagnostic "browser-playwright-unsupported",
@@ -199,6 +215,9 @@ locator_of := (scope: Scope, recipe: TargetRecipe): Locator =>
       return scope.getByRole recipe.role as any
     { value, exact } := pattern_of recipe.name
     return scope.getByRole recipe.role as any, { name: value, exact }
+  if recipe.kind is "iframe"
+    { value, exact } := pattern_of recipe.titled
+    return scope.locator("iframe").and scope.getByTitle(value, { exact })
   if recipe.kind is "text" or recipe.kind is "label" or recipe.kind is "placeholder" or
       recipe.kind is "alt-text" or recipe.kind is "title"
     { value, exact } := pattern_of recipe.text
@@ -217,8 +236,7 @@ locator_of := (scope: Scope, recipe: TargetRecipe): Locator =>
     options.has = locator_of scope, recipe.has if recipe.has
     options.hasNot = locator_of scope, recipe.has_not if recipe.has_not
     if recipe.has_text
-      { value } := pattern_of recipe.has_text
-      options.hasText = value
+      options.hasText = filter_text_of recipe.has_text
     return base.filter options as any
   if recipe.kind is "same-element"
     combined .= locator_of scope, recipe.members.0
@@ -546,7 +564,9 @@ attempt_driver := (
     if scope.kind is "resource"
       held := registry.get scope.ref
       return held as Scope
-    locator_of scope_for(scope.parent), scope.container
+    parent := scope_for scope.parent
+    return locator_of(parent, scope.container) if scope.kind is "within"
+    locator_of(parent, scope.iframe).contentFrame()
   resolve := async (target: Target, budget: OperationBudget): Promise<ResolvedTarget> =>
     open "resolve a target"
     native := locator_of scope_for(target.scope), target.recipe

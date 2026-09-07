@@ -2,6 +2,7 @@
 // these down, and until these were exported the only way to say it was surgery on Visitor.
 import {
   browse,
+  by_role,
   button,
   advance_time,
   capture_download,
@@ -11,11 +12,17 @@ import {
   register_browser_driver,
   route,
   freeze_time,
+  filtered,
+  frame_ref,
+  iframe,
   download_ref,
   page_ref,
   resume_time,
   show,
+  textbox,
   visit,
+  within,
+  within_frame,
   type Action,
   type Expectation,
   type Scenario,
@@ -25,6 +32,27 @@ import {
 import type { BrowserContextOptions, LaunchOptions } from 'playwright';
 
 const save: Target<'strict-one'> = button('Save');
+const receipt = page_ref('receipt');
+const payment = frame_ref('payment');
+const popupButton: Target<'strict-one'> = within(receipt, button('Print'));
+const frameField: Target<'strict-one'> = within(payment, textbox('Card number'));
+const descendedField: Target<'strict-one'> = within_frame(iframe({ titled: 'Payment' }), textbox('Card number'));
+const rows: Target<'many'> = filtered(
+  by_role('row', { many: true }),
+  { having: button('Delete'), text_matching: /^Alice/ },
+);
+// @ts-expect-error text filter modes are exclusive
+filtered(by_role('row', { many: true }), { text_exactly: 'Alice', text_containing: 'Ali' });
+// @ts-expect-error a filter must say at least one condition
+filtered(by_role('row', { many: true }), {});
+// @ts-expect-error only page and frame resources can own a target scope
+within(download_ref('report'), button('Open'));
+// @ts-expect-error frame descent needs exactly one iframe element
+within_frame(by_role('iframe', { many: true }), textbox('Card number'));
+void popupButton;
+void frameField;
+void descendedField;
+void rows;
 const steps: Action[] = [visit('/profile'), click(save)];
 steps.push(route({ matching: '**/api/**', abort: true }));
 steps.push(route({ exactly: '/api/save', fulfill: { status: 200 } }));
