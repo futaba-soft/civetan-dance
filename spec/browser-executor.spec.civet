@@ -457,6 +457,56 @@ describe "browser executor", ->
           "expectation", "expectation", "expectation", "expectation"
         ]
 
+    context "when one all_of asks for the same immutable property twice", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        response := response_ref "same response"
+        captured := capture_response response, from: atomic_action({ kind: "reload" })
+        combined := all_of have_status(200, in: response), have_status(201, in: response)
+        fake := create_fake_browser_driver {
+          captures: { [captured.description]: { value: {} } }
+          resource_reads: { "response-status|same response": [200, 201] }
+        } as any
+        execution := create_case_execution 500
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 107, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, [captured]), combined, fake, attempt
+            )
+        await execution.run.close()
+        { result: (completion.outcome as any).value, transcript: fake.transcript }
+
+      it "cannot observe two different statuses from one captured response", (out: any) ->
+        out.result.pass should eq false
+        out.result.failures.length should eq 1
+        out.transcript.filter((entry: any) -> entry.op is "resource-read").length should eq 1
+
+      context "across two attempts", ->
+        it := subject async ->
+          visitor := visitor_plan "Alice"
+          response := response_ref "retried response"
+          captured := capture_response response, from: atomic_action({ kind: "reload" })
+          combined := all_of have_status(200, in: response), have_status(200, in: response)
+          fake := create_fake_browser_driver {
+            captures: { [captured.description]: { value: {} } }
+            resource_reads: { "response-status|retried response": [200] }
+          } as any
+          execution := create_case_execution 500
+          results: any[] := []
+          for retry of [0, 1]
+            completion := await run_with_execution execution, ->
+              execution.run_attempt { ordinal: 113, retry }, (attempt) ->
+                execute_browser_matcher(
+                  (-> scenario [visitor], visitor.page, [captured]), combined, fake, attempt
+                )
+            results.push (completion.outcome as any).value
+          await execution.run.close()
+          { results, transcript: fake.transcript }
+
+        it "discards the read cache when an attempt ends", (out: any) ->
+          out.results.map((result: any) -> result.pass) should eq [true, true]
+          out.transcript.filter((entry: any) -> entry.op is "resource-read").length should eq 2
+
     context "when a backend forgets the resource-read budget", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
@@ -783,6 +833,31 @@ describe "browser executor", ->
         operations.filter((op: string) => op is "freeze").length should eq 2
         (operations.lastIndexOf("arm") < operations.indexOf("act")) should eq true
         (operations.indexOf("act") < operations.indexOf("freeze")) should eq true
+
+    context "within one compound time bound", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        pending := (description: string) => computed_expectation description,
+          (-> new Promise<never> => return)
+        combined := within_time 20, all_of(pending("first pending"), pending("second pending"))
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 500
+        started := performance.now()
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 108, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, []), combined, fake, attempt
+            )
+        elapsed := performance.now() - started
+        await execution.run.close()
+        { result: (completion.outcome as any).value, elapsed }
+
+      it "cuts every member off at the compound deadline", (out: any) ->
+        out.result.failures.map((failure: any) -> failure.error.code) should eq [
+          "browser-expectation-timeout", "browser-expectation-timeout"
+        ]
+        (out.elapsed < 70) should eq true
+
   context "Settle with a web-first state assertion", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
@@ -1940,6 +2015,46 @@ describe "browser executor", ->
       relevant.slice(0, 5) should eq ["capture-arm", "act", "capture-wait", "bind", "capture-dispose"]
       relevant.filter((op: string) -> op is "act").length should eq 1
 
+    context "whose trigger crosses a raw boundary", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        popup := resource_ref<object, "page"> "page", "raw popup"
+        capture := capture_action "popup", popup, raw_action("raw trigger", -> return)
+        fake := create_fake_browser_driver { captures: { [capture.description]: {} } }
+        execution := create_case_execution 500
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 109, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, [capture]), [], fake, attempt
+        await execution.run.close()
+        (completion.outcome as any).value.steps[0]
+
+      it "reports the composite step as author-selected raw", (step: any) ->
+        step.kind should eq "raw"
+        step.text should eq "capture popup as raw popup from raw trigger"
+
+      context "when a raw handler trigger fails before another raw composite", ->
+        it := subject async ->
+          visitor := visitor_plan "Alice"
+          failed := handler_action "accept-dialog", raw_action("broken raw trigger", ->
+            throw new Error "raw broke")
+          popup := resource_ref<object, "page"> "page", "skipped popup"
+          skipped := capture_action "popup", popup, raw_action("skipped raw trigger", -> return)
+          fake := create_fake_browser_driver {
+            dialogs: { [failed.description]: { count: 1 } }
+          }
+          execution := create_case_execution 500
+          completion := await run_with_execution execution, ->
+            execution.run_attempt { ordinal: 110, retry: 0 }, (attempt) ->
+              prepare_browser_run(
+                (-> scenario [visitor], visitor.page, [failed, skipped]), [], fake, attempt
+              )
+          await execution.run.close()
+          (completion.outcome as any).value.steps
+
+        it "keeps failed and skipped composite provenance visible", (steps: any[]) ->
+          steps.map((step) -> step.kind) should eq ["raw", "raw"]
+          steps.map((step) -> step.status) should eq ["failed", "skipped"]
+
     context "when capture and disposal both fail", ->
       it := subject async ->
         visitor := visitor_plan "Alice"
@@ -2062,6 +2177,82 @@ describe "browser executor", ->
         "browser-action-timeout", "browser-action-timeout"
       ]
       results.map((result) -> result.disposals) should eq [1, 1]
+
+  context "driver arm/capture/dialog boundaries that ignore their budgets", ->
+    it := subject async ->
+      run := async (boundary: string) ->
+        visitor := visitor_plan `visitor ${boundary}`
+        expectations: any[] .= []
+        actions: any[] .= []
+        script: any .= {}
+        if boundary is "observer-arm"
+          observed := event_observation<string> visitor.page, { kind: "request" }, boundary
+          expectations = [within_time 20, expectation(observed, predicate("seen", -> true))]
+          script.observers = { [boundary]: { value: "seen", delay_arm_ms: 80 } }
+        else if boundary.startsWith "capture"
+          popup := resource_ref<object, "page"> "page", `popup ${boundary}`
+          action := within_time 20,
+            capture_action("popup", popup, atomic_action({ kind: "reload" }))
+          actions = [action]
+          script.captures = { [action.description]: {
+            delay_arm_ms: boundary is "capture-arm" ? 80 : undefined
+            delay_wait_ms: boundary is "capture-wait" ? 80 : undefined
+          } }
+        else
+          action := within_time 20,
+            handler_action("accept-dialog", atomic_action({ kind: "reload" }))
+          actions = [action]
+          script.dialogs = { [action.description]: {
+            count: 1
+            delay_arm_ms: boundary is "dialog-arm" ? 80 : undefined
+            delay_wait_ms: boundary is "dialog-wait" ? 80 : undefined
+            delay_response_ms: boundary is "dialog-respond" ? 80 : undefined
+            delay_verify_ms: boundary is "dialog-verify" ? 80 : undefined
+          } }
+        fake := create_fake_browser_driver script
+        execution := create_case_execution 500
+        started := performance.now()
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 106, retry: 0 }, (attempt) ->
+            prepare_browser_run(
+              (-> scenario [visitor], visitor.page, actions), expectations, fake, attempt
+            )
+        elapsed := performance.now() - started
+        await execution.run.close()
+        prepared := (completion.outcome as any).value
+        error := prepared.failure.error
+        { boundary, elapsed, code: error.cause?.code ?? error.code }
+      Promise.all [
+        "observer-arm", "capture-arm", "capture-wait", "dialog-arm", "dialog-wait",
+        "dialog-respond", "dialog-verify"
+      ].map run
+
+    it "cuts every driver await off at its local step deadline", (results: any[]) ->
+      results.map((result) -> result.code) should eq [
+        "browser-expectation-timeout", "browser-action-timeout", "browser-action-timeout",
+        "browser-action-timeout", "browser-action-timeout", "browser-action-timeout",
+        "browser-action-timeout"
+      ]
+      results.every((result) -> result.elapsed < 70) should eq true
+
+  context "a capture trigger that settles just after its local deadline", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      popup := resource_ref<object, "page"> "page", "boundary popup"
+      trigger := raw_action "22ms trigger", async ->
+        await new Promise<void> (resolve) => setTimeout resolve, 22
+      action := within_time 20, capture_action("popup", popup, trigger)
+      fake := create_fake_browser_driver { captures: { [action.description]: {} } }
+      execution := create_case_execution 500
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 111, retry: 0 }, (attempt) ->
+          prepare_browser_run (-> scenario [visitor], visitor.page, [action]), [], fake, attempt
+      await execution.run.close()
+      (completion.outcome as any).value.failure.error.cause
+
+    it "keeps the local expiry as a typed execution deadline", (cause: any) ->
+      cause.name should eq "ExecutionDeadlineReached"
+      cause.code should eq "execution-deadline-reached"
 
   context "a Prepare failure", ->
     it := subject async ->

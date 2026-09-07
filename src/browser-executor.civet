@@ -222,7 +222,7 @@ bounded_deadline := (parent: Deadline, local_limit_ms?: number): Deadline | Boun
   budget := (child_limit_ms?: number): OperationBudget =>
     now := performance.now()
     remaining := remaining_ms()
-    throw new Error "action deadline has expired" if remaining is not undefined and remaining <= 0
+    throw new ExecutionDeadlineReached if remaining is not undefined and remaining <= 0
     local := child_limit_ms is not undefined and child_limit_ms > 0 ? child_limit_ms : undefined
     timeout_ms: number | undefined .= local
     if remaining is not undefined and (timeout_ms is undefined or remaining < timeout_ms)
@@ -326,6 +326,8 @@ await_owned := async <T>(
 ): Promise<T> =>
   if deadline.expired() or deadline.signal.aborted
     # Nothing was started here, so nothing is left running.
+    throw deadline.signal.reason if code is "browser-action-timeout" and
+      deadline.signal.reason instanceof ExecutionDeadlineReached
     throw new BrowserExecutorDiagnostic code, `${what} ran out of time`
   work := Promise.resolve().then body
   on_abort: (() => void) | undefined .= undefined
@@ -419,6 +421,11 @@ action_target := (action: Action, scenario: Scenario): string | undefined =>
     if command.kind is "drag"
       return `${command.from.description} -> ${command.to.description}`
   scenario.primary.label
+
+action_step_kind := (action: Action): BrowserStepRecord["kind"] =>
+  return "raw" if action.kind is "raw"
+  return action_step_kind action.trigger if action.kind is "capture" or action.kind is "handler"
+  "action"
 
 observation_target := (observation: Observation<unknown>): string =>
   scope := observation.scope
@@ -569,7 +576,8 @@ poll_state := async (
 
 export prepare_browser_run := async (
   subject: ScenarioThunk, expectations: readonly Expectation<any>[], driver: BrowserDriver,
-  attempt: AttemptScope, configuration: BrowserRunConfiguration = DEFAULT_BROWSER_RUN_CONFIGURATION
+  attempt: AttemptScope, configuration: BrowserRunConfiguration = DEFAULT_BROWSER_RUN_CONFIGURATION,
+  expectation_parent: Deadline = attempt.deadline
 ): Promise<PreparedRun> =>
   execution := current_execution "prepare a browser run"
   planned := await execution.with_stage "plan", => subject()
@@ -622,11 +630,13 @@ export prepare_browser_run := async (
           message := `event and stream observation ${JSON.stringify text} needs a resource scope`
           throw new BrowserExecutorDiagnostic "browser-observation-scope-invalid", message
         bound_before_arm := allocation.registry.has scope.ref
-        arm_deadline := bounded_deadline attempt.deadline, expected.timeout
+        arm_deadline := bounded_deadline expectation_parent, expected.timeout
         expectation_deadlines.set expected, arm_deadline
         armed: ArmedObserver<unknown> | undefined .= undefined
-        armed = await allocation.driver.arm observation, allocation.registry,
-          arm_deadline.budget()
+        armed = await await_owned(
+          (=> allocation.driver.arm(observation, allocation.registry, arm_deadline.budget()))
+          arm_deadline, observation.description
+        )
         window := observation.window
         mode := armed!.arm.mode
         valid_window .= false
@@ -697,21 +707,27 @@ export prepare_browser_run := async (
     budget := action_deadline.budget()
     try
       if action.kind is "capture"
-        armed := await allocation.driver.arm_capture<unknown> action, budget
+        armed := await await_owned (=> allocation.driver.arm_capture<unknown>(action, budget)),
+          action_deadline, action.description, "browser-action-timeout"
         await dispose_after (async =>
           await perform_action action.trigger, action_deadline
-          value := await armed.wait action_deadline.budget()
+          value := await await_owned (=> armed.wait(action_deadline.budget())), action_deadline,
+            action.description, "browser-action-timeout"
           allocation.registry.bind action.ref, value
           return
         ), (=> armed.dispose()), action_deadline, action.description
         return
       if action.kind is "handler"
-        armed := await allocation.driver.arm_dialog action, budget
+        armed := await await_owned (=> allocation.driver.arm_dialog(action, budget)), action_deadline,
+          action.description, "browser-action-timeout"
         await dispose_after (async =>
           await perform_action action.trigger, action_deadline
-          dialog := await armed.wait action_deadline.budget()
-          await armed.respond dialog, action, action_deadline.budget()
-          await armed.verify_single action_deadline.budget()
+          dialog := await await_owned (=> armed.wait(action_deadline.budget())), action_deadline,
+            action.description, "browser-action-timeout"
+          await await_owned (=> armed.respond(dialog, action, action_deadline.budget())),
+            action_deadline, action.description, "browser-action-timeout"
+          await await_owned (=> armed.verify_single(action_deadline.budget())), action_deadline,
+            action.description, "browser-action-timeout"
           return
         ), (=> armed.dispose()), action_deadline, action.description
         return
@@ -785,7 +801,7 @@ export prepare_browser_run := async (
     for action of planned.actions
       if failure
         id := `action-${index + 1}`
-        kind := action.kind is "raw" ? "raw" as const : "action" as const
+        kind := action_step_kind action
         text := action.description
         source := action.source
         target := action_target action, planned
@@ -795,7 +811,7 @@ export prepare_browser_run := async (
       started := performance.now()
       duration .= 0
       id := `action-${index + 1}`
-      kind := action.kind is "raw" ? "raw" as const : "action" as const
+      kind := action_step_kind action
       text := action.description
       source := action.source
       target := action_target action, planned
@@ -846,7 +862,7 @@ export prepare_browser_run := async (
     if closes_at_scenario
       observer := observers.get observation
       if observer
-        freeze_deadline := expectation_deadlines.get(expected) ?? attempt.deadline
+        freeze_deadline := expectation_deadlines.get(expected) ?? expectation_parent
         freeze := await_owned((=> observer.freeze()), freeze_deadline, expected.description)
         freeze.catch => undefined
         frozen.set observation, freeze
@@ -873,6 +889,20 @@ export settle_browser_run := async (
   parent := deadline ?? execution.deadline
   failures: BrowserExpectationFailure[] := []
   steps := prepared.steps as BrowserStepRecord[]
+  resource_reads := new Map<symbol, Map<ResourceRead["kind"], Promise<unknown>>>
+  read_resource_once := <Q extends ResourceRead>(
+    query: Q, expected: ComputedExpectation, expectation_deadline: Deadline
+  ): Promise<ResourceReadResult<Q>> =>
+    by_kind .= resource_reads.get query.ref.id
+    unless by_kind
+      by_kind = new Map<ResourceRead["kind"], Promise<unknown>>
+      resource_reads.set query.ref.id, by_kind
+    pending .= by_kind.get query.kind
+    unless pending
+      pending = Promise.resolve().then => prepared.attempt.read_resource query,
+        time_left(expectation_deadline, expected.description)
+      by_kind.set query.kind, pending
+    pending as Promise<ResourceReadResult<Q>>
   skip_unjudged := (reason: string): void =>
     expectations.forEach (candidate, index) =>
       expected := candidate as Expectation<unknown>
@@ -970,8 +1000,7 @@ export settle_browser_run := async (
               unless available_resources.has query.ref?.id
                 throw new BrowserExecutorDiagnostic "browser-computed-resource-undeclared",
                   `computed expectation cannot read undeclared resource ${JSON.stringify query.ref?.label}`
-              prepared.attempt.read_resource query,
-                time_left(expectation_deadline, expected.description)
+              read_resource_once query, expected, expectation_deadline
             screenshot: async (selected?: Target): Promise<Uint8Array> =>
               if selected and not available_targets.has selected
                 throw new BrowserExecutorDiagnostic "browser-computed-target-undeclared",
@@ -1150,19 +1179,27 @@ export execute_browser_matcher := async (
     if matcher.family is "all-of" and polarity is "complement"
       throw new BrowserExecutorDiagnostic "browser-negation-refused",
         "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
-    prepared: PreparedRun .= undefined as unknown as PreparedRun
+    matcher_deadline := matcher.family is "all-of"
+      ? bounded_deadline(attempt.deadline, matcher.timeout)
+      : attempt.deadline
     try
-      prepared = await prepare_browser_run subject, expectations, driver, attempt, configuration
-    catch error
-      # Planning has no effects. During allocation every external operation is ownership-managed,
-      # so cleanup can turn this claim into quiescence only after all recovery has settled.
-      attempt.confirm_quiescent() if is_owned_allocation_timeout error
-      throw error
-    settled := await settle_browser_run prepared, expectations, polarity, attempt.deadline
-    if left_running prepared, settled
-      attempt.report_left_running()
-    else
-      attempt.confirm_quiescent()
-    settled
+      prepared: PreparedRun .= undefined as unknown as PreparedRun
+      try
+        prepared = await prepare_browser_run subject, expectations, driver, attempt, configuration,
+          matcher_deadline
+      catch error
+        # Planning has no effects. During allocation every external operation is ownership-managed,
+        # so cleanup can turn this claim into quiescence only after all recovery has settled.
+        attempt.confirm_quiescent() if is_owned_allocation_timeout error
+        throw error
+      settled := await settle_browser_run prepared, expectations, polarity, matcher_deadline
+      if left_running prepared, settled
+        attempt.report_left_running()
+      else
+        attempt.confirm_quiescent()
+      settled
+    finally
+      close_bounded_deadline matcher_deadline if matcher.family is "all-of" and
+        matcher.timeout is not undefined
   return await body() if coordination is "caller"
   execution.exclusive "browser matcher", body

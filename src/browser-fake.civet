@@ -143,6 +143,7 @@ export interface FakeBrowserScript
   readonly assertions_take_their_budget?: boolean
   readonly reads?: Readonly<Record<string, readonly unknown[]>> |
     ReadonlyMap<object, readonly unknown[]>
+  /** The first entry is the immutable attempt value; repeated reads return it unchanged. */
   readonly resource_reads?: Readonly<Record<string, readonly unknown[]>>
   /** One entry per capture, so a spec can make two shots differ or agree. */
   readonly screenshots?: Readonly<Record<string, readonly (readonly number[])[]>>
@@ -171,6 +172,8 @@ export interface FakeObserverScript
   /** Matching emissions in source order; events take the first and streams freeze the array. */
   readonly values?: readonly unknown[]
   readonly fire?: "arm" | "wait" | "freeze" | "binding" | "never"
+  /** Contract-fault injection: resolve arm after the supplied operation budget. */
+  readonly delay_arm_ms?: number
   readonly fail_arm?: unknown
   /** Contract-fault injection: report a mode different from the fake's actual timing. */
   readonly reported_mode?: ArmedObserver<unknown>["arm"]["mode"]
@@ -179,6 +182,9 @@ export interface FakeObserverScript
 
 export interface FakeCaptureScript
   readonly value?: unknown
+  /** Contract-fault injection: resolve after the supplied operation budget. */
+  readonly delay_arm_ms?: number
+  readonly delay_wait_ms?: number
   readonly fail_arm?: unknown
   readonly fail_wait?: unknown
   readonly fail_dispose?: unknown
@@ -186,6 +192,11 @@ export interface FakeCaptureScript
 
 export interface FakeDialogScript
   readonly count: number
+  /** Contract-fault injection: resolve an operation after the supplied budget. */
+  readonly delay_arm_ms?: number
+  readonly delay_wait_ms?: number
+  readonly delay_response_ms?: number
+  readonly delay_verify_ms?: number
   readonly fail_arm?: unknown
   readonly fail_response?: unknown
   readonly fail_dispose?: unknown
@@ -206,7 +217,6 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
   artifact_reasons: ("passed" | "failed" | "timed-out")[] := []
   assertion_positions := new Map<string, number>
   read_positions := new Map<string | object, number>
-  resource_read_positions := new Map<string, number>
   shots := new Map<string, number>
   next_id .= 0
   resource := (kind: ResourceKind): FakeResource =>
@@ -499,7 +509,11 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             key := resource_read_key query
             registry.get query.ref
             transcript.push { op: "resource-read", query: query.kind, resource: query.ref.label }
-            take(script.resource_reads, resource_read_positions, key, "resource read") as ResourceReadResult<Q>
+            values := script.resource_reads?.[key]
+            unless values?.length
+              throw new BrowserDriverDiagnostic "browser-fake-script-missing",
+                `fake browser has no scripted resource read result for ${JSON.stringify key}`
+            values[0] as ResourceReadResult<Q>
           screenshot: async (
             selected: ResolvedTarget | undefined, budget: OperationBudget
           ): Promise<Uint8Array> =>
@@ -541,6 +555,8 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             reported_mode := scripted.reported_mode ?? actual_mode
             arm := Object.freeze { observation: description, mode: reported_mode }
             transcript.push { op: "arm", observation: description, mode: reported_mode }
+            if scripted.delay_arm_ms is not undefined
+              await new Promise<void> (resolve) => setTimeout resolve, scripted.delay_arm_ms
             throw scripted.fail_arm if scripted.fail_arm is not undefined
             fired .= false
             disposed .= false
@@ -638,12 +654,16 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               throw new BrowserDriverDiagnostic "browser-fake-script-missing",
                 `fake browser has no scripted capture result for ${JSON.stringify description}`
             transcript.push { op: "capture-arm", action: description }
+            if scripted.delay_arm_ms is not undefined
+              await new Promise<void> (resolve) => setTimeout resolve, scripted.delay_arm_ms
             throw scripted.fail_arm if scripted.fail_arm is not undefined
             disposed .= false
             wait := async (wait_budget: OperationBudget): Promise<T> =>
               ensure_attempt_open "wait for capture"
               remember_budget "wait", wait_budget
               transcript.push { op: "capture-wait", action: description }
+              if scripted.delay_wait_ms is not undefined
+                await new Promise<void> (resolve) => setTimeout resolve, scripted.delay_wait_ms
               throw scripted.fail_wait if scripted.fail_wait is not undefined
               expected_kind := capture_resource_kind action.event
               value := if scripted.value and typeof scripted.value is "object"
@@ -675,6 +695,8 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               throw new BrowserDriverDiagnostic "browser-fake-script-missing",
                 `fake browser has no scripted dialog result for ${JSON.stringify description}`
             transcript.push { op: "dialog-arm", action: description }
+            if scripted.delay_arm_ms is not undefined
+              await new Promise<void> (resolve) => setTimeout resolve, scripted.delay_arm_ms
             throw scripted.fail_arm if scripted.fail_arm is not undefined
             disposed .= false
             dialog := Object.freeze { fake_dialog: description }
@@ -682,6 +704,8 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               ensure_attempt_open "wait for dialog"
               remember_budget "wait", wait_budget
               transcript.push { op: "dialog-wait", action: description }
+              if scripted.delay_wait_ms is not undefined
+                await new Promise<void> (resolve) => setTimeout resolve, scripted.delay_wait_ms
               if scripted.count is 0
                 throw new BrowserDriverDiagnostic "browser-dialog-missing",
                   `dialog handler ${description} observed no dialog`
@@ -691,12 +715,16 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               ensure_attempt_open "respond to dialog"
               remember_budget "act", respond_budget
               transcript.push { op: "dialog-respond", action: description }
+              if scripted.delay_response_ms is not undefined
+                await new Promise<void> (resolve) => setTimeout resolve, scripted.delay_response_ms
               throw scripted.fail_response if scripted.fail_response is not undefined
               return
             verify_single := async (verify_budget: OperationBudget): Promise<void> =>
               ensure_attempt_open "verify dialog count"
               remember_budget "wait", verify_budget
               transcript.push { op: "dialog-verify", action: description }
+              if scripted.delay_verify_ms is not undefined
+                await new Promise<void> (resolve) => setTimeout resolve, scripted.delay_verify_ms
               if scripted.count > 1
                 throw new BrowserDriverDiagnostic "browser-dialog-unexpected",
                   `dialog handler ${description} observed an unexpected second dialog`

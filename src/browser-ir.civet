@@ -1612,13 +1612,16 @@ export raw_playwright_expectation := (
 
 export function within_time<A extends Action>(milliseconds: number, step: A): A
 export function within_time<T>(milliseconds: number, step: Expectation<T>): Expectation<T>
-export function within_time(milliseconds: number, step: Action | Expectation<unknown>)
+export function within_time(milliseconds: number, step: AllOfExpectation): AllOfExpectation
+export function within_time(
+  milliseconds: number, step: Action | Expectation<unknown> | AllOfExpectation
+)
   unless typeof milliseconds is "number" and Number.isFinite(milliseconds) and milliseconds > 0
     throw new Error "within_time needs a positive finite number of milliseconds"
   if milliseconds > MAXIMUM_WAIT_MS
     throw new Error `within_time cannot be longer than ${MAXIMUM_WAIT_MS}ms`
-  unless step?.family is "action" or step?.family is "expectation"
-    throw new Error "within_time can wrap only a browser Action or Expectation"
+  unless step?.family is "action" or step?.family is "expectation" or step?.family is "all-of"
+    throw new Error "within_time can wrap only a browser Action, Expectation, or all_of"
   existing := step.family is "action" ? step.timeout_ms : step.timeout
   if existing is not undefined
     throw new Error "within_time cannot wrap a step that already has a time limit"
@@ -1627,24 +1630,36 @@ export function within_time(milliseconds: number, step: Action | Expectation<unk
     if observed.temporal is "stream" and observed.quantifier is "none" and
         observed.window.kind is "scenario-stream"
       throw new Error "within_time cannot bound never because never must measure the complete scenario window"
+  if step.family is "all-of"
+    contains_never := step.expectations.some (expected) =>
+      return false unless expected.expectation_kind is "observation"
+      observed := expected.observation
+      observed.temporal is "stream" and observed.quantifier is "none" and
+        observed.window.kind is "scenario-stream"
+    if contains_never
+      throw new Error "within_time cannot bound all_of containing never because never must measure the complete scenario window"
   description := `within_time ${milliseconds}ms, ${step.description}`
   draft: any := step.family is "action"
     ? { ...step, timeout_ms: milliseconds, description }
     : { ...step, timeout: milliseconds, description, desc: description }
   delete draft.source
-  if step.family is "expectation"
-    bounded: Expectation<unknown> | undefined .= undefined
+  if step.family is "expectation" or step.family is "all-of"
+    bounded: BrowserExpectation | undefined .= undefined
     draft[MATCH_WITH_CONTEXT] = (
       action: () => Awaitable<unknown>, context: ActionMatchContext
     ): Awaitable<MatchResult> => match_registered_browser_expectation action, bounded!, context
-    bounded = draft as Expectation<unknown>
+    bounded = draft as BrowserExpectation
   if step.family is "expectation" and step.negation.kind is "refused"
     mark_refuses_negation draft, step.negation.reason
+  if step.family is "all-of"
+    mark_refuses_negation draft,
+      "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
   with_source draft, new Error()
 
 export interface AllOfExpectation extends ActionMatcher
   readonly family: "all-of"
   readonly expectations: readonly Expectation<unknown>[]
+  readonly timeout?: number
   readonly description: string
   readonly source: SourceSpan
   readonly [BROWSER_MATCHER]: true
@@ -1672,6 +1687,7 @@ export all_of := (...members: unknown[]): AllOfExpectation =>
   base := {
     family: "all-of" as const
     expectations: stable
+    timeout: undefined
     description
     [MATCHER]: "action" as const
     [BROWSER_MATCHER]: true as const
@@ -1682,6 +1698,8 @@ export all_of := (...members: unknown[]): AllOfExpectation =>
   mark_refuses_negation base,
     "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
   with_source(base, new Error()) as AllOfExpectation
+
+type BrowserExpectation = Expectation<unknown> | AllOfExpectation
 
 export interface VisitorPlan
   readonly ref: ResourceRef<unknown, "visitor">

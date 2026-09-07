@@ -1,6 +1,6 @@
 import { describe, context, subject, should, eq, be, include } from "#civetan"
 import {
-  atomic_action, capture_action, event_observation, from_binding_window, resource_ref,
+  atomic_action, capture_action, event_observation, from_binding_window, handler_action, resource_ref,
   runtime_mutation_action, state_observation, stream_observation, target, text_pattern,
   url_pattern, url_string_pattern, within, within_frame,
 } from "../dist/browser-ir.js"
@@ -597,6 +597,37 @@ describe "fake capture resource kinds", ->
 
   it "creates page, response, and download kinds dictated by the event", (kinds) ->
     kinds should eq ["page", "response", "download"]
+
+  context "with repeated reads of one captured property", ->
+    it := subject async ->
+      response := resource_ref<unknown, "response"> "response", "immutable response"
+      capture := capture_action "response", response, atomic_action({ kind: "reload" })
+      fake := create_fake_browser_driver {
+        captures: { [capture.description]: {} }
+        resource_reads: { "response-status|immutable response": [200, 201] }
+      }
+      execution := create_case_execution 500
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 114, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope,
+          [{ ref: response, action: capture.description }]
+        armed := await allocation.driver.arm_capture capture, scope.deadline.budget()
+        allocation.registry.activate_bindings()
+        allocation.registry.bind response, await armed.wait(scope.deadline.budget())
+        query := { kind: "response-status" as const, ref: response }
+        values := [
+          await allocation.driver.read_resource(query, scope.deadline.budget())
+          await allocation.driver.read_resource(query, scope.deadline.budget())
+        ]
+        await armed.dispose()
+        allocation.settled "passed"
+        values
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "returns one immutable value instead of advancing a cursor", (values: number[]) ->
+      values should eq [200, 200]
 
 describe "browser resource registry", ->
   context "binding diagnostics", ->
@@ -1669,3 +1700,55 @@ describe "what the Playwright boundary hands over", ->
       out.result.pass should eq false
       out.result.detail should include 'Expected string: "face 3"'
       out.result.detail should include 'Received string: "face 2"'
+
+  context "when a dialog response ignores its operation budget", ->
+    it := subject async ->
+      listeners := new Map<string, (value: unknown) => void>
+      page: any .= undefined
+      context_: any .= undefined
+      page = {
+        close: async -> return
+        context: -> context_
+        on: (event: string, listener: (value: unknown) => void) -> listeners.set event, listener
+        off: (event: string, listener: (value: unknown) => void) ->
+          listeners.delete event if listeners.get(event) is listener
+      }
+      context_ = {
+        tracing: { start: async -> return, stop: async -> return }
+        newPage: async -> page
+        route: -> new Promise<void> => return
+        close: async -> return
+      }
+      browser := {
+        close: async -> return
+        isConnected: -> true
+        newContext: async -> context_
+      }
+      run := create_playwright_run_driver browser, {}, { trace: "off" }
+      execution := create_case_execution 500
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 112, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        action := handler_action "accept-dialog", atomic_action({ kind: "reload" })
+        armed := await allocation.driver.arm_dialog action, scope.deadline.budget()
+        listeners.get("dialog")! {
+          accept: -> new Promise<void> => return
+          dismiss: async -> return
+        }
+        dialog := await armed.wait scope.deadline.budget()
+        started := performance.now()
+        error := try
+          await armed.respond dialog, action, scope.deadline.budget(20)
+          undefined
+        catch cause
+          cause as BrowserDriverDiagnostic
+        elapsed := performance.now() - started
+        await armed.dispose()
+        allocation.settled "passed"
+        { error, elapsed }
+      await execution.run.close()
+      (completion.outcome as any).value
+
+    it "stops waiting for Playwright at the given budget", (out: any) ->
+      out.error.code should eq "browser-dialog-response-timeout"
+      (out.elapsed < 70) should eq true

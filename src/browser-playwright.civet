@@ -967,8 +967,10 @@ attempt_driver := (
       new BrowserDriverDiagnostic "browser-dialog-missing",
         `dialog handler ${action.description} observed no dialog`
     respond := async (_dialog: unknown, _action: HandlerAction,
-                      _respond_budget: OperationBudget): Promise<void> =>
-      await Promise.all responses
+                      respond_budget: OperationBudget): Promise<void> =>
+      await with_budget_timeout Promise.all(responses), respond_budget, =>
+        new BrowserDriverDiagnostic "browser-dialog-response-timeout",
+          `dialog handler ${action.description} did not finish responding in time`
       return
     verify_single := async (_verify_budget: OperationBudget): Promise<void> =>
       await Promise.resolve()

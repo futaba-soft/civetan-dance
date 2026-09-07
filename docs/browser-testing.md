@@ -303,10 +303,12 @@ single failing body is reported as a diff of the two, unless a matcher stands in
 where a diff would call a field different that the expectation accepted.
 
 Captured response status/body and download filename are immutable, one-shot resource reads.
-Civetan sends the driver a closed typed query and reads each value once; it does not repeatedly
-call a Playwright resource method until a deadline. Screenshot matching is also civetan-owned
-computation, using only the driver's screenshot capability. Neither form receives a Playwright
-`Browser`, `BrowserContext`, `Page`, `Response`, or `Download`, nor a registry `get` escape hatch.
+Civetan sends the driver a closed typed query and reads each `(resource reference, query kind)`
+once per attempt. Every member of one `all_of` sees that same immutable result; a retry starts a
+new attempt and reads it again. Civetan does not repeatedly call a Playwright resource method
+until a deadline. Screenshot matching is also civetan-owned computation, using only the driver's
+screenshot capability. Neither form receives a Playwright `Browser`, `BrowserContext`, `Page`,
+`Response`, or `Download`, nor a registry `get` escape hatch.
 
 `have_count` accepts only a collection target such as `by_role "row", many: true`. To verify that
 one specifically named element is absent, write `should_not show button "Busy"`; to require that
@@ -444,7 +446,9 @@ That `raw` provenance is selected only by writing `raw_playwright_action` or
 `raw_playwright_expectation`. Canonical observations, captured-resource matchers, and screenshot
 matching appear as `expectation` steps even when civetan implements them with delegated driver
 operations. The report records who chose to cross the trust boundary, not which internal
-evaluation technique happened to be used.
+evaluation technique happened to be used. A capture or dialog handler and its trigger form one
+reported action step. If that trigger contains a `raw_playwright_action`, the composite step is
+therefore `raw`; the outer canonical helper does not hide the author-selected boundary.
 
 `runtime.bind` may bind only references declared in the action's `outputs`, and that authority
 ends when the callback's returned Awaitable settles. A timer or retained closure that tries to
@@ -516,15 +520,22 @@ shorten it. Put the same `within_time` combinator around either kind of step:
 ```coffee
 within_time 500, click button "Save"
 within_time 2000, show text exactly: "Saved"
+within_time 2000, all_of(show(text(exactly: "Saved")), have_title("Receipt"))
 ```
 
 The step is reported as `within_time 500ms, …`, making this temporal bound visibly different
 from `within dialog("Settings"), button "Save"`, which selects a location. The duration must be
 a positive finite number no larger than 2,147,483,647ms. A step that already has a local limit
 cannot be wrapped again. If the case deadline is sooner, it remains the one deadline; civetan
-creates a local timer only when the
-step bound is the earlier instant. A delegated assertion is given that remaining time and does
-its own waiting.
+creates a local timer only when the step bound is the earlier instant. Wrapping `all_of` gives
+the whole compound one absolute deadline shared by every member. An `all_of` containing `never`
+cannot be wrapped: shortening even one such member would call the unmeasured rest of the scenario
+window “absent”. A delegated assertion is given the remaining time and does its own waiting.
+
+Arming observations, captures, and dialog handlers; waiting for captures and dialogs; responding
+to dialogs; and verifying dialog cardinality all spend that same step budget. The executor races
+each driver await against the deadline, and the Playwright dialog adapter also bounds the native
+`accept` or `dismiss` response itself.
 
 Browser launch, context creation, and page creation spend that same deadline. A run allocation
 is shared, but each case waits with its own remaining budget; one short case cannot impose its
