@@ -5,10 +5,11 @@ import {
 import {
   advance_time, all_of, browse, button, by_alt_text, by_css, by_label, by_placeholder, by_role, by_test_id,
   by_title, by_xpath, capture_popup, capture_response, checkbox, click, combobox, dialog,
-  download, go_back, go_forward, go_offline, go_online, grant_permissions, have_no_page_errors,
+  download, go_back, go_forward, go_offline, go_online, grant_permissions,
   have_count, have_status, have_url, heading, link, log_console, open_popup, page_ref, radio, status,
-  receive_response, reload, response_ref, resume_time, route, searchbox, send_request,
+  raise_page_error, receive_response, reload, response_ref, resume_time, route, searchbox, send_request,
   filtered, first, freeze_time, iframe, item_number, show, text, textbox, visit, within, within_frame,
+  never as never_event,
 } from "../dist/browser-vocabulary.js"
 
 # Fix request A TDD list:
@@ -504,7 +505,7 @@ describe "the canonical vocabulary", ->
       ]
 
   context "words that take no argument", ->
-    it := subject -> [go_back, go_forward, reload, go_offline, go_online, have_no_page_errors]
+    it := subject -> [go_back, go_forward, reload, go_offline, go_online, raise_page_error]
 
     # Civet compiles a bare `go_back` to the identifier. A function here would be passed
     # along unrun, and the action would never happen.
@@ -519,7 +520,7 @@ describe "the canonical vocabulary", ->
         state: show(button "Save").negation
         request: send_request(method: "POST").negation
         console: log_console(level: "error").negation
-        errors: have_no_page_errors.negation
+        errors: raise_page_error.negation
       }
 
     it "complements a state and refuses an event or a stream", (policy: any) ->
@@ -531,7 +532,41 @@ describe "the canonical vocabulary", ->
 
     it "says what to write instead of the refused negation", (policy: any) ->
       policy.request.reason should include "assert the event you do expect"
-      policy.console.reason should include "have_no_page_errors"
+      policy.console.reason should include "never"
+
+  context "scenario-window absence words", ->
+    it := subject ->
+      absent := [
+        never_event send_request(method: "POST", url: "/analytics")
+        never_event receive_response(status: 500)
+        never_event log_console(level: "error")
+        never_event open_popup
+        never_event raise_page_error
+      ]
+      {
+        queries: absent.map (expected: any) => expected.observation.query.kind
+        quantifiers: absent.map (expected: any) => expected.observation.quantifier
+        windows: absent.map (expected: any) => expected.observation.window.kind
+        descriptions: absent.map (expected: any) => expected.description
+        positive_page_error: [raise_page_error.observation.query.kind,
+          raise_page_error.observation.quantifier]
+      }
+
+    it "quantifies each decided event query as zero matches in the scenario window", (made: any) ->
+      made.queries should eq ["request", "response", "console", "popup", "page-error"]
+      made.quantifiers should eq ["none", "none", "none", "none", "none"]
+      made.windows should eq [
+        "scenario-stream", "scenario-stream", "scenario-stream", "scenario-stream", "scenario-stream"
+      ]
+      made.descriptions.every((text: string) => text.includes "during scenario window") should eq true
+      made.positive_page_error should eq ["page-error", "first"]
+
+    context "under should_not", ->
+      it := subject -> ->
+        should_not((-> browse().does()), never_event(send_request method: "POST"))
+
+      it "rejects the double negative at runtime before executing a scenario", (run) ->
+        run should throw_error Error, /double negative.*assert send_request POST positively/
 
   context "reading a captured resource", ->
     it := subject -> have_status(200, in: response_ref "saved")

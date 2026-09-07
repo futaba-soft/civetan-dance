@@ -25,7 +25,7 @@ VALUES := [
   "show", "remain_hidden", "have_url", "have_title", "have_text", "have_value", "have_count"
   "be_checked", "be_enabled"
   "send_request", "receive_response", "download", "open_popup", "log_console"
-  "have_no_page_errors"
+  "never", "raise_page_error"
   "have_status", "have_json", "have_filename"
   "match_screenshot"
   "all_of"

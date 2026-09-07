@@ -1,0 +1,42 @@
+# Real-browser vertical slice for S5's scenario-window absence. The request is emitted by the
+# document while `visit` is still settling, so losing it between the action's completion and
+# the stream freeze would turn the second case into a false positive.
+import { context, describe, MATCH_WITH_CONTEXT, should, subject, eq, include } from "#civetan"
+import { register_browser_driver } from "../dist/browser-composition.js"
+import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { current_execution } from "../dist/execution.js"
+import {
+  all_of, browse, log_console, open_popup, raise_page_error, receive_response, send_request, visit,
+  never as never_event,
+} from "../dist/browser-vocabulary.js"
+
+register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
+
+page := (body: string): string => `data:text/html,${encodeURIComponent "<!doctype html>" + body}`
+
+observed := async (body: string) ->
+  visitor := browse "https://example.test"
+  expected := all_of(
+    never_event(send_request method: "POST", url: "/analytics")
+    never_event(receive_response status: 500)
+    never_event(log_console level: "error")
+    never_event(open_popup)
+    never_event(raise_page_error)
+  )
+  execution := current_execution "observe an absent request over the scenario window"
+  await expected[MATCH_WITH_CONTEXT]((-> visitor.does visit page(body)),
+    { polarity: "positive", execution })
+
+describe "never over a real scenario window", ->
+  context "when the matching event truly does not happen", ->
+    it := subject -> await observed "<main>quiet</main>"
+    it "passes", (result) -> result.pass should eq true
+
+  context "when the document emits it before visit completes", ->
+    html := '<script>fetch("https://example.test/analytics", '
+      + '{method:"POST"}).catch(() => {})</script>'
+    it := subject -> await observed html
+
+    it "fails with the event count and scenario window", (result) ->
+      result.pass should eq false
+      result.detail should include "1 matching event occurred during scenario window"

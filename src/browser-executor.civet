@@ -1011,6 +1011,12 @@ export settle_browser_run := async (
             expected.description
           time_left(expectation_deadline, expected.description)
           unless pass
+            if observation.quantifier is "none" and Array.isArray value
+              count := value.length
+              event_word := count is 1 ? "event" : "events"
+              throw new BrowserExecutorDiagnostic "browser-expectation-failed",
+                `${count} matching ${event_word} occurred during scenario window; ` +
+                `expected ${expected.description}`
             throw new BrowserExecutorDiagnostic "browser-expectation-failed",
               `observed stream did not satisfy ${expected.description}`
         step: BrowserStepRecord := { id, kind: "expectation", text: expected.description,

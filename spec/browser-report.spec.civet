@@ -120,6 +120,25 @@ describe "browser failure documentation", ->
       text should include "Then\n    ✗ inspect raw page"
       text should_not include "When\n    ✗ inspect raw page"
 
+  context "a failed scenario-window absence", ->
+    absent := { ...failed, failure: { ...failed.failure, browser: {
+      ...failed.failure.browser
+      steps: [{
+        id: "expectation-1", kind: "expectation" as const
+        text: "never send_request POST /analytics during scenario window"
+        status: "failed" as const
+        source: { file: "spec/save.spec.civet", line: 18,
+          text: 'never send_request method: "POST", url: "/analytics"' }
+        detail: "1 matching event occurred during scenario window"
+      }]
+      attachments: []
+    } } } satisfies CaseEvent
+    it := subject -> lines_for(absent).join "\n"
+
+    it "keeps the measured window in both the claim and its evidence", (text) ->
+      text should include "✗ never send_request POST /analytics during scenario window"
+      text should include "1 matching event occurred during scenario window"
+
 describe "browser artifact paths", ->
   identity := {
     file: "spec/account/save.spec.civet"

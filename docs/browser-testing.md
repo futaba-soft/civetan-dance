@@ -287,7 +287,8 @@ specification-level behaviors above.
 | `have_count 3, in: rows` | A collection declared with `many: true` |
 | `send_request method: "POST", url: "/api/save"`, `receive_response status: 200` | One event |
 | `download filename: "report.csv"`, `open_popup url: "/receipt"` | One event |
-| `log_console level: "error", message: /failed/`, `have_no_page_errors` | A stream |
+| `log_console level: "error", message: /failed/`, `raise_page_error` | Events and streams |
+| `never send_request …`, `never log_console …`, `never raise_page_error` | Zero matches in the scenario window |
 | `have_status`, `have_json`, `have_filename` | A captured resource |
 | `match_screenshot "checkout"` | The screenshot, against its baseline |
 
@@ -310,7 +311,7 @@ it once and reports every failure together:
 it should all_of
   show text exactly: "Saved"
   send_request method: "POST", url: "/api/save"
-  have_no_page_errors
+  never raise_page_error
 ```
 
 ## When each thing is observed
@@ -320,12 +321,29 @@ it should all_of
 | State | From the end of the scenario until the deadline |
 | Event | From before the scenario until it matches or the deadline |
 | Stream | From before the scenario until the scenario ends |
+| `never event_or_stream` | From before the scenario until the scenario ends; succeeds only with zero matches |
 | A captured event | From immediately before its trigger until the capture completes |
 | `for_ms:` | From the end of the scenario, for that long |
 
 Event observers are armed before the first action runs. An event that arrived while the
 scenario was running is therefore caught, rather than missed by an observer installed after
 the fact.
+
+`never` turns an event or stream query into a positive zero-match assertion over that complete
+scenario window. These are the canonical absence forms:
+
+```coffee
+it should never send_request method: "POST", url: "/analytics"
+it should never receive_response status: 500
+it should never log_console level: "error"
+it should never open_popup
+it should never raise_page_error
+```
+
+Every such observer is armed before the scenario. Members of one `all_of` are all armed first,
+then share the same single scenario execution and its end boundary. A resource named by `in:`
+must still be bound during that execution; an unbound resource fails with
+`browser-resource-unbound` rather than pretending that its missing event stream was empty.
 
 A resource may still be unbound while observers are armed: a capture or raw action can bind it
 during the scenario. Immediately after the last awaited action, before a stream is frozen, each
@@ -341,8 +359,13 @@ no extra unbound-resource failure is added.
 
 Event and stream expectations cannot be negated: "no request like this arrived" is a claim
 about everything that did not happen, which no single observation can settle. Say the positive
-instead — the request you do expect, or an absence expectation such as `have_no_page_errors`.
-For an element, `remain_hidden banner, for_ms: 500` asserts absence over an interval.
+instead — the request you do expect — or quantify its query with `never`. `should_not never …`
+is rejected at runtime as a double negative.
+
+`never` and `remain_hidden banner, for_ms: 500` have different windows. `never` watches events
+from before the scenario through its end. `remain_hidden … for_ms:` starts after the scenario
+and continuously checks element state for the stated duration. Neither spelling substitutes for
+the other.
 
 ## Recorded screenshots
 

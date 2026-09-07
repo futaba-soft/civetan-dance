@@ -17,14 +17,15 @@ import {
 import {
   atomic_action, capture_action, contains_pattern, continuous_window,
   event_observation,
-  expectation, handler_action, predicate, raw_action, raw_playwright_expectation, regex_pattern,
+  expectation, handler_action, none_observation, predicate, raw_action,
+  raw_playwright_expectation, regex_pattern,
   resource_ref, runtime_mutation_action, scenario, state_observation, stream_observation,
   url_for_description, url_pattern, url_string_pattern, wait_action,
   scenario_default_page, target, text_pattern, visitor_plan, within_frame,
   type Action, type AtomicAction, type AtomicCommand, type BrowserURLPattern, type Cardinality,
-  type Expectation, type RawActionBody,
+  type EventObservation, type Expectation, type ObservedExpectation, type RawActionBody,
   type ResourceRef, type RouteContinue, type RouteOutcome, type Scenario, type Target,
-  type TextPattern, type VisitorPlan,
+  type StreamObservation, type TextPattern, type VisitorPlan,
 } from "./browser-ir.civet"
 
 export {
@@ -555,11 +556,18 @@ export be_enabled := (where: InTarget): Expectation<boolean> =>
 
 # ═══ Event and stream expectations ═══════════════════════════════════════
 
+type FirstEventExpectation<T> = ObservedExpectation<T> & {
+  readonly observation: EventObservation<T>
+}
+type AllEventExpectation<T> = ObservedExpectation<T> & {
+  readonly observation: StreamObservation<T>
+}
+
 # Not "there is no window" — both have one. Negating either asks about everything that did not
 # happen, which one observation cannot settle.
 REFUSED_EVENT := "an event expectation cannot be negated; assert the event you do expect"
 REFUSED_STREAM := "a stream expectation cannot be negated; assert the absence directly, as"
-  + " have_no_page_errors does"
+  + " never <stream expectation>"
 
 pattern_for := (value: string | RegExp | undefined): TextPattern | undefined =>
   return undefined if value is undefined
@@ -584,7 +592,7 @@ export interface RequestOptions
   readonly url?: string | RegExp
   readonly "in"?: ResourceRef<any, "page">
 
-export send_request := (options: RequestOptions = {}): Expectation<any> =>
+export send_request := (options: RequestOptions = {}): FirstEventExpectation<any> =>
   url := url_for options.url, "send_request URL"
   described := tidy `send_request ${options.method ?? ""} ${said_url options.url}`
   observation := event_observation<any>(
@@ -595,14 +603,14 @@ export send_request := (options: RequestOptions = {}): Expectation<any> =>
     predicate<any>("matched", => true)
     description: described
     negation: { kind: "refused", reason: REFUSED_EVENT }
-  )
+  ) as FirstEventExpectation<any>
 
 export interface ResponseOptions
   readonly status?: number
   readonly url?: string | RegExp
   readonly "in"?: ResourceRef<any, "page">
 
-export receive_response := (options: ResponseOptions = {}): Expectation<any> =>
+export receive_response := (options: ResponseOptions = {}): FirstEventExpectation<any> =>
   url := url_for options.url, "receive_response URL"
   described := tidy `receive_response ${options.status ?? ""} ${said_url options.url}`
   observation := event_observation<any>(
@@ -613,13 +621,13 @@ export receive_response := (options: ResponseOptions = {}): Expectation<any> =>
     predicate<any>("matched", => true)
     description: described
     negation: { kind: "refused", reason: REFUSED_EVENT }
-  )
+  ) as FirstEventExpectation<any>
 
 export interface DownloadOptions
   readonly filename?: string
   readonly "in"?: ResourceRef<any, "page">
 
-export download := (options: DownloadOptions = {}): Expectation<any> =>
+export download := (options: DownloadOptions = {}): FirstEventExpectation<any> =>
   filename := pattern_for options.filename
   described := `download ${options.filename ?? "any"}`
   observation := event_observation<any>(
@@ -630,13 +638,13 @@ export download := (options: DownloadOptions = {}): Expectation<any> =>
     predicate<any>("matched", => true)
     description: described
     negation: { kind: "refused", reason: REFUSED_EVENT }
-  )
+  ) as FirstEventExpectation<any>
 
 export interface PopupOptions
   readonly url?: string | RegExp
   readonly "in"?: ResourceRef<any, "page">
 
-export open_popup := (options: PopupOptions = {}): Expectation<any> =>
+export open_popup := (options: PopupOptions = {}): FirstEventExpectation<any> =>
   url := url_for options.url, "open_popup URL"
   described := `open_popup ${said_url(options.url) or "any"}`
   observation := event_observation<any> options["in"] ?? the_page, { kind: "popup", url }, described
@@ -645,14 +653,14 @@ export open_popup := (options: PopupOptions = {}): Expectation<any> =>
     predicate<any>("matched", => true)
     description: described
     negation: { kind: "refused", reason: REFUSED_EVENT }
-  )
+  ) as FirstEventExpectation<any>
 
 export interface ConsoleOptions
   readonly level?: string
   readonly message?: string | RegExp
   readonly "in"?: ResourceRef<any, "page">
 
-export log_console := (options: ConsoleOptions = {}): Expectation<any[]> =>
+export log_console := (options: ConsoleOptions = {}): AllEventExpectation<any[]> =>
   message := pattern_for options.message
   described := tidy `log_console ${options.level ?? ""} ${said options.message}`
   observation := stream_observation<any[]>(
@@ -663,19 +671,44 @@ export log_console := (options: ConsoleOptions = {}): Expectation<any[]> =>
     predicate<any[]>("matched", (values) => values.length > 0)
     description: described
     negation: { kind: "refused", reason: REFUSED_STREAM }
+  ) as AllEventExpectation<any[]>
+
+export raise_page_error: FirstEventExpectation<any> := expectation(
+  event_observation<any> the_page, { kind: "page-error" }, "raise_page_error"
+  predicate<any>("matched", => true)
+  description: "raise_page_error"
+  negation: { kind: "refused", reason: REFUSED_EVENT }
+) as FirstEventExpectation<any>
+
+export type TemporalObservedExpectation<T = unknown> = ObservedExpectation<T> & {
+  readonly observation: EventObservation<T> | StreamObservation<T>
+}
+export type TemporalExpectationFactory = () => TemporalObservedExpectation<any>
+
+export never_expectation := (
+  input: TemporalObservedExpectation<any> | TemporalExpectationFactory
+): ObservedExpectation<readonly unknown[]> =>
+  observed := typeof input is "function" ? input() : input
+  unless observed?.expectation_kind is "observation"
+    throw new Error "never needs an event or stream expectation"
+  source := observed.observation
+  unless source.temporal is "event" or source.temporal is "stream"
+    throw new Error "never needs an event or stream expectation"
+  if source.quantifier is "none"
+    throw new Error "never cannot wrap an expectation that already asserts absence"
+  unless source.scope.kind is "resource"
+    throw new Error "never needs an event or stream expectation with a browser resource scope"
+  description := `never ${observed.description} during scenario window`
+  expectation(
+    none_observation(source.scope.ref, source.query, description)
+    predicate<readonly unknown[]>("zero matches", (values) => values.length is 0)
+    description: description
+    negation: { kind: "refused", reason:
+      `should_not never ${observed.description} is a double negative; ` +
+      `assert ${observed.description} positively instead` }
   )
 
-/**
- * A positive none-expectation rather than a refused negation. The stream closes when the
- * scenario does, so this one has the complete window a `should_not` would have lacked.
- */
-export have_no_page_errors: Expectation<any[]> := expectation(
-  stream_observation<any[]> the_page, { kind: "page-error" }, "page errors"
-  predicate<any[]>("none", (values) => values.length is 0)
-  description: "have_no_page_errors"
-  negation: { kind: "refused", reason:
-    "have_no_page_errors is already the absence; assert the error you expect instead" }
-)
+export { never_expectation as never }
 
 # ═══ Captured resources ══════════════════════════════════════════════════
 

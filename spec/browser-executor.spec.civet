@@ -16,7 +16,8 @@ import {
 } from "../dist/execution.js"
 import {
   browse, by_css, capture_popup, download_ref, have_filename, have_json, have_status, have_title,
-  match_screenshot, page_ref, remain_hidden, response_ref, send_request,
+  log_console, match_screenshot, page_ref, remain_hidden, response_ref, send_request,
+  never as never_event,
 } from "../dist/browser-vocabulary.js"
 
 # Fix request A TDD list:
@@ -609,6 +610,34 @@ describe "browser executor", ->
         single.result.pass should eq true
         grouped.result.pass should eq true
         grouped.transcript should eq single.transcript
+
+    context "with several none quantifiers", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice", base_url: "https://example.test"
+        request_absent := never_event send_request(method: "POST", url: "/analytics")
+        console_absent := never_event log_console(level: "error")
+        expectations := [request_absent, console_absent]
+        scripts := new Map expectations.map (expected: any) =>
+          [expected.observation, { values: [], fire: "freeze" }]
+        fake := create_fake_browser_driver { observers: scripts as any }
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 96, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, [atomic_action { kind: "reload" }])
+              all_of(...expectations), fake, attempt, "positive"
+            )
+        await execution.run.close()
+        { result: (completion.outcome as any).value, operations: fake.transcript }
+
+      it "arms both before one scenario execution and freezes both after it", (out: any) ->
+        out.result.pass should eq true
+        operations := out.operations.map((entry: any) => entry.op)
+        operations.filter((op: string) => op is "act").length should eq 1
+        operations.filter((op: string) => op is "arm").length should eq 2
+        operations.filter((op: string) => op is "freeze").length should eq 2
+        (operations.lastIndexOf("arm") < operations.indexOf("act")) should eq true
+        (operations.indexOf("act") < operations.indexOf("freeze")) should eq true
   context "Settle with a web-first state assertion", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
@@ -761,6 +790,38 @@ describe "browser executor", ->
 
       it "stops at its local deadline", (result: any) ->
         result.failures[0].error.code should eq "browser-expectation-timeout"
+
+  context "a none-quantified scenario window", ->
+    it := subject async ->
+      run := async (values: readonly unknown[]) ->
+        visitor := visitor_plan "Alice", base_url: "https://example.test"
+        expected := never_event send_request(method: "POST", url: "/analytics")
+        fake := create_fake_browser_driver {
+          observers: new Map([[expected.observation, { values, fire: "freeze" }]]) as any
+        }
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 95, retry: 0 }, async (attempt) ->
+            prepared := await prepare_browser_run(
+              (-> scenario [visitor], visitor.page, [atomic_action { kind: "reload" }])
+              [expected], fake, attempt
+            )
+            result := await settle_browser_run prepared, [expected]
+            { result, operations: fake.transcript.map (entry: any) => entry.op }
+        await execution.run.close()
+        (completion.outcome as any).value
+      [
+        await run []
+        await run [{ method: "POST", url: "https://example.test/analytics" }]
+      ]
+
+    it "passes only zero matches and names the full window when an event occurred", ([empty, hit]: any[]) ->
+      empty.result.pass should eq true
+      hit.result.pass should eq false
+      hit.result.failures.0.error.code should eq "browser-expectation-failed"
+      hit.result.failures.0.error.message should include "1 matching event occurred during scenario window"
+      (empty.operations.indexOf("arm") < empty.operations.indexOf("act")) should eq true
+      (empty.operations.indexOf("act") < empty.operations.indexOf("freeze")) should eq true
 
   context "a scenario stream window", ->
     it := subject async ->
@@ -2038,6 +2099,31 @@ describe "browser executor", ->
       result.budgets.filter((entry: any) -> entry.op is "wait") should eq []
       result.transcript.filter((entry: any) -> entry.op is "freeze") should eq []
       result.transcript.filter((entry: any) -> entry.op is "assert").length should eq 1
+
+    context "when the stream is a never expectation", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        missing := page_ref "popup that was never bound"
+        expected := never_event send_request(method: "POST", "in": missing)
+        fake := create_fake_browser_driver {
+          observers: new Map([[expected.observation, { values: [], fire: "freeze" }]]) as any
+          ancestor_observations: [expected.description]
+        }
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 97, retry: 0 }, async (attempt) ->
+            prepared := await prepare_browser_run(
+              (-> scenario [visitor], visitor.page, []), [expected], fake, attempt
+            )
+            result := await settle_browser_run prepared, [expected]
+            { result, transcript: fake.transcript }
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "fails as unbound instead of treating the missing stream as zero events", (out: any) ->
+        out.result.pass should eq false
+        out.result.failures.0.error.code should eq "browser-resource-unbound"
+        out.transcript.filter((entry: any) => entry.op is "freeze") should eq []
 
   context "a raw action output boundary", ->
     it := subject async ->

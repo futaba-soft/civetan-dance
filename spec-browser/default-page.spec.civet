@@ -5,8 +5,8 @@ import { createServer } from "node:http"
 import { register_browser_driver } from "../dist/browser-composition.js"
 import { create_playwright_driver } from "../dist/browser-playwright.js"
 import {
-  all_of, browse, by_css, click, download, have_no_page_errors, have_title, have_url,
-  log_console, open_popup, receive_response, send_request, visit,
+  all_of, browse, by_css, click, download, have_title, have_url, log_console, open_popup,
+  raise_page_error, receive_response, send_request, visit, never as never_event,
 } from "../dist/browser-vocabulary.js"
 
 register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
@@ -43,4 +43,4 @@ describe "the default page vocabulary", ->
     download filename: "report.txt"
     open_popup()
     log_console level: "log", message: "primary console"
-    have_no_page_errors
+    never_event raise_page_error
