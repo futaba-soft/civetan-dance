@@ -219,6 +219,11 @@ A capture listens to the scenario page unless `in:` names another page or contex
 part of the capture itself, so a popup can open and capture a second popup without falling back
 to the scenario's primary page.
 
+Popup observation uses the opener page's `popup` event as its single delivery route. The browser
+context's `page` event only discovers new pages and installs listeners on them. Keeping discovery
+and delivery separate means a captured parent is not mistaken for its own popup, while a child
+opened by that parent is counted once.
+
 Within one attempt, every reachable resource needs a non-empty name, and two different references
 of the same kind cannot share one name. Reuse the same reference when two steps mean the same
 resource; use names such as `"first receipt"` and `"second receipt"` for different pages. Another
@@ -288,7 +293,7 @@ specification-level behaviors above.
 | `send_request method: "POST", url: "/api/save"`, `receive_response status: 200` | One event |
 | `download filename: "report.csv"`, `open_popup url: "/receipt"` | One event |
 | `log_console level: "error", message: /failed/`, `raise_page_error` | Events and streams |
-| `never send_request …`, `never log_console …`, `never raise_page_error` | Zero matches in the scenario window |
+| `never send_request …`, `never download …`, `never raise_page_error` | Zero matches in the scenario window |
 | `have_status`, `have_json`, `have_filename` | A captured resource |
 | `match_screenshot "checkout"` | The screenshot, against its baseline |
 
@@ -337,6 +342,7 @@ it should never send_request method: "POST", url: "/analytics"
 it should never receive_response status: 500
 it should never log_console level: "error"
 it should never open_popup
+it should never download filename: "secret.csv"
 it should never raise_page_error
 ```
 
@@ -351,6 +357,17 @@ event and stream observation fixes whether its resource was bound. An unbound on
 own expectation as `browser-resource-unbound`; it does not wait for an event timeout or turn other
 members of `all_of` into “not judged”. If an action already failed, expectations remain skipped and
 no extra unbound-resource failure is added.
+
+Initial visitor contexts and pages are allocated first but their references remain staged. The
+executor arms every observer and only then publishes those bindings. Later captures and raw action
+outputs register `on_bind` observers before the action; binding publishes a monotonic `bound_at`
+and installs direct listeners synchronously before `bind` returns. Execution records call this
+coverage `binding-synchronous`.
+
+A from-binding window is rejected with `browser-observation-window-unavailable` if its reference
+was already bound before arming and the backend has no history for the gap. A duration opened by a
+binding closes at `bound_at + for_ms`; delayed callback continuation does not grant another full
+duration.
 
 ## `should_not`
 

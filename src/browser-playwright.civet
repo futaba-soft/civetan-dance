@@ -461,9 +461,9 @@ run_driver := (
           return
         await register_owned close_page, `close playwright page ${visitor.ref.label}`
         pages.set visitor.page.id, page
-        registry.bind visitor.context, identify_browser_resource(context, "context")
-        registry.bind visitor.page, identify_browser_resource(page, "page")
-        registry.bind visitor.ref, identify_browser_resource({ context, page }, "visitor")
+        registry.stage visitor.context, identify_browser_resource(context, "context")
+        registry.stage visitor.page, identify_browser_resource(page, "page")
+        registry.stage visitor.ref, identify_browser_resource({ context, page }, "visitor")
         primary_page = page if visitor.page.id is primary.id
     catch error
       try
@@ -697,7 +697,7 @@ attempt_driver := (
     query := observation.query
     ref := scope.ref
     direct := registry_.has ref
-    mode: ArmedObserver<T>["arm"]["mode"] .= "after-binding"
+    mode: ArmedObserver<T>["arm"]["mode"] .= "binding-synchronous"
     if direct
       mode = "direct-before-scenario"
     else if observation.window.kind is not "from-binding"
@@ -705,6 +705,7 @@ attempt_driver := (
     disposed .= false
     frozen .= false
     listeners: { source: Emitter, event: string, listener: (...args: any[]) => void }[] := []
+    listening := new WeakMap<object, Set<string>>
     candidates: { value: unknown, owner: unknown }[] := []
     values: unknown[] := []
     scope_native: unknown .= direct ? registry_.get(ref) : undefined
@@ -716,8 +717,17 @@ attempt_driver := (
       settled = true
       release! value as T
       return
-    belongs := (value: unknown, owner: unknown): boolean =>
-      scope_native is undefined or value is scope_native or owner is scope_native
+    belongs := (owner: unknown): boolean =>
+      return true if scope_native is undefined
+      return true if owner is scope_native
+      # Ownership and scope are deliberately separate: a request, error, or popup is owned by
+      # a Page, while a context scope contains every Page created in that BrowserContext.
+      if ref.kind is "context"
+        try
+          return method_value(owner, "context") is scope_native
+        catch
+          return false
+      false
     accept := (value: unknown, owner: unknown): void =>
       base := if scope_native is undefined
         base_for_native owner
@@ -727,7 +737,7 @@ attempt_driver := (
       if scope_native is undefined
         candidates.push { value, owner }
         return
-      return unless belongs value, owner
+      return unless belongs owner
       if observation.temporal is "event"
         finish value
       else
@@ -755,6 +765,12 @@ attempt_driver := (
       emitter := source as Emitter
       return false unless emitter and typeof (emitter as any).on is "function" and
         typeof (emitter as any).off is "function"
+      events: Set<string> | undefined .= listening.get emitter as object
+      return true if events?.has event
+      unless events
+        events = new Set
+        listening.set emitter as object, events
+      events.add event
       listener := (value: unknown): void => accept value, owner_of(value, owner)
       emitter.on event, listener
       listeners.push { source: emitter, event, listener }
@@ -787,6 +803,9 @@ attempt_driver := (
         ;(page as unknown as Emitter).on "websocket", socket_listener
         listeners.push { source: page as unknown as Emitter, event: "websocket", listener: socket_listener }
         return
+      # BrowserContext's `page` event discovers a newly-created page. The opener Page's
+      # `popup` event is the one observation route: it carries the owner named by `in:` and
+      # avoids delivering the same popup once through each emitter.
       listen page, query_event_name(query.kind), page
       return
     attach_ancestors := (): void =>
@@ -798,10 +817,7 @@ attempt_driver := (
         attach_page page
       for context of contexts.values()
         on_page := (page: Page): void =>
-          if query.kind is "popup"
-            accept page, page
-          else
-            attach_page page
+          attach_page page
           return
         ;(context as unknown as Emitter).on "page", on_page
         listeners.push { source: context as unknown as Emitter, event: "page", listener: on_page }
@@ -812,10 +828,12 @@ attempt_driver := (
           `observation ${JSON.stringify observation.description} cannot listen on a bound ${ref.kind} resource`
     else if mode is "ancestor-buffer-before-scenario"
       attach_ancestors()
-    binding := registry_.on_bind ref, (native) =>
+    binding := registry_.on_bind ref, (binding_info) =>
+      native := binding_info.value
       scope_native = native
-      attach_direct native if mode is "after-binding"
-      accept native, native if query.kind is ref.kind
+      # A captured popup may have been discovered through BrowserContext before its ref is
+      # bound. Attach (or deduplicate) its own popup listener synchronously in either case.
+      attach_direct native if mode is "binding-synchronous" or query.kind is "popup"
       buffered := [...candidates]
       candidates.length = 0
       for candidate of buffered

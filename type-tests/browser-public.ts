@@ -20,6 +20,7 @@ import {
   open_popup,
   raise_page_error,
   receive_response,
+  download,
   download_ref,
   page_ref,
   resume_time,
@@ -76,6 +77,7 @@ const absenceExpectations: Expectation<readonly unknown[]>[] = [
   never_event(receive_response({ status: 500 })),
   never_event(log_console({ level: 'error' })),
   never_event(open_popup),
+  never_event(download({ filename: 'secret.csv' })),
   never_event(raise_page_error),
 ];
 // @ts-expect-error never quantifies event/stream observations, not post-scenario state

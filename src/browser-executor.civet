@@ -596,7 +596,7 @@ export prepare_browser_run := async (
     budget := attempt.deadline.budget()
     run := await acquire_browser_run driver, configuration, execution.run, attempt, budget
     allocate_browser_attempt run, planned.visitors, planned.primary, attempt, expected_bindings,
-      undefined, [{ ref: scenario_default_page, to: planned.primary }], budget
+      undefined, [{ ref: scenario_default_page, to: planned.primary }], budget, true
   steps: BrowserStepRecord[] := []
   failure: PreparedRun["failure"] .= undefined
   observers := new Map<Observation<unknown>, ArmedObserver<unknown>>
@@ -630,10 +630,10 @@ export prepare_browser_run := async (
         valid_window .= false
         if window.kind is "from-binding"
           same_ref := window.ref.id is scope.ref.id
-          valid_window = same_ref and (
-            (bound_before_arm and mode is "direct-before-scenario") or
-            (not bound_before_arm and mode is "after-binding")
-          )
+          # A direct listener installed after an existing binding has no history for the
+          # bind-to-arm gap. Calling that a from-binding window would turn unmeasured time
+          # into a claim of absence.
+          valid_window = same_ref and not bound_before_arm and mode is "binding-synchronous"
         else
           valid_window = (bound_before_arm and mode is "direct-before-scenario") or
             (not bound_before_arm and mode is "ancestor-buffer-before-scenario")
@@ -648,15 +648,19 @@ export prepare_browser_run := async (
         attempt.defer (=> armed!.dispose()), label: `dispose observer ${observation.description}`
         if observation.temporal is "stream" and window.kind is "from-binding" and
             window.closes.kind is not "scenario-complete"
-          release_binding: (() => void) | undefined .= undefined
-          bound := new Promise<void> (resolve) => release_binding = resolve
-          binding := allocation.registry.on_bind window.ref, => release_binding!()
+          release_binding: ((binding: { readonly bound_at: number }) => void) | undefined .= undefined
+          bound := new Promise<{ readonly bound_at: number }> (resolve) => release_binding = resolve
+          binding := allocation.registry.on_bind window.ref, (binding_info) =>
+            release_binding! binding_info
+            return
           attempt.defer (=> binding.cancel(); return),
             label: `stop close policy ${observation.description}`
           close_stream := await_owned((async =>
-            await bound
+            binding_info := await bound
             if window.closes.kind is "duration" and window.closes.for_ms > 0
-              await pause_before_retry arm_deadline, window.closes.for_ms
+              closes_at := binding_info.bound_at + window.closes.for_ms
+              remaining := Math.max 0, closes_at - allocation.registry.now()
+              await pause_before_retry arm_deadline, remaining if remaining > 0
             if window.closes.kind is "first-match-or-deadline"
               return await armed!.wait time_left(arm_deadline, expected.description)
             await armed!.freeze()
@@ -673,6 +677,9 @@ export prepare_browser_run := async (
         steps.push step
         failure = { step, error }
         break
+    # Initial browser resources were allocated without publishing their refs. Every observer
+    # is now armed, so publication can synchronously install binding listeners before actions.
+    allocation.registry.activate_bindings() unless failure
     return
   perform_action := async (action: Action, parent_deadline: Deadline = attempt.deadline): Promise<void> =>
     action_deadline := bounded_deadline parent_deadline, action.timeout_ms

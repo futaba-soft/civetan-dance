@@ -172,6 +172,7 @@ describe "browser syntax corpus", ->
       "it should never receive_response status: 500"
       'it should never log_console level: "error"'
       "it should never open_popup"
+      'it should never download filename: "secret.csv"'
       "it should never raise_page_error"
       ""
     ].join "\n"
@@ -180,6 +181,7 @@ describe "browser syntax corpus", ->
       "should(it, never(receive_response({status: 500})))"
       'should(it, never(log_console({level: "error"})))'
       "should(it, never(open_popup))"
+      'should(it, never(download({filename: "secret.csv"})))'
       "should(it, never(raise_page_error))"
       ""
     ].join "\n"

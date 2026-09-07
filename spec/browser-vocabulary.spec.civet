@@ -541,6 +541,7 @@ describe "the canonical vocabulary", ->
         never_event receive_response(status: 500)
         never_event log_console(level: "error")
         never_event open_popup
+        never_event download(filename: "secret.csv")
         never_event raise_page_error
       ]
       {
@@ -553,10 +554,11 @@ describe "the canonical vocabulary", ->
       }
 
     it "quantifies each decided event query as zero matches in the scenario window", (made: any) ->
-      made.queries should eq ["request", "response", "console", "popup", "page-error"]
-      made.quantifiers should eq ["none", "none", "none", "none", "none"]
+      made.queries should eq ["request", "response", "console", "popup", "download", "page-error"]
+      made.quantifiers should eq ["none", "none", "none", "none", "none", "none"]
       made.windows should eq [
-        "scenario-stream", "scenario-stream", "scenario-stream", "scenario-stream", "scenario-stream"
+        "scenario-stream", "scenario-stream", "scenario-stream", "scenario-stream",
+        "scenario-stream", "scenario-stream"
       ]
       made.descriptions.every((text: string) => text.includes "during scenario window") should eq true
       made.positive_page_error should eq ["page-error", "first"]

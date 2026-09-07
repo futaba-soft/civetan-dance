@@ -6,6 +6,9 @@ import { register_browser_driver } from "../dist/browser-composition.js"
 import { create_playwright_driver } from "../dist/browser-playwright.js"
 import { current_execution } from "../dist/execution.js"
 import {
+  expectation, from_binding_window, predicate, stream_observation,
+} from "../dist/browser-ir.js"
+import {
   all_of, browse, log_console, open_popup, raise_page_error, receive_response, send_request, visit,
   never as never_event,
 } from "../dist/browser-vocabulary.js"
@@ -40,3 +43,19 @@ describe "never over a real scenario window", ->
     it "fails with the event count and scenario window", (result) ->
       result.pass should eq false
       result.detail should include "1 matching event occurred during scenario window"
+
+  context "a from-binding window whose visitor page is staged during Allocate", ->
+    visitor := browse "https://example.test"
+    observed_errors := stream_observation<any[]>(
+      visitor.plan.page, { kind: "page-error" }, "errors from the visitor page binding",
+      from_binding_window(visitor.plan.page, { kind: "scenario-complete" })
+    )
+    expected := expectation observed_errors,
+      predicate<any[]>("no errors", (values) -> values.length is 0)
+    it := subject async ->
+      execution := current_execution "observe the complete visitor binding window"
+      await expected[MATCH_WITH_CONTEXT]((-> visitor.does visit page("<main>quiet</main>")),
+        { polarity: "positive", execution })
+
+    it "arms before publishing the visitor binding and can judge the window", (result) ->
+      result.pass should eq true

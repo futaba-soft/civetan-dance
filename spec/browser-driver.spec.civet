@@ -11,7 +11,7 @@ import {
   create_resource_registry,
   identify_browser_resource,
 } from "../dist/browser-driver.js"
-import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { create_fake_browser_driver, create_fake_popup_graph } from "../dist/browser-fake.js"
 import { create_playwright_run_driver } from "../dist/browser-playwright.js"
 import { browser_driver_conformance } from "./browser-driver-conformance.civet"
 import { successful_node_script } from "./support.civet"
@@ -585,8 +585,8 @@ describe "browser resource registry", ->
       ignored := resource_ref<object, "page"> "page", "ignored popup"
       registry := create_resource_registry()
       seen: object[] := []
-      registry.on_bind page, (value) -> seen.push value; return
-      cancelled := registry.on_bind ignored, (value) -> seen.push value; return
+      registry.on_bind page, (binding) -> seen.push binding.value; return
+      cancelled := registry.on_bind ignored, (binding) -> seen.push binding.value; return
       cancelled.cancel()
       bound := identify_browser_resource {}, "page"
       registry.bind page, bound
@@ -595,6 +595,63 @@ describe "browser resource registry", ->
 
     it "fires synchronously at bind and cancellation removes the reservation", (result) ->
       result.seen should eq [result.bound]
+
+  context "a staged initial binding", ->
+    it := subject ->
+      now .= 10
+      page := resource_ref<unknown, "page"> "page", "initial page"
+      popup := resource_ref<unknown, "page"> "page", "later popup"
+      registry := create_resource_registry [], [], {
+        defer_bindings: true, now: -> now
+      }
+      seen: any[] := []
+      registry.on_bind page, (binding) ->
+        seen.push ["initial callback", binding.bound_at, binding.value]
+        return
+      initial := identify_browser_resource {}, "page"
+      registry.stage page, initial
+      before := { has: registry.has(page), seen: [...seen] }
+      now = 25
+      registry.activate_bindings()
+      after := { has: registry.has(page), seen: [...seen] }
+      registry.on_bind popup, (binding) ->
+        seen.push ["popup callback", binding.bound_at, binding.value]
+        return
+      later := identify_browser_resource {}, "page"
+      now = 30
+      registry.bind popup, later
+      seen.push ["bind returned"]
+      { before, after, seen, initial, later }
+
+    it "publishes after arming, timestamps publication, and runs later callbacks before bind returns",
+      (result: any) ->
+        result.before should eq { has: false, seen: [] }
+        result.after should eq {
+          has: true, seen: [["initial callback", 25, result.initial]]
+        }
+        result.seen should eq [
+          ["initial callback", 25, result.initial]
+          ["popup callback", 30, result.later]
+          ["bind returned"]
+        ]
+
+describe "fake popup resource graph", ->
+  it := subject ->
+    graph := create_fake_popup_graph()
+    root := graph.root
+    observed := graph.observe()
+    parent := graph.open_popup root, "https://example.test/parent"
+    observed.bind_scope parent
+    child := graph.open_popup parent, "https://example.test/child"
+    graph.open_popup child, "https://example.test/grandchild"
+    { values: observed.freeze(), parent, child,
+      parent_listeners: graph.popup_listener_count(parent),
+      child_listeners: graph.popup_listener_count(child) }
+
+  it "uses context pages for discovery and opener popups for one owner-routed delivery", (result: any) ->
+    result.values should eq [result.child]
+    result.parent_listeners should eq 1
+    result.child_listeners should eq 1
 
 describe "browser driver lifecycle", ->
   context "shared run allocation with different waiter deadlines", ->
@@ -1311,7 +1368,7 @@ describe "scripted fake browser driver", ->
       result.first should eq {
         observation: "request stream", mode: "ancestor-buffer-before-scenario"
       }
-      result.second should eq { observation: "response event", mode: "after-binding" }
+      result.second should eq { observation: "response event", mode: "binding-synchronous" }
       result.first_value should eq "buffered request"
       result.second_value should eq "bound response"
 
@@ -1342,8 +1399,8 @@ describe "scripted fake browser driver", ->
         await execution.run.close()
         (completion.outcome as any).value
 
-      it "waits for binding and reports after-binding", (result: any) ->
-        result should eq { mode: "after-binding", before: false, value: "bound" }
+      it "waits for binding and reports binding-synchronous", (result: any) ->
+        result should eq { mode: "binding-synchronous", before: false, value: "bound" }
 
   context "target cardinality", ->
     it := subject async ->
