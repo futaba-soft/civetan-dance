@@ -11,6 +11,7 @@ const captured = identify_browser_resource({
 }, "response")
 const registration = register_browser_driver(create_fake_browser_driver({
   captures: { 'capture response as save from click button "Save"': { value: captured } },
+  resource_reads: { 'response-json|save': [{ saved: true, id: 7 }] },
 }), { browser: "chromium" })
 
 export default () => () => registration.cancel()

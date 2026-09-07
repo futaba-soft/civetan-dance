@@ -1,7 +1,8 @@
 import type { Awaitable } from "./matcher.civet"
 import {
   type Action, type AllOfExpectation, type BrowserURLPattern, type CapturePopupFilter,
-  type CaptureResponseFilter, type Expectation, type Observation, type ObservedExpectation,
+  type CaptureResponseFilter, type ComputedExpectation, type Expectation, type Observation,
+  type ObservedExpectation,
   type ResourceRef, type Scenario, type ScopeRecipe,
   browser_base_url, resolve_url_pattern, scenario_default_page, scope_description,
   type SourceSpan, type Target,
@@ -10,7 +11,8 @@ import {
   acquire_browser_run, allocate_browser_attempt, DEFAULT_BROWSER_RUN_CONFIGURATION,
   type ArmedObserver, type BrowserAttemptDriver,
   type BrowserAttachment, type BrowserDriver, type BrowserRunConfiguration, type ExpectedResourceBinding,
-  type DriverAssertion, type RawBrowserRuntime, type ResolvedTarget, type ResourceRegistry,
+  type ComputedBrowserRuntime, type DriverAssertion, type RawBrowserRuntime, type ResolvedTarget,
+  type ResourceRead, type ResourceReadResult, type ResourceRegistry,
 } from "./browser-driver.civet"
 import {
   current_execution, ExecutionDeadlineReached, is_owned_allocation_timeout,
@@ -107,7 +109,7 @@ validate_resource_names := (
   add planned.primary
   planned.actions.forEach add_action
   for expected of expectations
-    if expected.expectation_kind is "raw"
+    if expected.expectation_kind is "raw" or expected.expectation_kind is "computed"
       expected.resources.forEach add
       expected.targets.forEach add_target
     else
@@ -606,7 +608,7 @@ export prepare_browser_run := async (
   await execution.with_stage "prepare", async =>
     observer_index .= 0
     for expected of expectations
-      continue if expected.expectation_kind is "raw"
+      continue unless expected.expectation_kind is "observation"
       observation := expected.observation as Observation<unknown>
       continue if observation.temporal is "state"
       observer_index++
@@ -686,7 +688,11 @@ export prepare_browser_run := async (
     # Before the budget, which needs none of it and throws once the case has run out — which is
     # the moment this has the most to say.
     if action.kind is "wait"
-      await wait_out action.duration_ms, action_deadline, action.description
+      try
+        await wait_out action.duration_ms, action_deadline, action.description
+      finally
+        close_bounded_deadline action_deadline if action.timeout_ms is not undefined and
+          action.timeout_ms > 0
       return
     budget := action_deadline.budget()
     try
@@ -818,7 +824,7 @@ export prepare_browser_run := async (
   # resource does not make unrelated all_of members unjudgeable.
   unless failure
     for expected of expectations
-      continue if expected.expectation_kind is "raw"
+      continue unless expected.expectation_kind is "observation"
       observation := expected.observation as Observation<unknown>
       continue if observation.temporal is "state"
       scope := observation.scope
@@ -830,7 +836,7 @@ export prepare_browser_run := async (
           unbound.set observation, error
   scenario_completed_at := performance.now()
   for expected of expectations
-    continue if expected.expectation_kind is "raw"
+    continue unless expected.expectation_kind is "observation"
     observation := expected.observation as Observation<unknown>
     continue unless observation.temporal is "stream"
     window := observation.window
@@ -872,6 +878,8 @@ export settle_browser_run := async (
       expected := candidate as Expectation<unknown>
       target := if expected.expectation_kind is "raw"
         prepared.scenario.primary.label
+      else if expected.expectation_kind is "computed"
+        expected.targets[0]?.description ?? expected.resources[0]?.label ?? prepared.scenario.primary.label
       else
         observation_target expected.observation
       steps.push {
@@ -910,6 +918,8 @@ export settle_browser_run := async (
       source := expected.source
       target := if expected.expectation_kind is "raw"
         prepared.scenario.primary.label
+      else if expected.expectation_kind is "computed"
+        expected.targets[0]?.description ?? expected.resources[0]?.label ?? prepared.scenario.primary.label
       else
         observation_target expected.observation
       expectation_deadline := prepared.deadlines.get(expected) ?? bounded_deadline(parent, expected.timeout)
@@ -950,6 +960,41 @@ export settle_browser_run := async (
               undefined, false, compared
             )
           step: BrowserStepRecord := { id, kind: "raw", text: expected.description,
+            status: "passed", source, target }
+          return { step }
+        if expected.expectation_kind is "computed"
+          available_resources := new Set expected.resources.map (ref) => ref.id
+          available_targets := new Set expected.targets
+          runtime: ComputedBrowserRuntime := {
+            read_resource: async <Q extends ResourceRead>(query: Q): Promise<ResourceReadResult<Q>> =>
+              unless available_resources.has query.ref?.id
+                throw new BrowserExecutorDiagnostic "browser-computed-resource-undeclared",
+                  `computed expectation cannot read undeclared resource ${JSON.stringify query.ref?.label}`
+              prepared.attempt.read_resource query,
+                time_left(expectation_deadline, expected.description)
+            screenshot: async (selected?: Target): Promise<Uint8Array> =>
+              if selected and not available_targets.has selected
+                throw new BrowserExecutorDiagnostic "browser-computed-target-undeclared",
+                  `computed expectation cannot screenshot undeclared target ${JSON.stringify selected.description}`
+              resolved := selected
+                ? await prepared.attempt.resolve(selected,
+                    time_left(expectation_deadline, expected.description))
+                : undefined
+              prepared.attempt.screenshot resolved,
+                time_left(expectation_deadline, expected.description)
+          }
+          result := await await_owned (=> expected.run(runtime, polarity)), expectation_deadline,
+            expected.description
+          unless result.pass
+            compared := "actual" in result and "expected" in result and comparable(result.expected)
+              ? { actual: result.actual, expected: result.expected }
+              : undefined
+            throw new BrowserExecutorDiagnostic(
+              "browser-expectation-failed"
+              result.detail ?? `computed expectation did not satisfy ${expected.description}`
+              undefined, false, compared
+            )
+          step: BrowserStepRecord := { id, kind: "expectation", text: expected.description,
             status: "passed", source, target }
           return { step }
         observation := expected.observation

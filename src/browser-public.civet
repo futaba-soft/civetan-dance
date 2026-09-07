@@ -47,6 +47,9 @@ export {
   # ── several observations of one run ───────────────────────────
   all_of
 
+  # ── per-step execution bound ──────────────────────────────────
+  within_time
+
   # ── the raw boundary ──────────────────────────────────────────
   raw_playwright_action, raw_playwright_expectation
 } from "./browser-vocabulary.civet"

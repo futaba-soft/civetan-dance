@@ -1,13 +1,13 @@
 # Real-browser regression for a fast action failure. Keep this out of `npm test`: the review
 # owner runs `npm run test:browser` in the foreground.
-import { after_all, context, describe, MATCH_WITH_CONTEXT, should, subject, eq } from "#civetan"
+import { after_all, context, describe, include, MATCH_WITH_CONTEXT, should, subject, eq } from "#civetan"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { register_browser_driver } from "../dist/browser-composition.js"
 import { create_playwright_driver } from "../dist/browser-playwright.js"
 import { current_execution } from "../dist/execution.js"
-import { browse, button, click, show, text, visit } from "../dist/browser-vocabulary.js"
+import { browse, button, click, show, text, visit, within_time } from "../dist/browser-vocabulary.js"
 
 ROOT := mkdtempSync join(tmpdir(), "civetan-browser-deadline-")
 registration := register_browser_driver create_playwright_driver(), {
@@ -46,3 +46,33 @@ describe "a Playwright action finishing before the case deadline", ->
     it "remains fast", ({ result, elapsed }) ->
       result.pass should eq true
       (elapsed < 1_500) should eq true
+
+describe "within_time at the Playwright boundary", ->
+  run := async (bounded_action: boolean) ->
+    visitor := browse ""
+    expected := bounded_action
+      ? show(text exactly: "one")
+      : within_time(50, show(button "Missing"))
+    actions := bounded_action
+      ? [visit(page("<button>Other</button>")), within_time(50, click(button "Save"))]
+      : [visit(page(""))]
+    execution := current_execution "run a bounded Playwright step"
+    started := performance.now()
+    result := await expected[MATCH_WITH_CONTEXT]((-> visitor.does(...actions)), {
+      polarity: "positive", execution
+    })
+    { result, elapsed: performance.now() - started }
+
+  context "on an action", ->
+    it := subject -> await run true
+    it "stops inside the case deadline", (out: any) ->
+      out.result.pass should eq false
+      (out.elapsed < 1_500) should eq true
+      out.result.steps.find((step: any) -> step.status is "failed").text should include "within_time 50ms"
+
+  context "on an expectation", ->
+    it := subject -> await run false
+    it "stops inside the case deadline", (out: any) ->
+      out.result.pass should eq false
+      (out.elapsed < 1_500) should eq true
+      out.result.steps.-1.text should include "within_time 50ms"

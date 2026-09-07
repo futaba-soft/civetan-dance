@@ -17,6 +17,30 @@ export interface BrowserDriverConformanceScenario
 
 export type BrowserDriverFactory = (scenario?: BrowserDriverConformanceScenario) => BrowserDriver
 
+export manual_deadline_clock := () ->
+  now .= 0
+  timers: { at: number, callback: () -> void, cancelled: boolean }[] := []
+  clock: DeadlineClock := {
+    now: -> now
+    schedule: (callback, delay_ms) ->
+      timer := { at: now + delay_ms, callback, cancelled: false }
+      timers.push timer
+      timer
+    cancel: (handle: any) -> handle.cancelled = true; return
+  }
+  advance_to := (target: number): void ->
+    while true
+      ready := timers.filter((timer) -> not timer.cancelled and timer.at <= target)
+        .sort((left, right) -> left.at - right.at)
+      break unless ready.length
+      timer := ready.0
+      timer.cancelled = true
+      now = timer.at
+      timer.callback()
+    now = target
+    return
+  { clock, advance_to }
+
 /** Shared contract corpus. S9 applies this same function to the Playwright driver. */
 export browser_driver_conformance := (implementation: string, make: BrowserDriverFactory): void =>
   describe `browser driver conformance: ${implementation}`, ->
@@ -29,8 +53,8 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
     context "identity", ->
       it := subject -> make()
 
-      it "uses contract version 2 and has a diagnostic name", (driver) ->
-        driver.contract_version should eq 2
+      it "uses contract version 3 and has a diagnostic name", (driver) ->
+        driver.contract_version should eq 3
         (driver.name.length > 0) should be true
         (typeof driver.validate_configuration is "function") should be true
 
@@ -197,27 +221,7 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
 
     context "independently budgeted run waiters", ->
       it := subject async ->
-        now .= 0
-        timers: { at: number, callback: () -> void, cancelled: boolean }[] := []
-        clock: DeadlineClock := {
-          now: -> now
-          schedule: (callback, delay_ms) ->
-            timer := { at: now + delay_ms, callback, cancelled: false }
-            timers.push timer
-            timer
-          cancel: (handle: any) -> handle.cancelled = true; return
-        }
-        advance_to := (target: number): void ->
-          while true
-            ready := timers.filter((timer) -> not timer.cancelled and timer.at <= target)
-              .sort((left, right) -> left.at - right.at)
-            break unless ready.length
-            timer := ready.0
-            timer.cancelled = true
-            now = timer.at
-            timer.callback()
-          now = target
-          return
+        { clock, advance_to } := manual_deadline_clock()
         release_gate: (() => void) | undefined .= undefined
         gate := new Promise<void> (resolve) -> release_gate = resolve
         announce_start: (() => void) | undefined .= undefined
@@ -246,21 +250,50 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
 
     context "late ownership", ->
       it := subject async ->
+        { clock, advance_to } := manual_deadline_clock()
+        release_run: (() => void) | undefined .= undefined
+        run_gate := new Promise<void> (resolve) -> release_run = resolve
+        announce_run_start: (() => void) | undefined .= undefined
+        run_started := new Promise<void> (resolve) -> announce_run_start = resolve
         run_scope := create_run_scope 50
-        driver := make { start_run_delay_ms: 15 }
-        execution := create_case_execution 5, run_scope, 50
-        completion := await execution.run_attempt { ordinal: 97, retry: 0 }, (attempt) ->
+        driver := make {
+          start_run_gate: run_gate, start_run_started: -> announce_run_start!()
+        }
+        execution := create_case_execution 5, run_scope, 50, undefined, clock
+        run_completion := execution.run_attempt { ordinal: 97, retry: 0 }, (attempt) ->
           acquire_browser_run driver, {}, run_scope, attempt
+        await run_started
+        advance_to 5
+        await new Promise<void> (resolve) -> setImmediate resolve
+        release_run!()
+        completion := await run_completion
         await run_scope.close()
 
-        attempt_execution := create_case_execution 1_000, undefined, 50
-        attempt_driver := make { start_attempt_delay_ms: 15 }
+        attempt_execution := create_case_execution 1_000, undefined, 50, undefined, clock
+        attempt_driver := make()
         run := await attempt_driver.start_run {}, attempt_execution.run,
           attempt_execution.deadline.budget()
+        release_attempt: (() => void) | undefined .= undefined
+        attempt_gate := new Promise<void> (resolve) -> release_attempt = resolve
+        announce_attempt_start: (() => void) | undefined .= undefined
+        attempt_started := new Promise<void> (resolve) -> announce_attempt_start = resolve
+        gated_run: any := {
+          start_attempt: async (visitors: any, primary: any, attempt: any, registry: any, budget: any) ->
+            announce_attempt_start!()
+            await attempt_gate
+            run.start_attempt visitors, primary, attempt, registry, budget
+          invalidate: (reason: unknown) -> run.invalidate reason
+          close: -> run.close()
+        }
         visitor := visitor_plan "Alice"
-        short_attempt := create_case_execution 5, attempt_execution.run, 50
-        attempt_completion := await short_attempt.run_attempt { ordinal: 98, retry: 0 }, (scope) ->
-          allocate_browser_attempt run, [visitor], visitor.page, scope
+        short_attempt := create_case_execution 5, attempt_execution.run, 50, undefined, clock
+        attempt_work := short_attempt.run_attempt { ordinal: 98, retry: 0 }, (scope) ->
+          allocate_browser_attempt gated_run, [visitor], visitor.page, scope
+        await attempt_started
+        advance_to 10
+        await new Promise<void> (resolve) -> setImmediate resolve
+        release_attempt!()
+        attempt_completion := await attempt_work
         await attempt_execution.run.close()
         {
           run: { completion, left: execution.left_work_behind }

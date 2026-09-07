@@ -70,8 +70,12 @@ interface BrowserAttachment {
 ```
 
 Step records preserve source order and describe actions, armed observations, and judged or
-skipped expectations. A `raw` step is an action or an expectation according to its `id` prefix
-(`action-` or `expectation-`). Attachment paths are relative to the working directory.
+skipped expectations. `kind: "raw"` means the spec author explicitly selected
+`raw_playwright_action` or `raw_playwright_expectation` and crossed the canonical trust boundary.
+Canonical observations and civetan-owned computation—including `have_status`, `have_json`,
+`have_filename`, and `match_screenshot`—use `kind: "expectation"`. A raw step is an action or an
+expectation according to its `id` prefix (`action-` or `expectation-`). Attachment paths are
+relative to the working directory.
 
 ## Case identity and retries
 

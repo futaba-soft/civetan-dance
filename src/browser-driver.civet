@@ -16,7 +16,7 @@ import {
 } from "./execution.civet"
 
 /** Internal browser backend contract. It is versioned even though it is not a package export. */
-export BROWSER_DRIVER_CONTRACT_VERSION := 2 as const
+export BROWSER_DRIVER_CONTRACT_VERSION := 3 as const
 
 export type BrowserRunConfiguration = object
 
@@ -30,7 +30,7 @@ export DEFAULT_BROWSER_RUN_CONFIGURATION: BrowserRunConfiguration := Object.free
 export type RunScope = ExecutionRunScope
 
 export interface BrowserDriver<Configuration extends BrowserRunConfiguration = BrowserRunConfiguration>
-  readonly contract_version: 2
+  readonly contract_version: 3
   readonly name: string
   readonly validate_configuration: BrowserConfigurationValidation["validate_configuration"]
   start_run(configuration: Configuration, scope: RunScope,
@@ -213,6 +213,38 @@ export interface RawBrowserRuntime
   resolve(target: Target): Promise<ResolvedTarget>
   screenshot(target?: ResolvedTarget): Promise<Uint8Array>
 
+export type ResourceRead =
+  | { readonly kind: "response-status", readonly ref: ResourceRef<unknown, "response"> }
+  | { readonly kind: "response-json", readonly ref: ResourceRef<unknown, "response"> }
+  | { readonly kind: "download-filename", readonly ref: ResourceRef<unknown, "download"> }
+  | { readonly kind: "download-path", readonly ref: ResourceRef<unknown, "download"> }
+
+export type ResourceReadResult<Q extends ResourceRead> =
+  Q["kind"] extends "response-status" ? number :
+  Q["kind"] extends "download-filename" ? string :
+  Q["kind"] extends "download-path" ? string | null : unknown
+
+/** The complete capability surface available to civetan-owned expectation code. */
+export interface ComputedBrowserRuntime
+  read_resource<Q extends ResourceRead>(query: Q): Promise<ResourceReadResult<Q>>
+  screenshot(target?: Target): Promise<Uint8Array>
+
+export resource_read_key := (query: ResourceRead): string =>
+  unless query and typeof query is "object"
+    throw new BrowserDriverDiagnostic "browser-resource-read-invalid",
+      "resource read needs a discriminated query"
+  expected_kind := if query.kind is "response-status" or query.kind is "response-json"
+    "response"
+  else if query.kind is "download-filename" or query.kind is "download-path"
+    "download"
+  else
+    throw new BrowserDriverDiagnostic "browser-resource-read-invalid",
+      `unsupported resource read ${JSON.stringify (query as any).kind}`
+  unless query.ref?.family is "resource-ref" and query.ref.kind is expected_kind
+    throw new BrowserDriverDiagnostic "browser-resource-read-invalid",
+      `${query.kind} needs a ${expected_kind} ResourceRef`
+  `${query.kind}|${query.ref.label}`
+
 export interface RawRuntimeOptions
   readonly page?: ResourceRef<unknown, "page">
   readonly context?: ResourceRef<unknown, "context">
@@ -292,6 +324,8 @@ export interface BrowserAttemptDriver
   assert(assertion: DriverAssertion, subject: ResolvedTarget | ResourceRef<unknown>,
          polarity: "positive" | "complement", budget: OperationBudget): Promise<DriverAssertionResult>
   read<T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T>
+  /** Read one immutable property/body from a resource already captured by this attempt. */
+  read_resource<Q extends ResourceRead>(query: Q, budget: OperationBudget): Promise<ResourceReadResult<Q>>
   /**
    * The pixels of a target, or of the page when no target is named.
    *

@@ -6,9 +6,10 @@ import {
   advance_time, all_of, browse, button, by_alt_text, by_css, by_label, by_placeholder, by_role, by_test_id,
   by_title, by_xpath, capture_popup, capture_response, checkbox, click, combobox, dialog,
   download, go_back, go_forward, go_offline, go_online, grant_permissions,
-  have_count, have_status, have_url, heading, link, log_console, open_popup, page_ref, radio, status,
+  download_ref, have_count, have_filename, have_json, have_status, have_url, heading, link, log_console, open_popup, page_ref, radio, status,
   raise_page_error, receive_response, reload, response_ref, resume_time, route, searchbox, send_request,
-  filtered, first, freeze_time, iframe, item_number, show, text, textbox, visit, within, within_frame,
+  filtered, first, freeze_time, iframe, item_number, match_screenshot, show, text, textbox, visit, within, within_frame,
+  within_time,
   never as never_event,
 } from "../dist/browser-vocabulary.js"
 
@@ -351,7 +352,7 @@ describe "S8a browser vocabulary", ->
 # [x] words that take no argument are values, not calls
 # [x] state negation names its complementary assertion; event and stream negation is refused
 # [x] the refusal says what to write instead
-# [x] captured resources are read through the raw boundary and appear as raw steps
+# [x] captured resources use civetan-owned computed expectations and appear as expectation steps
 # S3 review hardening:
 # [x] every generated URL description redacts userinfo but keeps query text
 # [x] event/stream predicates trust the driver's download and console filtering
@@ -570,11 +571,28 @@ describe "the canonical vocabulary", ->
       it "rejects the double negative at runtime before executing a scenario", (run) ->
         run should throw_error Error, /double negative.*assert send_request POST positively/
 
-  context "reading a captured resource", ->
-    it := subject -> have_status(200, in: response_ref "saved")
+    context "under a per-step bound", ->
+      it := subject -> -> within_time 500, never_event(send_request method: "POST")
 
-    # Backend objects with backend methods. A driver call per accessor would grow the
-    # contract for every property Playwright happens to expose.
-    it "goes through the raw boundary", (made: any) ->
-      made.family should eq "expectation"
-      made.description should include "have_status 200"
+      it "refuses to shorten the scenario window", (run) ->
+        run should throw_error Error, /complete scenario window/
+
+  context "reading a captured resource", ->
+    it := subject ->
+      response := response_ref "saved"
+      download := download_ref "report"
+      [have_status(200, in: response), have_json({ saved: true }, in: response),
+        have_filename("report.csv", in: download)]
+
+    it "keeps every canonical resource matcher inside civetan-owned computation", (made: any[]) ->
+      made.map((expected) -> expected.family) should eq ["expectation", "expectation", "expectation"]
+      made.map((expected) -> expected.expectation_kind) should eq ["computed", "computed", "computed"]
+      made.map((expected) -> expected.resources[0].label) should eq ["saved", "saved", "report"]
+      made[0].description should include "have_status 200"
+
+  context "a canonical screenshot matcher", ->
+    it := subject -> match_screenshot "checkout", in: button("Pay")
+
+    it "uses computed provenance and declares the target available to its narrow runtime", (made: any) ->
+      made.expectation_kind should eq "computed"
+      made.targets.map((selected: any) -> selected.description) should eq ['button "Pay"']

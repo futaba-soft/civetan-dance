@@ -18,7 +18,7 @@ import {
   atomic_action, capture_action, contains_pattern, continuous_window,
   event_observation,
   expectation, handler_action, none_observation, predicate, raw_action,
-  raw_playwright_expectation, regex_pattern,
+  computed_expectation, raw_playwright_expectation, regex_pattern,
   resource_ref, runtime_mutation_action, scenario, state_observation, stream_observation,
   url_for_description, url_pattern, url_string_pattern, wait_action,
   scenario_default_page, target, text_pattern, visitor_plan, within_frame,
@@ -30,7 +30,7 @@ import {
 
 export {
   all_of, at_index, first, item_number, last, one_of, raw_playwright_expectation, same_element,
-  within, within_frame,
+  within, within_frame, within_time,
 } from "./browser-ir.civet"
 
 # ═══ Visitors and named resources ════════════════════════════════════════
@@ -712,56 +712,51 @@ export { never_expectation as never }
 
 # ═══ Captured resources ══════════════════════════════════════════════════
 
-# Raw expectation callbacks return the final verdict: the executor passes polarity through and
-# deliberately does not invert their result. These matchers already publish complement support,
-# so honor should_not here rather than silently treating it as a positive assertion.
-raw_polarity := (matches: boolean, polarity: "positive" | "complement"): boolean =>
+# Computed callbacks return the final verdict: the executor passes polarity through and does
+# not invert it a second time. These canonical matchers publish complement support themselves.
+computed_polarity := (matches: boolean, polarity: "positive" | "complement"): boolean =>
   return matches if polarity is "positive"
   not matches
 
 /**
- * Reading a captured response or download goes through the raw boundary on purpose. These are
- * backend objects with backend methods, and the alternative — one driver call per accessor —
- * would grow the contract for every property Playwright happens to expose.
+ * Captured response/download values cross the backend boundary as closed typed queries. They
+ * are immutable one-shot reads, not state observations to poll until a predicate changes.
  */
 export have_status := (
   expected: number, where: { readonly "in": ResourceRef<any, "response"> }
 ): Expectation<unknown> =>
-  raw_playwright_expectation(
+  computed_expectation(
     `have_status ${expected} in ${where["in"].label}`
     (runtime, polarity) =>
-      held := runtime.get(where["in"]) as { status(): number }
-      actual := held.status()
-      { pass: raw_polarity(actual is expected, polarity), actual, expected }
+      actual := await runtime.read_resource { kind: "response-status", ref: where["in"] }
+      { pass: computed_polarity(actual is expected, polarity), actual, expected }
     resources: [where["in"]]
   )
 
 export have_json := (
   expected: unknown, where: { readonly "in": ResourceRef<any, "response"> }
 ): Expectation<unknown> =>
-  raw_playwright_expectation(
+  computed_expectation(
     `have_json in ${where["in"].label}`
     async (runtime, polarity) =>
-      held := runtime.get(where["in"]) as { json(): Promise<unknown> }
-      actual := await held.json()
+      actual := await runtime.read_resource { kind: "response-json", ref: where["in"] }
       # The core already knows what two values being the same means, and what it returns is
       # what the report turns into a diff. Comparing the two JSON texts made key order a
       # failure, and key order is not something a server promises. It carries the core's
       # matchers with it, so a field can be asserted as any(Number) rather than as a value.
       matches := deep_equal actual, expected
-      { pass: raw_polarity(matches, polarity), actual, expected }
+      { pass: computed_polarity(matches, polarity), actual, expected }
     resources: [where["in"]]
   )
 
 export have_filename := (
   expected: string, where: { readonly "in": ResourceRef<any, "download"> }
 ): Expectation<unknown> =>
-  raw_playwright_expectation(
+  computed_expectation(
     `have_filename ${JSON.stringify expected} in ${where["in"].label}`
-    (runtime, polarity) =>
-      held := runtime.get(where["in"]) as { suggestedFilename(): string }
-      actual := held.suggestedFilename()
-      { pass: raw_polarity(actual is expected, polarity), actual, expected }
+    async (runtime, polarity) =>
+      actual := await runtime.read_resource { kind: "download-filename", ref: where["in"] }
+      { pass: computed_polarity(actual is expected, polarity), actual, expected }
     resources: [where["in"]]
   )
 
@@ -791,7 +786,7 @@ export interface ScreenshotOptions extends CompareOptions
  * difference follow the rules the recorded text snapshots already follow.
  */
 export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expectation<unknown> =>
-  raw_playwright_expectation(
+  computed_expectation(
     `match_screenshot ${JSON.stringify name}`
     async (runtime, polarity) =>
       # The project is the run's, not the spec's: a matrix decides which browser this picture
@@ -803,7 +798,7 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
         file: relative(process.cwd(), file), path, name, project
         platform: platform()
       }
-      selected := options["in"] ? await runtime.resolve(options["in"]) : undefined
+      selected := options["in"]
       # Two pictures that agree before either is compared. One alone cannot tell a settled
       # page from a page still drawing, and a baseline recorded from the second kind is a
       # failure waiting for whichever run is unlucky.
@@ -811,7 +806,7 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
       second := await runtime.screenshot selected
       unless Buffer.from(first).equals Buffer.from(second)
         return {
-          pass: raw_polarity(false, polarity)
+          pass: computed_polarity(false, polarity)
           detail: "the page was still changing: two screenshots taken in a row differed"
         }
       baselines.used identity
@@ -819,18 +814,18 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
       if saved is undefined or update
         unless allow_new or update
           return {
-            pass: raw_polarity(false, polarity)
+            pass: computed_polarity(false, polarity)
             detail: `no screenshot is recorded for ${JSON.stringify name}; rerun with -u to`
               + " record one (CI is set, so this run may not)"
           }
         written := baselines.write identity, second
         return {
-          pass: raw_polarity(true, polarity)
+          pass: computed_polarity(true, polarity)
           detail: saved is undefined ? `recorded ${written}` : `replaced ${written}`
         }
       difference := compare_pixels decode_png(saved), decode_png(second), options
-      return { pass: raw_polarity(true, polarity) } if difference.same
-      { pass: raw_polarity(false, polarity),
+      return { pass: computed_polarity(true, polarity) } if difference.same
+      { pass: computed_polarity(false, polarity),
         detail: `${difference.reason}; the baseline is ${baseline_path identity}` }
     targets: options["in"] ? [options["in"]] : []
   )
