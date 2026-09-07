@@ -200,13 +200,18 @@ it should all_of
 ```
 
 A reference is a name, not a page. What it stands for exists only while one attempt runs.
+A capture listens to the scenario page unless `in:` names another page or context. The owner is
+part of the capture itself, so a popup can open and capture a second popup without falling back
+to the scenario's primary page.
 
 ### URLs
 
-A canonical URL argument has one of three forms: an absolute URL with a scheme, a path beginning
-with exactly one slash, or a `RegExp`. A slash path is resolved against the origin of the visitor's
-browser context, so `/api/save` means the same thing whether `base_url` ends in a slash or contains
-a path. A `RegExp` is tested against the complete URL.
+A canonical URL argument has one of three forms: an absolute URL with a scheme, an
+origin-relative path beginning with a slash, or a `RegExp`. A slash path is accepted only when
+the WHATWG URL parser confirms that it stays on a fixed origin; this rejects network paths even
+when ignored control characters or backslashes disguise them. The path is resolved against the
+origin of the visitor's browser context, so `/api/save` means the same thing whether `base_url`
+ends in a slash or contains a path. A `RegExp` is tested against the complete URL.
 
 Bare relative and network-path spellings are rejected when the descriptor is made: `api`,
 `./api`, `../api`, `?page=2`, `#section`, the empty string, and `//other.example/path`. A slash
@@ -218,9 +223,15 @@ These rules apply to `visit`, `have_url`, request and response observations, pop
 observations, and every other canonical URL field. URL matching happens once at the driver
 boundary; an event handed to an expectation has already satisfied its query.
 
+Civetan-generated step descriptions remove a URL's username and password. They deliberately
+keep its query string: civetan cannot know which query fields are secrets, and removing them
+would make an exact URL assertion impossible to audit. Source excerpts are the spec text itself
+and are not redacted. Do not put credentials or tokens directly in a spec when its report may be
+shared.
+
 ### Runtime mutations
 
-Routes describe interception, not an URL assertion. `matching:` takes a Playwright glob or
+Routes describe interception, not a URL assertion. `matching:` takes a Playwright glob or
 `RegExp`; `exactly:` takes a canonical exact URL. Exactly one behavior is required:
 
 ```coffee
@@ -373,7 +384,13 @@ register_browser_driver create_playwright_driver(), {
 
 `trace` accepts `"off"`, `"on"`, or `"on-failure"`. `"on-failure"` records while the case runs
 but discards successful traces; `"on"` keeps traces for successful attempts too. Trace files
-remain Playwright `.zip` archives and can be opened without civetan-specific tooling:
+remain Playwright `.zip` archives.
+
+Traces are Playwright evidence, not redacted reports. With source and network recording they can
+contain spec source, request and response headers, and bodies. Treat them as sensitive artifacts,
+or use `trace: "off"` when that evidence must not be retained.
+
+Open one without civetan-specific tooling:
 
 ```sh
 npx playwright show-trace <path>

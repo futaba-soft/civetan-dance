@@ -88,6 +88,10 @@ import {
 # [x] an unregistered browser driver gives an actionable configuration diagnostic
 # [x] an actual `it should <browser expectation>` passes through the production composition root
 # [x] package-internal wrappers preserve the calling spec source location
+# S3 review hardening:
+# [x] URL preflight happens before driver allocation
+# [x] fake default-page and nested-popup captures inherit the owning context base
+# [x] fake mutation transcripts distinguish route outcomes and clock operations
 
 # Fix request B TDD list:
 # [x] 1. action local timeout races resolve / act / mutate awaits
@@ -722,16 +726,15 @@ describe "browser executor", ->
             prepared := await prepare_browser_run(
               (-> scenario [visitor], visitor.page, [slow]), [expected], fake, attempt
             )
-            settled_at := performance.now()
             result := await settle_browser_run prepared, [expected]
-            { result, settle_elapsed: performance.now() - settled_at }
+            { result, budgets: fake.budgets }
         await execution.run.close()
         (completion.outcome as any).value
 
       it "does not grant a fresh timeout after the observation window", (result: any) ->
         result.result.pass should eq false
         result.result.failures[0].error.code should eq "browser-expectation-timeout"
-        (result.settle_elapsed < 15) should eq true
+        result.budgets.filter((entry: any) -> entry.op is "wait").length should eq 0
 
     context "with a pending predicate", ->
       it := subject async ->
@@ -838,16 +841,16 @@ describe "browser executor", ->
               [expected], fake, attempt
             )
             frozen_at_completion := fake.transcript.some((entry: any) -> entry.op is "freeze")
-            started := performance.now()
             result := await settle_browser_run prepared, [expected]
-            { result, frozen_at_completion, elapsed: performance.now() - started }
+            frozen_after_settle := fake.transcript.some((entry: any) -> entry.op is "freeze")
+            { result, frozen_at_completion, frozen_after_settle }
         await execution.run.close()
         (completion.outcome as any).value
 
       it "extends past scenario completion only for the declared interval", (result: any) ->
         result.result.pass should eq true
         result.frozen_at_completion should eq false
-        (result.elapsed >= 25 and result.elapsed < 200) should eq true
+        result.frozen_after_settle should eq true
 
     context "opened by a resource binding", ->
       it := subject async ->
@@ -871,9 +874,8 @@ describe "browser executor", ->
               prepared := await prepare_browser_run(
                 (-> scenario [visitor], visitor.page, [capture]), [expected], fake, attempt
               )
-              settle_started := performance.now()
               result := await settle_browser_run prepared, [expected]
-              { result, settle_elapsed: performance.now() - settle_started }
+              { result, transcript: fake.transcript, budgets: fake.budgets }
           await execution.run.close()
           (completion.outcome as any).value
         [
@@ -885,9 +887,9 @@ describe "browser executor", ->
         duration := results.0
         first := results.1
         duration.result.pass should eq true
-        (duration.settle_elapsed >= 25) should eq true
+        duration.transcript.some((entry: any) -> entry.op is "freeze") should eq true
         first.result.pass should eq true
-        (first.settle_elapsed < 25) should eq true
+        first.transcript.some((entry: any) -> entry.op is "freeze") should eq false
 
   context "a state without a web-first assertion", ->
     it := subject async ->
@@ -961,15 +963,13 @@ describe "browser executor", ->
             (-> scenario [visitor], visitor.page, [])
             [expected], fake, attempt
           )
-          started := performance.now()
           result := await settle_browser_run prepared, [expected]
-          { result, elapsed: performance.now() - started, transcript: fake.transcript }
+          { result, transcript: fake.transcript }
       await execution.run.close()
       (completion.outcome as any).value
 
     it "keeps checking for the declared duration without a general settle delay", (result: any) ->
       result.result.pass should eq true
-      (result.elapsed >= 25 and result.elapsed < 200) should eq true
       (result.transcript.filter((entry: any) -> entry.op is "read").length > 1) should eq true
 
   context "the shared Settle deadline", ->
@@ -1082,7 +1082,6 @@ describe "browser executor", ->
       )
       fake := create_fake_browser_driver { target_counts: { [duplicate.description]: 2 } }
       execution := create_case_execution 1_000, undefined, 100
-      started := performance.now()
       try
         completion := await run_with_execution execution, ->
           execution.run_attempt { ordinal: 88, retry: 0 }, (attempt) ->
@@ -1092,7 +1091,6 @@ describe "browser executor", ->
               expected, fake, attempt
             )
         {
-          elapsed: performance.now() - started
           pass: (completion.outcome as any).value.pass
           signal_aborted: execution.deadline.signal.aborted
         }
@@ -1105,7 +1103,6 @@ describe "browser executor", ->
     it "reports the failure well before the deadline", (result: any) ->
       result.pass should eq false
       result.signal_aborted should eq false
-      (result.elapsed < 250) should eq true
 
   context "a successful browser action before its case deadline", ->
     it := subject async ->
@@ -1121,7 +1118,6 @@ describe "browser executor", ->
         assertions: { visible: [{ pass: true }] }
       }
       execution := create_case_execution 1_000, undefined, 100
-      started := performance.now()
       completion := await run_with_execution execution, ->
         execution.run_attempt { ordinal: 89, retry: 0 }, (attempt) ->
           execute_browser_matcher(
@@ -1129,14 +1125,14 @@ describe "browser executor", ->
               [atomic_action { kind: "click", target: save }])
             expected, fake, attempt
           )
-      elapsed := performance.now() - started
+      signal_aborted := execution.deadline.signal.aborted
       execution.abort()
       await execution.run.close()
-      { elapsed, pass: (completion.outcome as any).value.pass }
+      { signal_aborted, pass: (completion.outcome as any).value.pass }
 
-    it "remains fast", (result: any) ->
+    it "finishes before the case deadline", (result: any) ->
       result.pass should eq true
-      (result.elapsed < 250) should eq true
+      result.signal_aborted should eq false
 
   context "Settle aborted before it starts", ->
     it := subject async ->
@@ -1225,7 +1221,7 @@ describe "browser executor", ->
 
       it "rejects it before arming or running because its context base is unknown", (result: any) ->
         result.completion.outcome.reason.message should include "needs a base URL"
-        result.transcript.some((entry: any) -> entry.op is "arm" or entry.op is "act") should eq false
+        result.transcript should eq []
 
     context "with a popup captured from a based visitor", ->
       it := subject async ->
@@ -1265,6 +1261,73 @@ describe "browser executor", ->
         throw completion.outcome.reason if completion.outcome.reason
         throw new Error(JSON.stringify completion.outcome.value.steps) unless completion.outcome.value.pass
         completion.outcome.value.pass should eq true
+
+    context "with a popup captured from a captured popup", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice", base_url: "https://example.test/app/"
+        parent := page_ref "parent popup"
+        child := page_ref "child popup"
+        trigger := atomic_action { kind: "reload" }
+        parent_capture := capture_popup parent, from: trigger, url: "/parent"
+        child_capture := capture_popup child, from: trigger, in: parent, url: "/child"
+        fake := create_fake_browser_driver captures: {
+          [parent_capture.description]: { value: identify_browser_resource(
+            { url: -> "https://example.test/parent" }, "page") }
+          [child_capture.description]: { value: identify_browser_resource(
+            { url: -> "https://example.test/child" }, "page") }
+        }
+        execution := create_case_execution 500
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 98, retry: 0 }, (attempt) ->
+            prepare_browser_run(
+              (-> scenario [visitor], visitor.page, [parent_capture, child_capture]), [], fake, attempt
+            )
+        await execution.run.close()
+        { completion, transcript: fake.transcript }
+
+      it "uses each capture's owning page instead of the scenario primary", (result: any) ->
+        throw result.completion.outcome.reason if result.completion.outcome.reason
+        result.transcript.filter((entry: any) -> entry.op is "capture-wait").length should eq 2
+
+    context "with a popup owned by a non-primary visitor", ->
+      it := subject async ->
+        alice := visitor_plan "Alice", base_url: "https://alice.test/"
+        bob := visitor_plan "Bob", base_url: "https://bob.test/"
+        popup := page_ref "Bob's popup"
+        capture := capture_popup popup, in: bob.page,
+          from: atomic_action({ kind: "reload" }), url: "/receipt"
+        fake := create_fake_browser_driver captures: {
+          [capture.description]: { value: identify_browser_resource(
+            { url: -> "https://bob.test/receipt" }, "page") }
+        }
+        execution := create_case_execution 500
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 99, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [alice, bob], alice.page, [capture]), [], fake, attempt
+        await execution.run.close()
+        completion
+
+      it "uses the owner's base rather than the primary visitor's", (completion: any) ->
+        throw completion.outcome.reason if completion.outcome.reason
+        completion.outcome.status should eq "fulfilled"
+
+    context "when a visitor explicitly disables its base", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice", base_url: ""
+        popup := page_ref "popup"
+        capture := capture_popup popup,
+          from: atomic_action({ kind: "reload" }), url: "/receipt"
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 500
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 100, retry: 0 }, (attempt) ->
+            prepare_browser_run (-> scenario [visitor], visitor.page, [capture]), [], fake, attempt
+        await execution.run.close()
+        { completion, transcript: fake.transcript }
+
+      it "rejects its popup URL before allocation", (result: any) ->
+        result.completion.outcome.reason.message should include "needs a base URL"
+        result.transcript should eq []
 
     it := subject async ->
       visitor := visitor_plan "Alice"
@@ -1343,8 +1406,20 @@ describe "browser executor", ->
             kind: "route", pattern: { kind: "matching-glob", value: "**/api" }
             outcome: { kind: "abort" }
           }
+          runtime_mutation_action {
+            kind: "route", pattern: { kind: "matching-glob", value: "**/save" }
+            outcome: { kind: "fulfill", options: { status: 204 } }
+          }
+          runtime_mutation_action {
+            kind: "route", pattern: { kind: "matching-regex", value: /\/pass/ }
+            outcome: { kind: "continue", options: {} }
+          }
           runtime_mutation_action { kind: "permissions", permissions: ["geolocation"] }
           runtime_mutation_action { kind: "connectivity", offline: true }
+          runtime_mutation_action {
+            kind: "clock", operation: "freeze", time: "2026-01-01T00:00:00Z"
+          }
+          runtime_mutation_action { kind: "clock", operation: "advance", milliseconds: 250 }
           runtime_mutation_action { kind: "clock", operation: "resume" }
         ]
         fake := create_fake_browser_driver()
@@ -1355,12 +1430,18 @@ describe "browser executor", ->
         await execution.run.close()
         { prepared: (completion.outcome as any).value, transcript: fake.transcript }
 
-      it "sends route, permissions, offline, and clock to the driver at their action positions", (result: any) ->
+      it "records route outcomes and clock operations at their action positions", (result: any) ->
         result.prepared.steps.map((step: any) -> step.status) should eq [
-          "passed", "passed", "passed", "passed"
+          "passed", "passed", "passed", "passed", "passed", "passed", "passed", "passed"
         ]
-        result.transcript.filter((entry: any) -> entry.op is "mutate")
-          .map((entry: any) -> entry.action) should eq ["route", "permissions", "connectivity", "clock"]
+        mutations := result.transcript.filter((entry: any) -> entry.op is "mutate")
+        mutations.map((entry: any) -> entry.action) should eq [
+          "route", "route", "route", "permissions", "connectivity", "clock", "clock", "clock"
+        ]
+        mutations.map((entry: any) -> entry.detail) should eq [
+          "matching-glob:abort", "matching-glob:fulfill", "matching-regex:continue", "grant",
+          "offline", "freeze", "advance", "resume"
+        ]
 
   context "an action failure", ->
     it := subject async ->

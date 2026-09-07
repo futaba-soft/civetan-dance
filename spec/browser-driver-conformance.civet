@@ -1,5 +1,7 @@
 import { describe, context, subject, should, eq, be } from "#civetan"
-import { create_case_execution, create_run_scope } from "../dist/execution.js"
+import {
+  create_case_execution, create_run_scope, type DeadlineClock,
+} from "../dist/execution.js"
 import { visitor_plan } from "../dist/browser-ir.js"
 import {
   acquire_browser_run, allocate_browser_attempt, type BrowserDriver,
@@ -7,6 +9,8 @@ import {
 
 export interface BrowserDriverConformanceScenario
   readonly start_run_delay_ms?: number
+  readonly start_run_gate?: Promise<void>
+  readonly start_run_started?: () => void
   readonly start_attempt_delay_ms?: number
   readonly run_close_error?: Error
   readonly attempt_close_error?: Error
@@ -21,6 +25,7 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
     # [x] attempt close is single-flight after success and failure
     # [x] a waiter deadline does not become the shared run deadline
     # [x] late run and attempt ownership is recovered
+    # [x] independently budgeted waiters are proved with one explicit allocation gate and clock
     context "identity", ->
       it := subject -> make()
 
@@ -192,17 +197,46 @@ export browser_driver_conformance := (implementation: string, make: BrowserDrive
 
     context "independently budgeted run waiters", ->
       it := subject async ->
+        now .= 0
+        timers: { at: number, callback: () -> void, cancelled: boolean }[] := []
+        clock: DeadlineClock := {
+          now: -> now
+          schedule: (callback, delay_ms) ->
+            timer := { at: now + delay_ms, callback, cancelled: false }
+            timers.push timer
+            timer
+          cancel: (handle: any) -> handle.cancelled = true; return
+        }
+        advance_to := (target: number): void ->
+          while true
+            ready := timers.filter((timer) -> not timer.cancelled and timer.at <= target)
+              .sort((left, right) -> left.at - right.at)
+            break unless ready.length
+            timer := ready.0
+            timer.cancelled = true
+            now = timer.at
+            timer.callback()
+          now = target
+          return
+        release_gate: (() => void) | undefined .= undefined
+        gate := new Promise<void> (resolve) -> release_gate = resolve
+        announce_start: (() => void) | undefined .= undefined
+        started := new Promise<void> (resolve) -> announce_start = resolve
         scope := create_run_scope 50
-        driver := make { start_run_delay_ms: 20 }
+        driver := make { start_run_gate: gate, start_run_started: -> announce_start!() }
         configuration := {}
-        short := create_case_execution 5, scope, 50
-        long := create_case_execution 100, scope, 50
+        short := create_case_execution 5, scope, 50, undefined, clock
+        long := create_case_execution 100, scope, 50, undefined, clock
         first := short.run_attempt { ordinal: 95, retry: 0 }, (attempt) ->
           acquire_browser_run driver, configuration, scope, attempt
-        await Promise.resolve()
+        await started
         second := long.run_attempt { ordinal: 96, retry: 0 }, (attempt) ->
           acquire_browser_run driver, configuration, scope, attempt
-        [short_result, long_result] := await Promise.all [first, second]
+        await Promise.resolve()
+        advance_to 5
+        short_result := await first
+        release_gate!()
+        long_result := await second
         await scope.close()
         { short_result, long_result }
 

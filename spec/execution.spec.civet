@@ -226,10 +226,16 @@ describe "core execution capsule", ->
       result.left_running should eq true
 
   context "a finite deadline", ->
-    it := subject async ->
-      deadline := create_deadline 100
+    it := subject ->
+      now .= 0
+      clock := {
+        now: -> now
+        schedule: -> {}
+        cancel: -> return
+      }
+      deadline := create_deadline 100, new AbortController(), clock
       first := deadline.remaining_ms()!
-      await new Promise (resolve) -> setTimeout resolve, 10
+      now = 10
       [first, deadline.remaining_ms()!]
 
     it "decreases its remaining time monotonically", ([first, second]) ->

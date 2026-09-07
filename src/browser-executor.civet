@@ -13,7 +13,7 @@ import {
 } from "./browser-driver.civet"
 import {
   current_execution, ExecutionDeadlineReached, is_owned_allocation_timeout,
-  type AttemptScope, type Deadline, type OperationBudget,
+  type AttemptScope, type Deadline, type DeadlineClock, type OperationBudget,
 } from "./execution.civet"
 
 export interface BrowserStepRecord
@@ -69,14 +69,15 @@ validate_scenario_urls := (
       return
     if action.kind is "capture"
       validate_action action.trigger
+      owner_base := base_for action.owner
       options := action.options
       if action.event is "response"
         validate (options as CaptureResponseFilter).url,
-          base_for(planned.primary), "capture response URL"
+          owner_base, "capture response URL"
       else if action.event is "popup"
         validate (options as CapturePopupFilter).url,
-          base_for(planned.primary), "capture popup URL"
-        bases.set action.ref.id, base_for(planned.primary)
+          owner_base, "capture popup URL"
+        bases.set action.ref.id, owner_base
       return
     if action.kind is "handler"
       validate_action action.trigger
@@ -352,22 +353,31 @@ observation_target := (observation: Observation<unknown>): string =>
  * is what lets the attempt report it came to rest, and it is the whole difference between this
  * and a sleep written past the raw boundary.
  */
-wait_out := (duration_ms: number, deadline: Deadline, what: string): Promise<void> =>
+WAIT_CLOCK: DeadlineClock := {
+  now: -> performance.now()
+  schedule: (callback, delay_ms) -> setTimeout callback, delay_ms
+  cancel: (handle) -> clearTimeout handle as ReturnType<typeof setTimeout>; return
+}
+
+export wait_out := (
+  duration_ms: number, deadline: Deadline, what: string, clock: DeadlineClock = WAIT_CLOCK
+): Promise<void> =>
   ran_out := (): BrowserExecutorDiagnostic =>
     new BrowserExecutorDiagnostic "browser-action-timeout", `${what} ran out of time`
   remaining := deadline.remaining_ms()
   if deadline.signal.aborted or (remaining is not undefined and remaining <= 0)
     return Promise.reject ran_out()
+  finishes_at := clock.now() + duration_ms
   new Promise<void> (resolve, reject) =>
     settled .= false
-    waiting: ReturnType<typeof setTimeout> | undefined .= undefined
-    cutting: ReturnType<typeof setTimeout> | undefined .= undefined
+    waiting: unknown .= undefined
+    cutting: unknown .= undefined
     aborted: (() => void) | undefined .= undefined
     stop := (body: () => void): void =>
       return if settled
       settled = true
-      clearTimeout waiting if waiting is not undefined
-      clearTimeout cutting if cutting is not undefined
+      clock.cancel waiting if waiting is not undefined
+      clock.cancel cutting if cutting is not undefined
       deadline.signal.removeEventListener "abort", aborted! if aborted
       body()
       return
@@ -375,26 +385,48 @@ wait_out := (duration_ms: number, deadline: Deadline, what: string): Promise<voi
       stop (=> reject ran_out())
       return
     deadline.signal.addEventListener "abort", aborted, once: true
-    if remaining is not undefined and remaining <= duration_ms
-      cutting = setTimeout (=> stop (=> reject ran_out())), Math.ceil Math.max(0, remaining)
-    waiting = setTimeout (=> stop (=> resolve())), Math.ceil Math.max(0, duration_ms)
+    finish_wait := (): void =>
+      left := finishes_at - clock.now()
+      if left > 0
+        waiting = clock.schedule finish_wait, Math.ceil left
+        return
+      stop => resolve()
+      return
+    cut_off := (): void =>
+      left := deadline.remaining_ms()
+      if left is not undefined and left > 0
+        cutting = clock.schedule cut_off, Math.ceil left
+        return
+      stop => reject ran_out()
+      return
+    if remaining is not undefined and remaining <= duration_ms and
+        not deadline.signal_drives_deadline
+      cutting = clock.schedule cut_off, Math.ceil Math.max(0, remaining)
+    waiting = clock.schedule finish_wait, Math.ceil Math.max(0, duration_ms)
     return
 
-pause_before_retry := async (deadline: Deadline, maximum_ms = 5): Promise<void> =>
+export pause_before_retry := async (
+  deadline: Deadline, maximum_ms = 5, clock: DeadlineClock = WAIT_CLOCK
+): Promise<void> =>
   remaining := deadline.remaining_ms()
   if remaining is not undefined and remaining <= 0
     throw new BrowserExecutorDiagnostic "browser-expectation-timeout",
       "browser expectation deadline expired"
   delay .= maximum_ms
   delay = Math.min delay, remaining if remaining is not undefined
+  finishes_at := clock.now() + delay
   await new Promise<void> (resolve, reject) =>
+    timer: unknown .= undefined
     done := (): void =>
+      left := finishes_at - clock.now()
+      if left > 0
+        timer = clock.schedule done, Math.ceil left
+        return
       deadline.signal.removeEventListener "abort", aborted
       resolve()
       return
-    timer := setTimeout done, Math.max(0, delay)
     aborted := (): void =>
-      clearTimeout timer
+      clock.cancel timer if timer is not undefined
       deadline.signal.removeEventListener "abort", aborted
       reject new BrowserExecutorDiagnostic("browser-expectation-aborted",
         "browser expectation was aborted")
@@ -403,6 +435,7 @@ pause_before_retry := async (deadline: Deadline, maximum_ms = 5): Promise<void> 
       aborted()
       return
     deadline.signal.addEventListener "abort", aborted, once: true
+    timer = clock.schedule done, Math.ceil Math.max(0, delay)
     return
   return
 
@@ -474,6 +507,9 @@ export prepare_browser_run := async (
     return
   for action of planned.actions
     collect_bindings action
+  # URL validity is pure plan work. A missing/unsafe base must fail before a browser process,
+  # context, page, listener, or action is allocated.
+  validate_scenario_urls planned, expectations, configuration
   allocation := await execution.with_stage "allocate", async =>
     # Allocate is one ownership boundary. Reading the deadline again between its run and
     # attempt halves could turn the same expiry into an unrelated "deadline expired" error.
@@ -487,7 +523,6 @@ export prepare_browser_run := async (
   frozen := new Map<Observation<unknown>, Promise<unknown>>
   expectation_deadlines := new Map<Expectation<any>, Deadline>
   await execution.with_stage "prepare", async =>
-    validate_scenario_urls planned, expectations, configuration
     observer_index .= 0
     for expected of expectations
       continue if expected.expectation_kind is "raw"

@@ -54,7 +54,11 @@ import { set_case } from "../dist/snapshot.js"
 
 browser_driver_conformance "fake", (scenario = {}) =>
   script: any := {}
-  if scenario.start_run_delay_ms is not undefined
+  if scenario.start_run_gate
+    script.start_run = {
+      kind: "gate", wait: scenario.start_run_gate, started: scenario.start_run_started
+    }
+  else if scenario.start_run_delay_ms is not undefined
     script.start_run = { kind: "delay", ms: scenario.start_run_delay_ms }
   if scenario.start_attempt_delay_ms is not undefined
     script.start_attempts = { 98: { kind: "delay", ms: scenario.start_attempt_delay_ms } }

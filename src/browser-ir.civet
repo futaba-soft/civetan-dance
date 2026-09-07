@@ -164,6 +164,26 @@ export regex_pattern := (value: RegExp): TextPattern =>
   Object.freeze { kind: "regex" as const, value: copy }
 
 ABSOLUTE_URL := /^[A-Za-z][A-Za-z0-9+.-]*:/
+URL_ORIGIN_SENTINEL := "https://civetan.invalid/"
+URL_ORIGIN_SENTINEL_ORIGIN := new URL(URL_ORIGIN_SENTINEL).origin
+
+/** Keep the user's spelling in prose, but never repeat URL userinfo in generated text. */
+export url_for_description := (value: string): string =>
+  # Work on the ordinary written authority first so the rest remains byte-for-byte recognizable.
+  # The fallback covers route globs and special-scheme spellings that WHATWG accepts even without
+  # `//` (or with backslashes): secrecy wins over preserving those unusual spellings.
+  redact_authority := (): string => value.replace(/^([^:/?#]+:\/\/)[^/?#]*@/, "$1")
+  return redact_authority() unless ABSOLUTE_URL.test value
+  try
+    parsed := new URL value
+    return value unless parsed.username or parsed.password
+    ordinary := redact_authority()
+    return ordinary unless ordinary is value
+    parsed.username = ""
+    parsed.password = ""
+    parsed.href
+  catch
+    redact_authority()
 
 export url_pattern := (value: string | RegExp, label = "URL"): BrowserURLPattern =>
   if value instanceof RegExp
@@ -176,10 +196,17 @@ export url_pattern := (value: string | RegExp, label = "URL"): BrowserURLPattern
     catch
       throw new Error `${label} is not a valid absolute URL: ${JSON.stringify value}`
     return Object.freeze { kind: "absolute" as const, value }
-  # WHATWG treats a backslash after the leading slash as another slash for special schemes.
-  # Accepting it would turn an apparently relative path into a network-path reference.
-  if value.startsWith("/") and not value.startsWith("//") and not value.startsWith("/\\")
-    return Object.freeze { kind: "origin-relative" as const, value }
+  if value.startsWith "/"
+    # The URL parser, rather than a spelling blacklist, decides whether this stays on the
+    # current origin. It catches network paths after ignored controls and special-scheme
+    # backslash handling as well as their obvious spellings.
+    try
+      resolved := new URL value, URL_ORIGIN_SENTINEL
+      if resolved.origin is URL_ORIGIN_SENTINEL_ORIGIN
+        return Object.freeze { kind: "origin-relative" as const, value }
+    catch
+      # The shared diagnostic below owns every rejected relative spelling.
+      undefined
   throw new Error `${label} needs an absolute URL, an origin-relative /path, or a RegExp; received ${JSON.stringify value}`
 
 export url_string_pattern := (value: string, label = "URL"): BrowserURLStringPattern =>
@@ -206,7 +233,7 @@ export resolve_url_pattern := (
 ): string | RegExp =>
   stable := clone_url_pattern pattern, label
   return clone_regex(stable.value) if stable.kind is "regex"
-  return stable.value if stable.kind is "absolute"
+  return new URL(stable.value).href if stable.kind is "absolute"
   unless base_url
     throw new Error `${label} ${JSON.stringify stable.value} needs a base URL from its browser context`
   base: URL? .= undefined
@@ -482,6 +509,11 @@ export interface CaptureResourceKinds
   readonly response: "response"
   readonly download: "download"
 
+export interface CaptureOwnerKinds
+  readonly popup: "page" | "context"
+  readonly response: "page" | "context"
+  readonly download: "page"
+
 export capture_resource_kind := <E extends CaptureEvent>(event: E): CaptureResourceKinds[E] =>
   return "page" as CaptureResourceKinds[E] if event is "popup"
   return "response" as CaptureResourceKinds[E] if event is "response"
@@ -508,6 +540,8 @@ export interface CaptureAction<E extends CaptureEvent = CaptureEvent>
   readonly kind: "capture"
   readonly event: E
   readonly ref: ResourceRef<unknown, CaptureResourceKinds[E]>
+  /** The page or context whose event stream owns this capture. */
+  readonly owner: ResourceRef<unknown, CaptureOwnerKinds[E]>
   readonly trigger: Action
   readonly options: CaptureOptions<E>
   readonly timeout_ms?: number
@@ -628,21 +662,47 @@ snapshot_value := (value: unknown, seen: Map<object, unknown> = new Map): unknow
   known := seen.get object
   return known if known
   if Array.isArray value
-    copy: unknown[] := []
+    copy: unknown[] := new Array value.length
     seen.set object, copy
-    for member of value
-      copy.push snapshot_value(member, seen)
+    for key of Reflect.ownKeys value
+      continue if key is "length"
+      descriptor := Object.getOwnPropertyDescriptor(value, key)!
+      held := Reflect.get value, key
+      Object.defineProperty copy, key, {
+        value: snapshot_value(held, seen), enumerable: descriptor.enumerable,
+        writable: true, configurable: true
+      }
     return Object.freeze copy
-  if Object.getPrototypeOf(object) is not Object.prototype and Object.getPrototypeOf(object) is not null
+  prototype := Object.getPrototypeOf object
+  if prototype is not Object.prototype and prototype is not null
     throw new Error "browser IR options only accept plain data, arrays, RegExp, and descriptors"
-  copy: Record<string, unknown> := {}
+  copy: Record<string | symbol, unknown> := Object.create prototype
   seen.set object, copy
-  for [key, member] of Object.entries object
-    copy[key] = snapshot_value(member, seen)
+  for key of Reflect.ownKeys object
+    descriptor := Object.getOwnPropertyDescriptor(object, key)!
+    # Accessors are read once while the descriptor is made and become stable data.
+    held := Reflect.get object, key
+    Object.defineProperty copy, key, {
+      value: snapshot_value(held, seen), enumerable: descriptor.enumerable,
+      writable: true, configurable: true
+    }
   Object.freeze copy
 
 snapshot_options := (options: Record<string, unknown>): Readonly<Record<string, unknown>> =>
   snapshot_value(options) as Readonly<Record<string, unknown>>
+
+snapshot_options_replacing := (
+  options: Record<string, unknown>, replaced_key: PropertyKey, replacement: unknown
+): Readonly<Record<string, unknown>> =>
+  prototype := Object.getPrototypeOf options
+  draft: Record<string | symbol, unknown> := Object.create prototype
+  for key of Reflect.ownKeys options
+    descriptor := Object.getOwnPropertyDescriptor(options, key)!
+    held := key is replaced_key ? replacement : Reflect.get(options, key)
+    Object.defineProperty draft, key, {
+      value: held, enumerable: descriptor.enumerable, writable: true, configurable: true
+    }
+  snapshot_value(draft) as Readonly<Record<string, unknown>>
 
 strict_target := (target: Target, operation: string): Target<"strict-one"> =>
   unless target?.family is "target" and target.cardinality is "strict-one"
@@ -702,7 +762,7 @@ clone_command := (command: AtomicCommand): AtomicCommand =>
 
 command_description := (command: AtomicCommand): string =>
   if command.kind is "visit"
-    return `visit ${JSON.stringify command.url.value}`
+    return `visit ${JSON.stringify url_for_description command.url.value}`
   if command.kind is "go-back" or command.kind is "go-forward" or command.kind is "reload"
     return command.kind
   if command.kind is "click"
@@ -738,6 +798,13 @@ export capture_action := <E extends CaptureEvent>(
   expected_kind := capture_resource_kind event
   unless ref.kind is expected_kind
     throw new Error `capture ${event} needs a ${expected_kind} resource ref, but received ${ref.kind}`
+  owner := (options["in"] ?? scenario_default_page) as ResourceRef<unknown>
+  allowed_owner := owner?.family is "resource-ref" and (
+    owner.kind is "page" or (event is not "download" and owner.kind is "context")
+  )
+  unless allowed_owner
+    expected_owner := event is "download" ? "a page" : "a page or context"
+    throw new Error `capture ${event} needs ${expected_owner} in:`
   stable_options: CaptureOptions<E> .= undefined as unknown as CaptureOptions<E>
   if event is "response"
     method := options.method
@@ -769,12 +836,14 @@ export capture_action := <E extends CaptureEvent>(
       value instanceof RegExp ? regex_pattern(value) : text_pattern(value)
     stable_options = Object.freeze({ filename }) as unknown as CaptureOptions<E>
   timeout_ms := action_timeout options.timeout_ms, "capture action"
-  description := `capture ${event} as ${ref.label} from ${trigger.description}`
+  owner_description := owner.id is scenario_default_page.id ? "" : ` in ${owner.label}`
+  description := `capture ${event} as ${ref.label}${owner_description} from ${trigger.description}`
   base := {
     family: "action" as const
     kind: "capture" as const
     event
     ref: ref as ResourceRef<unknown, CaptureResourceKinds[E]>
+    owner: owner as ResourceRef<unknown, CaptureOwnerKinds[E]>
     trigger
     options: stable_options
     timeout_ms
@@ -839,11 +908,13 @@ export runtime_mutation_action := (
           (prototype is Object.prototype or prototype is null)
         throw new Error `route ${mutation.outcome.kind}: needs an options object`
       continued := supplied_options as Readonly<RouteContinue> if mutation.outcome.kind is "continue"
-      copied := if continued?.url
-        copied_url := clone_url_pattern continued.url, "route continue URL"
+      has_url := continued and Object.hasOwn(continued, "url")
+      supplied_url := Reflect.get(continued, "url") if has_url
+      copied := if supplied_url is not undefined
+        copied_url := clone_url_pattern supplied_url as BrowserURLPattern, "route continue URL"
         if copied_url.kind is "regex"
           throw new Error "route continue URL needs an absolute or origin-relative string"
-        snapshot_value { ...supplied_options, url: copied_url }
+        snapshot_options_replacing supplied_options as Record<string, unknown>, "url", copied_url
       else snapshot_value supplied_options
       outcome = Object.freeze {
         kind: mutation.outcome.kind
@@ -888,21 +959,13 @@ export runtime_mutation_action := (
   else
     throw new Error `unsupported runtime mutation ${JSON.stringify (mutation as any)?.kind}`
   timeout_ms := action_timeout options.timeout_ms, "runtime mutation action"
-  report_url := (value: string): string =>
-    return JSON.stringify value unless ABSOLUTE_URL.test value
-    try
-      parsed := new URL value
-      parsed.username = ""
-      parsed.password = ""
-      JSON.stringify parsed.href
-    catch
-      JSON.stringify value
   description := if stable.kind is "route"
     pattern := stable.pattern
     shown := if pattern.kind is "exactly"
-      report_url pattern.value.value
+      JSON.stringify url_for_description pattern.value.value
     else
-      pattern.value instanceof RegExp ? pattern.value.toString() : report_url(pattern.value)
+      pattern.value instanceof RegExp ? pattern.value.toString() :
+        JSON.stringify(url_for_description(pattern.value))
     outcome := stable.outcome.kind is "abort" ? "aborting" :
       stable.outcome.kind is "fulfill" ? "fulfilling" : "continuing"
     `route ${shown} by ${outcome}`

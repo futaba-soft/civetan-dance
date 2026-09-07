@@ -4,11 +4,15 @@ import {
   browse,
   button,
   advance_time,
+  capture_download,
+  capture_popup,
   click,
   create_playwright_driver,
   register_browser_driver,
   route,
   freeze_time,
+  download_ref,
+  page_ref,
   resume_time,
   show,
   visit,
@@ -34,6 +38,12 @@ route({ matching: '**/*', abort: true, continue: {} });
 route({ matching: '**/*' });
 const expectations: Expectation<boolean>[] = [show(save)];
 const scenario: Scenario = browse().does(...steps);
+
+const captureVisitor = browse();
+const capturedPage = page_ref('popup');
+capture_popup(capturedPage, { in: captureVisitor.plan.context, from: click(button('Open')) });
+// @ts-expect-error downloads belong to page event streams, not browser contexts
+capture_download(download_ref('file'), { in: captureVisitor.plan.context, from: click(button('Download')) });
 
 void scenario;
 void expectations;

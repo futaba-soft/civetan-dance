@@ -1,5 +1,5 @@
 import {
-  describe, context, subject, should, eq, be, include, MATCH_WITH_CONTEXT, refuses_negation,
+  describe, context, subject, should, eq, be, include, throw_error, MATCH_WITH_CONTEXT, refuses_negation,
 } from "#civetan"
 import { cli } from "./support.civet"
 import {
@@ -10,7 +10,7 @@ import {
   scenario_event_window, scenario_stream_window, from_binding_window,
   after_scenario_window, continuous_window,
   state_observation, event_observation, stream_observation, predicate, expectation, all_of,
-  observation_query_key,
+  observation_query_key, scenario_default_page,
   visitor_plan, scenario, does,
 } from "../dist/browser-ir.js"
 
@@ -47,6 +47,11 @@ import {
 # report・public docs
 # [x] descriptions identify route outcome, permission scope, connectivity, and clock without bodies or credentials
 # [x] public exports/types and browser docs contain only the canonical route and clock words
+# S3 review hardening:
+# [x] URL classification follows parsed origin and exact matching uses canonical hrefs
+# [x] generated URL descriptions redact userinfo while retaining the written query
+# [x] route option snapshots preserve every own key without prototype assignment
+# [x] captures name the page/context that owns their event
 
 describe "browser IR", ->
   context "a canonical URL pattern", ->
@@ -83,6 +88,57 @@ describe "browser IR", ->
       it "rejects every spelling at descriptor construction", (messages) ->
         messages.every((message) -> message.includes "request url") should eq true
         messages.every((message) -> message !== "accepted") should eq true
+
+    context "with a tab that becomes a second leading slash", ->
+      it := subject -> url_pattern "/\t/other.example/x", "request url"
+      it should throw_error
+
+    context "with a newline that becomes a second leading slash", ->
+      it := subject -> url_pattern "/\n/other.example/x", "request url"
+      it should throw_error
+
+    context "with a carriage return that becomes a second leading slash", ->
+      it := subject -> url_pattern "/\r/other.example/x", "request url"
+      it should throw_error
+
+    context "with a normalized host and default port", ->
+      it := subject -> resolve_url_pattern(
+        url_pattern("http://EXAMPLE.com:80/a", "request url"), undefined, "request url"
+      )
+      it should eq "http://example.com/a"
+
+    context "with dot segments in an absolute URL", ->
+      it := subject -> resolve_url_pattern(
+        url_pattern("https://example.test/a/../b", "request url"), undefined, "request url"
+      )
+      it should eq "https://example.test/b"
+
+    context "when generated prose receives URL userinfo", ->
+      it := subject ->
+        written := "https://alice:secret@EXAMPLE.test/a?token=visible"
+        visit_action := atomic_action {
+          kind: "visit", url: url_string_pattern(written, "visit URL")
+        }
+        route_action := runtime_mutation_action {
+          kind: "route"
+          pattern: { kind: "exactly", value: url_string_pattern(written, "route URL") }
+          outcome: { kind: "abort" }
+        }
+        unusual := atomic_action {
+          kind: "visit"
+          url: url_string_pattern("https:\\alice:secret@example.test/private", "visit URL")
+        }
+        { visit: visit_action.description, route: route_action.description, unusual: unusual.description }
+
+      it "removes userinfo but retains the written query", (descriptions) ->
+        for description of [descriptions.visit, descriptions.route]
+          description.includes("alice") should eq false
+          description.includes("secret") should eq false
+          description should include "token=visible"
+          description should include "EXAMPLE.test/a"
+        descriptions.unusual.includes("alice") should eq false
+        descriptions.unusual.includes("secret") should eq false
+        descriptions.unusual should include "example.test/private"
 
     context "without a base for an origin-relative value", ->
       it := subject ->
@@ -246,6 +302,7 @@ describe "browser IR", ->
       result.atomic.command.values should eq ["Admin", "Owner"]
       Object.isFrozen(result.atomic.command.values) should be true
       result.capture.kind should eq "capture"
+      result.capture.owner.id should eq scenario_default_page.id
       result.capture.options.url.kind should eq "regex"
       result.capture.options.url.value.source should eq "receipt"
       Object.isFrozen(result.capture.options) should be true
@@ -287,6 +344,54 @@ describe "browser IR", ->
         Object.isFrozen(action.mutation.outcome.options.headers) should eq true
         action.description.includes("private") should eq false
 
+      context "with reflective option keys", ->
+        it := subject ->
+          symbol := Symbol "header"
+          reads .= 0
+          headers := JSON.parse '{"__proto__":"literal"}'
+          Object.defineProperty headers, symbol, { value: "symbol", enumerable: true }
+          Object.defineProperty headers, "computed", {
+            enumerable: true
+            get: -> reads++; "once"
+          }
+          action := runtime_mutation_action {
+            kind: "route"
+            pattern: { kind: "matching-glob", value: "**/api/**" }
+            outcome: { kind: "fulfill", options: { headers } }
+          }
+          continue_symbol := Symbol "continue"
+          url_reads .= 0
+          continue_options: any := Object.create null
+          Object.defineProperty continue_options, "url", {
+            enumerable: true
+            get: -> url_reads++; url_string_pattern "/next", "continue URL"
+          }
+          Object.defineProperty continue_options, continue_symbol, {
+            value: "symbol", enumerable: false
+          }
+          continued := runtime_mutation_action {
+            kind: "route"
+            pattern: { kind: "matching-glob", value: "**/api/**" }
+            outcome: { kind: "continue", options: continue_options }
+          }
+          {
+            copied: (action.mutation as any).outcome.options.headers, symbol, reads
+            continued: (continued.mutation as any).outcome.options, continue_symbol, url_reads
+          }
+
+        it "preserves own string and symbol keys without prototype assignment", (result: any) ->
+          Object.hasOwn(result.copied, "__proto__") should eq true
+          result.copied.__proto__ should eq "literal"
+          result.copied[result.symbol] should eq "symbol"
+          result.copied.computed should eq "once"
+          result.reads should eq 1
+          Object.getPrototypeOf(result.copied) should eq Object.prototype
+          Object.isFrozen(result.copied) should eq true
+          result.continued.url.value should eq "/next"
+          result.continued[result.continue_symbol] should eq "symbol"
+          result.url_reads should eq 1
+          Object.getPrototypeOf(result.continued) should eq null
+
     context "a capture event and resource-kind mismatch", ->
       it := subject ->
         report := resource_ref<unknown, "download"> "download", "report"
@@ -301,6 +406,26 @@ describe "browser IR", ->
         message should include "popup"
         message should include "page"
         message should include "download"
+
+    context "a capture event owner", ->
+      it := subject ->
+        context_ref := resource_ref<unknown, "context"> "context", "checkout context"
+        popup := resource_ref<unknown, "page"> "page", "checkout popup"
+        download_ref := resource_ref<unknown, "download"> "download", "receipt"
+        trigger := atomic_action { kind: "reload" }
+        captured := capture_action "popup", popup, trigger, { "in": context_ref }
+        rejected := try
+          capture_action "download", download_ref, trigger, { "in": context_ref }
+          "accepted"
+        catch error
+          (error as Error).message
+        { captured, rejected }
+
+      it "records page/context ownership and rejects context-owned downloads", (result: any) ->
+        result.captured.owner.kind should eq "context"
+        result.captured.owner.label should eq "checkout context"
+        result.captured.description should include "in checkout context"
+        result.rejected should include "needs a page in:"
 
   context "observations and expectations", ->
     context "closed observation queries", ->
