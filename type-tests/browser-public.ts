@@ -15,9 +15,15 @@ import {
   filtered,
   frame_ref,
   iframe,
+  log_console,
+  never as never_event,
+  open_popup,
+  raise_page_error,
+  receive_response,
   download_ref,
   page_ref,
   resume_time,
+  send_request,
   show,
   textbox,
   visit,
@@ -65,6 +71,15 @@ route({ matching: '**/*', abort: true, continue: {} });
 // @ts-expect-error route needs an explicit outcome
 route({ matching: '**/*' });
 const expectations: Expectation<boolean>[] = [show(save)];
+const absenceExpectations: Expectation<readonly unknown[]>[] = [
+  never_event(send_request({ method: 'POST', url: '/analytics' })),
+  never_event(receive_response({ status: 500 })),
+  never_event(log_console({ level: 'error' })),
+  never_event(open_popup),
+  never_event(raise_page_error),
+];
+// @ts-expect-error never quantifies event/stream observations, not post-scenario state
+never_event(show(save));
 const scenario: Scenario = browse().does(...steps);
 
 const captureVisitor = browse();
@@ -75,6 +90,7 @@ capture_download(download_ref('file'), { in: captureVisitor.plan.context, from: 
 
 void scenario;
 void expectations;
+void absenceExpectations;
 
 const playwrightConfiguration: PlaywrightConfiguration = {
   browser: 'chromium',

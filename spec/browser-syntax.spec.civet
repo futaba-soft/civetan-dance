@@ -66,21 +66,21 @@ describe "browser syntax corpus", ->
       "it should all_of"
       '  show text exactly: "Saved"'
       '  have_text "Submitted", in: status'
-      "  have_no_page_errors"
+      "  never raise_page_error"
       ""
     ].join "\n"
     expected := [
       "should(it, all_of("
       '  show(text({exactly: "Saved"})),'
       '  have_text("Submitted", {in: status}),'
-      "  have_no_page_errors))"
+      "  never(raise_page_error)))"
       ""
     ].join "\n"
     it := subject -> await compiled source
     it "becomes variadic expectations", (js) -> js should eq expected
 
   context "zero-argument words without parentheses", ->
-    source := "go_back\nreload\nhave_no_page_errors\n"
+    source := "go_back\nreload\nraise_page_error\n"
     it := subject -> await compiled source
     it "keeps them as bare values", (js) -> js should eq source
 
@@ -167,10 +167,24 @@ describe "browser syntax corpus", ->
     it "calls the timed actions and keeps resume_time bare", (js) -> js should eq expected
 
   context "a never expectation", ->
-    source := 'it should never send_request method: "POST", url: "/analytics"\n'
-    expected := 'should(it, never(send_request({method: "POST", url: "/analytics"})))\n'
+    source := [
+      'it should never send_request method: "POST", url: "/analytics"'
+      "it should never receive_response status: 500"
+      'it should never log_console level: "error"'
+      "it should never open_popup"
+      "it should never raise_page_error"
+      ""
+    ].join "\n"
+    expected := [
+      'should(it, never(send_request({method: "POST", url: "/analytics"})))'
+      "should(it, never(receive_response({status: 500})))"
+      'should(it, never(log_console({level: "error"})))'
+      "should(it, never(open_popup))"
+      "should(it, never(raise_page_error))"
+      ""
+    ].join "\n"
     it := subject -> await compiled source
-    it "nests the observed event under never", (js) -> js should eq expected
+    it "nests each decided event form under never", (js) -> js should eq expected
 
   context "the rejected doubly negative expectation", ->
     source := 'it should_not never send_request method: "POST", url: "/analytics"\n'
@@ -309,7 +323,7 @@ describe "browser syntax corpus", ->
       "it should have_url /dashboard/"
       'it should have_count 3, in: rows'
       'it should send_request method: "POST", url: "/api/save"'
-      "it should have_no_page_errors"
+      "it should never raise_page_error"
       'it should have_status 200, in: saved'
       ""
     ].join "\n"
@@ -317,7 +331,7 @@ describe "browser syntax corpus", ->
       "should(it, have_url(/dashboard/))"
       "should(it, have_count(3, {in: rows}))"
       'should(it, send_request({method: "POST", url: "/api/save"}))'
-      "should(it, have_no_page_errors)"
+      "should(it, never(raise_page_error))"
       "should(it, have_status(200, {in: saved}))"
       ""
     ].join "\n"

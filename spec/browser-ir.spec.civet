@@ -9,7 +9,8 @@ import {
   atomic_action, capture_action, handler_action, runtime_mutation_action, raw_action,
   scenario_event_window, scenario_stream_window, from_binding_window,
   after_scenario_window, continuous_window,
-  state_observation, event_observation, stream_observation, predicate, expectation, all_of,
+  state_observation, event_observation, stream_observation, none_observation,
+  predicate, expectation, all_of,
   observation_query_key, scenario_default_page,
   visitor_plan, scenario, does,
 } from "../dist/browser-ir.js"
@@ -73,6 +74,26 @@ import {
 # [x] resource targets include kind and complete scope prose in step records (browser-executor.spec.civet)
 
 describe "browser IR", ->
+  context "one event query vocabulary with three quantifiers", ->
+    it := subject ->
+      page := resource_ref<object, "page"> "page", "observed"
+      query := { kind: "request" as const, method: "POST", url: url_pattern("/analytics", "URL") }
+      first := event_observation<object> page, query, "first request"
+      all := stream_observation<object[]> page, query, "all requests"
+      none := none_observation page, query, "no requests"
+      {
+        quantifiers: [first.quantifier, all.quantifier, none.quantifier]
+        query_kinds: [first.query.kind, all.query.kind, none.query.kind]
+        windows: [first.window.kind, all.window.kind, none.window.kind]
+      }
+
+    it "represents first, all, and zero matches without changing the query", (result) ->
+      result should eq {
+        quantifiers: ["first", "all", "none"]
+        query_kinds: ["request", "request", "request"]
+        windows: ["scenario-event", "scenario-stream", "scenario-stream"]
+      }
+
   context "a canonical URL pattern", ->
     it := subject ->
       absolute := url_pattern "https://example.test/a?x=1", "example URL"
@@ -558,8 +579,8 @@ describe "browser IR", ->
 
       it "rejects unknown query kinds and impossible state scopes at construction", (messages: any) ->
         messages.state should include "state observation query"
-        messages.event should include "event observation query"
-        messages.stream should include "stream observation query"
+        messages.event should include "browser event query"
+        messages.stream should include "browser event query"
         messages.wrong_scope should include "target"
         messages.bad_filter should include "method"
 

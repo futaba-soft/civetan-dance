@@ -36,7 +36,7 @@ export {
   be_checked, be_enabled
 
   # ── event and stream expectations ─────────────────────────────
-  send_request, receive_response, download, open_popup, log_console, have_no_page_errors
+  send_request, receive_response, download, open_popup, log_console, never, raise_page_error
 
   # ── captured resources ────────────────────────────────────────
   have_status, have_json, have_filename
