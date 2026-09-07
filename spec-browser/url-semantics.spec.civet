@@ -8,9 +8,10 @@ import { register_browser_driver } from "../dist/browser-composition.js"
 import { create_playwright_driver } from "../dist/browser-playwright.js"
 import { current_execution } from "../dist/execution.js"
 import {
-  all_of, browse, button, capture_response, click, have_status, have_title, have_url,
-  receive_response, response_ref, send_request, visit,
+  all_of, browse, button, capture_popup, capture_response, click, have_status, have_title, have_url,
+  page_ref, receive_response, response_ref, send_request, visit,
 } from "../dist/browser-vocabulary.js"
+import { target, text_pattern } from "../dist/browser-ir.js"
 
 unbased_requests .= 0
 server := createServer (request, response) ->
@@ -19,7 +20,19 @@ server := createServer (request, response) ->
     response.end """
       <!doctype html><title>relative URLs</title>
       <button onclick="fetch('/api/save', { method: 'POST' })">Save</button>
+      <button onclick="window.open('/popup/parent')">Popup</button>
     """
+    return
+  if request.url is "/popup/parent"
+    response.writeHead 200, "content-type": "text/html"
+    response.end """
+      <!doctype html><title>parent popup</title>
+      <button onclick="window.open('/popup/child')">Child</button>
+    """
+    return
+  if request.url is "/popup/child"
+    response.writeHead 200, "content-type": "text/html"
+    response.end "<!doctype html><title>child popup</title>"
     return
   if request.url is "/api/save"
     response.writeHead 201, "content-type": "application/json"
@@ -56,6 +69,28 @@ describe "canonical origin-relative URLs in Playwright", ->
       send_request method: "POST", url: "/api/save"
       receive_response status: 201, url: "/api/save"
       have_status 201, in: saved
+
+  context "when a popup opens another popup", ->
+    parent := page_ref "parent popup"
+    child := page_ref "child popup"
+    visitor := browse()
+    child_button := target(
+      { kind: "role", role: "button", name: text_pattern("Child") }
+      {
+        scope: { kind: "resource", ref: parent }
+        description: 'button "Child" in parent popup'
+      }
+    )
+    it := subject -> visitor.does
+      visit "/app/start"
+      capture_popup parent, in: visitor.plan.context,
+        from: click(button "Popup"), url: "/popup/parent"
+      capture_popup child, in: parent,
+        from: click(child_button), url: "/popup/child"
+
+    it should all_of
+      have_url "/popup/parent", in: parent
+      have_url "/popup/child", in: child
 
   context "when the context deliberately has no base URL", ->
     it := subject async ->

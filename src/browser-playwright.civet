@@ -839,26 +839,28 @@ attempt_driver := (
   arm_capture := async <T>(action: CaptureAction, budget: OperationBudget): Promise<ArmedCapture<T>> =>
     open "arm a capture"
     event := action.event
-    emitter := primary as unknown as Emitter
+    emitter := registry.get(action.owner) as unknown as Emitter
+    emitted_event := if event is "popup" and action.owner.kind is "context" then "page" else event
+    owner_base := base_for_native emitter
     disposed .= false
     release: ((value: T) => void) | undefined .= undefined
     pending := new Promise<T> (resolve) => release = resolve
     listener := (value: any): void =>
-      return unless browser_capture_matches action, value, base_for_page(primary)
-      emitter.off event, listener
+      return unless browser_capture_matches action, value, owner_base
+      emitter.off emitted_event, listener
       kind := event is "popup" ? "page" as const : event
       release! identify_browser_resource(value, kind) as T
       return
     # Creating the promise and installing the listener is the waitForEvent-equivalent arm;
     # no await occurs before the executor runs the trigger.
-    emitter.on event, listener
+    emitter.on emitted_event, listener
     wait := (wait_budget: OperationBudget): Promise<T> => with_budget_timeout pending, wait_budget, =>
       new BrowserDriverDiagnostic "browser-capture-missing",
         `capture ${JSON.stringify action.description} observed no matching ${event}`
     dispose := (): void =>
       return if disposed
       disposed = true
-      emitter.off event, listener
+      emitter.off emitted_event, listener
       return
     void budget
     { wait, dispose }

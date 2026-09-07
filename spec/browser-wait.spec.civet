@@ -11,11 +11,13 @@
 # [x] it is cut short by the case deadline, and says so
 # [x] cut short, it leaves nothing running, so the case can still say it came to rest
 # [x] it is one step in When, and the actions after it still run in order
+# Flake hardening:
+# [x] a timer callback before the promised instant is re-armed for the remaining time
 import { context, describe, subject, should, eq, include, throw_error } from "#civetan"
 import { scenario, visitor_plan } from "../dist/browser-ir.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
-import { create_case_execution, run_with_execution } from "../dist/execution.js"
-import { prepare_browser_run } from "../dist/browser-executor.js"
+import { create_case_execution, create_deadline, run_with_execution } from "../dist/execution.js"
+import { pause_before_retry, prepare_browser_run, wait_out } from "../dist/browser-executor.js"
 import { visit, wait } from "../dist/browser-vocabulary.js"
 
 run_actions := async (limit_ms: number, actions: any[]) ->
@@ -31,6 +33,46 @@ run_actions := async (limit_ms: number, actions: any[]) ->
   { prepared: (completion.outcome as any).value, transcript: fake.transcript, elapsed }
 
 describe "wait", ->
+  context "when the host timer fires before the measuring clock reaches the duration", ->
+    it := subject async ->
+      now .= 0
+      scheduled: { callback: () -> void, cancelled: boolean }[] := []
+      delays: number[] := []
+      clock := {
+        now: -> now
+        schedule: (callback: () -> void, delay: number) ->
+          handle := { callback, cancelled: false }
+          delays.push delay
+          scheduled.push handle
+          handle
+        cancel: (handle: any) -> handle.cancelled = true; return
+      }
+      fire := (at: number) ->
+        now = at
+        handle := scheduled.shift()!
+        handle.callback() unless handle.cancelled
+        return
+      wait_settled .= false
+      pause_settled .= false
+      waiting := wait_out(30, create_deadline(undefined), "wait 30ms", clock)
+        .then -> wait_settled = true; return
+      pausing := pause_before_retry(create_deadline(undefined), 30, clock)
+        .then -> pause_settled = true; return
+      fire 29.9
+      fire 29.9
+      await Promise.resolve()
+      early := { wait: wait_settled, pause: pause_settled }
+      fire 30
+      fire 30
+      await waiting
+      await pausing
+      { early, settled: { wait: wait_settled, pause: pause_settled }, delays }
+
+    it "waits again for the measured remainder", (result: any) ->
+      result.early should eq { wait: false, pause: false }
+      result.settled should eq { wait: true, pause: true }
+      result.delays should eq [30, 30, 1, 1]
+
   context "as a descriptor", ->
     it := subject -> wait 250
     it "says how long, in one line", (action: any) ->

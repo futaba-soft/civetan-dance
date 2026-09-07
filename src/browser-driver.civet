@@ -301,7 +301,7 @@ export interface BrowserAttemptDriver
   /** Every value delivered by the observer already satisfies its closed query. */
   arm<T>(observation: EventObservation<T> | StreamObservation<T>,
          registry: ResourceRegistry, budget: OperationBudget): Promise<ArmedObserver<T>>
-  /** The captured value already satisfies the action's event filter. */
+  /** Listen only to action.owner; the captured value already satisfies the event filter. */
   arm_capture<T>(action: CaptureAction, budget: OperationBudget): Promise<ArmedCapture<T>>
   arm_dialog(action: HandlerAction, budget: OperationBudget): Promise<ArmedDialog>
   raw_runtime(registry: ResourceRegistry, options?: RawRuntimeOptions): RawBrowserRuntime

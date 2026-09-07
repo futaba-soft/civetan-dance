@@ -19,7 +19,7 @@ import {
   event_observation,
   expectation, handler_action, predicate, raw_action, raw_playwright_expectation, regex_pattern,
   resource_ref, runtime_mutation_action, scenario, state_observation, stream_observation,
-  url_pattern, url_string_pattern, wait_action,
+  url_for_description, url_pattern, url_string_pattern, wait_action,
   scenario_default_page, target, text_pattern, visitor_plan,
   type Action, type AtomicAction, type AtomicCommand, type BrowserURLPattern,
   type Expectation, type RawActionBody,
@@ -235,16 +235,19 @@ export answer_dialog := (answer: string, options: FromTrigger) =>
 
 export interface CapturePopupOptions extends FromTrigger
   readonly url?: string | RegExp
+  readonly "in"?: ResourceRef<any, "page" | "context">
 
 export capture_popup := (into: ResourceRef<any, "page">, options: CapturePopupOptions) =>
   capture_action "popup", into, options.from, {
     url: url_pattern(options.url, "capture popup URL") if options.url is not undefined
+    "in": options["in"]
   }
 
 export interface CaptureResponseOptions extends FromTrigger
   readonly method?: string
   readonly url?: string | RegExp
   readonly status?: number
+  readonly "in"?: ResourceRef<any, "page" | "context">
 
 export capture_response := (
   into: ResourceRef<any, "response">, options: CaptureResponseOptions
@@ -253,16 +256,18 @@ export capture_response := (
     method: options.method
     url: url_pattern(options.url, "capture response URL") if options.url is not undefined
     status: options.status
+    "in": options["in"]
   }
   capture_action "response", into, options.from, rest
 
 export interface CaptureDownloadOptions extends FromTrigger
   readonly filename?: string
+  readonly "in"?: ResourceRef<any, "page">
 
 export capture_download := (
   into: ResourceRef<any, "download">, options: CaptureDownloadOptions
 ) =>
-  rest: Record<string, unknown> := { filename: options.filename }
+  rest: Record<string, unknown> := { filename: options.filename, "in": options["in"] }
   capture_action "download", into, options.from, rest
 
 /**
@@ -395,7 +400,8 @@ page_state := (
   page: ResourceRef<any, "page">, kind: "url" | "title", expected: string | RegExp
 ): Expectation<string> =>
   observation := state_observation<string> page, { kind }, `${kind} of ${page.label}`
-  shown := expected instanceof RegExp ? expected.toString() : JSON.stringify expected
+  shown := expected instanceof RegExp ? expected.toString() :
+    JSON.stringify(kind is "url" ? url_for_description(expected) : expected)
   assertion := kind is "url"
     ? { kind: "url" as const, expected: url_pattern(expected, "have_url URL") }
     : { kind: "title" as const, expected }
@@ -466,12 +472,6 @@ REFUSED_EVENT := "an event expectation cannot be negated; assert the event you d
 REFUSED_STREAM := "a stream expectation cannot be negated; assert the absence directly, as"
   + " have_no_page_errors does"
 
-matches_pattern := (pattern: TextPattern | undefined, value: string): boolean =>
-  return true unless pattern
-  return value is pattern.value if pattern.kind is "exact"
-  return value.includes pattern.value if pattern.kind is "contains"
-  new RegExp(pattern.value.source, pattern.value.flags).test value
-
 pattern_for := (value: string | RegExp | undefined): TextPattern | undefined =>
   return undefined if value is undefined
   value instanceof RegExp ? regex_pattern(value) : text_pattern(value)
@@ -484,6 +484,10 @@ said := (value: string | RegExp | undefined): string =>
   return "" if value is undefined
   value instanceof RegExp ? value.toString() : value
 
+said_url := (value: string | RegExp | undefined): string =>
+  return "" if value is undefined
+  value instanceof RegExp ? value.toString() : url_for_description(value)
+
 tidy := (text: string): string => text.replace(/\s+/g, " ").trim()
 
 export interface RequestOptions
@@ -493,7 +497,7 @@ export interface RequestOptions
 
 export send_request := (options: RequestOptions = {}): Expectation<any> =>
   url := url_for options.url, "send_request URL"
-  described := tidy `send_request ${options.method ?? ""} ${said options.url}`
+  described := tidy `send_request ${options.method ?? ""} ${said_url options.url}`
   observation := event_observation<any>(
     options["in"] ?? the_page, { kind: "request", method: options.method, url }, described
   )
@@ -511,7 +515,7 @@ export interface ResponseOptions
 
 export receive_response := (options: ResponseOptions = {}): Expectation<any> =>
   url := url_for options.url, "receive_response URL"
-  described := tidy `receive_response ${options.status ?? ""} ${said options.url}`
+  described := tidy `receive_response ${options.status ?? ""} ${said_url options.url}`
   observation := event_observation<any>(
     options["in"] ?? the_page, { kind: "response", status: options.status, url }, described
   )
@@ -534,8 +538,7 @@ export download := (options: DownloadOptions = {}): Expectation<any> =>
   )
   expectation(
     observation
-    predicate<any>("matched", (value) =>
-      matches_pattern filename, String value?.suggestedFilename?.())
+    predicate<any>("matched", => true)
     description: described
     negation: { kind: "refused", reason: REFUSED_EVENT }
   )
@@ -546,7 +549,7 @@ export interface PopupOptions
 
 export open_popup := (options: PopupOptions = {}): Expectation<any> =>
   url := url_for options.url, "open_popup URL"
-  described := `open_popup ${said(options.url) or "any"}`
+  described := `open_popup ${said_url(options.url) or "any"}`
   observation := event_observation<any> options["in"] ?? the_page, { kind: "popup", url }, described
   expectation(
     observation
@@ -568,8 +571,7 @@ export log_console := (options: ConsoleOptions = {}): Expectation<any[]> =>
   )
   expectation(
     observation
-    predicate<any[]>("matched", (values) =>
-      values.some (value) => matches_pattern message, String value?.text?.())
+    predicate<any[]>("matched", (values) => values.length > 0)
     description: described
     negation: { kind: "refused", reason: REFUSED_STREAM }
   )

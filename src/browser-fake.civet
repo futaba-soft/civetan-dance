@@ -3,7 +3,7 @@ import type {
   RuntimeMutationAction, ScopeRecipe, StateObservation, StreamObservation,
   Target, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
-import { capture_resource_kind, observation_query_key } from "./browser-ir.civet"
+import { capture_resource_kind, observation_query_key, scenario_default_page } from "./browser-ir.civet"
 import {
   execution_if_any, is_execution_deadline_reached, type AttemptScope, type OperationBudget,
 } from "./execution.civet"
@@ -33,7 +33,7 @@ export type TranscriptEntry =
       "dialog-verify" | "dialog-dispose", readonly action: string }
   | { readonly op: "resolve", readonly target: string, readonly page: string }
   | { readonly op: "act", readonly action: string }
-  | { readonly op: "mutate", readonly action: string }
+  | { readonly op: "mutate", readonly action: string, readonly detail: string }
   | { readonly op: "assert", readonly assertion: string, readonly polarity: string }
   | { readonly op: "read", readonly observation: string }
   | { readonly op: "screenshot", readonly target: string }
@@ -46,7 +46,10 @@ export interface FakeBrowserScript
   readonly artifacts?: readonly BrowserAttachment[]
   readonly fail_start_run?: unknown
   /** Contract-fault injection for a run allocation that answers after its caller's budget. */
-  readonly start_run?: { readonly kind: "delay", readonly ms: number } | { readonly kind: "hang" }
+  readonly start_run?:
+    | { readonly kind: "delay", readonly ms: number }
+    | { readonly kind: "gate", readonly wait: Promise<void>, readonly started?: () => void }
+    | { readonly kind: "hang" }
   readonly target_counts?: Readonly<Record<string, number>>
   readonly assertions?: Readonly<Record<string, readonly DriverAssertionResult[]>>
   /**
@@ -162,6 +165,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
     run_allocation := script.start_run
     if run_allocation?.kind is "hang"
       await new Promise<void> => return
+    else if run_allocation?.kind is "gate"
+      run_allocation.started?()
+      await run_allocation.wait
     else if run_allocation?.kind is "delay"
       await new Promise<void> (resolve) => setTimeout resolve, run_allocation.ms
     browser: FakeResource .= resource "browser"
@@ -262,6 +268,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             bases.set visitor.context.id, base
             bases.set visitor.page.id, base
             fail_after "binding"
+          bases.set scenario_default_page.id, bases.get(primary.id)
         catch error
           try
             await close_attempt()
@@ -297,7 +304,16 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           mutate: async (action: RuntimeMutationAction, budget: OperationBudget): Promise<void> =>
             ensure_attempt_open "mutate browser runtime"
             remember_budget "act", budget
-            transcript.push { op: "mutate", action: action.mutation.kind }
+            mutation := action.mutation
+            detail := if mutation.kind is "route"
+              `${mutation.pattern.kind}:${mutation.outcome.kind}`
+            else if mutation.kind is "clock"
+              mutation.operation
+            else if mutation.kind is "connectivity"
+              mutation.offline ? "offline" : "online"
+            else
+              "grant"
+            transcript.push { op: "mutate", action: mutation.kind, detail }
             return
           assert: async (assertion: DriverAssertion,
                          subject: ResolvedTarget | ResourceRef<unknown>,
@@ -468,7 +484,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
                 identify_browser_resource scripted.value as object, expected_kind
               else
                 scripted.value ?? resource(expected_kind)
-              base := bases.get primary.id
+              base := bases.get action.owner.id
               unless browser_capture_matches action, value, base
                 throw new BrowserDriverDiagnostic "browser-fake-script-mismatch",
                   `fake capture value cannot satisfy ${JSON.stringify description}`

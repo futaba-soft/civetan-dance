@@ -5,7 +5,7 @@ import {
 import {
   advance_time, all_of, browse, button, by_alt_text, by_css, by_label, by_placeholder, by_role, by_test_id,
   by_title, by_xpath, capture_popup, capture_response, checkbox, click, combobox, dialog,
-  go_back, go_forward, go_offline, go_online, grant_permissions, have_no_page_errors,
+  download, go_back, go_forward, go_offline, go_online, grant_permissions, have_no_page_errors,
   have_status, have_url, heading, link, log_console, open_popup, page_ref, radio,
   receive_response, reload, response_ref, resume_time, route, searchbox, send_request,
   freeze_time, show, text, textbox, visit,
@@ -272,6 +272,9 @@ describe "S8a browser vocabulary", ->
 # [x] state negation names its complementary assertion; event and stream negation is refused
 # [x] the refusal says what to write instead
 # [x] captured resources are read through the raw boundary and appear as raw steps
+# S3 review hardening:
+# [x] every generated URL description redacts userinfo but keeps query text
+# [x] event/stream predicates trust the driver's download and console filtering
 
 describe "the canonical vocabulary", ->
   context "URL-bearing words", ->
@@ -287,6 +290,7 @@ describe "the canonical vocabulary", ->
         (value: string) -> open_popup url: value
         (value: string) -> capture_popup popup, from: trigger, url: value
         (value: string) -> capture_response response, from: trigger, url: value
+        (value: string) -> route exactly: value, abort: true
       ]
       bad := ["", "api", "./api", "../api", "?page=2", "#section", "//other.test/x"]
       bad.flatMap (value) -> makers.map (make) ->
@@ -302,6 +306,38 @@ describe "the canonical vocabulary", ->
     it "does not ask the vocabulary predicate to repeat driver URL matching", async ->
       expected := send_request url: "/analytics"
       (await (expected as any).predicate.test({ url: -> "https://wrong.test/" })) should eq true
+
+    it "does not repeat driver download or console matching", async ->
+      downloaded := download filename: "report.csv"
+      logged := log_console message: "saved"
+      unsafe_download := { suggestedFilename: -> throw new Error "read twice" }
+      unsafe_console := { text: -> throw new Error "read twice" }
+      (await (downloaded as any).predicate.test unsafe_download) should eq true
+      (await (logged as any).predicate.test [unsafe_console]) should eq true
+
+    context "with userinfo and a visible query", ->
+      it := subject ->
+        written := "https://alice:secret@example.test/path?token=visible"
+        trigger := reload
+        popup := page_ref "popup"
+        response := response_ref "response"
+        [
+          visit(written).description
+          have_url(written).description
+          send_request(url: written).description
+          receive_response(url: written).description
+          open_popup(url: written).description
+          capture_popup(popup, from: trigger, url: written).description
+          capture_response(response, from: trigger, url: written).description
+          route(exactly: written, abort: true).description
+          route(matching: "**://alice:secret@example.test/**", abort: true).description
+        ]
+
+      it "redacts only userinfo from synthesized prose", (descriptions: string[]) ->
+        for description of descriptions
+          description.includes("alice") should eq false
+          description.includes("secret") should eq false
+        descriptions.filter((description) -> description.includes("token=visible")).length should eq 6
 
   context "route mutations", ->
     it := subject ->
