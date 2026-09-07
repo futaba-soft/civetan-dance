@@ -2,7 +2,7 @@ import { describe, context, subject, should, eq, be, include } from "#civetan"
 import {
   atomic_action, capture_action, event_observation, from_binding_window, resource_ref,
   runtime_mutation_action, state_observation, stream_observation, target, text_pattern,
-  url_pattern, url_string_pattern,
+  url_pattern, url_string_pattern, within,
 } from "../dist/browser-ir.js"
 import { create_case_execution, create_run_scope } from "../dist/execution.js"
 import { visitor_plan } from "../dist/browser-ir.js"
@@ -51,6 +51,9 @@ import { set_case } from "../dist/snapshot.js"
 # [x] artifact reason is settled only after the final Settle outcome is known
 # Fix request A TDD list:
 # [x] Playwright/fake resolve does not count eagerly or hide count failures
+# S4 driver contract:
+# [x] fake resolution verifies and records a bound page/frame scope
+# [x] Playwright resolves filters, captured pages, iframe descent, and raw-bound frames (real-browser slice)
 
 browser_driver_conformance "fake", (scenario = {}) =>
   script: any := {}
@@ -463,6 +466,28 @@ describe "fake browser primary page", ->
 
   it "resolves scenario-default targets against the declared primary", (entry: any) ->
     entry.page should eq "Bob page"
+
+  context "with a bound page scope", ->
+    it := subject async ->
+      fake := create_fake_browser_driver()
+      execution := create_case_execution 1_000
+      visitor := visitor_plan "Alice"
+      receipt := resource_ref<object, "page"> "page", "receipt"
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
+      completion := await execution.run_attempt { ordinal: 9, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        allocation.registry.bind receipt, identify_browser_resource({}, "page")
+        selected := within receipt,
+          target({ kind: "role", role: "button", name: text_pattern("Print") })
+        await allocation.driver.resolve selected, scope.deadline.budget()
+        allocation.settled "passed"
+        return
+      await execution.run.close()
+      throw completion.outcome.reason if completion.outcome.status is "rejected"
+      fake.transcript.find (entry: any) -> entry.op is "resolve"
+
+    it "records the resource that owns the target", (entry: any) ->
+      entry.page should eq "receipt"
 
 describe "target resolution contract", ->
   it := subject async ->

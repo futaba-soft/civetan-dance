@@ -63,6 +63,7 @@ export type BrowserURLStringPattern = Exclude<BrowserURLPattern, { readonly kind
 
 export type TargetRecipe =
   { readonly kind: "role", readonly role: string, readonly name?: TextPattern }
+  | { readonly kind: "iframe", readonly titled: TextPattern }
   | { readonly kind: "label" | "placeholder" | "alt-text" | "title" | "text",
       readonly text: TextPattern }
   | { readonly kind: "test-id", readonly value: string }
@@ -80,6 +81,8 @@ export type ScopeRecipe =
   { readonly kind: "scenario-default" }
   | { readonly kind: "resource", readonly ref: ResourceRef<unknown, "page" | "frame"> }
   | { readonly kind: "within", readonly parent: ScopeRecipe, readonly container: TargetRecipe }
+  | { readonly kind: "frame-element", readonly parent: ScopeRecipe,
+      readonly iframe: TargetRecipe }
 
 export interface Target<C extends Cardinality = Cardinality>
   readonly family: "target"
@@ -277,6 +280,9 @@ clone_recipe := (recipe: TargetRecipe): TargetRecipe =>
     role := recipe.role
     name := clone_pattern(recipe.name) if recipe.name
     return Object.freeze { kind: "role" as const, role, name }
+  if recipe.kind is "iframe"
+    titled := clone_pattern recipe.titled
+    return Object.freeze { kind: "iframe" as const, titled }
   if recipe.kind is "label" or recipe.kind is "placeholder" or
       recipe.kind is "alt-text" or recipe.kind is "title" or recipe.kind is "text"
     kind := recipe.kind
@@ -319,8 +325,11 @@ clone_scope := (scope: ScopeRecipe): ScopeRecipe =>
     ref := scope.ref
     return Object.freeze { kind: "resource" as const, ref }
   parent := clone_scope scope.parent
-  container := clone_recipe scope.container
-  Object.freeze { kind: "within" as const, parent, container }
+  if scope.kind is "within"
+    container := clone_recipe scope.container
+    return Object.freeze { kind: "within" as const, parent, container }
+  iframe := clone_recipe scope.iframe
+  Object.freeze { kind: "frame-element" as const, parent, iframe }
 
 pattern_description := (pattern: TextPattern): string =>
   if pattern.kind is "exact"
@@ -333,6 +342,8 @@ recipe_description := (recipe: TargetRecipe): string =>
   if recipe.kind is "role"
     suffix := recipe.name ? ` named ${pattern_description recipe.name}` : ""
     return `role ${JSON.stringify recipe.role}${suffix}`
+  if recipe.kind is "iframe"
+    return `iframe titled: ${pattern_description recipe.titled}`
   if recipe.kind is "label" or recipe.kind is "placeholder" or
       recipe.kind is "alt-text" or recipe.kind is "title" or recipe.kind is "text"
     return `${recipe.kind} ${pattern_description recipe.text}`
@@ -374,6 +385,8 @@ recipe_equal := (left: TargetRecipe, right: TargetRecipe): boolean =>
     return true if not left.name and not right.name
     return false unless left.name and right.name
     return pattern_description(left.name) is pattern_description(right.name)
+  if left.kind is "iframe" and right.kind is "iframe"
+    return pattern_description(left.titled) is pattern_description(right.titled)
   if (left.kind is "label" or left.kind is "placeholder" or left.kind is "alt-text" or
       left.kind is "title" or left.kind is "text") and right.kind is left.kind
     return pattern_description(left.text) is pattern_description(right.text)
@@ -413,13 +426,41 @@ scope_equal := (left: ScopeRecipe, right: ScopeRecipe): boolean =>
     return left.ref.id is right.ref.id
   if left.kind is "within" and right.kind is "within"
     return scope_equal(left.parent, right.parent) and recipe_equal(left.container, right.container)
+  if left.kind is "frame-element" and right.kind is "frame-element"
+    return scope_equal(left.parent, right.parent) and recipe_equal(left.iframe, right.iframe)
   false
 
-export within := <C extends Cardinality>(parent: Target, child: Target<C>): Target<C> =>
+export within := <C extends Cardinality>(
+  parent: Target | ResourceRef<any, "page" | "frame">, child: Target<C>
+): Target<C> =>
+  if parent.family is "resource-ref"
+    unless parent.kind is "page" or parent.kind is "frame"
+      throw new Error `within needs a page or frame resource, but received ${parent.kind}`
+    scope := Object.freeze { kind: "resource" as const, ref: parent }
+    description := `${child.description} within ${parent.kind} ${JSON.stringify parent.label}`
+    return target child.recipe,
+      { scope, cardinality: child.cardinality, description }, new Error()
   parent_scope := clone_scope parent.scope
   container := clone_recipe parent.recipe
   scope := Object.freeze { kind: "within" as const, parent: parent_scope, container }
   description := `${child.description} within ${parent.description}`
+  target child.recipe, { scope, cardinality: child.cardinality, description }, new Error()
+
+export within_frame := <C extends Cardinality>(
+  iframe: Target<"strict-one">, child: Target<C>
+): Target<C> =>
+  unless iframe.cardinality is "strict-one"
+    throw new Error "within_frame needs a strict-one iframe target"
+  parent := clone_scope iframe.scope
+  iframe_recipe := clone_recipe iframe.recipe
+  scope := Object.freeze {
+    kind: "frame-element" as const, parent, iframe: iframe_recipe
+  }
+  boundary := if iframe_recipe.kind is "iframe"
+    `frame ${pattern_description iframe_recipe.titled}`
+  else
+    `frame selected by ${iframe.description}`
+  description := `${child.description} within ${boundary}`
   target child.recipe, { scope, cardinality: child.cardinality, description }, new Error()
 
 export same_element := (...members: [Target, Target, ...Target[]]): Target<"strict-one"> =>

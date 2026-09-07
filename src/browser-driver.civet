@@ -285,6 +285,7 @@ export interface AttemptArtifacts
   readonly attachments: readonly BrowserAttachment[]
 
 export interface BrowserAttemptDriver
+  /** Resolve within the complete ScopeRecipe, including bound page/frame and iframe boundaries. */
   resolve(target: Target, budget: OperationBudget): Promise<ResolvedTarget>
   act(command: AtomicCommand, operands: readonly ResolvedTarget[], budget: OperationBudget): Promise<void>
   mutate(action: RuntimeMutationAction, budget: OperationBudget): Promise<void>

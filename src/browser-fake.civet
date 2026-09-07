@@ -286,11 +286,20 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             throw new BrowserDriverDiagnostic "browser-target-strictness",
               `target ${target.description} matched ${count} elements; expected exactly one`
           return
+        ensure_target_scope := (scope: ScopeRecipe): string =>
+          if scope.kind is "scenario-default"
+            registry.get primary
+            return primary.label
+          if scope.kind is "resource"
+            registry.get scope.ref
+            return scope.ref.label
+          ensure_target_scope scope.parent
         attempt_driver: BrowserAttemptDriver := {
           resolve: async (target: Target, budget: OperationBudget): Promise<ResolvedTarget> =>
             ensure_attempt_open "resolve target"
             remember_budget "resolve", budget
-            transcript.push { op: "resolve", target: target.description, page: primary.label }
+            owner := ensure_target_scope target.scope
+            transcript.push { op: "resolve", target: target.description, page: owner }
             native := Object.freeze { fake_target: target.description }
             { target, native }
           act: async (command: AtomicCommand, operands: readonly ResolvedTarget[],

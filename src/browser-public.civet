@@ -12,13 +12,13 @@ export {
   page_ref, frame_ref, response_ref, download_ref, websocket_ref, worker_ref, the_page
 
   # ── targets by role ───────────────────────────────────────────
-  button, link, textbox, combobox, searchbox, checkbox, radio, dialog, heading, status
+  button, link, textbox, combobox, searchbox, checkbox, radio, dialog, heading, status, iframe
 
   # ── targets by selector ───────────────────────────────────────
   by_role, by_label, by_placeholder, by_alt_text, by_title, by_test_id, by_css, by_xpath, text
 
   # ── composing targets ─────────────────────────────────────────
-  within, same_element, one_of, first, last, item_number, at_index
+  within, within_frame, filtered, same_element, one_of, first, last, item_number, at_index
 
   # ── actions ───────────────────────────────────────────────────
   visit, go_back, go_forward, reload, wait

@@ -4,7 +4,7 @@ import {
   all_of, continuous_window,
   handler_action, predicate, raw_action, resource_ref, scenario, visitor_plan, target, text_pattern,
   runtime_mutation_action, state_observation, stream_observation,
-  raw_playwright_expectation, url_pattern,
+  raw_playwright_expectation, url_pattern, within,
 } from "../dist/browser-ir.js"
 import { browser_resource_kind, identify_browser_resource } from "../dist/browser-driver.js"
 import {
@@ -1649,8 +1649,8 @@ describe "browser executor", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       popup := resource_ref<unknown, "page"> "page", "late popup"
-      inside := target { kind: "role", role: "button", name: text_pattern("Print") },
-        scope: { kind: "resource", ref: popup }
+      inside := within popup,
+        target({ kind: "role", role: "button", name: text_pattern("Print") })
       use_early := atomic_action { kind: "click", target: inside }
       capture := capture_action "popup", popup, atomic_action({ kind: "reload" })
       fake := create_fake_browser_driver {
@@ -1661,12 +1661,14 @@ describe "browser executor", ->
         execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
           prepare_browser_run (-> scenario [visitor], visitor.page, [use_early, capture]), [], fake, attempt
       await execution.run.close()
-      (completion.outcome as any).value
+      { prepared: (completion.outcome as any).value, transcript: fake.transcript }
 
-    it "names the capture that was expected to bind the resource", (prepared: any) ->
+    it "names the resource before asking the backend to run the first action", (result: any) ->
+      prepared := result.prepared
       prepared.steps.map((step: any) -> step.status) should eq ["failed", "skipped"]
       prepared.failure.error.cause.message.includes("late popup") should eq true
       prepared.failure.error.cause.message.includes("capture popup") should eq true
+      result.transcript.some((entry: any) -> entry.op is "act") should eq false
 
   context "an unbound event observation without a valid opening window", ->
     it := subject async ->

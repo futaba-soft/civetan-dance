@@ -1,0 +1,109 @@
+# Real-browser proof that target composition crosses the same boundaries its prose names.
+import { after_all, context, describe, given, should, subject } from "#civetan"
+import { createServer } from "node:http"
+import { register_browser_driver } from "../dist/browser-composition.js"
+import { create_playwright_driver } from "../dist/browser-playwright.js"
+import type { Frame, Page } from "playwright"
+import {
+  browse, button, by_css, capture_popup, click, fill, filtered, frame_ref, have_value, iframe,
+  page_ref, raw_playwright_action, show, text, textbox, visit, within, within_frame,
+} from "../dist/browser-vocabulary.js"
+
+# S4 Playwright vertical slice:
+# [x] text_exactly filtering is exact in a live page and the filtered target can be acted on
+# [x] a captured popup is a canonical `within` parent
+# [x] `within_frame` crosses a live iframe boundary
+# [x] a raw-bound FrameRef becomes a canonical `within` parent
+
+server := createServer (request, response) ->
+  if request.url is "/"
+    response.writeHead 200, "content-type": "text/html"
+    response.end """
+      <!doctype html><title>target scopes</title>
+      <button data-owner onclick="out.textContent = 'picked ' + this.textContent">Alice Cooper</button>
+      <button data-owner onclick="out.textContent = 'picked ' + this.textContent">Alice</button>
+      <button data-spaced onclick="out.textContent = 'picked spaced'">Alice   Smith</button>
+      <button data-spaced onclick="out.textContent = 'wrong spaced'">Alice Smith Cooper</button>
+      <button onclick="window.open('/receipt')">Receipt</button>
+      <iframe title="Payment" src="/payment"></iframe>
+      <p id="out"></p>
+    """
+    return
+  if request.url is "/receipt"
+    response.writeHead 200, "content-type": "text/html"
+    response.end """
+      <!doctype html><title>receipt</title>
+      <button onclick="out.textContent = 'Printed'">Print</button>
+      <p id="out"></p>
+    """
+    return
+  if request.url is "/payment"
+    response.writeHead 200, "content-type": "text/html"
+    response.end "<!doctype html><label>Card number <input></label>"
+    return
+  response.writeHead 404
+  response.end "not found"
+  return
+
+await new Promise<void> (resolve) => server.listen 0, "127.0.0.1", => resolve()
+ORIGIN := `http://127.0.0.1:${(server.address() as { port: number }).port}`
+registration := register_browser_driver create_playwright_driver(), {
+  browser: "chromium", headless: true, base_url: ORIGIN
+}
+after_all ->
+  registration.cancel()
+  server.close()
+  return
+
+describe "target scope reachability in Playwright", ->
+  # A visitor-owned base keeps this file independent when the whole browser suite loads
+  # another registered project before executing these cases.
+  visitor := given -> browse ORIGIN
+
+  context "an exact text filter", ->
+    it := subject -> visitor().does
+      visit "/"
+      click filtered by_css("[data-owner]"), text_exactly: "Alice"
+
+    it should show text exactly: "picked Alice"
+
+    context "with whitespace normalized by browser text matching", ->
+      it := subject -> visitor().does
+        visit "/"
+        click filtered by_css("[data-spaced]"), text_exactly: "Alice Smith"
+
+      it should show text exactly: "picked spaced"
+
+  context "a captured popup used as a target scope", ->
+    receipt := page_ref "receipt"
+    printed := within receipt, text(exactly: "Printed")
+    it := subject -> visitor().does
+      visit "/"
+      capture_popup receipt, from: click button "Receipt"
+      click within receipt, button "Print"
+
+    it should show printed
+
+  context "a target across an iframe boundary", ->
+    card_number := within_frame iframe(titled: "Payment"), textbox "Card number"
+    it := subject -> visitor().does
+      visit "/"
+      fill "4111 1111 1111 1111", in: card_number
+
+    it should have_value "4111 1111 1111 1111", in: card_number
+
+  context "a native frame bound at the raw boundary", ->
+    payment := frame_ref "raw payment"
+    bind_payment := raw_playwright_action "bind payment frame", ((runtime) ->
+      page := runtime.page as Page
+      frame := page.frames().find (candidate: Frame) -> candidate.url().endsWith "/payment"
+      throw new Error "payment frame was not attached" unless frame
+      runtime.bind payment, frame
+    ), outputs: [payment]
+    card_number := within payment, textbox "Card number"
+    it := subject -> visitor().does
+      visit "/"
+      bind_payment
+      fill "4242", in: card_number
+
+    it should have_value "4242", in: card_number
