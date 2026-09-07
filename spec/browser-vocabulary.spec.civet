@@ -6,7 +6,7 @@ import {
   advance_time, all_of, browse, button, by_alt_text, by_css, by_label, by_placeholder, by_role, by_test_id,
   by_title, by_xpath, capture_popup, capture_response, checkbox, click, combobox, dialog,
   download, go_back, go_forward, go_offline, go_online, grant_permissions, have_no_page_errors,
-  have_status, have_url, heading, link, log_console, open_popup, page_ref, radio, status,
+  have_count, have_status, have_url, heading, link, log_console, open_popup, page_ref, radio, status,
   receive_response, reload, response_ref, resume_time, route, searchbox, send_request,
   filtered, first, freeze_time, iframe, item_number, show, text, textbox, visit, within, within_frame,
 } from "../dist/browser-vocabulary.js"
@@ -31,6 +31,10 @@ import { documentation, type CaseEvent } from "../dist/reporter.js"
 # S4 target vocabulary:
 # [x] filtered maps having/not_having and three explicit text modes without changing scope/cardinality
 # [x] iframe plus within_frame keeps the frame boundary visible in prose
+# Review hardening TDD list:
+# [x] filtered validates its options object and Target/string/RegExp values at construction
+# [x] exact filter normalization follows Playwright whitespace, U+200B, and U+00AD semantics
+# [x] have_count is restricted to many targets; strict-one absence uses visibility semantics
 
 describe "S8a browser vocabulary", ->
   context "pure descriptors", ->
@@ -137,6 +141,19 @@ describe "S8a browser vocabulary", ->
         scoped_child := within page_ref("other page"), button("Delete")
         (-> filtered rows, having: scoped_child) should throw_error Error, /relative target/
 
+      it "diagnoses malformed JavaScript inputs while constructing the descriptor", ->
+        rows := by_role "row", many: true
+        (-> filtered rows, undefined as any) should throw_error Error, /options object/
+        (-> filtered({} as any, { text_exactly: "Alice" })) should throw_error Error, /base.*Target/
+        (-> filtered rows, { text_matching: "not regexp" } as any) should throw_error Error,
+          /text_matching.*RegExp/
+        (-> filtered rows, { text_exactly: 123 } as any) should throw_error Error,
+          /text_exactly.*string/
+        (-> filtered rows, { text_containing: 123 } as any) should throw_error Error,
+          /text_containing.*string/
+        (-> filtered rows, { having: {} } as any) should throw_error Error, /having.*Target/
+        (-> filtered rows, { not_having: {} } as any) should throw_error Error, /not_having.*Target/
+
       it "composes with a resource scope and explicit indexing", ->
         receipt := page_ref "receipt"
         rows := within receipt, by_role("row", many: true)
@@ -167,6 +184,13 @@ describe "S8a browser vocabulary", ->
           driver_assertion: { kind: "hidden" }
         }
         expected.description should eq 'show button "Save"'
+
+    context "count cardinality", ->
+      it "accepts collections and rejects a strict-one target at runtime", ->
+        rows := by_role "row", many: true
+        expected := have_count 0, in: rows
+        (expected as any).observation.scope.target.cardinality should eq "many"
+        (-> have_count(0, in: button("Save") as any)) should throw_error Error, /many target/
 
     context "source attribution through vocabulary wrappers", ->
       it := subject ->

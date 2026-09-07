@@ -80,15 +80,18 @@ export type TargetRecipe =
 export type ScopeRecipe =
   { readonly kind: "scenario-default" }
   | { readonly kind: "resource", readonly ref: ResourceRef<unknown, "page" | "frame"> }
-  | { readonly kind: "within", readonly parent: ScopeRecipe, readonly container: TargetRecipe }
+  | { readonly kind: "within", readonly parent: ScopeRecipe, readonly container: TargetRecipe,
+      readonly descriptor: string }
   | { readonly kind: "frame-element", readonly parent: ScopeRecipe,
-      readonly iframe: TargetRecipe }
+      readonly iframe: TargetRecipe, readonly descriptor: string }
 
 export interface Target<C extends Cardinality = Cardinality>
   readonly family: "target"
   readonly recipe: TargetRecipe
   readonly scope: ScopeRecipe
   readonly cardinality: C
+  /** The target phrase without its structurally rendered scope path. */
+  readonly descriptor: string
   readonly description: string
   readonly source: SourceSpan
 
@@ -327,9 +330,11 @@ clone_scope := (scope: ScopeRecipe): ScopeRecipe =>
   parent := clone_scope scope.parent
   if scope.kind is "within"
     container := clone_recipe scope.container
-    return Object.freeze { kind: "within" as const, parent, container }
+    descriptor := scope.descriptor
+    return Object.freeze { kind: "within" as const, parent, container, descriptor }
   iframe := clone_recipe scope.iframe
-  Object.freeze { kind: "frame-element" as const, parent, iframe }
+  descriptor := scope.descriptor
+  Object.freeze { kind: "frame-element" as const, parent, iframe, descriptor }
 
 pattern_description := (pattern: TextPattern): string =>
   if pattern.kind is "exact"
@@ -366,6 +371,14 @@ recipe_description := (recipe: TargetRecipe): string =>
   nth := recipe as Extract<TargetRecipe, { readonly kind: "nth" }>
   `at index ${nth.index} in ${recipe_description nth.base}`
 
+/** Complete display path derived from scope structure, never parsed back out of prose. */
+export scope_description := (scope: ScopeRecipe): string =>
+  return "" if scope.kind is "scenario-default"
+  if scope.kind is "resource"
+    return `${scope.ref.kind} ${JSON.stringify scope.ref.label}`
+  outer := scope_description scope.parent
+  `${scope.descriptor}${outer ? ` within ${outer}` : ""}`
+
 export target := <C extends Cardinality = "strict-one">(
   recipe: TargetRecipe, options: TargetOptions<C> = {}, site: Error = new Error()
 ): Target<C> =>
@@ -373,9 +386,12 @@ export target := <C extends Cardinality = "strict-one">(
   supplied_scope := options.scope ?? { kind: "scenario-default" as const }
   scope := clone_scope supplied_scope
   cardinality := (options.cardinality ?? "strict-one") as C
-  description := options.description ?? recipe_description copied_recipe
+  descriptor := options.description ?? recipe_description copied_recipe
+  path := scope_description scope
+  description := `${descriptor}${path ? ` within ${path}` : ""}`
   source := options.source
-  base := { family: "target" as const, recipe: copied_recipe, scope, cardinality, description }
+  base := { family: "target" as const, recipe: copied_recipe, scope, cardinality,
+    descriptor, description }
   with_source base, source ?? site
 
 recipe_equal := (left: TargetRecipe, right: TargetRecipe): boolean =>
@@ -437,14 +453,14 @@ export within := <C extends Cardinality>(
     unless parent.kind is "page" or parent.kind is "frame"
       throw new Error `within needs a page or frame resource, but received ${parent.kind}`
     scope := Object.freeze { kind: "resource" as const, ref: parent }
-    description := `${child.description} within ${parent.kind} ${JSON.stringify parent.label}`
     return target child.recipe,
-      { scope, cardinality: child.cardinality, description }, new Error()
+      { scope, cardinality: child.cardinality, description: child.descriptor }, new Error()
   parent_scope := clone_scope parent.scope
   container := clone_recipe parent.recipe
-  scope := Object.freeze { kind: "within" as const, parent: parent_scope, container }
-  description := `${child.description} within ${parent.description}`
-  target child.recipe, { scope, cardinality: child.cardinality, description }, new Error()
+  descriptor := parent.descriptor
+  scope := Object.freeze { kind: "within" as const, parent: parent_scope, container, descriptor }
+  target child.recipe,
+    { scope, cardinality: child.cardinality, description: child.descriptor }, new Error()
 
 export within_frame := <C extends Cardinality>(
   iframe: Target<"strict-one">, child: Target<C>
@@ -453,15 +469,15 @@ export within_frame := <C extends Cardinality>(
     throw new Error "within_frame needs a strict-one iframe target"
   parent := clone_scope iframe.scope
   iframe_recipe := clone_recipe iframe.recipe
-  scope := Object.freeze {
-    kind: "frame-element" as const, parent, iframe: iframe_recipe
-  }
   boundary := if iframe_recipe.kind is "iframe"
     `frame ${pattern_description iframe_recipe.titled}`
   else
-    `frame selected by ${iframe.description}`
-  description := `${child.description} within ${boundary}`
-  target child.recipe, { scope, cardinality: child.cardinality, description }, new Error()
+    `frame selected by ${iframe.descriptor}`
+  scope := Object.freeze {
+    kind: "frame-element" as const, parent, iframe: iframe_recipe, descriptor: boundary
+  }
+  target child.recipe,
+    { scope, cardinality: child.cardinality, description: child.descriptor }, new Error()
 
 export same_element := (...members: [Target, Target, ...Target[]]): Target<"strict-one"> =>
   throw new Error "same_element needs at least two targets" if members.length < 2
@@ -472,7 +488,7 @@ export same_element := (...members: [Target, Target, ...Target[]]): Target<"stri
   recipes := Object.freeze(members.map((member) => clone_recipe member.recipe)) as unknown as
     readonly [TargetRecipe, TargetRecipe, ...TargetRecipe[]]
   recipe := Object.freeze { kind: "same-element" as const, members: recipes }
-  description := `same element (${members.map((member) => member.description).join ", "})`
+  description := `same element (${members.map((member) => member.descriptor).join ", "})`
   target recipe, { scope, cardinality: "strict-one", description }, new Error()
 
 export one_of := (...alternatives: [Target, Target, ...Target[]]): Target<"strict-one"> =>
@@ -484,17 +500,17 @@ export one_of := (...alternatives: [Target, Target, ...Target[]]): Target<"stric
   recipes := Object.freeze(alternatives.map((alternative) => clone_recipe alternative.recipe)) as unknown as
     readonly [TargetRecipe, TargetRecipe, ...TargetRecipe[]]
   recipe := Object.freeze { kind: "one-of" as const, alternatives: recipes }
-  description := `exactly one of (${alternatives.map((alternative) => alternative.description).join ", "})`
+  description := `exactly one of (${alternatives.map((alternative) => alternative.descriptor).join ", "})`
   target recipe, { scope, cardinality: "strict-one", description }, new Error()
 
 export first := (base: Target): Target<"strict-one"> =>
   recipe := Object.freeze { kind: "first" as const, base: clone_recipe(base.recipe) }
-  description := `first ${base.description}`
+  description := `first ${base.descriptor}`
   target recipe, { scope: base.scope, cardinality: "strict-one", description }, new Error()
 
 export last := (base: Target): Target<"strict-one"> =>
   recipe := Object.freeze { kind: "last" as const, base: clone_recipe(base.recipe) }
-  description := `last ${base.description}`
+  description := `last ${base.descriptor}`
   target recipe, { scope: base.scope, cardinality: "strict-one", description }, new Error()
 
 export interface IndexedTargetOptions
@@ -507,7 +523,7 @@ export item_number := (number: number, options: IndexedTargetOptions): Target<"s
   base := clone_recipe base_target.recipe
   index := number - 1
   recipe := Object.freeze { kind: "nth" as const, base, index }
-  description := `item number ${number} in ${base_target.description}`
+  description := `item number ${number} in ${base_target.descriptor}`
   target recipe, { scope: base_target.scope, cardinality: "strict-one", description }, new Error()
 
 export at_index := (index: number, options: IndexedTargetOptions): Target<"strict-one"> =>
@@ -516,7 +532,7 @@ export at_index := (index: number, options: IndexedTargetOptions): Target<"stric
   base_target := options["in"]
   base := clone_recipe base_target.recipe
   recipe := Object.freeze { kind: "nth" as const, base, index }
-  description := `at index ${index} in ${base_target.description}`
+  description := `at index ${index} in ${base_target.descriptor}`
   target recipe, { scope: base_target.scope, cardinality: "strict-one", description }, new Error()
 
 export type AtomicCommand =
@@ -1397,6 +1413,10 @@ export interface RawPlaywrightExpectation extends ActionMatcher
   readonly family: "expectation"
   readonly expectation_kind: "raw"
   readonly run: RawPlaywrightExpectationBody
+  /** References explicitly reachable through the raw callback's registry reads. */
+  readonly resources: readonly ResourceRef<unknown>[]
+  /** Targets explicitly reachable through raw resolve/screenshot calls. */
+  readonly targets: readonly Target[]
   readonly timeout?: number
   readonly negation: NegationPolicy
   readonly description: string
@@ -1487,15 +1507,26 @@ export expectation := <T>(
   mark_refuses_negation base, negation.reason if negation.kind is "refused"
   with_source(base, new Error()) as Expectation<T>
 
+export interface RawPlaywrightExpectationOptions
+  readonly timeout?: number
+  readonly resources?: readonly ResourceRef<any>[]
+  readonly targets?: readonly Target[]
+
 export raw_playwright_expectation := (
   description: string, run: RawPlaywrightExpectationBody,
-  options: { readonly timeout?: number } = {}
+  options: RawPlaywrightExpectationOptions = {}
 ): Expectation<unknown> =>
   unless description.trim()
     throw new Error "raw_playwright_expectation needs a description"
   timeout := options.timeout
   if timeout is not undefined and (not Number.isFinite(timeout) or timeout < 0)
     throw new Error "raw_playwright_expectation timeout needs a non-negative number"
+  resources := Object.freeze([...(options.resources ?? [])]) as readonly ResourceRef<unknown>[]
+  unless resources.every (ref) => ref?.family is "resource-ref"
+    throw new Error "raw_playwright_expectation resources need ResourceRef values"
+  targets := Object.freeze([...(options.targets ?? [])]) as readonly Target[]
+  unless targets.every (selected) => selected?.family is "target"
+    throw new Error "raw_playwright_expectation targets need Target values"
   result := (): MatchResult => ({ pass: false, detail: NO_EXECUTOR })
   test := (_action: () => Awaitable<unknown>): Awaitable<MatchResult> => result()
   contextual := (
@@ -1508,6 +1539,8 @@ export raw_playwright_expectation := (
     family: "expectation" as const
     expectation_kind: "raw" as const
     run
+    resources
+    targets
     timeout
     negation
     description

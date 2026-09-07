@@ -180,9 +180,25 @@ export type FilterOptions =
 export filtered := <C extends Cardinality>(
   base: Target<C>, options: FilterOptions
 ): Target<C> =>
-  for relative of [options.having, options.not_having]
+  unless base?.family is "target"
+    throw new Error "filtered base needs a Target"
+  prototype := Object.getPrototypeOf(options) if options and typeof options is "object"
+  unless options and typeof options is "object" and not Array.isArray(options) and
+      (prototype is Object.prototype or prototype is null)
+    throw new Error "filtered needs an options object"
+  supplied := options as any
+  for key of ["having", "not_having"]
+    relative := supplied[key]
+    if relative is not undefined and relative?.family is not "target"
+      throw new Error `filtered ${key}: needs a Target`
     if relative and relative.scope.kind is not "scenario-default"
       throw new Error "filtered having:/not_having: needs a relative target without its own scope"
+  if supplied.text_exactly is not undefined and typeof supplied.text_exactly is not "string"
+    throw new Error "filtered text_exactly: needs a string"
+  if supplied.text_containing is not undefined and typeof supplied.text_containing is not "string"
+    throw new Error "filtered text_containing: needs a string"
+  if supplied.text_matching is not undefined and not (supplied.text_matching instanceof RegExp)
+    throw new Error "filtered text_matching: needs a RegExp"
   text_modes := [
     options.text_exactly is not undefined
     options.text_containing is not undefined
@@ -204,9 +220,9 @@ export filtered := <C extends Cardinality>(
     text_description = `text_matching: ${options.text_matching.toString()}`
   unless has or has_not or has_text
     throw new Error "filtered needs having:, not_having:, or one explicit text condition"
-  parts := [`filtered ${base.description}`]
-  parts.push `having: ${options.having!.description}` if has
-  parts.push `not_having: ${options.not_having!.description}` if has_not
+  parts := [`filtered ${base.descriptor}`]
+  parts.push `having: ${options.having!.descriptor}` if has
+  parts.push `not_having: ${options.not_having!.descriptor}` if has_not
   parts.push text_description! if has_text
   target {
     kind: "filter", base: base.recipe, has, has_not, has_text
@@ -514,7 +530,11 @@ export have_value := (expected: string, where: InTarget): Expectation<string> =>
     { kind: "value", expected }
   )
 
-export have_count := (expected: number, where: { readonly "in": Target }): Expectation<number> =>
+export have_count := (
+  expected: number, where: { readonly "in": Target<"many"> }
+): Expectation<number> =>
+  unless where?.["in"]?.family is "target" and where["in"].cardinality is "many"
+    throw new Error "have_count needs a many target; declare the collection with many: true"
   target_state<number>(
     where["in"], "count", expected
     `have_count ${expected} in ${where["in"].description}`
@@ -680,6 +700,7 @@ export have_status := (
       held := runtime.get(where["in"]) as { status(): number }
       actual := held.status()
       { pass: raw_polarity(actual is expected, polarity), actual, expected }
+    resources: [where["in"]]
   )
 
 export have_json := (
@@ -696,6 +717,7 @@ export have_json := (
       # matchers with it, so a field can be asserted as any(Number) rather than as a value.
       matches := deep_equal actual, expected
       { pass: raw_polarity(matches, polarity), actual, expected }
+    resources: [where["in"]]
   )
 
 export have_filename := (
@@ -707,6 +729,7 @@ export have_filename := (
       held := runtime.get(where["in"]) as { suggestedFilename(): string }
       actual := held.suggestedFilename()
       { pass: raw_polarity(actual is expected, polarity), actual, expected }
+    resources: [where["in"]]
   )
 
 # ═══ Screenshots ═════════════════════════════════════════════════════════
@@ -776,4 +799,5 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
       return { pass: raw_polarity(true, polarity) } if difference.same
       { pass: raw_polarity(false, polarity),
         detail: `${difference.reason}; the baseline is ${baseline_path identity}` }
+    targets: options["in"] ? [options["in"]] : []
   )

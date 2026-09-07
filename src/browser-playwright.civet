@@ -11,7 +11,7 @@ import type {
   RuntimeMutationAction, ScopeRecipe, StateObservation, StreamObservation, Target,
   TargetRecipe, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
-import { browser_base_url, resolve_url_pattern } from "./browser-ir.civet"
+import { browser_base_url, resolve_url_pattern, scope_description } from "./browser-ir.civet"
 import type {
   Cleanup, CleanupMetadata, CleanupRegistration, Deadline, OperationBudget, AttemptScope,
   SharedAllocation,
@@ -21,7 +21,7 @@ import {
 } from "./execution.civet"
 import {
   BrowserDriverDiagnostic, BROWSER_DRIVER_CONTRACT_VERSION, browser_artifact_path,
-  browser_capture_matches, browser_query_matches,
+  browser_capture_matches, browser_query_matches, ensure_strict_one_cardinality,
   identify_browser_resource,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type AttemptArtifacts,
   type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
@@ -146,11 +146,16 @@ pattern_of := (pattern: TextPattern): { value: string | RegExp, exact: boolean }
 regex_escape := (value: string): string => value.replace /[.*+?^${}()|[\]\\]/g, "\\$&"
 
 exact_filter_regex := (value: string): RegExp =>
-  normalized := value.trim()
-  body := normalized
-    ? normalized.split(/\s+/).map(regex_escape).join("\\s+")
-    : ""
-  new RegExp `^\\s*(?:${body})\\s*$`
+  # Playwright normalizes string text by dropping zero-width spaces and soft hyphens before
+  # trimming and collapsing whitespace. `Locator.filter({ hasText: RegExp })` does not apply
+  # that normalization to a RegExp, so encode the same equivalence class explicitly.
+  normalized := value.replace(/[\u200B\u00AD]/g, "").trim().replace(/\s+/g, " ")
+  removable := "[\\u200B\\u00AD]*"
+  edge := "[\\s\\u200B\\u00AD]*"
+  gap := `${removable}\\s[\\s\\u200B\\u00AD]*`
+  words := normalized ? normalized.split(" ") : []
+  body := words.map((word) => [...word].map(regex_escape).join(removable)).join gap
+  new RegExp `^${edge}(?:${body})${edge}$`
 
 filter_text_of := (pattern: TextPattern): string | RegExp =>
   return exact_filter_regex pattern.value if pattern.kind is "exact"
@@ -559,18 +564,28 @@ attempt_driver := (
   base_for_ref := (ref: ResourceRef<unknown>): string | undefined =>
     native := registry.get ref
     base_for_native native
-  scope_for := (scope: ScopeRecipe): Scope =>
+  scope_for := async (scope: ScopeRecipe, budget: OperationBudget): Promise<Scope> =>
     return primary if scope.kind is "scenario-default"
     if scope.kind is "resource"
       held := registry.get scope.ref
       return held as Scope
-    parent := scope_for scope.parent
+    parent := await scope_for scope.parent, budget
     return locator_of(parent, scope.container) if scope.kind is "within"
-    locator_of(parent, scope.iframe).contentFrame()
+    boundary := locator_of parent, scope.iframe
+    description := scope_description scope
+    count := await with_budget_timeout boundary.count(), budget, => new BrowserDriverDiagnostic(
+      "browser-target-timeout", `frame boundary ${description} could not be measured in time`)
+    ensure_strict_one_cardinality description, count, true
+    tag := await with_budget_timeout boundary.evaluate((element) => element.tagName), budget,
+      => new BrowserDriverDiagnostic(
+        "browser-target-timeout", `frame boundary ${description} could not be inspected in time`)
+    unless String(tag).toLowerCase() is "iframe"
+      throw new BrowserDriverDiagnostic "browser-frame-boundary-not-frame",
+        `frame boundary ${description} matched a ${String(tag).toLowerCase()} element, not an iframe`
+    boundary.contentFrame()
   resolve := async (target: Target, budget: OperationBudget): Promise<ResolvedTarget> =>
     open "resolve a target"
-    native := locator_of scope_for(target.scope), target.recipe
-    void budget
+    native := locator_of await scope_for(target.scope, budget), target.recipe
     { target, native }
   act := async (
     command: AtomicCommand, operands: readonly ResolvedTarget[], budget: OperationBudget
@@ -650,7 +665,7 @@ attempt_driver := (
     scope := observation.scope
     query := observation.query
     if scope.kind is "target"
-      locator := locator_of scope_for(scope.target.scope), scope.target.recipe
+      locator := locator_of await scope_for(scope.target.scope, budget), scope.target.recipe
       return (await locator.isVisible()) as unknown as T if query.kind is "visible"
       wait := { timeout: delegated_timeout budget }
       return (await locator.textContent wait) as unknown as T if query.kind is "text"

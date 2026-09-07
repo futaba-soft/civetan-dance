@@ -354,6 +354,19 @@ export class BrowserDriverDiagnostic extends Error
     @name = "BrowserDriverDiagnostic"
     @code = code
 
+/** Shared strict-one verdicts keep fake and browser diagnostics on the same contract. */
+export ensure_strict_one_cardinality := (
+  description: string, count: number, boundary = false
+): void =>
+  subject := boundary ? `frame boundary ${description}` : `target ${description}`
+  if count is 0
+    throw new BrowserDriverDiagnostic "browser-target-no-match",
+      `${subject} matched no elements`
+  if count > 1
+    throw new BrowserDriverDiagnostic "browser-target-strictness",
+      `${subject} matched ${count} elements; expected exactly one`
+  return
+
 export create_resource_registry := (
   expected: readonly ExpectedResourceBinding[] = [], aliases: readonly ResourceAlias[] = []
 ): ResourceRegistry =>

@@ -58,6 +58,20 @@ import {
 # [x] route option snapshots preserve every own key without prototype assignment
 # [x] captures name the page/context that owns their event
 
+# Browser hardening review TDD list:
+# Contract
+# [x] scope boundaries retain structural display descriptors and render the complete outer path
+# [x] planning rejects empty and duplicate kind+label resource identities, but permits repeated IDs
+# Test list
+# [x] nested frame targets retain every frame and resource boundary in IR/JSON descriptions
+# [x] every resource reachable from visitors, actions, target/observation scopes, and expectations is checked
+# fake
+# [x] structured target/scope keys can script equal prose without collisions (browser-driver.spec.civet)
+# Playwright
+# [x] every frame boundary verifies exactly one iframe and rejects non-frame elements (spec-browser)
+# report・public docs
+# [x] resource targets include kind and complete scope prose in step records (browser-executor.spec.civet)
+
 describe "browser IR", ->
   context "a canonical URL pattern", ->
     it := subject ->
@@ -250,6 +264,7 @@ describe "browser IR", ->
         kind: "within"
         parent: { kind: "scenario-default" }
         container: result.nested.scope.container
+        descriptor: 'role "dialog" named "Settings"'
       }
       result.nested.scope.container.kind should eq "role"
       result.nested.scope.container.role should eq "dialog"
@@ -332,6 +347,36 @@ describe "browser IR", ->
         result.descended.cardinality should eq "many"
         result.descended.description should eq 'textbox "Card number" within frame "Payment"'
         result.rejected should throw_error Error, /strict-one/
+
+      it "retains every outer frame and resource boundary as structured descriptors", ->
+        receipt := resource_ref<unknown, "page"> "page", "receipt"
+        outer := within receipt, target(
+          { kind: "iframe", titled: text_pattern("Outer") }
+          { description: 'iframe titled: "Outer"' }
+        )
+        inner := within_frame outer, target(
+          { kind: "iframe", titled: text_pattern("Inner") }
+          { description: 'iframe titled: "Inner"' }
+        )
+        field := within_frame inner, target(
+          { kind: "role", role: "textbox", name: text_pattern("Field") }
+          { description: 'textbox "Field"' }
+        )
+
+        field.description should eq(
+          'textbox "Field" within frame "Inner" within frame "Outer" within page "receipt"'
+        )
+        field.scope should eq {
+          kind: "frame-element"
+          parent: {
+            kind: "frame-element"
+            parent: { kind: "resource", ref: receipt }
+            iframe: outer.recipe
+            descriptor: 'frame "Outer"'
+          }
+          iframe: inner.recipe
+          descriptor: 'frame "Inner"'
+        }
 
   context "actions", ->
     it := subject ->

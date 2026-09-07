@@ -3,13 +3,15 @@ import type {
   RuntimeMutationAction, ScopeRecipe, StateObservation, StreamObservation,
   Target, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
-import { capture_resource_kind, observation_query_key, scenario_default_page } from "./browser-ir.civet"
+import {
+  capture_resource_kind, observation_query_key, scenario_default_page, scope_description,
+} from "./browser-ir.civet"
 import {
   execution_if_any, is_execution_deadline_reached, type AttemptScope, type OperationBudget,
 } from "./execution.civet"
 import {
   BROWSER_DRIVER_CONTRACT_VERSION, BrowserDriverDiagnostic, browser_capture_matches,
-  browser_query_matches, identify_browser_resource,
+  browser_query_matches, ensure_strict_one_cardinality, identify_browser_resource,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
   type DriverAssertionResult, type RawRuntimeOptions, type ResolvedTarget, type ResourceRegistry,
@@ -50,7 +52,10 @@ export interface FakeBrowserScript
     | { readonly kind: "delay", readonly ms: number }
     | { readonly kind: "gate", readonly wait: Promise<void>, readonly started?: () => void }
     | { readonly kind: "hang" }
-  readonly target_counts?: Readonly<Record<string, number>>
+  readonly target_counts?: Readonly<Record<string, number>> |
+    ReadonlyMap<Target | ScopeRecipe, number>
+  /** `false` scripts a strict-one element that exists but is not an iframe. */
+  readonly frame_elements?: Readonly<Record<string, boolean>> | ReadonlyMap<ScopeRecipe, boolean>
   readonly assertions?: Readonly<Record<string, readonly DriverAssertionResult[]>>
   /**
    * Answer only once the budget is spent, the way a delegated assertion does.
@@ -59,10 +64,12 @@ export interface FakeBrowserScript
    * moment after the budget rather than exactly on it.
    */
   readonly assertions_take_their_budget?: boolean
-  readonly reads?: Readonly<Record<string, readonly unknown[]>>
+  readonly reads?: Readonly<Record<string, readonly unknown[]>> |
+    ReadonlyMap<object, readonly unknown[]>
   /** One entry per capture, so a spec can make two shots differ or agree. */
   readonly screenshots?: Readonly<Record<string, readonly (readonly number[])[]>>
-  readonly observers?: Readonly<Record<string, FakeObserverScript>>
+  readonly observers?: Readonly<Record<string, FakeObserverScript>> |
+    ReadonlyMap<object, FakeObserverScript>
   readonly captures?: Readonly<Record<string, FakeCaptureScript>>
   readonly dialogs?: Readonly<Record<string, FakeDialogScript>>
   readonly ancestor_observations?: readonly string[]
@@ -118,7 +125,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
   budgets: FakeBudgetEntry[] := []
   artifact_reasons: ("passed" | "failed" | "timed-out")[] := []
   assertion_positions := new Map<string, number>
-  read_positions := new Map<string, number>
+  read_positions := new Map<string | object, number>
   shots := new Map<string, number>
   next_id .= 0
   resource := (kind: ResourceKind): FakeResource =>
@@ -140,6 +147,29 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
         `fake browser has no scripted ${operation} result for ${JSON.stringify key}`
     positions.set key, at + 1
     values[at]
+  scripted_entry := <T>(
+    scripted: Readonly<Record<string, T>> | ReadonlyMap<object, T> | undefined,
+    identity: object, legacy_keys: readonly string[]
+  ): { readonly key: string | object, readonly value: T } | undefined =>
+    if scripted and typeof (scripted as ReadonlyMap<object, T>).get is "function"
+      value := (scripted as ReadonlyMap<object, T>).get identity
+      return { key: identity, value } if value is not undefined
+      return undefined
+    record := scripted as Readonly<Record<string, T>> | undefined
+    for key of legacy_keys
+      value := record?.[key]
+      return { key, value } if value is not undefined
+    undefined
+  take_entry := <T>(
+    entry: { readonly key: string | object, readonly value: readonly T[] } | undefined,
+    positions: Map<string | object, number>, shown: string, operation: string
+  ): T =>
+    at := entry ? positions.get(entry.key) ?? 0 : 0
+    unless entry and at < entry.value.length
+      throw new BrowserDriverDiagnostic "browser-fake-script-missing",
+        `fake browser has no scripted ${operation} result for ${JSON.stringify shown}`
+    positions.set entry.key, at + 1
+    entry.value[at]
   assertion_description := (assertion: DriverAssertion): string =>
     return assertion.kind if assertion.kind is "visible" or assertion.kind is "hidden"
     if assertion.kind is "text"
@@ -276,15 +306,18 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             throw new AggregateError [error, cleanup_error],
               "fake browser attempt allocation and cleanup failed"
           throw error
-        ensure_target_cardinality := (resolved: ResolvedTarget): void =>
+        scripted_value := <T>(source: Readonly<Record<string, T>> | ReadonlyMap<object, T> | undefined,
+                              identity: object, description: string): T | undefined =>
+          if source and typeof (source as ReadonlyMap<object, T>).get is "function"
+            return (source as ReadonlyMap<object, T>).get identity
+          ;(source as Readonly<Record<string, T>> | undefined)?.[description]
+        target_count := (identity: Target | ScopeRecipe, description: string): number =>
+          scripted_value(script.target_counts, identity, description) ?? 1
+        ensure_target_cardinality := (resolved: ResolvedTarget, allow_absence = false): void =>
           target := resolved.target
-          count := script.target_counts?.[target.description] ?? 1
-          if target.cardinality is "strict-one" and count is 0
-            throw new BrowserDriverDiagnostic "browser-target-no-match",
-              `target ${target.description} matched no elements`
-          if target.cardinality is "strict-one" and count > 1
-            throw new BrowserDriverDiagnostic "browser-target-strictness",
-              `target ${target.description} matched ${count} elements; expected exactly one`
+          count := target_count target, target.description
+          if target.cardinality is "strict-one" and not (allow_absence and count is 0)
+            ensure_strict_one_cardinality target.description, count
           return
         ensure_target_scope := (scope: ScopeRecipe): string =>
           if scope.kind is "scenario-default"
@@ -293,7 +326,16 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           if scope.kind is "resource"
             registry.get scope.ref
             return scope.ref.label
-          ensure_target_scope scope.parent
+          owner := ensure_target_scope scope.parent
+          if scope.kind is "frame-element"
+            description := scope_description scope
+            count := target_count scope, description
+            ensure_strict_one_cardinality description, count, true
+            is_frame := scripted_value script.frame_elements, scope, description
+            if is_frame is false
+              throw new BrowserDriverDiagnostic "browser-frame-boundary-not-frame",
+                `frame boundary ${description} matched an element that is not an iframe`
+          owner
         attempt_driver: BrowserAttemptDriver := {
           resolve: async (target: Target, budget: OperationBudget): Promise<ResolvedTarget> =>
             ensure_attempt_open "resolve target"
@@ -330,7 +372,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
                          budget: OperationBudget): Promise<DriverAssertionResult> =>
             ensure_attempt_open "assert"
             remember_budget "assert", budget
-            ensure_target_cardinality subject as ResolvedTarget if "target" in subject
+            if "target" in subject
+              visibility := assertion.kind is "visible" or assertion.kind is "hidden"
+              ensure_target_cardinality subject as ResolvedTarget, visibility
             description := assertion_description assertion
             transcript.push { op: "assert", assertion: description, polarity }
             answer := take script.assertions, assertion_positions, assertion.kind, "assertion"
@@ -342,10 +386,19 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           read: async <T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T> =>
             ensure_attempt_open "read state"
             remember_budget "read", budget
+            observed_scope := observation.scope
+            if observed_scope.kind is "target"
+              ensure_target_scope observed_scope.target.scope
+              ensure_target_cardinality(
+                { target: observed_scope.target, native: undefined },
+                observation.query.kind is "visible"
+              )
+            else
+              registry.get observed_scope.ref
             transcript.push { op: "read", observation: observation.description }
             query_key := observation_query_key observation.query
-            key := script.reads?.[query_key] ? query_key : observation.description
-            take(script.reads, read_positions, key, "read") as T
+            entry := scripted_entry script.reads, observation, [query_key, observation.description]
+            take_entry(entry, read_positions, observation.description, "read") as T
           screenshot: async (
             selected: ResolvedTarget | undefined, budget: OperationBudget
           ): Promise<Uint8Array> =>
@@ -368,7 +421,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             remember_budget "arm", budget
             description := observation.description
             query_key := observation_query_key observation.query
-            scripted := script.observers?.[query_key] ?? script.observers?.[description]
+            scripted := scripted_entry(
+              script.observers, observation, [query_key, description]
+            )?.value
             unless scripted
               throw new BrowserDriverDiagnostic "browser-fake-script-missing",
                 `fake browser has no scripted observer result for ${JSON.stringify description}`

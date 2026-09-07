@@ -2,7 +2,7 @@ import { describe, context, subject, should, eq, be, include } from "#civetan"
 import {
   atomic_action, capture_action, event_observation, from_binding_window, resource_ref,
   runtime_mutation_action, state_observation, stream_observation, target, text_pattern,
-  url_pattern, url_string_pattern, within,
+  url_pattern, url_string_pattern, within, within_frame,
 } from "../dist/browser-ir.js"
 import { create_case_execution, create_run_scope } from "../dist/execution.js"
 import { visitor_plan } from "../dist/browser-ir.js"
@@ -1025,6 +1025,10 @@ describe "browser driver lifecycle", ->
       result.artifactReasons should eq ["passed"]
 
 describe "scripted fake browser driver", ->
+  # Review hardening TDD list:
+  # [x] fake validates each frame boundary's zero/multiple/non-frame cases
+  # [x] fake state reads validate target scope and strict-one cardinality
+  # [x] fake scripts accept descriptor-identity/structured-scope keys as well as legacy prose keys
   context "query-keyed scripts", ->
     it := subject async ->
       fake := create_fake_browser_driver {
@@ -1061,6 +1065,50 @@ describe "scripted fake browser driver", ->
       result should eq {
         title: "Saved", count: 3, request: "POST /save", console: ["error: failed"]
       }
+
+    context "descriptor-identity scripts", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        first_target := target { kind: "css", selector: "[data-first]" }
+        second_target := target { kind: "css", selector: "[data-second]" }
+        first_read := state_observation<string>(first_target, { kind: "text" }, "same prose")
+        second_read := state_observation<string>(second_target, { kind: "text" }, "same prose")
+        first_event := event_observation<string>(visitor.page, { kind: "request" }, "same event")
+        second_event := event_observation<string>(visitor.page, { kind: "request" }, "same event")
+        fake := create_fake_browser_driver {
+          reads: new Map<any, readonly unknown[]> [
+            [first_read, ["first"]]
+            [second_read, ["second"]]
+          ]
+          observers: new Map<any, any> [
+            [first_event, { value: "first event", fire: "wait" }]
+            [second_event, { value: "second event", fire: "wait" }]
+          ]
+        }
+        execution := create_case_execution 500
+        run := await fake.start_run {}, execution.run, execution.deadline.budget()
+        completion := await execution.run_attempt { ordinal: 8, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          first_armed := await allocation.driver.arm first_event, allocation.registry,
+            scope.deadline.budget()
+          second_armed := await allocation.driver.arm second_event, allocation.registry,
+            scope.deadline.budget()
+          result := {
+            first: await allocation.driver.read first_read, scope.deadline.budget()
+            second: await allocation.driver.read second_read, scope.deadline.budget()
+            first_event: await first_armed.wait scope.deadline.budget()
+            second_event: await second_armed.wait scope.deadline.budget()
+          }
+          allocation.settled "passed"
+          result
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "distinguishes descriptors even when all human-facing keys collide", (result: any) ->
+        result should eq {
+          first: "first", second: "second",
+          first_event: "first event", second_event: "second event"
+        }
 
     context "multiple matching emissions", ->
       it := subject async ->
@@ -1332,6 +1380,119 @@ describe "scripted fake browser driver", ->
       result.no_match.code should eq "browser-target-no-match"
       result.too_many.code should eq "browser-target-strictness"
       result.too_many.message should include "matched 2 elements"
+
+    context "during state reads", ->
+      it := subject async ->
+        missing := target { kind: "role", role: "button", name: text_pattern("Missing") }
+        popup := resource_ref<object, "page"> "page", "unbound popup"
+        inside := within popup,
+          target({ kind: "role", role: "button", name: text_pattern("Inside") })
+        missing_state := state_observation<string>(
+          missing, { kind: "value" }, "missing value"
+        )
+        inside_state := state_observation<boolean>(
+          inside, { kind: "visible" }, "inside visibility"
+        )
+        fake := create_fake_browser_driver {
+          target_counts: new Map<any, number> [[missing, 0]]
+          reads: { "missing value": ["unused"], "inside visibility": [true] }
+        }
+        execution := create_case_execution 500
+        run := await fake.start_run {}, execution.run, execution.deadline.budget()
+        visitor := visitor_plan "Alice"
+        completion := await execution.run_attempt { ordinal: 7, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          read_error := async (observation: any) ->
+            try
+              await allocation.driver.read observation, scope.deadline.budget()
+              undefined
+            catch error
+              error as BrowserDriverDiagnostic
+          result := {
+            missing: await read_error missing_state
+            unbound: await read_error inside_state
+          }
+          allocation.settled "passed"
+          result
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "validates the target scope and strict-one cardinality before returning a value", (result: any) ->
+        result.missing.code should eq "browser-target-no-match"
+        result.unbound.code should eq "browser-resource-unbound"
+        result.unbound.message should include "unbound popup"
+
+    context "visibility absence", ->
+      it := subject async ->
+        missing := target { kind: "role", role: "button", name: text_pattern("Missing") }
+        visible := state_observation<boolean>(missing, { kind: "visible" }, "missing visibility")
+        fake := create_fake_browser_driver {
+          target_counts: new Map<any, number> [[missing, 0]]
+          assertions: { hidden: [{ pass: true }] }
+          reads: new Map<any, readonly unknown[]> [[visible, [false]]]
+        }
+        execution := create_case_execution 500
+        run := await fake.start_run {}, execution.run, execution.deadline.budget()
+        visitor := visitor_plan "Alice"
+        completion := await execution.run_attempt { ordinal: 9, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          resolved := await allocation.driver.resolve missing, scope.deadline.budget()
+          hidden := await allocation.driver.assert(
+            { kind: "hidden" }, resolved, "positive", scope.deadline.budget()
+          )
+          read := await allocation.driver.read visible, scope.deadline.budget()
+          allocation.settled "passed"
+          { hidden, read }
+        await execution.run.close()
+        completion
+
+      it "treats zero matches as hidden for delegated and continuous visibility", (completion: any) ->
+        throw completion.outcome.reason if completion.outcome.reason
+        completion.outcome.value should eq { hidden: { pass: true }, read: false }
+
+    context "at frame boundaries", ->
+      it := subject async ->
+        frame := (name: string) -> target {
+          kind: "iframe", titled: text_pattern(name)
+        }, description: `iframe titled: ${JSON.stringify name}`
+        child := target { kind: "role", role: "button" }, description: "button"
+        missing := within_frame frame("Missing"), child
+        duplicate := within_frame frame("Duplicate"), child
+        not_frame := within_frame frame("Not frame"), child
+        fake := create_fake_browser_driver {
+          target_counts: new Map<any, number> [
+            [missing.scope, 0]
+            [duplicate.scope, 2]
+          ]
+          frame_elements: new Map<any, boolean> [[not_frame.scope, false]]
+        }
+        execution := create_case_execution 500
+        run := await fake.start_run {}, execution.run, execution.deadline.budget()
+        visitor := visitor_plan "Alice"
+        completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          resolve_error := async (selected: any) ->
+            try
+              await allocation.driver.resolve selected, scope.deadline.budget()
+              undefined
+            catch error
+              error as BrowserDriverDiagnostic
+          result := {
+            missing: await resolve_error(missing)
+            duplicate: await resolve_error(duplicate)
+            not_frame: await resolve_error(not_frame)
+          }
+          allocation.settled "passed"
+          result
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "measures every frame scope with identity-keyed scripts", (result: any) ->
+        result.missing.code should eq "browser-target-no-match"
+        result.missing.message should include "frame boundary"
+        result.duplicate.code should eq "browser-target-strictness"
+        result.duplicate.message should include "frame boundary"
+        result.not_frame.code should eq "browser-frame-boundary-not-frame"
 
 # Playwright-boundary regression list (found by porting a real suite):
 # [x] an unlimited case budget reaches Playwright as unlimited, not as its own default

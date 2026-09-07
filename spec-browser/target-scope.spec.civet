@@ -1,8 +1,12 @@
 # Real-browser proof that target composition crosses the same boundaries its prose names.
-import { after_all, context, describe, given, should, subject } from "#civetan"
+import { after_all, context, describe, eq, given, include, MATCH_WITH_CONTEXT, should, subject } from "#civetan"
 import { createServer } from "node:http"
 import { register_browser_driver } from "../dist/browser-composition.js"
 import { create_playwright_driver } from "../dist/browser-playwright.js"
+import {
+  expectation, from_binding_window, predicate, raw_playwright_expectation, stream_observation,
+} from "../dist/browser-ir.js"
+import { current_execution } from "../dist/execution.js"
 import type { Frame, Page } from "playwright"
 import {
   browse, button, by_css, capture_popup, click, fill, filtered, frame_ref, have_value, iframe,
@@ -24,8 +28,13 @@ server := createServer (request, response) ->
       <button data-owner onclick="out.textContent = 'picked ' + this.textContent">Alice</button>
       <button data-spaced onclick="out.textContent = 'picked spaced'">Alice   Smith</button>
       <button data-spaced onclick="out.textContent = 'wrong spaced'">Alice Smith Cooper</button>
+      <button data-zero-width>Alice&#x200B;Smith</button>
+      <button data-soft-hyphen>Alice&shy;Smith</button>
       <button onclick="window.open('/receipt')">Receipt</button>
       <iframe title="Payment" src="/payment"></iframe>
+      <iframe title="Duplicate" src="/payment"></iframe>
+      <iframe title="Duplicate" src="/payment"></iframe>
+      <div data-not-frame></div>
       <p id="out"></p>
     """
     return
@@ -74,6 +83,20 @@ describe "target scope reachability in Playwright", ->
 
       it should show text exactly: "picked spaced"
 
+    context "with characters Playwright removes during text normalization", ->
+      zero_width := filtered by_css("[data-zero-width]"), text_exactly: "AliceSmith"
+      soft_hyphen := filtered by_css("[data-soft-hyphen]"), text_exactly: "AliceSmith"
+      it := subject -> visitor().does visit "/"
+
+      it should raw_playwright_expectation "matches Playwright's exact text normalization", async (runtime) ->
+        page := runtime.page as Page
+        direct := await page.getByText("AliceSmith", { exact: true }).count()
+        filtered_counts := await Promise.all [zero_width, soft_hyphen].map async (selected) ->
+          resolved := await runtime.resolve selected
+          await (resolved.native as any).count()
+        pass := direct is 2 and filtered_counts.every((count) -> count is 1)
+        { pass, detail: `direct=${direct}, filtered=${JSON.stringify filtered_counts}` }
+
   context "a captured popup used as a target scope", ->
     receipt := page_ref "receipt"
     printed := within receipt, text(exactly: "Printed")
@@ -84,6 +107,26 @@ describe "target scope reachability in Playwright", ->
 
     it should show printed
 
+  context "an absence stream whose page is never bound", ->
+    missing := page_ref "unbound receipt"
+    observed := stream_observation<any[]>(
+      missing, { kind: "page-error" }, "errors on unbound receipt",
+      from_binding_window(missing, { kind: "scenario-complete" })
+    )
+    expected := expectation(
+      observed, predicate<any[]>("none", (values) -> values.length is 0),
+      description: "no errors on unbound receipt"
+    )
+    it := subject async ->
+      execution := current_execution "run the unbound Playwright regression"
+      await expected[MATCH_WITH_CONTEXT]((-> visitor().does visit "/"),
+        { polarity: "positive", execution })
+
+    it "fails as unbound instead of freezing an empty stream as success", (result) ->
+      result.pass should eq false
+      result.detail should include "unbound receipt"
+      result.detail should include "not bound"
+
   context "a target across an iframe boundary", ->
     card_number := within_frame iframe(titled: "Payment"), textbox "Card number"
     it := subject -> visitor().does
@@ -91,6 +134,39 @@ describe "target scope reachability in Playwright", ->
       fill "4111 1111 1111 1111", in: card_number
 
     it should have_value "4111 1111 1111 1111", in: card_number
+
+  context "a duplicated iframe boundary used by a count-style query", ->
+    inside_duplicate := within_frame iframe(titled: "Duplicate"), button "Inside"
+    it := subject -> visitor().does visit "/"
+
+    it should raw_playwright_expectation "rejects the duplicated frame boundary", async (runtime) ->
+      try
+        await runtime.resolve inside_duplicate
+        { pass: false, detail: "duplicate iframe boundary was not measured" }
+      catch error
+        { pass: (error as any).code is "browser-target-strictness" }
+
+  context "a missing iframe boundary used by a count-style query", ->
+    inside_missing := within_frame iframe(titled: "Missing"), button "Inside"
+    it := subject -> visitor().does visit "/"
+
+    it should raw_playwright_expectation "reports the missing frame boundary separately", async (runtime) ->
+      try
+        await runtime.resolve inside_missing
+        { pass: false, detail: "missing iframe boundary was not measured" }
+      catch error
+        { pass: (error as any).code is "browser-target-no-match" }
+
+  context "a non-iframe element used as a frame boundary", ->
+    inside_div := within_frame by_css("[data-not-frame]"), button "Inside"
+    it := subject -> visitor().does visit "/"
+
+    it should raw_playwright_expectation "reports that the boundary is not an iframe", async (runtime) ->
+      try
+        await runtime.resolve inside_div
+        { pass: false, detail: "non-iframe boundary was accepted" }
+      catch error
+        { pass: (error as any).code is "browser-frame-boundary-not-frame" }
 
   context "a native frame bound at the raw boundary", ->
     payment := frame_ref "raw payment"
