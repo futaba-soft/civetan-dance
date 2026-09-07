@@ -664,6 +664,7 @@ describe "fake capture resource kinds", ->
         allocation.settled "passed"
         values
       await execution.run.close()
+      throw completion.outcome.reason if completion.outcome.status is "rejected"
       (completion.outcome as any).value
 
     it "returns one immutable value instead of advancing a cursor", (values: number[]) ->
@@ -1214,6 +1215,118 @@ describe "scripted fake browser driver", ->
   # [x] fake validates each frame boundary's zero/multiple/non-frame cases
   # [x] fake state reads validate target scope and strict-one cardinality
   # [x] fake scripts accept descriptor-identity/structured-scope keys as well as legacy prose keys
+  context "every contract-v5 atomic command", ->
+    it := subject async ->
+      source := target { kind: "css", selector: "#source" }
+      destination := target { kind: "css", selector: "#destination" }
+      commands := [
+        { kind: "visit", url: url_string_pattern("https://example.test/actions") }
+        { kind: "go-back" }
+        { kind: "go-forward" }
+        { kind: "reload" }
+        { kind: "click", target: source, mouse_button: "right" }
+        { kind: "check", target: source }
+        { kind: "uncheck", target: source }
+        { kind: "hover", target: source }
+        { kind: "fill", target: source, value: "Alice" }
+        { kind: "select", target: source, values: ["admin"] }
+        { kind: "press", target: source, key: "Enter" }
+        { kind: "upload", target: source, files: ["avatar.png"] }
+        { kind: "drag", from: source, to: destination }
+      ] as any[]
+      fake := create_fake_browser_driver {
+        target_counts: { [source.description]: 1, [destination.description]: 1 }
+      }
+      execution := create_case_execution 500
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 116, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        first := await allocation.driver.resolve source, scope.deadline.budget()
+        second := await allocation.driver.resolve destination, scope.deadline.budget()
+        for command of commands
+          operands := command.kind is "drag" ? [first, second] :
+            command.target ? [first] : []
+          await allocation.driver.act command, operands, scope.deadline.budget()
+        allocation.settled "passed"
+      await execution.run.close()
+      throw completion.outcome.reason if completion.outcome.status is "rejected"
+      fake.transcript.filter((entry: any) -> entry.op is "act").map((entry: any) -> entry.action)
+
+    it "accepts every closed command variant", (actions: string[]) ->
+      actions should eq [
+        "visit", "go-back", "go-forward", "reload", "click", "check", "uncheck", "hover",
+        "fill", "select", "press", "upload", "drag"
+      ]
+
+  context "every contract-v5 mutation and delegated assertion", ->
+    it := subject async ->
+      selected := target { kind: "css", selector: "#subject" }
+      fake := create_fake_browser_driver {
+        target_counts: { [selected.description]: 1 }
+        assertions: {
+          visible: [{ pass: true }], hidden: [{ pass: true }], text: [{ pass: true }]
+          value: [{ pass: true }], count: [{ pass: true }], url: [{ pass: true }]
+          title: [{ pass: true }], checked: [{ pass: true }], enabled: [{ pass: true }]
+          "aria-snapshot": [{ pass: true }]
+        }
+      }
+      execution := create_case_execution 500
+      run := await fake.start_run {}, execution.run, execution.deadline.budget()
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 118, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        resolved := await allocation.driver.resolve selected, scope.deadline.budget()
+        mutations := [
+          runtime_mutation_action { kind: "route", pattern: {
+            kind: "matching-glob", value: "**/api/**"
+          }, outcome: { kind: "abort" } }
+          runtime_mutation_action { kind: "permissions", permissions: ["geolocation"] }
+          runtime_mutation_action { kind: "connectivity", offline: true }
+          runtime_mutation_action { kind: "connectivity", offline: false }
+          runtime_mutation_action { kind: "clock", operation: "freeze", time: "2030-01-01" }
+          runtime_mutation_action { kind: "clock", operation: "advance", milliseconds: 10 }
+          runtime_mutation_action { kind: "clock", operation: "resume" }
+        ]
+        for mutation of mutations
+          await allocation.driver.mutate mutation, scope.deadline.budget()
+        assertions := [
+          { kind: "visible" }
+          { kind: "hidden" }
+          { kind: "text", expected: text_pattern("Alice") }
+          { kind: "value", expected: "Alice" }
+          { kind: "count", expected: 1 }
+          { kind: "url", expected: url_pattern("https://example.test/") }
+          { kind: "title", expected: "Title" }
+          { kind: "checked", expected: true }
+          { kind: "enabled", expected: true }
+          { kind: "aria-snapshot", expected: "- button Alice" }
+        ] as any[]
+        for assertion of assertions
+          subject_: any .= resolved
+          subject_ = visitor.page if assertion.kind is "url" or assertion.kind is "title"
+          await allocation.driver.assert assertion, subject_, "positive", scope.deadline.budget()
+        allocation.settled "passed"
+      await execution.run.close()
+      throw completion.outcome.reason if completion.outcome.status is "rejected"
+      {
+        mutations: fake.transcript.filter((entry: any) -> entry.op is "mutate")
+          .map((entry: any) -> `${entry.action}:${entry.detail}`)
+        assertions: fake.transcript.filter((entry: any) -> entry.op is "assert")
+          .map((entry: any) -> entry.assertion)
+      }
+
+    it "keeps every closed variant in the fake contract", (result: any) ->
+      result.mutations should eq [
+        "route:matching-glob:abort", "permissions:grant", "connectivity:offline",
+        "connectivity:online", "clock:freeze", "clock:advance", "clock:resume"
+      ]
+      result.assertions should eq [
+        "visible", "hidden", 'text "Alice"', "value Alice", "count 1",
+        "url https://example.test/", "title Title", "checked true", "enabled true",
+        'aria-snapshot "- button Alice"'
+      ]
+
   context "query-keyed scripts", ->
     it := subject async ->
       fake := create_fake_browser_driver {
@@ -1321,6 +1434,67 @@ describe "scripted fake browser driver", ->
 
       it "resolves an event with the first match and freezes every collected stream item", (result: any) ->
         result should eq { value: "first", frozen: ["one", "two"] }
+
+    # Contract-v5 event-query audit:
+    # [x] fake delivers websocket, worker, page-error, and dialog events
+    # [x] fake freezes every websocket frame in source order
+    # Playwright runs the websocket/worker/frame half of this same list in s9b.spec.civet.
+    context "the less common event-query variants", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice", base_url: "https://example.test"
+        websocket := event_observation<any>(visitor.page,
+          { kind: "websocket", url: url_pattern("/socket") }, "socket opened")
+        worker := event_observation<any>(visitor.page, { kind: "worker" }, "worker opened")
+        page_error := event_observation<any>(visitor.page, { kind: "page-error" }, "page failed")
+        dialog := event_observation<any>(visitor.page, { kind: "dialog" }, "dialog opened")
+        frames := stream_observation<any[]>(visitor.page,
+          { kind: "websocket-frame" }, "socket frames")
+        fake := create_fake_browser_driver {
+          observers: new Map<any, any> [
+            [websocket, { value: { url: -> "https://example.test/socket" }, fire: "wait" }]
+            [worker, { value: { url: -> "blob:worker" }, fire: "wait" }]
+            [page_error, { value: new Error("boom"), fire: "wait" }]
+            [dialog, { value: { message: -> "continue?" }, fire: "wait" }]
+            [frames, { value: [], values: ["one", "two"], fire: "freeze" }]
+          ]
+        }
+        execution := create_case_execution 500
+        run := await fake.start_run {}, execution.run, execution.deadline.budget()
+        completion := await execution.run_attempt { ordinal: 117, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          arm := async (observation: any) ->
+            allocation.driver.arm observation, allocation.registry, scope.deadline.budget()
+          opened := await arm websocket
+          worked := await arm worker
+          failed := await arm page_error
+          prompted := await arm dialog
+          received := await arm frames
+          websocket_value := await opened.wait(scope.deadline.budget()) as any
+          worker_value := await worked.wait(scope.deadline.budget()) as any
+          error_value := await failed.wait(scope.deadline.budget()) as any
+          dialog_value := await prompted.wait(scope.deadline.budget()) as any
+          result := {
+            websocket: websocket_value.url()
+            worker: worker_value.url()
+            error: error_value.message
+            dialog: dialog_value.message()
+            frames: await received.freeze()
+          }
+          await Promise.all [opened.dispose(), worked.dispose(), failed.dispose(), prompted.dispose(),
+            received.dispose()]
+          allocation.settled "passed"
+          result
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "keeps every closed event-query branch observable", (result: any) ->
+        result should eq {
+          websocket: "https://example.test/socket"
+          worker: "blob:worker"
+          error: "boom"
+          dialog: "continue?"
+          frames: ["one", "two"]
+        }
 
     context "with values that do not all satisfy the query", ->
       it := subject async ->
@@ -1743,7 +1917,6 @@ describe "what the Playwright boundary hands over", ->
         await allocation.driver.screenshot selected, scope.deadline.budget(), options
         allocation.settled "passed"
       await execution.run.close()
-      throw completion.outcome.reason if completion.outcome.status is "rejected"
       calls
 
     it "maps all four options to page and locator screenshot calls", (calls: any[]) ->
@@ -1794,6 +1967,38 @@ describe "what the Playwright boundary hands over", ->
       out.result.pass should eq false
       out.result.detail should include 'Expected string: "face 3"'
       out.result.detail should include 'Received string: "face 2"'
+
+  context "an ARIA snapshot outside the Playwright Test runner", ->
+    it := subject async ->
+      calls .= 0
+      expect := -> throw new Error "Playwright Test expect must not be used"
+      run := create_playwright_run_driver minimal_browser(), expect as any, { trace: "off" }
+      execution := create_case_execution 1_000
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 115, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        locator := { ariaSnapshot: async (_options: any) -> calls += 1; '- textbox "Name": Alice' }
+        expected := '- textbox "Name": Alice'
+        positive := await allocation.driver.assert(
+          { kind: "aria-snapshot", expected }, { native: locator } as any,
+          "positive", scope.deadline.budget()
+        )
+        complement := await allocation.driver.assert(
+          { kind: "aria-snapshot", expected }, { native: locator } as any,
+          "complement", scope.deadline.budget()
+        )
+        allocation.settled "passed"
+        { calls, positive, complement }
+      await execution.run.close()
+      throw completion.outcome.reason if completion.outcome.status is "rejected"
+      (completion.outcome as any).value
+
+    it "measures directly and preserves complement polarity", (out: any) ->
+      out.calls should eq 2
+      out.positive should eq { pass: true, actual: '- textbox "Name": Alice' }
+      out.complement.pass should eq false
+      out.complement.actual should eq '- textbox "Name": Alice'
+      out.complement.detail should include "expected ARIA snapshot"
 
   context "when a dialog response ignores its operation budget", ->
     it := subject async ->

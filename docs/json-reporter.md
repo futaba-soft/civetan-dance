@@ -108,8 +108,8 @@ The internal evidence sink enforces role placement before an attachment reaches 
 `failure` are written below that root. This hardening does not increment schema 9 because the
 serialized `BrowserAttachment` shape and meaning are unchanged.
 
-S7 does not increment the event schema: `role` and `name` are optional fields inside the already
-additive `failure.browser` payload, which schema-9 consumers are explicitly allowed to ignore.
+Adding `role` and `name` did not increment the event schema: they are optional fields inside the
+already additive `failure.browser` payload, which schema-9 consumers are explicitly allowed to ignore.
 Role-less schema-9 attachments remain valid, so no existing event changes meaning merely by being
 read under this contract.
 

@@ -6,10 +6,9 @@
 # passed over an element that appeared inside it. Nothing in the real suite asked for the
 # interval, which is why it survived.
 import { context, describe, MATCH_WITH_CONTEXT, should, subject, eq, include } from "#civetan"
-import { register_browser_driver } from "../dist/browser-composition.js"
-import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
 import { current_execution } from "../dist/execution.js"
-import { browse, by_css, remain_hidden, visit } from "../dist/browser-vocabulary.js"
+import { browse, by_css, remain_hidden, visit } from "civetan-dance/browser"
 
 register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
 

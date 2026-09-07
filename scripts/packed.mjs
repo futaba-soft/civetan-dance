@@ -10,7 +10,7 @@
 // and a build that rewrote dist underneath a running test would be its own kind of wrong.
 // CI runs it separately, and so can you: `npm run test:packed`.
 import { execFileSync } from "node:child_process"
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
@@ -50,6 +50,9 @@ try {
     ["pack", "--ignore-scripts", "--json", "--pack-destination", work], { cwd: ROOT }))[0].filename
   const tarball = join(work, named)
 
+  const dryRun = JSON.parse(run("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"],
+    { cwd: ROOT }))[0].files.map((entry) => `package/${entry.path}`).sort()
+
   const consumer = join(work, "consumer")
   mkdirSync(join(consumer, "spec"), { recursive: true })
   const put = (path, text) => writeFileSync(join(consumer, path), text)
@@ -60,6 +63,11 @@ try {
 
   console.log("\n  what ships")
   const listed = run("tar", ["tzf", tarball]).split("\n").filter(Boolean)
+  asked("npm pack --dry-run names the exact tarball contents", () => {
+    const packed = listed.filter((entry) => entry !== "package/").sort()
+    return packed.join("\n") === dryRun.join("\n")
+      || `dry-run-only: ${dryRun.filter((entry) => !packed.includes(entry))}; tar-only: ${packed.filter((entry) => !dryRun.includes(entry))}`
+  })
   asked("the README's linked guides ship", () => {
     const guides = ["docs/cli.md", "docs/execution.md", "docs/writing-specs.md"]
     const missing = guides.filter((f) => !listed.includes(`package/${f}`))
@@ -69,6 +77,13 @@ try {
   // that holds them is the kind of mistake only the tarball can show.
   asked("the notices for what dist/vendor holds ship", () =>
     listed.includes("package/THIRD_PARTY_NOTICES.md") || "THIRD_PARTY_NOTICES.md is missing")
+  asked("the notice names every shipped vendored implementation", () => {
+    const vendored = listed.filter((entry) => entry.startsWith("package/dist/vendor/"))
+      .map((entry) => entry.slice("package/".length))
+    const notice = readFileSync(join(installed, "THIRD_PARTY_NOTICES.md"), "utf8")
+    const unnamed = vendored.filter((entry) => !notice.includes(entry))
+    return unnamed.length === 0 || `not named: ${unnamed}`
+  })
   asked("no Civet source", () =>
     listed.every((f) => !f.endsWith(".civet")) || `shipped: ${listed.filter((f) => f.endsWith(".civet"))}`)
   asked("no src directory", () =>
@@ -177,8 +192,25 @@ try {
   // whatever npm hands out today.
   const { devDependencies } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"))
   run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock", "-D",
-    `typescript@${devDependencies.typescript}`, `playwright@${devDependencies.playwright}`,
-    `@types/node@${devDependencies["@types/node"]}`], { cwd: consumer })
+    `typescript@${devDependencies.typescript}`, `@types/node@${devDependencies["@types/node"]}`],
+    { cwd: consumer })
+  put("root-only.ts",
+    'import { subject, should, eq, type Subject } from "civetan-dance"\n'
+    + 'const value: Subject<number> = subject(() => 2)\nshould(value, eq(2))\n')
+  put("tsconfig.root-only.json", JSON.stringify({
+    compilerOptions: {
+      strict: true, target: "ES2023", module: "preserve", moduleResolution: "bundler",
+      noEmit: true, skipLibCheck: false, lib: ["ES2023"], types: ["node"],
+    },
+    files: ["root-only.ts"],
+  }, null, 2) + "\n")
+  asked("the root entry typechecks without playwright installed", () => {
+    if (existsSync(join(consumer, "node_modules/playwright"))) return "npm installed the optional peer"
+    run(join(consumer, "node_modules/.bin/tsc"), ["-p", "tsconfig.root-only.json"], { cwd: consumer })
+    return true
+  })
+  run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock", "-D",
+    `playwright@${devDependencies.playwright}`], { cwd: consumer })
   put("tsconfig.json", JSON.stringify({
     compilerOptions: {
       strict: true, target: "ES2023", module: "preserve", moduleResolution: "bundler",

@@ -2,14 +2,38 @@
 // these down, and until these were exported the only way to say it was surgery on Visitor.
 import {
   browse,
+  by_label,
   by_role,
+  by_test_id,
   button,
   advance_time,
+  be_checked,
+  be_enabled,
   capture_download,
   capture_popup,
+  capture_response,
+  check,
+  checkbox,
   click,
+  combobox,
   create_playwright_driver,
+  drag,
+  fill,
+  go_back,
+  go_forward,
+  go_offline,
+  go_online,
+  have_count,
+  have_filename,
+  have_json,
+  have_status,
+  have_text,
+  have_title,
+  have_url,
+  have_value,
+  hover,
   register_browser_driver,
+  reload,
   route,
   freeze_time,
   filtered,
@@ -28,16 +52,22 @@ import {
   page_ref,
   request_ref,
   resume_time,
+  searchbox,
+  select,
   send_request,
   show,
   textbox,
+  uncheck,
+  upload,
   visit,
   visitor_context,
+  wait,
   websocket_ref,
   worker_ref,
   within,
   within_frame,
   within_time,
+  press,
   type Action,
   type Expectation,
   type Scenario,
@@ -97,6 +127,17 @@ void frameField;
 void descendedField;
 void rows;
 const steps: Action[] = [visit('/profile'), click(save)];
+const docsActions: Action[] = [
+  visit('/dashboard'), click(button('Next')), check(checkbox('Subscribe')),
+  uncheck(checkbox('Subscribe')), hover(button('Account')),
+  fill('alice@example.com', { in: textbox('Email') }),
+  select('Admin', { in: combobox('Role') }), press('Enter', { in: searchbox('Search') }),
+  upload('avatar.png', { to: by_label('Avatar') }),
+  drag({ from: by_test_id('card-a'), to: by_test_id('done-column') }),
+  click({ target: button('Menu'), mouse_button: 'right' }), wait(250),
+  go_back, go_forward, reload, go_offline, go_online,
+];
+void docsActions;
 const boundedAction: Action = within_time(500, click(save));
 const boundedExpectation: Expectation<boolean> = within_time(2_000, show(save));
 // @ts-expect-error a time bound wraps executable browser steps, not targets
@@ -112,6 +153,20 @@ route({ matching: '**/*', abort: true, continue: {} });
 // @ts-expect-error route needs an explicit outcome
 route({ matching: '**/*' });
 const expectations: Expectation<boolean>[] = [show(save)];
+const docsStateExpectations: Expectation<any>[] = [
+  have_url('/profile'), have_title('Profile'), have_text('Saved', { in: button('Save') }),
+  have_value('Alice', { in: textbox('Name') }), have_count(2, { in: by_role('row', { many: true }) }),
+  be_checked({ in: checkbox('Ready') }), be_enabled({ in: button('Save') }),
+];
+const docsResponse = response_ref('docs response');
+const docsDownload = download_ref('docs download');
+capture_response(docsResponse, { from: click(button('Save')), method: 'POST', url: '/api/save' });
+const docsResourceExpectations: Expectation<unknown>[] = [
+  have_status(200, { in: docsResponse }), have_json({ saved: true }, { in: docsResponse }),
+  have_filename('report.csv', { in: docsDownload }),
+];
+void docsStateExpectations;
+void docsResourceExpectations;
 const screenshotOptions: ScreenshotOptions = {
   in: save,
   animations: 'disabled',

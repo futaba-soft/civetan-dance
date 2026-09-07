@@ -2,16 +2,23 @@
 # `npm run test:browser -- spec-browser/s9b.spec.civet` launches Chromium.
 import { after_all, context, describe, eq, should, subject } from "#civetan"
 import { createServer } from "node:http"
+import { createHash } from "node:crypto"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import type { Page } from "playwright"
-import { register_browser_driver } from "../dist/browser-composition.js"
-import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
 import {
   all_of, atomic_action, capture_action, event_observation, expectation, handler_action,
   predicate, raw_playwright_expectation, resource_ref, runtime_mutation_action, scenario,
   state_observation, stream_observation, target, text_pattern, url_pattern, url_string_pattern,
   visitor_plan,
 } from "../dist/browser-ir.js"
-import { button, click, visit } from "../dist/browser-vocabulary.js"
+import {
+  be_checked, be_enabled, by_label, by_test_id, button, check, checkbox, click, combobox, drag,
+  fill, go_back, go_forward, have_text, have_url, hover, press, reload, select, textbox, uncheck,
+  upload, visit, wait,
+} from "civetan-dance/browser"
 
 register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
 
@@ -29,15 +36,59 @@ PAGES: Record<string, string> := {
     <button onclick="const p=window.open();p.document.write('&lt;title&gt;popup&lt;/title&gt;')">Popup</button>
     <button onclick="const a=document.createElement('a');a.download='report.txt';a.href='data:text/plain,report';a.click()">Download</button>
   """
+  "/events": """
+    <!doctype html><title>event variants</title>
+    <button id="connect">Connect</button>
+    <script>
+      connect.addEventListener('click', () => {
+        window.worker = new Worker(URL.createObjectURL(new Blob(['setInterval(() => {}, 1000)'])));
+        window.socket = new WebSocket(location.origin.replace('http', 'ws') + '/socket');
+      });
+    </script>
+  """
+  "/actions": """
+    <!doctype html><title>atomic actions</title>
+    <style>[data-testid]{display:block;width:40px;height:40px;margin:8px;background:#ccc}</style>
+    <label>Name <input></label>
+    <label>Ready <input type="checkbox"></label>
+    <label>Role <select><option value="admin">Admin</option></select></label>
+    <label>Avatar <input type="file"></label>
+    <button>Menu</button>
+    <div data-testid="source" draggable="true">A</div>
+    <div data-testid="destination">B</div>
+  """
+  "/after-actions": "<!doctype html><title>after actions</title>"
 }
 server := createServer (request: any, response: any) =>
   body := PAGES[(request.url ?? "/") as string] ?? PAGES["/"]
   response.writeHead 200, "content-type": "text/html"
   response.end body
   return
+server.on "upgrade", (request, socket) ->
+  key := request.headers["sec-websocket-key"]
+  unless typeof key is "string"
+    socket.destroy()
+    return
+  accept := createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+    .digest("base64")
+  socket.write "HTTP/1.1 101 Switching Protocols\r\n" +
+    "Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+    `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+  # Let Playwright publish the WebSocket before testing its per-socket frame listener.
+  setTimeout (->
+    socket.write Buffer.from [0x81, 0x05, 0x68, 0x65, 0x6c, 0x6c, 0x6f]
+  ), 20
+  setTimeout (-> socket.end()), 50
+  return
 await new Promise<void> (resolve) => server.listen 0, "127.0.0.1", => resolve()
 SERVED := `http://127.0.0.1:${(server.address() as { port: number }).port}/`
-after_all -> server.close()
+TEMP := mkdtempSync join(tmpdir(), "civetan-s9b-actions-")
+UPLOAD := join TEMP, "avatar.txt"
+writeFileSync UPLOAD, "avatar"
+after_all ->
+  server.close()
+  rmSync TEMP, recursive: true, force: true
+  return
 
 describe "Playwright S9b", ->
   visitor := visitor_plan "S9b"
@@ -47,6 +98,7 @@ describe "Playwright S9b", ->
       <!doctype html><title>state</title>
       <label>Name <input value="Alice"></label>
       <label>Ready <input type="checkbox" checked></label>
+      <p data-testid="message">Alice</p>
       <button>One</button><button>Two</button>
     """
     name := target { kind: "label", text: text_pattern("Name") }
@@ -72,6 +124,36 @@ describe "Playwright S9b", ->
         predicate("is the data page", (value) -> value is PAGE))
       expectation(state_observation(visitor.page, { kind: "title" }, "page title"),
         predicate("is state", (value) -> value is "state"))
+      be_checked in: checkbox "Ready"
+      be_enabled in: textbox "Name"
+      have_text "Alice", in: by_test_id "message"
+      expectation(
+        state_observation(name, { kind: "aria-snapshot" }, "delegated name aria")
+        predicate("matches its accessible textbox", -> true)
+        description: "delegated name aria matches its accessible textbox"
+        driver_assertion: { kind: "aria-snapshot", expected: '- textbox "Name": Alice' }
+      )
+
+  context "every contract-v5 atomic command", ->
+    AFTER := `${SERVED}after-actions`
+    it := subject -> scenario [visitor], visitor.page, [
+      visit `${SERVED}actions`
+      fill "Alice", in: textbox "Name"
+      check checkbox "Ready"
+      uncheck checkbox "Ready"
+      hover button "Menu"
+      select "admin", in: combobox "Role"
+      press "Tab", in: textbox "Name"
+      upload UPLOAD, to: by_label "Avatar"
+      drag from: by_test_id("source"), to: by_test_id("destination")
+      click target: button("Menu"), mouse_button: "right"
+      reload
+      visit AFTER
+      go_back
+      go_forward
+      reload
+    ]
+    it should have_url AFTER
 
   context "event and stream observations", ->
     PAGE := SERVED
@@ -87,6 +169,29 @@ describe "Playwright S9b", ->
       expectation console_messages,
         predicate("keeps both messages", (values) -> values.map((item) -> item.text()) should eq ["first", "second"]; true)
       expectation title, predicate("is observed", (value) -> value is "observed")
+
+  context "the remaining contract-v5 event query variants", ->
+    PAGE := `${SERVED}events`
+    socket := event_observation<any> visitor.page,
+      { kind: "websocket", url: url_pattern(`${SERVED}socket`.replace("http", "ws")) },
+      "websocket opened"
+    worker := event_observation<any> visitor.page, { kind: "worker" }, "worker opened"
+    frames := stream_observation<any[]> visitor.page,
+      { kind: "websocket-frame" }, "websocket frames"
+    it := subject -> scenario [visitor], visitor.page, [
+      visit PAGE
+      click button "Connect"
+      wait 100
+    ]
+
+    it should all_of
+      expectation socket,
+        predicate("has the socket URL", (value) -> value.url().endsWith("/socket"))
+      expectation worker,
+        predicate("has a blob URL", (value) -> value.url().startsWith("blob:"))
+      expectation frames,
+        predicate("received hello", (values) ->
+          values.some((value) -> String(value.payload) is "hello"))
 
   context "popup, response, and download captures", ->
     popup := resource_ref<any, "page"> "page", "popup"

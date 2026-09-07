@@ -1,11 +1,10 @@
 # Records baselines beside this spec, in __screenshots__, the way text snapshots are recorded
 # beside theirs. Run with `npm run test:browser`.
 import { context, describe, eq, given, include, MATCH_WITH_CONTEXT, should, subject } from "#civetan"
-import { register_browser_driver } from "../dist/browser-composition.js"
-import { create_playwright_driver } from "../dist/browser-playwright.js"
+import { create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
 import { computed_expectation, target } from "../dist/browser-ir.js"
 import { current_execution } from "../dist/execution.js"
-import { browse, by_css, match_screenshot, visit } from "../dist/browser-vocabulary.js"
+import { browse, by_css, match_screenshot, visit } from "civetan-dance/browser"
 
 register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
 

@@ -179,7 +179,7 @@ fill "alice@example.com", in: textbox "Email"
 select "Admin", in: combobox "Role"
 press "Enter", in: searchbox "Search"
 upload "avatar.png", to: by_label "Avatar"
-drag from: card("A"), to: column "Done"
+drag from: by_test_id("card-a"), to: by_test_id "done-column"
 click target: button("Menu"), mouse_button: "right"
 wait 250
 ```
@@ -324,7 +324,12 @@ specification-level behaviors above.
 `have_json` compares the body the way `eq` compares anything: key order does not matter, and a
 matcher can stand in for a field — `have_json { id: any(Number), name: "Alice" }, in: saved`. A
 single failing body is reported as a diff of the two, unless a matcher stands in somewhere,
-where a diff would call a field different that the expectation accepted.
+where a diff would call a field different even though the expectation accepted it.
+
+Request and response event observations intentionally expose only stable matching fields: method,
+URL, and response status. A captured response additionally supports status and JSON body reads.
+There is no canonical request-body or request-header matcher; a suite whose claim is specifically
+about those native request details must use an explicit raw expectation.
 
 Captured response status/body and download filename are immutable, one-shot resource reads.
 Civetan sends the driver a closed typed query and reads each `(resource reference, query kind)`

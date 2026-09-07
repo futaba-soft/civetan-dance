@@ -1,9 +1,8 @@
 # Runs a real browser. Kept out of `spec/` so `npm test` needs no browser installed:
 # `npm run test:browser` is the one that asks for chromium.
-import { context, describe, given, should, should_not, subject } from "#civetan"
-import { register_browser_driver } from "../dist/browser-composition.js"
-import { create_playwright_driver } from "../dist/browser-playwright.js"
-import { all_of, browse, button, click, show, text, visit } from "../dist/browser-vocabulary.js"
+import { context, describe, given, should, should_not, subject } from "civetan-dance"
+import { create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
+import { all_of, browse, button, click, show, text, visit } from "civetan-dance/browser"
 
 register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
 
