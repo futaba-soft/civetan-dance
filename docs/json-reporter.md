@@ -64,6 +64,8 @@ interface BrowserStepRecord {
 
 interface BrowserAttachment {
   readonly kind: "screenshot" | "trace" | "video" | "download" | "log" | "aria-snapshot"
+  readonly role?: "expected" | "actual" | "diff" | "failure"
+  readonly name?: string
   readonly path: string
   readonly mime?: string
 }
@@ -76,7 +78,26 @@ including a raw action used as the trigger inside a reported capture or dialog-h
 Canonical observations and civetan-owned computation—including `have_status`, `have_json`,
 `have_filename`, and `match_screenshot`—use `kind: "expectation"`. A raw step is an action or an
 expectation according to its `id` prefix (`action-` or `expectation-`). Attachment paths are
-relative to the working directory.
+relative to the working directory. `name`, when present, identifies the matcher or logical
+artifact set. `role` describes what the attachment proves:
+
+- `expected` is the version-controlled baseline itself; it is referenced in place and is not
+  copied into the artifact directory.
+- `actual` is the exact value or image the matcher compared. It is written only when that
+  comparison fails, under the configured artifact root.
+- `diff` is the failed comparison's derived difference, also under the artifact root.
+- `failure` is general evidence collected after an attempt fails, such as the full-page failure
+  screenshot. It is not the matcher's `actual` and must not be interpreted as one.
+
+Trace and ARIA attachments do not pretend to be comparison operands and therefore normally omit
+`role`. Civetan-generated readable path components remove URL userinfo but retain query text, by
+the same rule as generated step descriptions. Source excerpts, trace content, and query tokens are
+not redacted.
+
+S7 does not increment the event schema: `role` and `name` are optional fields inside the already
+additive `failure.browser` payload, which schema-9 consumers are explicitly allowed to ignore.
+Role-less schema-9 attachments remain valid, so no existing event changes meaning merely by being
+read under this contract.
 
 ## Case identity and retries
 

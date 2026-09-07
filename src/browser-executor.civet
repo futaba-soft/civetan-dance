@@ -944,6 +944,7 @@ export settle_browser_run := async (
   await execution.with_stage "settle", async =>
     outcomes := await Promise.all expectations.map async (candidate, index) =>
       expected := candidate as Expectation<unknown>
+      registered_attachments: BrowserAttachment[] := []
       id := `expectation-${index + 1}`
       source := expected.source
       target := if expected.expectation_kind is "raw"
@@ -991,7 +992,7 @@ export settle_browser_run := async (
             )
           step: BrowserStepRecord := { id, kind: "raw", text: expected.description,
             status: "passed", source, target }
-          return { step }
+          return { step, registered_attachments }
         if expected.expectation_kind is "computed"
           available_resources := new Set expected.resources.map (ref) => ref.id
           available_targets := new Set expected.targets
@@ -1011,6 +1012,9 @@ export settle_browser_run := async (
                 : undefined
               prepared.attempt.screenshot resolved,
                 time_left(expectation_deadline, expected.description)
+            attach: (attachment: BrowserAttachment): void =>
+              registered_attachments.push Object.freeze { ...attachment }
+              return
           }
           result := await await_owned (=> expected.run(runtime, polarity)), expectation_deadline,
             expected.description
@@ -1025,7 +1029,7 @@ export settle_browser_run := async (
             )
           step: BrowserStepRecord := { id, kind: "expectation", text: expected.description,
             status: "passed", source, target }
-          return { step }
+          return { step, registered_attachments }
         observation := expected.observation
         throw prepared.unbound.get(observation) if prepared.unbound.has observation
         if polarity is "complement" and expected.negation.kind is "refused"
@@ -1102,20 +1106,21 @@ export settle_browser_run := async (
               `observed stream did not satisfy ${expected.description}`
         step: BrowserStepRecord := { id, kind: "expectation", text: expected.description,
           status: "passed", source, target }
-        return { step }
+        return { step, registered_attachments }
       catch error
         detail := plain_text error
         kind := expected.expectation_kind is "raw" ? "raw" as const : "expectation" as const
         step: BrowserStepRecord := { id, kind, text: expected.description,
           status: "failed", source, target, detail }
         failure: BrowserExpectationFailure := { expectation: expected, error, step }
-        return { step, failure }
+        return { step, failure, registered_attachments }
       finally
         close_bounded_deadline expectation_deadline if expected.timeout is not undefined and
           expected.timeout > 0
     for outcome of outcomes
       steps.push outcome.step
       failures.push outcome.failure if outcome.failure
+      (prepared.attachments as BrowserAttachment[]).push ...outcome.registered_attachments
     return
   prepared.settled failures.length ? "failed" : "passed"
   # Kept, though the story shows these too: `failure.message` is the one field every JSON

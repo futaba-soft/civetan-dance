@@ -474,7 +474,7 @@ When
 Then
   - remaining expectations were not judged
 Artifacts
-  screenshot  node_modules/.cache/civetan/browser/…/0-0-0-failure.png
+  failure screenshot  node_modules/.cache/civetan/browser/…/0-0-0-failure-failure.png
 ```
 
 `When` lists the actions in the order they ran. `Then` lists the observations that were armed
@@ -511,6 +511,26 @@ npx playwright show-trace <path>
 names, it uses the same vocabulary as a strict target failure such as `button "Save"` matching
 two elements, while staying much shorter than the page's complete HTML. Both settings use the
 configured `artifacts` root (default `node_modules/.cache/civetan/browser`).
+
+Each attachment may carry a semantic `role` and a matcher `name`. `expected` refers directly to
+the version-controlled baseline beside the spec; civetan does not copy it. Failed comparison
+evidence uses `actual` for the exact image or value judged by the matcher and `diff` for the
+derived difference, both below the configured `artifacts` root. The full-page screenshot taken
+after an attempt has already failed is instead `failure`: it may show a later state and is never
+reported as the matcher's `actual`. Traces and ARIA snapshots normally have no role because they
+are neither side of a matcher comparison.
+
+Civetan-owned computed expectations can register such evidence through their narrow internal
+runtime. Registrations from concurrent expectations are merged into the attempt in expectation
+source order, before backend-collected attempt artifacts. `raw_playwright_expectation` deliberately
+does not receive this attachment sink. Raw code can inspect Playwright and return a verdict, but it
+cannot make an author-selected callback look like canonical evidence with civetan-owned
+provenance.
+
+Generated baseline and artifact path components follow the same secrecy rule as generated URL
+descriptions: URL username and password are removed, while query text is retained. This does not
+redact source excerpts, trace contents, or tokens in a query. Treat those as sensitive when a
+report or trace may be shared.
 
 ## Deadlines
 

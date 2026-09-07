@@ -1,6 +1,6 @@
 import { describe, context, subject, should, should_not, eq, include, throw_error } from "#civetan"
 import { browser_artifact_path } from "../dist/browser-driver.js"
-import { documentation, type CaseEvent } from "../dist/reporter.js"
+import { documentation, json, type CaseEvent } from "../dist/reporter.js"
 
 lines_for := (event: CaseEvent): string[] ->
   lines: string[] := []
@@ -120,6 +120,43 @@ describe "browser failure documentation", ->
       text should include "Then\n    ✗ inspect raw page"
       text should_not include "When\n    ✗ inspect raw page"
 
+  context "a failed expectation with comparison evidence", ->
+    compared := { ...failed, failure: { ...failed.failure, browser: {
+      ...failed.failure.browser
+      steps: [{
+        id: "expectation-1", kind: "expectation" as const, text: "match_screenshot checkout"
+        status: "failed" as const
+        source: { file: "spec/save.spec.civet", line: 18, text: 'match_screenshot "checkout"' }
+        detail: "12 pixels differ"
+      }]
+      attachments: [
+        { kind: "screenshot" as const, role: "expected" as const, name: "checkout",
+          path: "spec/__screenshots__/checkout.png" }
+        { kind: "screenshot" as const, role: "actual" as const, name: "checkout",
+          path: ".civetan/artifacts/checkout-actual.png" }
+        { kind: "screenshot" as const, role: "diff" as const, name: "checkout",
+          path: ".civetan/artifacts/checkout-diff.png" }
+      ]
+    } } } satisfies CaseEvent
+    it := subject -> lines_for(compared).join "\n"
+
+    it "labels each image by semantic role and matcher name", (text) ->
+      text should include 'expected screenshot "checkout"  spec/__screenshots__/checkout.png'
+      text should include 'actual screenshot "checkout"  .civetan/artifacts/checkout-actual.png'
+      text should include 'diff screenshot "checkout"  .civetan/artifacts/checkout-diff.png'
+
+    it "writes role and name into the JSON event", ->
+      lines: string[] := []
+      reporter := json {
+        line: (line: string) -> lines.push line
+        write: (_text: string) ->
+      }, { color: false, detail: "all" }
+      reporter.on compared
+      attachments := JSON.parse(lines.0).failure.browser.attachments
+      attachments.map((attachment: any) -> [attachment.role, attachment.name]) should eq [
+        ["expected", "checkout"], ["actual", "checkout"], ["diff", "checkout"]
+      ]
+
   context "a failed scenario-window absence", ->
     absent := { ...failed, failure: { ...failed.failure, browser: {
       ...failed.failure.browser
@@ -170,6 +207,43 @@ describe "browser artifact paths", ->
     ]
     it "cannot collide at the same attempt and ordinal", (paths) ->
       (paths.0 === paths.1) should eq false
+
+  context "the same case in two browser projects", ->
+    it := subject -> [
+      browser_artifact_path(".civetan/artifacts", { ...identity, project: "chromium" },
+        "page.png", "actual")
+      browser_artifact_path(".civetan/artifacts", { ...identity, project: "mobile" },
+        "page.png", "actual")
+    ]
+
+    it "keeps each project's evidence separate", (paths) ->
+      (paths.0 === paths.1) should eq false
+      paths.0 should include "/chromium-"
+      paths.1 should include "/mobile-"
+
+  context "two roles from one matcher", ->
+    it := subject -> [
+      browser_artifact_path(".civetan/artifacts", identity, "page.png", "actual")
+      browser_artifact_path(".civetan/artifacts", identity, "page.png", "diff")
+    ]
+
+    it "allocates distinct paths that say which evidence they contain", (paths) ->
+      (paths.0 === paths.1) should eq false
+      paths.0 should include "0-1-2-actual-page.png"
+      paths.1 should include "0-1-2-diff-page.png"
+
+  context "userinfo written into a case name", ->
+    private_identity := {
+      ...identity, path: ["visits https://alice:hunter2@example.test/?token=visible"]
+    }
+    it := subject -> browser_artifact_path(
+      ".civetan/artifacts", private_identity, "failure.png", "failure"
+    )
+
+    it "removes credentials from the readable path but keeps the query", (path) ->
+      path should_not include "alice"
+      path should_not include "hunter2"
+      path should include "token-visible"
 
   # Every retry builds a fresh case execution, so the matcher's own numbering starts again.
   # Only the retry number tells the second failure's evidence from the first's.

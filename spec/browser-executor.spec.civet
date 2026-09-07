@@ -576,7 +576,66 @@ describe "browser executor", ->
 
     it "offers no Playwright object, registry get, arbitrary resolve, or deadline escape hatch", (out: any) ->
       out.result.pass should eq true
-      out.exposed should eq ["read_resource", "screenshot"]
+      out.exposed should eq ["attach", "read_resource", "screenshot"]
+
+    context "when canonical computation registers evidence", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        expected := computed_expectation "compare recorded evidence", (runtime) ->
+          runtime.attach {
+            kind: "screenshot", role: "actual", name: "checkout"
+            path: ".civetan/artifacts/checkout-actual.png", mime: "image/png"
+          }
+          { pass: false, detail: "checkout changed" }
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 109, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, []), expected, fake, attempt
+            )
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "keeps the exact matcher attachment on the failed attempt", (result: any) ->
+        result.pass should eq false
+        result.attachments should eq [{
+          kind: "screenshot", role: "actual", name: "checkout"
+          path: ".civetan/artifacts/checkout-actual.png", mime: "image/png"
+        }]
+
+    context "when concurrent computations and the backend register evidence", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        first_attachment: any := {
+          kind: "screenshot", role: "expected", name: "first", path: "first.png"
+        }
+        first := computed_expectation "first comparison", (runtime) ->
+          await new Promise<void> (resolve) -> setTimeout resolve, 10
+          runtime.attach first_attachment
+          first_attachment.path = "changed-after-registration.png"
+          { pass: true }
+        second := computed_expectation "second comparison", (runtime) ->
+          runtime.attach { kind: "screenshot", role: "diff", name: "second", path: "second.png" }
+          { pass: false, detail: "second changed" }
+        fake := create_fake_browser_driver {
+          artifacts: [{ kind: "screenshot", role: "failure", path: "failure.png" }]
+        }
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 110, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, []), all_of(first, second), fake, attempt
+            )
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "keeps matcher source order, snapshots registration, and appends collected artifacts", (result: any) ->
+        result.attachments.map((attachment: any) -> [attachment.role, attachment.path]) should eq [
+          ["expected", "first.png"]
+          ["diff", "second.png"]
+          ["failure", "failure.png"]
+        ]
 
   context "a canonical screenshot step", ->
     it := subject async ->
@@ -2677,6 +2736,7 @@ describe "browser executor", ->
       button := target { kind: "role", role: "button", name: text_pattern("Inspect") }
       seen: any := { cleaned: false }
       action := raw_action "inspect the complete raw boundary", (async (runtime) ->
+        seen.attach = "attach" in runtime
         seen.page = runtime.page is runtime.get visitor.page
         seen.context = runtime.context is runtime.get visitor.context
         seen.signal = runtime.signal is runtime.deadline.signal
@@ -2698,6 +2758,7 @@ describe "browser executor", ->
 
     it "provides resources, cancellation, deadline, cleanup, binding, and resolution", (result: any) ->
       result.seen.cleaned should eq true
+      result.seen.attach should eq false
       result.seen.page should eq true
       result.seen.context should eq true
       result.seen.signal should eq true

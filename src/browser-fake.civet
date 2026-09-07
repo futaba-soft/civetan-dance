@@ -117,7 +117,8 @@ export type TranscriptEntry =
   | { readonly op: "resource-read", readonly query: string, readonly resource: string }
   | { readonly op: "screenshot", readonly target: string }
   | { readonly op: "bind", readonly resource: string }
-  | { readonly op: "artifact", readonly kind: string }
+  | { readonly op: "artifact", readonly kind: string,
+      readonly role?: BrowserAttachment["role"], readonly name?: string }
   | { readonly op: "close-attempt" }
   | { readonly op: "close-run" }
 
@@ -773,7 +774,11 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             artifact_reasons.push reason
             attachments := Object.freeze([...(script.artifacts ?? [])])
             for artifact of attachments
-              transcript.push { op: "artifact", kind: artifact.kind }
+              transcript.push {
+                op: "artifact", kind: artifact.kind
+                ...(artifact.role ? { role: artifact.role } : {})
+                ...(artifact.name is not undefined ? { name: artifact.name } : {})
+              }
             { attachments }
           close: close_attempt
         }
