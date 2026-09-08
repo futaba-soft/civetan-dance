@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import { posix } from "node:path"
+import { exact_object, pass_value } from "./browser-options.civet"
 
 /** Phase A contract only: runner allocation, artifact paths, and sink reservation are deferred. */
 export ARTIFACT_IDENTITY_ENCODING_VERSION := 1 as const
@@ -41,13 +42,13 @@ ordinal := (value: unknown, label: string): number =>
     throw new Error `${label} needs a non-negative safe integer`
   value
 
-exact_input := (value: unknown, label: string, keys: readonly string[]): void =>
-  unless value and typeof value is "object" and not Array.isArray value and
-      (Object.getPrototypeOf(value) is Object.prototype or Object.getPrototypeOf(value) is null)
-    throw new Error `${label} needs a plain object`
-  for key of Reflect.ownKeys value
-    throw new Error `${label} has unknown field ${String key}` unless
-      typeof key is "string" and keys.includes key
+exact_input := <T>(value: T, label: string, keys: readonly string[]): T =>
+  fields := Object.fromEntries keys.map (key) => [key, pass_value]
+  try
+    exact_object value, label, { fields, required: keys }
+  catch error
+    message := (error as Error).message
+    throw new Error(message.replace("unknown key", "unknown field").replace("requires key", "requires own field"))
 
 normalize_declaration_path := (value: unknown): string =>
   unless typeof value is "string" and value.length
@@ -64,7 +65,7 @@ digest := (tuple: readonly unknown[]): string =>
   createHash("sha256").update(JSON.stringify(tuple), "utf8").digest "base64url"
 
 export logical_case_identity := (input: LogicalCaseIdentityInput): LogicalCaseIdentity =>
-  exact_input input, "logical case identity", [
+  input = exact_input input, "logical case identity", [
     "declaration_path", "structural_ordinals", "case_ordinal"
   ]
   path := normalize_declaration_path input.declaration_path
@@ -76,42 +77,56 @@ export logical_case_identity := (input: LogicalCaseIdentityInput): LogicalCaseId
   tuple := ["civetan.browser.logical-case", 1, path, ordinals, slot]
   `lcid1_${digest tuple}` as LogicalCaseIdentity
 
-logical_token := (value: unknown): LogicalCaseIdentity =>
+export parse_logical_case_identity := (value: unknown): LogicalCaseIdentity =>
   unless typeof value is "string" and /^lcid1_[A-Za-z0-9_-]{43}$/.test value
     throw new Error "logical_case needs a version-1 logical case identity"
   value as LogicalCaseIdentity
 
-execution_token := (value: unknown): ExecutionAttemptIdentity =>
-  unless typeof value is "string" and /^eaid1_[A-Za-z0-9_-]{43}$/.test value
+export interface ParsedExecutionAttemptIdentity
+  readonly execution_attempt: ExecutionAttemptIdentity
+  readonly logical_case: LogicalCaseIdentity
+
+export parse_execution_attempt_identity := (value: unknown): ParsedExecutionAttemptIdentity =>
+  unless typeof value is "string"
     throw new Error "execution_attempt needs a version-1 execution attempt identity"
-  value as ExecutionAttemptIdentity
+  matched := /^eaid1_([A-Za-z0-9_-]{43})_([A-Za-z0-9_-]{43})$/.exec value
+  unless matched
+    throw new Error "execution_attempt needs a version-1 execution attempt identity"
+  logical_case := parse_logical_case_identity `lcid1_${matched[1]}`
+  Object.freeze {
+    execution_attempt: value as ExecutionAttemptIdentity
+    logical_case
+  }
 
 export execution_attempt_identity := (
   input: ExecutionAttemptIdentityInput
 ): ExecutionAttemptIdentity =>
-  exact_input input, "execution attempt identity", [
+  input = exact_input input, "execution attempt identity", [
     "run_instance", "logical_case", "attempt_ordinal"
   ]
   unless typeof input.run_instance is "string" and
       /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test input.run_instance
     throw new Error "run_instance needs a runner-owned opaque identifier"
-  logical := logical_token input.logical_case
+  logical := parse_logical_case_identity input.logical_case
   attempt := ordinal input.attempt_ordinal, "attempt_ordinal"
   tuple := ["civetan.browser.execution-attempt", 1, input.run_instance, logical, attempt]
-  `eaid1_${digest tuple}` as ExecutionAttemptIdentity
+  logical_segment := logical.slice "lcid1_".length
+  `eaid1_${logical_segment}_${digest tuple}` as ExecutionAttemptIdentity
 
 export baseline_artifact_identity := (
   logical_case: LogicalCaseIdentity
 ): BaselineArtifactIdentity => Object.freeze {
-  logical_case: logical_token logical_case
+  logical_case: parse_logical_case_identity logical_case
 }
 
 export produced_artifact_identity := (
   logical_case: LogicalCaseIdentity, execution_attempt: ExecutionAttemptIdentity
-): ProducedArtifactIdentity => Object.freeze {
-  logical_case: logical_token logical_case
-  execution_attempt: execution_token execution_attempt
-}
+): ProducedArtifactIdentity =>
+  logical := parse_logical_case_identity logical_case
+  parsed := parse_execution_attempt_identity execution_attempt
+  unless parsed.logical_case is logical
+    throw new Error "execution_attempt does not belong to logical_case"
+  Object.freeze { logical_case: logical, execution_attempt: parsed.execution_attempt }
 
 # A label is an existing display projection. This function only removes userinfo from every
 # ordinary URL authority already present; it never appends query, header, or body material.

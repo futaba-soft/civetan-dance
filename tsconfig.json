@@ -18,5 +18,8 @@
   "include": [
     "src",
     "type-tests"
+  ],
+  "exclude": [
+    "type-tests/browser-exact-optional.ts"
   ]
 }

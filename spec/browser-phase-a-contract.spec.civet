@@ -41,17 +41,17 @@ describe "the Phase A artifact identity encoding decision", ->
       attempt_0: {
         tuple: ["civetan.browser.execution-attempt", 1, "run-fixture-a",
           "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU", 0]
-        token: "eaid1_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
+        token: "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
       }
       retry_1: {
         tuple: ["civetan.browser.execution-attempt", 1, "run-fixture-a",
           "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU", 1]
-        token: "eaid1_wr7uC7YQvV6EBBqh4z3b4iZoPouhgLALmVd6-3stVzM"
+        token: "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_wr7uC7YQvV6EBBqh4z3b4iZoPouhgLALmVd6-3stVzM"
       }
       other_run: {
         tuple: ["civetan.browser.execution-attempt", 1, "run-fixture-b",
           "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU", 0]
-        token: "eaid1_eIYttNpTPT6mHo7KBrUN1QEde7oWTqT_7tG-KUCbRS0"
+        token: "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_eIYttNpTPT6mHo7KBrUN1QEde7oWTqT_7tG-KUCbRS0"
       }
       production_integration: "deferred-to-g7-g8"
     }

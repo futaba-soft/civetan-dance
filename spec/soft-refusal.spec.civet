@@ -1,0 +1,35 @@
+import {
+  describe, subject, should, eq, include, refuses_negation, should_not, soft,
+} from "#civetan"
+import {
+  event_observation, expectation, predicate, scenario, visitor_plan,
+} from "../dist/browser-ir.js"
+
+describe "soft around a matcher that refuses negation", ->
+  event_matcher := ->
+    visitor := visitor_plan "Alice"
+    expected := expectation(
+      event_observation<string>(visitor.page, { kind: "request" }, "save request")
+      predicate<string>("is POST", -> true)
+    )
+    { visitor, expected, wrapped: soft(expected) }
+
+  it := subject ->
+    { visitor, expected, wrapped } := event_matcher()
+    forced .= 0
+    message .= "accepted"
+    try
+      should_not((-> forced++; scenario [visitor], visitor.page, []), wrapped)
+    catch error
+      message = (error as Error).message
+    {
+      before: refuses_negation(expected), after: refuses_negation(wrapped)
+      forced, message
+    }
+
+  it "preserves non-enumerable refusal metadata", (reasons) ->
+    reasons.after should eq reasons.before
+
+  it "refuses at definition/assertion entry before forcing or allocating the browser subject", (result) ->
+    result.forced should eq 0
+    result.message should include "absence needs a complete observation window"

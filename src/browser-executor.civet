@@ -1,6 +1,6 @@
 import type { Awaitable } from "./matcher.civet"
 import {
-  type Action, type AllOfExpectation, type BrowserURLPattern, type CapturePopupFilter,
+  type Action, type AllOfExpectation, type BrowserExpectation, type BrowserURLPattern, type CapturePopupFilter,
   type BrowserLeafExpectation, type CaptureResponseFilter, type ComputedExpectation, type Observation,
   type Expectation, type ObservedExpectation,
   type ResourceRef, type Scenario, type ScopeRecipe,
@@ -22,6 +22,13 @@ import {
 } from "./execution.civet"
 import { is_playwright_driver } from "./browser-playwright-token.civet"
 
+export interface BrowserExpectationGroupRecord
+  readonly id: string
+  readonly description: string
+  readonly source: SourceSpan
+  readonly timeout?: number
+  readonly parent?: string
+
 export interface BrowserStepRecord
   readonly id: string
   readonly kind: "action" | "observation" | "expectation" | "raw"
@@ -31,6 +38,7 @@ export interface BrowserStepRecord
   readonly source: SourceSpan
   readonly target?: string
   readonly detail?: string
+  readonly group_path?: readonly BrowserExpectationGroupRecord[]
 
 export interface PreparedRun
   readonly scenario: Scenario
@@ -41,7 +49,9 @@ export interface PreparedRun
   readonly frozen: ReadonlyMap<Observation<unknown>, Promise<unknown>>
   /** Event/stream scopes found unbound at the exact end of Run. */
   readonly unbound: ReadonlyMap<Observation<unknown>, unknown>
-  readonly deadlines: ReadonlyMap<BrowserLeafExpectation, Deadline>
+  readonly deadlines: readonly (Deadline | undefined)[]
+  readonly parents: readonly Deadline[]
+  readonly group_paths: readonly (readonly BrowserExpectationGroupRecord[])[]
   readonly scenario_completed_at: number
   readonly steps: readonly BrowserStepRecord[]
   readonly attachments: readonly BrowserAttachment[]
@@ -402,6 +412,7 @@ export interface BrowserExpectationFailure
   readonly expectation: BrowserLeafExpectation
   readonly error: unknown
   readonly step: BrowserStepRecord
+  readonly group_path: readonly BrowserExpectationGroupRecord[]
 
 export interface BrowserSettleResult
   readonly pass: boolean
@@ -586,13 +597,20 @@ poll_state := async (
 export prepare_browser_run := async (
   subject: ScenarioThunk, expectation_tops: readonly Expectation[], driver: BrowserDriver,
   attempt: AttemptScope, configuration: BrowserRunConfiguration = DEFAULT_BROWSER_RUN_CONFIGURATION,
-  expectation_parent: Deadline = attempt.deadline
+  expectation_parent: Deadline = attempt.deadline,
+  expectation_parents?: readonly Deadline[],
+  expectation_group_paths?: readonly (readonly BrowserExpectationGroupRecord[])[]
 ): Promise<PreparedRun> =>
   expectations := expectation_tops as unknown as readonly BrowserLeafExpectation[]
   execution := current_execution "prepare a browser run"
   planned := await execution.with_stage "plan", => subject()
   unless planned?.family is "scenario"
     throw new Error "browser subject must return a Scenario"
+  parents := expectation_parents ?? expectations.map => expectation_parent
+  group_paths := (expectation_group_paths ?? expectations.map => []).map (path) =>
+    Object.freeze path.map (group) => Object.freeze {
+      ...group, source: browser_step_source(group.source, planned)
+    }
   plan := scenario_execution planned
   contains_raw_action := (action: Action): boolean =>
     return true if action.kind is "raw" and action.playwright is true
@@ -637,10 +655,10 @@ export prepare_browser_run := async (
   observers := new Map<Observation<unknown>, ArmedObserver<unknown>>
   frozen := new Map<Observation<unknown>, Promise<unknown>>
   unbound := new Map<Observation<unknown>, unknown>
-  expectation_deadlines := new Map<BrowserLeafExpectation, Deadline>
+  expectation_deadlines: (Deadline | undefined)[] := new Array expectations.length
   await execution.with_stage "prepare", async =>
     observer_index .= 0
-    for expected of expectations
+    for [expected_index, expected] of expectations.entries()
       continue unless expected.expectation_kind is "observation"
       observation := expected.observation as Observation<unknown>
       continue if observation.temporal is "state"
@@ -655,8 +673,8 @@ export prepare_browser_run := async (
           message := `event and stream observation ${JSON.stringify text} needs a resource scope`
           throw new BrowserExecutorDiagnostic "browser-observation-scope-invalid", message
         bound_before_arm := allocation.registry.has scope.ref
-        arm_deadline := bounded_deadline expectation_parent, expected.timeout
-        expectation_deadlines.set expected, arm_deadline
+        arm_deadline := bounded_deadline parents[expected_index] ?? expectation_parent, expected.timeout
+        expectation_deadlines[expected_index] = arm_deadline
         armed: ArmedObserver<unknown> | undefined .= undefined
         armed = await await_owned(
           (=> allocation.driver.arm(observation, allocation.registry, arm_deadline.budget()))
@@ -705,11 +723,15 @@ export prepare_browser_run := async (
           close_stream.catch => undefined
           frozen.set observation, close_stream
         detail := `armed ${armed!.arm.mode}`
-        steps.push { id, kind: "observation", text, status: "armed", source, target, detail }
+        steps.push {
+          id, kind: "observation", text, status: "armed", source, target, detail,
+          group_path: group_paths[expected_index]
+        }
       catch error
         detail := plain_text error
         step: BrowserStepRecord := {
-          id, kind: "observation", text, status: "failed", source, target, detail
+          id, kind: "observation", text, status: "failed", source, target, detail,
+          group_path: group_paths[expected_index]
         }
         steps.push step
         failure = { step, error }
@@ -878,7 +900,7 @@ export prepare_browser_run := async (
         catch error
           unbound.set observation, error
   scenario_completed_at := performance.now()
-  for expected of expectations
+  for [expected_index, expected] of expectations.entries()
     continue unless expected.expectation_kind is "observation"
     observation := expected.observation as Observation<unknown>
     continue unless observation.temporal is "stream"
@@ -889,7 +911,7 @@ export prepare_browser_run := async (
     if closes_at_scenario
       observer := observers.get observation
       if observer
-        freeze_deadline := expectation_deadlines.get(expected) ?? expectation_parent
+        freeze_deadline := expectation_deadlines[expected_index] ?? parents[expected_index] ?? expectation_parent
         freeze := await_owned((=> observer.freeze()), freeze_deadline, expected.description)
         freeze.catch => undefined
         frozen.set observation, freeze
@@ -898,7 +920,7 @@ export prepare_browser_run := async (
     if final_outcome and final_outcome is not outcome
       throw new Error `browser run was already settled as ${final_outcome}`
     final_outcome = outcome
-    for owned_deadline of expectation_deadlines.values()
+    for owned_deadline of expectation_deadlines when owned_deadline
       close_bounded_deadline owned_deadline
     allocation.settled outcome
     return
@@ -906,7 +928,7 @@ export prepare_browser_run := async (
     scenario: planned, attempt: allocation.driver, artifacts: allocation.artifacts,
     registry: allocation.registry, observers, frozen, unbound,
     scenario_completed_at, steps, attachments: allocation.attachments, failure, settled,
-    deadlines: expectation_deadlines
+    deadlines: expectation_deadlines, parents, group_paths
   }
 
 export settle_browser_run := async (
@@ -950,6 +972,7 @@ export settle_browser_run := async (
         source: browser_step_source(expected.source, prepared.scenario)
         target
         detail: `not judged: ${reason}`
+        group_path: prepared.group_paths[index]
       }
     return
   if prepared.failure
@@ -983,7 +1006,8 @@ export settle_browser_run := async (
         expected.targets[0]?.description ?? expected.resources[0]?.label ?? plan.primary.label
       else
         observation_target expected.observation
-      expectation_deadline := prepared.deadlines.get(expected) ?? bounded_deadline(parent, expected.timeout)
+      expectation_parent := prepared.parents[index] ?? parent
+      expectation_deadline := prepared.deadlines[index] ?? bounded_deadline(expectation_parent, expected.timeout)
       assertion: DriverAssertion | undefined .= expected.expectation_kind is "observation"
         ? expected.driver_assertion
         : undefined
@@ -1020,7 +1044,7 @@ export settle_browser_run := async (
               undefined, false, compared
             )
           step: BrowserStepRecord := { id, kind: "raw", text: expected.description,
-            status: "passed", source, target }
+            status: "passed", source, target, group_path: prepared.group_paths[index] }
           return { step, registered_attachments }
         if expected.expectation_kind is "computed"
           available_resources := new Set expected.resources.map (ref) => ref.id
@@ -1069,7 +1093,7 @@ export settle_browser_run := async (
               undefined, false, compared
             )
           step: BrowserStepRecord := { id, kind: "expectation", text: expected.description,
-            status: "passed", source, target }
+            status: "passed", source, target, group_path: prepared.group_paths[index] }
           return { step, registered_attachments }
         observation := expected.observation
         throw prepared.unbound.get(observation) if prepared.unbound.has observation
@@ -1146,14 +1170,16 @@ export settle_browser_run := async (
             throw new BrowserExecutorDiagnostic "browser-expectation-failed",
               `observed stream did not satisfy ${expected.description}`
         step: BrowserStepRecord := { id, kind: "expectation", text: expected.description,
-          status: "passed", source, target }
+          status: "passed", source, target, group_path: prepared.group_paths[index] }
         return { step, registered_attachments }
       catch error
         detail := plain_text error
         kind := expected.expectation_kind is "raw" ? "raw" as const : "expectation" as const
         step: BrowserStepRecord := { id, kind, text: expected.description,
-          status: "failed", source, target, detail }
-        failure: BrowserExpectationFailure := { expectation: expected, error, step }
+          status: "failed", source, target, detail, group_path: prepared.group_paths[index] }
+        failure: BrowserExpectationFailure := {
+          expectation: expected, error, step, group_path: prepared.group_paths[index]
+        }
         return { step, failure, registered_attachments }
       finally
         close_bounded_deadline expectation_deadline if expected.timeout is not undefined and
@@ -1221,8 +1247,37 @@ export execute_browser_matcher := async (
 ): Promise<BrowserSettleResult> =>
   execution := current_execution "execute a browser matcher"
   body := async (): Promise<BrowserSettleResult> =>
-    executable := matcher as unknown as BrowserLeafExpectation | AllOfExpectation
-    expectations := executable.family is "all-of" ? executable.expectations : [executable]
+    executable := matcher as unknown as BrowserExpectation
+    expectations: BrowserLeafExpectation[] := []
+    expectation_parents: Deadline[] := []
+    expectation_group_paths: (readonly BrowserExpectationGroupRecord[])[] := []
+    group_deadlines: Deadline[] := []
+    group_ordinal .= 0
+    collect := (
+      expected: BrowserExpectation, parent: Deadline,
+      path: readonly BrowserExpectationGroupRecord[], parent_id?: string
+    ): void =>
+      unless expected.family is "all-of"
+        expectations.push expected
+        expectation_parents.push parent
+        expectation_group_paths.push path
+        return
+      group_ordinal++
+      id := `group-${group_ordinal}`
+      group: BrowserExpectationGroupRecord := Object.freeze {
+        id, description: expected.description, source: expected.source,
+        ...(expected.timeout is undefined ? {} : { timeout: expected.timeout })
+        ...(parent_id ? { parent: parent_id } : {})
+      }
+      next_path := Object.freeze [...path, group]
+      group_parent .= parent
+      if expected.timeout is not undefined
+        group_parent = bounded_deadline parent, expected.timeout
+        group_deadlines.push group_parent
+      for member of expected.expectations
+        collect member, group_parent, next_path, id
+      return
+    collect executable, attempt.deadline, []
     if expectations.some((expected) => expected.expectation_kind is "raw") and
         not is_playwright_driver driver
       throw new BrowserExecutorDiagnostic "browser-playwright-driver-required",
@@ -1230,27 +1285,24 @@ export execute_browser_matcher := async (
     if executable.family is "all-of" and polarity is "complement"
       throw new BrowserExecutorDiagnostic "browser-negation-refused",
         "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
-    matcher_deadline := executable.family is "all-of"
-      ? bounded_deadline(attempt.deadline, executable.timeout)
-      : attempt.deadline
     try
       prepared: PreparedRun .= undefined as unknown as PreparedRun
       try
         prepared = await prepare_browser_run subject, expectations, driver, attempt, configuration,
-          matcher_deadline
+          attempt.deadline, expectation_parents, expectation_group_paths
       catch error
         # Planning has no effects. During allocation every external operation is ownership-managed,
         # so cleanup can turn this claim into quiescence only after all recovery has settled.
         attempt.confirm_quiescent() if is_owned_allocation_timeout error
         throw error
-      settled := await settle_browser_run prepared, expectations, polarity, matcher_deadline
+      settled := await settle_browser_run prepared, expectations, polarity, attempt.deadline
       if left_running prepared, settled
         attempt.report_left_running()
       else
         attempt.confirm_quiescent()
       settled
     finally
-      close_bounded_deadline matcher_deadline if executable.family is "all-of" and
-        executable.timeout is not undefined
+      for group_deadline of group_deadlines
+        close_bounded_deadline group_deadline
   return await body() if coordination is "caller"
   execution.exclusive "browser matcher", body

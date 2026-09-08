@@ -81,8 +81,10 @@ describe "public Playwright registration provenance", ->
         -> register_browser_driver({} as any)
         -> register_browser_driver(Object.assign({}, token) as any)
         -> register_browser_driver(new class DriverImpostor {} as any)
+        -> register_browser_driver(new Proxy(token, {}) as any)
+        -> register_browser_driver(structuredClone(token) as any)
       ]
 
-    it "rejects literals, Object.assign copies, and class instances synchronously", (attempts) ->
+    it "rejects literals, copies, class instances, Proxy wrappers, and structured clones synchronously", (attempts) ->
       for attempt of attempts
         attempt should throw_error Error, /factory-created Playwright driver/

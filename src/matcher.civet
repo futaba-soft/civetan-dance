@@ -97,7 +97,18 @@ export is_soft := (x: unknown): boolean =>
  * Use it to see several mismatches from a single case at once
  */
 export soft := <M extends Matcher<any>>(m: M): M =>
-  ({ ...m, [SOFT]: true }) as M
+  copy := Object.create Object.getPrototypeOf m
+  Object.defineProperties copy, Object.getOwnPropertyDescriptors m
+  Object.defineProperty copy, SOFT, {
+    value: true, enumerable: true, writable: true, configurable: true
+  }
+  if Object.isFrozen m
+    Object.freeze copy
+  else if Object.isSealed m
+    Object.seal copy
+  else unless Object.isExtensible m
+    Object.preventExtensions copy
+  copy as M
 
 /** @internal Whether a value is a matcher at all. */
 export is_matcher := (x: unknown): x is Matcher<any> =>

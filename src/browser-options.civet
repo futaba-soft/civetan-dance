@@ -16,29 +16,37 @@ plain_object := (value: unknown): value is Record<string, unknown> =>
   prototype is Object.prototype or prototype is null
 
 /** Validate before reading a public descriptor's fields, so no condition can be dropped. */
-export exact_object := (
-  value: unknown, boundary: string, shape: ExactObjectShape
-): Readonly<Record<string, unknown>> =>
+export exact_object := <T>(
+  value: T, boundary: string, shape: ExactObjectShape
+): T =>
   unless plain_object value
     throw new Error `${boundary} needs an options object: a plain object without inherited keys`
+  keys := Reflect.ownKeys value
+  snapshot: Record<string, unknown> := Object.create null
+  for key of keys
+    Object.defineProperty snapshot, key, {
+      value: Reflect.get(value, key), enumerable: true, writable: false, configurable: false
+    }
   allowed := new Set Reflect.ownKeys(shape.fields)
-  for key of Reflect.ownKeys value
+  for key of keys
     unless allowed.has key
       throw new Error `${boundary} has unknown key ${String key}`
+    if snapshot[key as string] is undefined
+      throw new Error `${boundary} key ${String key} cannot be undefined; omit it instead`
   for key of shape.required ?? []
-    unless Object.hasOwn value, key
+    unless Object.hasOwn snapshot, key
       throw new Error `${boundary} requires key ${key}`
   for keys of shape.exactly_one_of ?? []
-    count := keys.filter((key) => Object.hasOwn(value, key)).length
+    count := keys.filter((key) => Object.hasOwn(snapshot, key)).length
     unless count is 1
       throw new Error `${boundary} needs exactly one of ${keys.join ", "}`
   for keys of shape.at_most_one_of ?? []
-    count := keys.filter((key) => Object.hasOwn(value, key)).length
+    count := keys.filter((key) => Object.hasOwn(snapshot, key)).length
     if count > 1
       throw new Error `${boundary} accepts at most one of ${keys.join ", "}`
   for [key, validate] of Object.entries shape.fields
-    validate value[key], `${boundary} ${key}` if Object.hasOwn value, key
-  value
+    validate snapshot[key], `${boundary} ${key}` if Object.hasOwn snapshot, key
+  Object.freeze(snapshot) as T
 
 export optional := (validate: OptionValueValidator): OptionValueValidator => (value, label) =>
   validate value, label unless value is undefined

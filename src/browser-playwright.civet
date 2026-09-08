@@ -91,9 +91,10 @@ DOWNLOAD := "npx playwright install"
 
 has_own := (value: object, key: PropertyKey): boolean => Object.hasOwn value, key
 
-validate_playwright_configuration := (configuration: BrowserRunConfiguration): void =>
-  settings := configuration as PlaywrightConfiguration
-  exact_object settings, "Playwright configuration", {
+validate_playwright_configuration := (
+  configuration: BrowserRunConfiguration
+): PlaywrightConfiguration =>
+  settings := exact_object configuration as PlaywrightConfiguration, "Playwright configuration", {
     fields: {
       project: optional string_value
       browser: optional one_of_values(["chromium", "firefox", "webkit"])
@@ -116,7 +117,7 @@ validate_playwright_configuration := (configuration: BrowserRunConfiguration): v
     throw new Error "context_options.baseURL is owned by civetan; use top-level base_url"
   browser_base_url settings.base_url, "base_url" if settings.base_url is not undefined and
     settings.base_url is not ""
-  return
+  settings
 
 /**
  * Two failures a reader must be able to tell apart: the package is not installed, and the
@@ -138,7 +139,7 @@ MISSING_EXECUTABLE := /Executable doesn't exist|please run the following command
 
 /** @internal The effective launch boundary, exposed only for structural tests. */
 export playwright_launch_options := (settings: PlaywrightConfiguration): LaunchOptions =>
-  validate_playwright_configuration settings
+  settings = validate_playwright_configuration settings
   options: LaunchOptions := { ...(settings.launch_options ?? {}) }
   options.headless = settings.headless ?? true
   # Disable Playwright's independent 30-second clock. The execution capsule is the one clock.
@@ -337,8 +338,7 @@ create_unmarked_playwright_driver := (): BrowserDriver<PlaywrightConfiguration> 
   name: "playwright"
   validate_configuration: validate_playwright_configuration
   start_run: (configuration: BrowserRunConfiguration, scope: RunScope, budget: OperationBudget) =>
-    settings := configuration as PlaywrightConfiguration
-    validate_playwright_configuration settings
+    settings := validate_playwright_configuration configuration
     void budget
     { playwright, expect } := await load_playwright()
     name := settings.browser ?? "chromium"

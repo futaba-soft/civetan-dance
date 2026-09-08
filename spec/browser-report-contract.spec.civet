@@ -40,6 +40,28 @@ describe "browser report v1 golden contract", ->
     for example of fixture.examples
       validate_browser_report_envelope_v1 example.browser
 
+  it "requires one corresponding logical/execution identity pair on pass and fail", (fixture) ->
+    fixture.examples.map((example: any) -> example.browser.result.identity.logical_case) should eq [
+      "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU"
+      "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU"
+    ]
+    for example of fixture.examples
+      validate_browser_report_envelope_v1 example.browser
+
+  it "retains the written compound hierarchy, boundary, description, and source", (fixture) ->
+    groups := fixture.examples[1].browser.result.steps[0].group_path
+    groups.map((group: any) -> [group.id, group.parent, group.timeout_ms]) should eq [
+      ["group-1", undefined, undefined]
+      ["group-2", "group-1", 250]
+    ]
+    groups[1].description should eq "within_time 250ms, all of (checkout response)"
+    groups[1].source should eq {
+      file: "spec/checkout.spec.civet"
+      line: 43
+      text: "within_time 250, all_of checkout_response"
+    }
+    validate_browser_report_envelope_v1 fixture.examples[1].browser
+
   context "at its closed/versioned boundary", ->
     it := subject -> [
       -> validate_browser_report_envelope_v1 changed (copy) -> delete copy.browser_schema
@@ -71,7 +93,108 @@ describe "browser report v1 golden contract", ->
 
     it "rejects native/unknown fields, URL userinfo, count overflow, and text overflow", (attempts) ->
       for attempt of attempts
-        attempt should throw_error Error, /unknown field|redact URL userinfo|exceeds 20|1\.\.2048/
+        attempt should throw_error Error,
+          /unknown field|needs a JSON value|redact URL userinfo|exceeds 20|1\.\.2048/
+
+  context "when discriminated variants or paired values disagree", ->
+    it := subject -> [
+      -> validate_browser_report_envelope_v1 changed (copy) ->
+        measurement := copy.result.steps[0].measurement
+        measurement.action = "command"
+        measurement.command = "click"
+      -> validate_browser_report_envelope_v1 changed (copy) ->
+        copy.result.steps[0].measurement.capture.kind = "popup"
+      -> validate_browser_report_envelope_v1 changed (copy) ->
+        copy.result.steps[3].measurement.owner = { kind: "scenario-primary" }
+      -> validate_browser_report_envelope_v1 changed (copy) ->
+        copy.result.collectors[0].collector = "trace"
+      -> validate_browser_report_envelope_v1 changed (copy) ->
+        copy.result.configuration.effective.browser = "firefox"
+      -> validate_browser_report_envelope_v1 changed (copy) ->
+        copy.result.identity.logical_case =
+          "lcid1_ggMq8x5QORjlJK2Pzt24goUEPZQAxRVcxeuUKI9BZro"
+    ]
+
+    it "rejects mixed action fields and capture/collector/configuration mismatches", (attempts) ->
+      for attempt of attempts
+        attempt should throw_error Error,
+          /unknown field|capture kind does not match filter kind|collector does not match attachment kind|effective browser does not match driver browser|execution_attempt does not belong to logical_case/
+
+  context "with a broken compound group path", ->
+    it := subject -> [
+      -> validate_browser_report_envelope_v1 changed (copy) ->
+        copy.result.steps[0].group_path = []
+      -> validate_browser_report_envelope_v1 changed (copy) ->
+        copy.result.steps[0].group_path = golden().examples[1].browser.result.steps[0].group_path
+      -> validate_browser_report_envelope_v1 changed (copy) ->
+        copy.result.steps = structuredClone golden().examples[1].browser.result.steps
+        copy.result.steps[0].group_path[1].parent = "unrelated"
+      -> validate_browser_report_envelope_v1 changed (copy) ->
+        copy.result.steps = structuredClone golden().examples[1].browser.result.steps
+        copy.result.steps[0].group_path[1].timeout_ms = 0
+    ]
+
+    it "rejects empty/action-owned, disconnected, and non-positive group boundaries", (attempts) ->
+      for attempt of attempts
+        attempt should throw_error Error,
+          /non-empty array|belongs only|parent does not match|positive finite number/
+
+  context "as a JSON normalization boundary", ->
+    it := subject ->
+      input := changed (copy) ->
+        delete copy.result.configuration.effective.headless
+      previous := Object.getOwnPropertyDescriptor Object.prototype, "headless"
+      Object.defineProperty Object.prototype, "headless", { value: false, configurable: true }
+      normalized .= undefined as any
+      try
+        normalized = validate_browser_report_envelope_v1 input
+      finally
+        if previous
+          Object.defineProperty Object.prototype, "headless", previous
+        else
+          delete (Object.prototype as any).headless
+      input.result.configuration.effective.project = "changed-after-validation"
+      {
+        same: normalized is input
+        project: normalized.result.configuration.effective.project
+        inherited_headless: normalized.result.configuration.effective.headless
+        envelope_prototype: Object.getPrototypeOf normalized
+        effective_prototype: Object.getPrototypeOf normalized.result.configuration.effective
+        frozen: Object.isFrozen(normalized.result.configuration.effective)
+      }
+
+    it "returns a detached deep own-data snapshot and ignores inherited optional fields", (result) ->
+      result should eq {
+        same: false
+        project: "desktop"
+        inherited_headless: undefined
+        envelope_prototype: null
+        effective_prototype: null
+        frozen: true
+      }
+
+    context "with data that JSON cannot preserve as the same contract", ->
+      it := subject -> [
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          copy.result.configuration.effective.headless = undefined
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          Object.defineProperty copy.result, "verdict", { enumerable: true, get: -> "passed" }
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          copy.result[Symbol("hidden")] = true
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          Object.defineProperty copy.result, "hidden", { value: true, enumerable: false }
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          copy.result.configuration.effective.loop = copy.result
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          delete copy.result.steps[0]
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          copy.result.steps[0].measurement.outcome = NaN
+      ]
+
+      it "rejects undefined, accessors, symbols, hidden data, cycles, holes, and non-finite numbers", (attempts) ->
+        for attempt of attempts
+          attempt should throw_error Error,
+            /cannot be undefined|enumerable data property|symbol key|cycle|array hole|finite JSON number/
 
   context "when collector diagnostics disagree with the primary verdict", ->
     it := subject ->

@@ -10,6 +10,15 @@ import type { ComputedBrowserRuntime, DriverAssertion, RawBrowserRuntime } from 
 import { match_registered_browser_expectation } from "./browser-composition.civet"
 import { exact_object, finite_number_value, optional, pass_value } from "./browser-options.civet"
 
+defined_object := <T extends object>(value: T): T =>
+  copy := Object.create null
+  for key of Reflect.ownKeys value
+    held := Reflect.get value, key
+    Object.defineProperty copy, key, {
+      value: held, enumerable: true, writable: false, configurable: false
+    } unless held is undefined
+  Object.freeze(copy) as T
+
 /** Browser-test descriptors stay pure; their contextual matcher delegates execution at run time. */
 
 export interface SourceSpan
@@ -520,7 +529,7 @@ export interface IndexedTargetOptions
 export item_number := (number: number, options: IndexedTargetOptions): Target<"strict-one"> =>
   unless Number.isInteger(number) and number >= 1
     throw new Error "item_number is one-based and needs a positive integer"
-  exact_object options, "item_number options", {
+  options = exact_object options, "item_number options", {
     fields: { "in": ((value, label) =>
       held := value as { readonly family?: unknown }
       throw new Error `${label} needs a Target` unless held?.family is "target") }
@@ -536,7 +545,7 @@ export item_number := (number: number, options: IndexedTargetOptions): Target<"s
 export at_index := (index: number, options: IndexedTargetOptions): Target<"strict-one"> =>
   unless Number.isInteger(index) and index >= 0
     throw new Error "at_index is zero-based and needs a non-negative integer"
-  exact_object options, "at_index options", {
+  options = exact_object options, "at_index options", {
     fields: { "in": ((value, label) =>
       held := value as { readonly family?: unknown }
       throw new Error `${label} needs a Target` unless held?.family is "target") }
@@ -1276,23 +1285,23 @@ clone_event_query := (query: BrowserEventQuery): BrowserEventQuery =>
     undefined
   if field_names
     fields := Object.fromEntries field_names.map (name) => [name, pass_value]
-    exact_object query, `${kind} event query`, { fields }
+    query = exact_object query, `${kind} event query`, { fields }
   if kind is "console"
     supplied := query as Extract<BrowserEventQuery, { readonly kind: "console" }>
     level := supplied.level
     if level is not undefined and typeof level is not "string"
       throw new Error "a console stream query level needs a string"
     message := clone_observation_pattern(supplied.message, "a console stream query message") if supplied.message
-    return Object.freeze { kind, level, message }
+    return defined_object { kind, level, message }
   if kind is "page-error" or kind is "websocket-frame"
-    return Object.freeze { kind }
+    return defined_object { kind }
   if kind is "request"
     supplied := query as Extract<BrowserEventQuery, { readonly kind: "request" }>
     method := supplied.method
     if method is not undefined and typeof method is not "string"
       throw new Error "a request stream query method needs a string"
     url := clone_url_pattern(supplied.url, "a request stream query URL") if supplied.url
-    return Object.freeze { kind, method, url }
+    return defined_object { kind, method, url }
   if kind is "response"
     supplied := query as Extract<BrowserEventQuery, { readonly kind: "response" }>
     method := supplied.method
@@ -1302,21 +1311,21 @@ clone_event_query := (query: BrowserEventQuery): BrowserEventQuery =>
     if status is not undefined and (not Number.isInteger(status) or status < 100 or status > 999)
       throw new Error "a response stream query status needs an integer from 100 through 999"
     url := clone_url_pattern(supplied.url, "a response stream query URL") if supplied.url
-    return Object.freeze { kind, method, status, url }
+    return defined_object { kind, method, status, url }
   if kind is "popup"
     supplied := query as Extract<BrowserEventQuery, { readonly kind: "popup" }>
     url := clone_url_pattern(supplied.url, "a popup event query URL") if supplied.url
-    return Object.freeze { kind, url }
+    return defined_object { kind, url }
   if kind is "dialog" or kind is "worker"
-    return Object.freeze { kind }
+    return defined_object { kind }
   if kind is "download"
     supplied := query as Extract<BrowserEventQuery, { readonly kind: "download" }>
     filename := clone_observation_pattern(supplied.filename, "a download event query filename") if supplied.filename
-    return Object.freeze { kind, filename }
+    return defined_object { kind, filename }
   if kind is "websocket"
     supplied := query as Extract<BrowserEventQuery, { readonly kind: "websocket" }>
     url := clone_url_pattern(supplied.url, "a websocket event query URL") if supplied.url
-    return Object.freeze { kind, url }
+    return defined_object { kind, url }
   throw new Error `unsupported browser event query ${JSON.stringify kind ?? "unknown"}`
 
 pattern_key := (pattern: TextPattern): string =>
@@ -1643,7 +1652,7 @@ export raw_playwright_expectation := (
 ): Expectation =>
   unless description.trim()
     throw new Error "raw_playwright_expectation needs a description"
-  exact_object options, "raw_playwright_expectation options", {
+  options = exact_object options, "raw_playwright_expectation options", {
     fields: {
       timeout_ms: optional finite_number_value
       resources: optional pass_value
@@ -1709,11 +1718,13 @@ export function within_time(
         throw new Error "within_time cannot bound never because never must measure the complete scenario window"
   if step.family is "all-of"
     compound := step as AllOfExpectation
-    contains_never := compound.expectations.some (expected) =>
+    contains_never_in := (expected: BrowserExpectation): boolean =>
+      return expected.expectations.some contains_never_in if expected.family is "all-of"
       return false unless expected.expectation_kind is "observation"
       observed := expected.observation
       observed.temporal is "stream" and observed.quantifier is "none" and
         observed.window.kind is "scenario-stream"
+    contains_never := compound.expectations.some contains_never_in
     if contains_never
       throw new Error "within_time cannot bound all_of containing never because never must measure the complete scenario window"
   description := `within_time ${milliseconds}ms, ${step.description}`
@@ -1736,9 +1747,11 @@ export function within_time(
       "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
   with_source draft, new Error()
 
+export type BrowserExpectation = BrowserLeafExpectation | AllOfExpectation
+
 export interface AllOfExpectation extends Expectation
   readonly family: "all-of"
-  readonly expectations: readonly BrowserLeafExpectation[]
+  readonly expectations: readonly BrowserExpectation[]
   readonly timeout?: number
   readonly description: string
   readonly source: SourceSpan
@@ -1750,10 +1763,14 @@ export interface AllOfExpectation extends Expectation
 export all_of := (...members: Expectation[]): Expectation =>
   unless members.length
     throw new Error "all_of needs at least one browser Expectation"
-  expectations: BrowserLeafExpectation[] := []
+  expectations: BrowserExpectation[] := []
   for member of members
     if (member as any)?.family is "all-of"
-      expectations.push ...(member as AllOfExpectation).expectations
+      compound := member as AllOfExpectation
+      if compound.timeout is undefined
+        expectations.push ...compound.expectations
+      else
+        expectations.push compound
       continue
     unless (member as any)?.family is "expectation"
       throw new Error "all_of accepts only a browser Expectation"
@@ -1779,8 +1796,6 @@ export all_of := (...members: Expectation[]): Expectation =>
   mark_refuses_negation base,
     "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
   with_source(base, new Error()) as AllOfExpectation
-
-type BrowserExpectation = BrowserLeafExpectation | AllOfExpectation
 
 export interface VisitorPlan
   readonly ref: ResourceRef<unknown, "visitor">
