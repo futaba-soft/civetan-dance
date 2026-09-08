@@ -1,7 +1,7 @@
 # The CLI reading specs: extensions, configuration, and what it says when it cannot.
 import { describe, context, given, subject, should, should_not, eq, include, include_properties, have_length, match } from "#civetan"
 import { workspace, once, cli, cli_in, cli_with, PLAIN } from "./support.civet"
-import { existsSync } from "node:fs"
+import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 
 # ── Do not silently pass files that register no test cases. ──────
@@ -106,6 +106,16 @@ describe "Node that cannot read .ts", ->
   it "shows that execution could not complete", (r) -> r.code should eq 2
   it "gives the reason", (r) -> r.stderr should include "cannot read .ts files"
   it "gives the required version", (r) -> r.stderr should include "^22.18.0 || >=24.0.0"
+
+  # The reason above is only reachable if nothing the entry point statically imports can fail
+  # first. A module graph is resolved before any of it runs, so one static import of the build
+  # output puts a missing-module stack trace in front of the sentence that explains why the
+  # build is missing. An unbuilt checkout on an old Node reported exactly that.
+  context "the entry point", ->
+    it := subject -> readFileSync "bin/civetan.mjs", "utf8"
+
+    it "does not reach the build output before it has said so",
+      (source) -> source should_not match /^import .* from ["']\.\.\/dist\//m
 
 # ── Complete relative imports without extensions. ──────────────────────
 # x: no extension / directory / .js specifier, y: missing after completion

@@ -10,10 +10,23 @@ import { spawn, fork } from "node:child_process"
 import { resolve as resolvePath, join, relative, dirname, basename, isAbsolute } from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import { applyEdits, modify, parse } from "jsonc-parser"
-import { install_module_warning } from "../dist/warnings.js"
-import { memo_path } from "../dist/memo.js"
-import { RESOLVE as RESERVED_RESOLVE, ORIGINAL as RESERVED_ORIGINAL } from "../dist/reserved.js"
 import { browser_global_values } from "./browser-global-surface.mjs"
+
+// What is under test is .ts, handed to Node as it is. A Node that cannot read .ts cannot run
+// anything, so this has to be the first thing that happens — before the build output is even
+// resolved. A static import of dist/ would be resolved before any of this file ran, so an
+// unbuilt checkout on an old Node reported a missing module instead of the reason it is missing.
+if (!process.features?.typescript) {
+  process.stderr.write(
+    `this version of Node cannot read .ts files, which is how civetan loads the code you are testing\n`
+    + `  running node ${process.versions.node}; civetan needs ^22.18.0 || >=24.0.0\n`
+    + `  (a node option can also turn it off: --no-experimental-strip-types / --no-strip-types)\n`)
+  process.exit(2)
+}
+
+const { install_module_warning } = await import("../dist/warnings.js")
+const { memo_path } = await import("../dist/memo.js")
+const { RESOLVE: RESERVED_RESOLVE, ORIGINAL: RESERVED_ORIGINAL } = await import("../dist/reserved.js")
 
 // Stack traces must point to the original .civet source.
 process.setSourceMapsEnabled(true)
@@ -374,14 +387,6 @@ const create_runtime = async (from, targeted = []) => {
   }
 }
 
-
-// What is under test is .ts, handed to Node as it is. A Node that cannot read .ts cannot
-// run anything, so say so here rather than letting the first import fail.
-if (!process.features?.typescript) {
-  bad(`this version of Node cannot read .ts files, which is how civetan loads the code you are testing\n`
-    + `  running node ${process.versions.node}; civetan needs ^22.18.0 || >=24.0.0\n`
-    + `  (a node option can also turn it off: --no-experimental-strip-types / --no-strip-types)`)
-}
 
 /** As much of the text as fits in `room` bytes, never splitting a character */
 const cut_to = (text, room) => {
