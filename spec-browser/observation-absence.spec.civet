@@ -5,11 +5,11 @@ import { context, describe, MATCH_WITH_CONTEXT, should, subject, eq, include } f
 import { create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
 import { current_execution } from "../dist/execution.js"
 import {
-  expectation, from_binding_window, predicate, stream_observation,
+  expectation, from_binding_window, predicate, scenario_default_page, stream_observation,
 } from "../dist/browser-ir.js"
 import {
   all_of, browse, log_console, open_popup, raise_page_error, receive_response, send_request, visit,
-  the_page, never as never_event,
+  never as never_event,
 } from "civetan-dance/browser"
 
 register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
@@ -46,8 +46,8 @@ describe "never over a real scenario window", ->
   context "a from-binding window whose visitor page is staged during Allocate", ->
     visitor := browse "https://example.test"
     observed_errors := stream_observation<any[]>(
-      the_page, { kind: "page-error" }, "errors from the visitor page binding",
-      from_binding_window(the_page, { kind: "scenario-complete" })
+      scenario_default_page, { kind: "page-error" }, "errors from the visitor page binding",
+      from_binding_window(scenario_default_page, { kind: "scenario-complete" })
     )
     expected := expectation observed_errors,
       predicate<any[]>("no errors", (values) -> values.length is 0)

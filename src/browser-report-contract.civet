@@ -1,0 +1,368 @@
+/**
+ * Browser report schema 1, fixed ahead of its production writer.
+ *
+ * This module is intentionally not wired into reporter.civet. G6 Phase C will transport the
+ * already-decided fields once their lifecycle owners exist; until then this validator and its
+ * golden vector are the contract and cannot accidentally publish a partial schema-1 payload.
+ */
+
+export type BrowserReportStatusV1 = "passed" | "failed"
+export type BrowserStepKindV1 = "action" | "observation" | "expectation"
+export type BrowserStepPhaseV1 = "prepare" | "run" | "settle"
+export type BrowserArtifactKindV1 =
+  "screenshot" | "trace" | "video" | "download" | "log" | "aria-snapshot"
+export type BrowserCollectorOutcomeNameV1 =
+  "saved" | "absent" | "disabled" | "failed" | "timed-out"
+
+export type BrowserScopeV1 =
+  | { readonly kind: "scenario-primary" }
+  | {
+      readonly kind: "resource"
+      readonly resource_kind: "page" | "context" | "frame"
+      readonly label: string
+    }
+
+export type BrowserPatternV1 =
+  | { readonly kind: "exact" | "contains", readonly value: string }
+  | { readonly kind: "regex", readonly source: string, readonly flags: string }
+
+export type BrowserQueryV1 =
+  | { readonly kind: "request", readonly method?: string, readonly url?: BrowserPatternV1 }
+  | {
+      readonly kind: "response", readonly method?: string, readonly status?: number,
+      readonly url?: BrowserPatternV1
+    }
+  | { readonly kind: "console", readonly level?: string, readonly message?: BrowserPatternV1 }
+  | { readonly kind: "download", readonly filename?: BrowserPatternV1 }
+  | { readonly kind: "popup" | "websocket", readonly url?: BrowserPatternV1 }
+  | { readonly kind: "page-error" }
+
+export type BrowserMeasurementV1 =
+  | {
+      readonly kind: "action", readonly action: "command", readonly command: string,
+      readonly owner: BrowserScopeV1
+    }
+  | {
+      readonly kind: "action", readonly action: "capture", readonly owner: BrowserScopeV1,
+      readonly capture: { readonly kind: "response" | "popup" | "download", readonly filter: BrowserQueryV1 },
+      readonly trigger: string
+    }
+  | {
+      readonly kind: "action", readonly action: "route", readonly pattern: BrowserPatternV1,
+      readonly outcome:
+        | { readonly kind: "abort" }
+        | { readonly kind: "fulfill", readonly status?: number, readonly content_type?: string }
+        | { readonly kind: "continue", readonly url?: string, readonly method?: string }
+    }
+  | {
+      readonly kind: "observation", readonly scope: BrowserScopeV1,
+      readonly window: "scenario" | "from-binding" | "continuous",
+      readonly query: BrowserQueryV1
+    }
+  | {
+      readonly kind: "expectation", readonly expectation: "driver" | "computed" | "screenshot",
+      readonly subject: BrowserScopeV1, readonly masks?: readonly BrowserScopeV1[]
+    }
+  | { readonly kind: "raw", readonly role: "action" | "expectation", readonly boundary: "playwright" }
+
+export type BrowserEventEvidenceV1 =
+  | { readonly kind: "request", readonly method: string, readonly url: string }
+  | {
+      readonly kind: "response", readonly method: string, readonly status: number,
+      readonly url: string
+    }
+  | { readonly kind: "console", readonly level: string, readonly message: string }
+  | { readonly kind: "page-error", readonly message: string }
+  | { readonly kind: "download", readonly filename: string }
+  | { readonly kind: "popup" | "websocket", readonly url: string }
+
+export interface BrowserReportStepV1
+  readonly id: string
+  readonly kind: BrowserStepKindV1
+  readonly phase: BrowserStepPhaseV1
+  readonly status: "armed" | "passed" | "failed" | "skipped"
+  readonly measurement: BrowserMeasurementV1
+  readonly evidence?: readonly BrowserEventEvidenceV1[]
+
+export interface BrowserReportAttachmentV1
+  readonly kind: BrowserArtifactKindV1
+  readonly role?: "expected" | "actual" | "diff" | "failure"
+  readonly name?: string
+  readonly path: string
+  readonly mime?: string
+
+export type BrowserCollectorOutcomeV1 =
+  | { readonly collector: BrowserArtifactKindV1, readonly outcome: "saved", readonly attachment: number }
+  | { readonly collector: BrowserArtifactKindV1, readonly outcome: "absent", readonly reason: string }
+  | { readonly collector: BrowserArtifactKindV1, readonly outcome: "disabled" }
+  | {
+      readonly collector: BrowserArtifactKindV1,
+      readonly outcome: "failed" | "timed-out", readonly message: string
+    }
+
+export interface BrowserCaseResultV1
+  readonly verdict: BrowserReportStatusV1
+  readonly driver: {
+    readonly name: "playwright"
+    readonly browser: "chromium" | "firefox" | "webkit"
+  }
+  readonly configuration: {
+    readonly identity: string
+    readonly effective: {
+      readonly project?: string
+      readonly browser?: "chromium" | "firefox" | "webkit"
+      readonly headless?: boolean
+      readonly base_url?: string
+    }
+  }
+  readonly steps: readonly BrowserReportStepV1[]
+  readonly attachments: readonly BrowserReportAttachmentV1[]
+  readonly collectors: readonly BrowserCollectorOutcomeV1[]
+
+export interface BrowserReportEnvelopeV1
+  readonly browser_schema: 1
+  readonly result: BrowserCaseResultV1
+
+record := (value: unknown, label: string, keys: readonly string[]): Record<string, unknown> =>
+  unless value and typeof value is "object" and not Array.isArray value
+    throw new Error `${label} needs a plain object`
+  prototype := Object.getPrototypeOf value
+  unless prototype is Object.prototype or prototype is null
+    throw new Error `${label} needs a plain object`
+  for key of Reflect.ownKeys value
+    throw new Error `${label} has an unsupported symbol key` if typeof key is "symbol"
+    throw new Error `${label} has unknown field ${key}` unless keys.includes key
+  value as Record<string, unknown>
+
+required := (held: Record<string, unknown>, key: string, label: string): unknown =>
+  throw new Error `${label} is missing ${key}` unless Object.hasOwn held, key
+  held[key]
+
+one_of := (value: unknown, allowed: readonly unknown[], label: string): void =>
+  throw new Error `${label} needs one of ${allowed.join ", "}` unless allowed.includes value
+
+bounded_string := (value: unknown, label: string, maximum = 2_048): string =>
+  unless typeof value is "string" and value.length and value.length <= maximum
+    throw new Error `${label} needs 1..${maximum} characters`
+  value
+
+finite_integer := (value: unknown, label: string, minimum = 0): number =>
+  unless typeof value is "number" and Number.isInteger(value) and value >= minimum
+    throw new Error `${label} needs an integer at least ${minimum}`
+  value
+
+safe_url := (value: unknown, label: string): string =>
+  text := bounded_string value, label
+  parsed .= undefined as URL | undefined
+  try
+    parsed = new URL text
+  catch
+    throw new Error `${label} needs an absolute URL`
+  if parsed!.username or parsed.password
+    throw new Error `${label} must redact URL userinfo`
+  text
+
+validate_scope := (value: unknown, label: string): void =>
+  keys .= ["kind"]
+  keys = ["kind", "resource_kind", "label"] if (value as any)?.kind is "resource"
+  held := record value, label, keys
+  one_of required(held, "kind", label), ["scenario-primary", "resource"], `${label}.kind`
+  if held.kind is "resource"
+    one_of required(held, "resource_kind", label), ["page", "context", "frame"],
+      `${label}.resource_kind`
+    bounded_string required(held, "label", label), `${label}.label`, 256
+
+validate_pattern := (value: unknown, label: string): void =>
+  kind := (value as any)?.kind
+  held := record value, label, kind is "regex" ? ["kind", "source", "flags"] : ["kind", "value"]
+  one_of required(held, "kind", label), ["exact", "contains", "regex"], `${label}.kind`
+  if kind is "regex"
+    source := bounded_string required(held, "source", label), `${label}.source`
+    flags := required held, "flags", label
+    unless typeof flags is "string" and flags.length <= 16
+      throw new Error `${label}.flags needs at most 16 characters`
+    try new RegExp source, flags
+    catch error then throw new Error `${label} needs a valid regular expression: ${(error as Error).message}`
+  else
+    bounded_string required(held, "value", label), `${label}.value`
+
+validate_query := (value: unknown, label: string): void =>
+  kind := (value as any)?.kind
+  keys := if kind is "request" then ["kind", "method", "url"]
+  else if kind is "response" then ["kind", "method", "status", "url"]
+  else if kind is "console" then ["kind", "level", "message"]
+  else if kind is "download" then ["kind", "filename"]
+  else if kind is "popup" or kind is "websocket" then ["kind", "url"]
+  else ["kind"]
+  held := record value, label, keys
+  one_of required(held, "kind", label),
+    ["request", "response", "console", "download", "popup", "websocket", "page-error"],
+    `${label}.kind`
+  bounded_string held.method, `${label}.method`, 32 if held.method is not undefined
+  finite_integer held.status, `${label}.status`, 100 if held.status is not undefined
+  bounded_string held.level, `${label}.level`, 32 if held.level is not undefined
+  validate_pattern held.url, `${label}.url` if held.url is not undefined
+  validate_pattern held.message, `${label}.message` if held.message is not undefined
+  validate_pattern held.filename, `${label}.filename` if held.filename is not undefined
+
+validate_measurement := (value: unknown, label: string): void =>
+  kind := (value as any)?.kind
+  if kind is "raw"
+    held := record value, label, ["kind", "role", "boundary"]
+    one_of required(held, "role", label), ["action", "expectation"], `${label}.role`
+    one_of required(held, "boundary", label), ["playwright"], `${label}.boundary`
+    return
+  if kind is "observation"
+    held := record value, label, ["kind", "scope", "window", "query"]
+    validate_scope required(held, "scope", label), `${label}.scope`
+    one_of required(held, "window", label), ["scenario", "from-binding", "continuous"],
+      `${label}.window`
+    validate_query required(held, "query", label), `${label}.query`
+    return
+  if kind is "expectation"
+    held := record value, label, ["kind", "expectation", "subject", "masks"]
+    one_of required(held, "expectation", label), ["driver", "computed", "screenshot"],
+      `${label}.expectation`
+    validate_scope required(held, "subject", label), `${label}.subject`
+    if held.masks is not undefined
+      throw new Error `${label}.masks needs an array` unless Array.isArray held.masks
+      validate_scope mask, `${label}.masks[${index}]` for [index, mask] of held.masks.entries()
+    return
+  held := record value, label, ["kind", "action", "command", "owner", "capture", "trigger",
+    "pattern", "outcome"]
+  one_of required(held, "kind", label), ["action"], `${label}.kind`
+  one_of required(held, "action", label), ["command", "capture", "route"], `${label}.action`
+  if held.action is "command"
+    bounded_string required(held, "command", label), `${label}.command`, 128
+    validate_scope required(held, "owner", label), `${label}.owner`
+  else if held.action is "capture"
+    validate_scope required(held, "owner", label), `${label}.owner`
+    capture := record required(held, "capture", label), `${label}.capture`, ["kind", "filter"]
+    one_of required(capture, "kind", `${label}.capture`), ["response", "popup", "download"],
+      `${label}.capture.kind`
+    validate_query required(capture, "filter", `${label}.capture`), `${label}.capture.filter`
+    bounded_string required(held, "trigger", label), `${label}.trigger`, 128
+  else
+    validate_pattern required(held, "pattern", label), `${label}.pattern`
+    outcome_kind := (held.outcome as any)?.kind
+    outcome_keys := if outcome_kind is "fulfill" then ["kind", "status", "content_type"]
+    else if outcome_kind is "continue" then ["kind", "url", "method"] else ["kind"]
+    outcome := record required(held, "outcome", label), `${label}.outcome`, outcome_keys
+    one_of required(outcome, "kind", `${label}.outcome`), ["abort", "fulfill", "continue"],
+      `${label}.outcome.kind`
+    finite_integer outcome.status, `${label}.outcome.status`, 100 if outcome.status is not undefined
+    bounded_string outcome.content_type, `${label}.outcome.content_type`, 128 if
+      outcome.content_type is not undefined
+    safe_url outcome.url, `${label}.outcome.url` if outcome.url is not undefined
+    bounded_string outcome.method, `${label}.outcome.method`, 32 if outcome.method is not undefined
+
+validate_evidence := (value: unknown, label: string): void =>
+  kind := (value as any)?.kind
+  keys := if kind is "request" then ["kind", "method", "url"]
+  else if kind is "response" then ["kind", "method", "status", "url"]
+  else if kind is "console" then ["kind", "level", "message"]
+  else if kind is "page-error" then ["kind", "message"]
+  else if kind is "download" then ["kind", "filename"] else ["kind", "url"]
+  held := record value, label, keys
+  one_of required(held, "kind", label),
+    ["request", "response", "console", "page-error", "download", "popup", "websocket"],
+    `${label}.kind`
+  bounded_string required(held, "method", label), `${label}.method`, 32 if
+    kind is "request" or kind is "response"
+  finite_integer required(held, "status", label), `${label}.status`, 100 if kind is "response"
+  safe_url required(held, "url", label), `${label}.url` if
+    kind is "request" or kind is "response" or kind is "popup" or kind is "websocket"
+  bounded_string required(held, "level", label), `${label}.level`, 32 if kind is "console"
+  bounded_string required(held, "message", label), `${label}.message` if
+    kind is "console" or kind is "page-error"
+  bounded_string required(held, "filename", label), `${label}.filename`, 512 if kind is "download"
+
+validate_step := (value: unknown, label: string): void =>
+  held := record value, label, ["id", "kind", "phase", "status", "measurement", "evidence"]
+  bounded_string required(held, "id", label), `${label}.id`, 128
+  one_of required(held, "kind", label), ["action", "observation", "expectation"], `${label}.kind`
+  one_of required(held, "phase", label), ["prepare", "run", "settle"], `${label}.phase`
+  one_of required(held, "status", label), ["armed", "passed", "failed", "skipped"], `${label}.status`
+  measurement := required held, "measurement", label
+  validate_measurement measurement, `${label}.measurement`
+  measurement_kind := (measurement as any).kind
+  measurement_role := (measurement as any).role
+  aligned := measurement_kind is held.kind or
+    (measurement_kind is "raw" and measurement_role is held.kind)
+  throw new Error `${label} kind does not match its measurement` unless aligned
+  if held.evidence is not undefined
+    throw new Error `${label}.evidence needs an array` unless Array.isArray held.evidence
+    throw new Error `${label}.evidence exceeds 20 entries` if held.evidence.length > 20
+    validate_evidence evidence, `${label}.evidence[${index}]` for
+      [index, evidence] of held.evidence.entries()
+
+validate_attachment := (value: unknown, label: string): void =>
+  held := record value, label, ["kind", "role", "name", "path", "mime"]
+  one_of required(held, "kind", label),
+    ["screenshot", "trace", "video", "download", "log", "aria-snapshot"], `${label}.kind`
+  one_of held.role, ["expected", "actual", "diff", "failure"], `${label}.role` if held.role is not undefined
+  bounded_string held.name, `${label}.name`, 256 if held.name is not undefined
+  bounded_string required(held, "path", label), `${label}.path`
+  bounded_string held.mime, `${label}.mime`, 128 if held.mime is not undefined
+
+validate_collector := (value: unknown, label: string, attachment_count: number): void =>
+  outcome := (value as any)?.outcome
+  keys := if outcome is "saved" then ["collector", "outcome", "attachment"]
+  else if outcome is "absent" then ["collector", "outcome", "reason"]
+  else if outcome is "failed" or outcome is "timed-out" then ["collector", "outcome", "message"]
+  else ["collector", "outcome"]
+  held := record value, label, keys
+  one_of required(held, "collector", label),
+    ["screenshot", "trace", "video", "download", "log", "aria-snapshot"], `${label}.collector`
+  one_of required(held, "outcome", label),
+    ["saved", "absent", "disabled", "failed", "timed-out"], `${label}.outcome`
+  if outcome is "saved"
+    attachment := finite_integer required(held, "attachment", label), `${label}.attachment`
+    throw new Error `${label}.attachment is outside attachments` if attachment >= attachment_count
+  else if outcome is "absent"
+    bounded_string required(held, "reason", label), `${label}.reason`
+  else if outcome is "failed" or outcome is "timed-out"
+    bounded_string required(held, "message", label), `${label}.message`
+
+export validate_browser_report_envelope_v1 := (
+  value: unknown
+): BrowserReportEnvelopeV1 =>
+  envelope := record value, "browser envelope", ["browser_schema", "result"]
+  version := required envelope, "browser_schema", "browser envelope"
+  unless version is 1
+    throw new Error `unsupported browser schema ${JSON.stringify version}; expected 1`
+  result := record required(envelope, "result", "browser envelope"), "browser result",
+    ["verdict", "driver", "configuration", "steps", "attachments", "collectors"]
+  one_of required(result, "verdict", "browser result"), ["passed", "failed"],
+    "browser result.verdict"
+  driver := record required(result, "driver", "browser result"), "browser result.driver",
+    ["name", "browser"]
+  one_of required(driver, "name", "browser result.driver"), ["playwright"],
+    "browser result.driver.name"
+  one_of required(driver, "browser", "browser result.driver"), ["chromium", "firefox", "webkit"],
+    "browser result.driver.browser"
+  configuration := record required(result, "configuration", "browser result"),
+    "browser result.configuration", ["identity", "effective"]
+  bounded_string required(configuration, "identity", "browser result.configuration"),
+    "browser result.configuration.identity", 256
+  effective := record required(configuration, "effective", "browser result.configuration"),
+    "browser result.configuration.effective", ["project", "browser", "headless", "base_url"]
+  bounded_string effective.project as string, "browser result.configuration.effective.project", 256 if
+    effective.project is not undefined
+  if effective.browser is not undefined
+    one_of effective.browser, ["chromium", "firefox", "webkit"],
+      "browser result.configuration.effective.browser"
+  unless effective.headless is undefined or typeof effective.headless is "boolean"
+    throw new Error "browser result.configuration.effective.headless needs a boolean"
+  safe_url effective.base_url as string, "browser result.configuration.effective.base_url" if
+    effective.base_url is not undefined
+  for field of ["steps", "attachments", "collectors"]
+    throw new Error `browser result.${field} needs an array` unless Array.isArray result[field]
+  validate_step step, `browser result.steps[${index}]` for [index, step] of
+    (result.steps as unknown[]).entries()
+  validate_attachment attachment, `browser result.attachments[${index}]` for
+    [index, attachment] of (result.attachments as unknown[]).entries()
+  attachment_count := (result.attachments as unknown[]).length
+  validate_collector collector, `browser result.collectors[${index}]`, attachment_count for
+    [index, collector] of (result.collectors as unknown[]).entries()
+  value as BrowserReportEnvelopeV1

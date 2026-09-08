@@ -1,0 +1,162 @@
+import { context, describe, subject, should, eq, include, throw_error } from "#civetan"
+import { readFileSync } from "node:fs"
+import {
+  baseline_artifact_identity, execution_attempt_identity, logical_case_identity,
+  produced_artifact_identity, redact_browser_label,
+} from "../dist/browser-artifact-identity.js"
+
+# Phase A / A8 TDD list:
+# [ ] URL userinfo is removed from every authority without inventing query/header/body text
+# [ ] logical and execution generators reproduce the version-1 golden vectors
+# [ ] logical identity is stable across rerun/selection/credential changes and differs by slot
+# [ ] execution identity differs for retry/reschedule/run while reusing logical identity
+# [ ] baseline accepts logical only; produced requires logical + execution
+# [ ] absolute/outside/non-POSIX paths and invalid ordinals are rejected
+# [ ] production path/reservation/sink integration remains deferred
+
+golden := (): any => JSON.parse readFileSync(
+  new URL(".fixtures/browser-phase-a/artifact-identity-v1.golden.json", import.meta.url), "utf8"
+)
+
+describe "browser artifact identity version 1", ->
+  it := subject ->
+    fixture := golden()
+    logical := logical_case_identity {
+      declaration_path: "spec/checkout.spec.civet"
+      structural_ordinals: [2, 0, 3]
+      case_ordinal: 1
+    }
+    attempt := execution_attempt_identity {
+      run_instance: "run-fixture-a", logical_case: logical, attempt_ordinal: 0
+    }
+    { fixture, logical, attempt }
+
+  it "reproduces the domain-separated golden logical and attempt tokens", (result) ->
+    result.logical should eq result.fixture.logical.token
+    result.attempt should eq result.fixture.attempt_0.token
+    result.fixture.production_integration should eq "deferred-to-g7-g8"
+
+describe "redacted browser artifact labels", ->
+  it := subject -> [
+    [
+      "visit https://alice:secret@example.test/a and http://bob:pw@other.test/b"
+      "visit https://example.test/a and http://other.test/b"
+    ]
+    [
+      "capture (https://a%40b:p%2Fw@example.test/x?visible=yes#part)"
+      "capture (https://example.test/x?visible=yes#part)"
+    ]
+    ["route https://example.test/**", "route https://example.test/**"]
+    ["plain human label", "plain human label"]
+  ]
+
+  it "removes userinfo from every existing authority and changes nothing else", (rows) ->
+    for [written, expected] of rows
+      redact_browser_label(written) should eq expected
+
+describe "logical case stability boundaries", ->
+  it := subject ->
+    fixture := golden()
+    make := -> logical_case_identity {
+      declaration_path: "spec/checkout/../checkout.spec.civet"
+      structural_ordinals: [2, 0, 3]
+      case_ordinal: 1
+    }
+    first := make()
+    rerun := make()
+    selection_changed := make()
+    credential_changed := make()
+    other_slot := logical_case_identity {
+      declaration_path: "spec/checkout.spec.civet"
+      structural_ordinals: [2, 0, 3]
+      case_ordinal: 2
+    }
+    { fixture, first, rerun, selection_changed, credential_changed, other_slot }
+
+  it "is stable across rerun/selection/credential changes but distinct by declaration slot", (ids) ->
+    ids.first should eq ids.fixture.logical.token
+    ids.rerun should eq ids.first
+    ids.selection_changed should eq ids.first
+    ids.credential_changed should eq ids.first
+    ids.other_slot should eq ids.fixture.other_slot.token
+    (ids.other_slot is ids.first) should eq false
+
+  context "when display or secret material is offered as identity input", ->
+    it := subject -> -> logical_case_identity {
+      declaration_path: "spec/checkout.spec.civet"
+      structural_ordinals: [2, 0, 3]
+      case_ordinal: 1
+      label: "Alice checkout"
+      credential: "secret"
+      url: "https://alice:secret@example.test"
+    } as any
+
+    it "rejects fields outside the canonical tuple instead of hashing them", (generate) ->
+      generate should throw_error Error, /unknown field/
+
+describe "execution and artifact roles", ->
+  it := subject ->
+    fixture := golden()
+    logical := logical_case_identity {
+      declaration_path: "spec/checkout.spec.civet", structural_ordinals: [2, 0, 3], case_ordinal: 1
+    }
+    attempt_0 := execution_attempt_identity {
+      run_instance: "run-fixture-a", logical_case: logical, attempt_ordinal: 0
+    }
+    retry_1 := execution_attempt_identity {
+      run_instance: "run-fixture-a", logical_case: logical, attempt_ordinal: 1
+    }
+    rescheduled_2 := execution_attempt_identity {
+      run_instance: "run-fixture-a", logical_case: logical, attempt_ordinal: 2
+    }
+    other_run := execution_attempt_identity {
+      run_instance: "run-fixture-b", logical_case: logical, attempt_ordinal: 0
+    }
+    {
+      fixture, logical, attempt_0, retry_1, rescheduled_2, other_run
+      baseline: baseline_artifact_identity logical
+      produced: produced_artifact_identity logical, attempt_0
+    }
+
+  it "distinguishes retry/reschedule/run and assigns logical/execution roles", (ids) ->
+    ids.attempt_0 should eq ids.fixture.attempt_0.token
+    ids.retry_1 should eq ids.fixture.retry_1.token
+    ids.other_run should eq ids.fixture.other_run.token
+    new Set([ids.attempt_0, ids.retry_1, ids.rescheduled_2, ids.other_run]).size should eq 4
+    ids.baseline should eq { logical_case: ids.logical }
+    ids.produced should eq { logical_case: ids.logical, execution_attempt: ids.attempt_0 }
+
+  context "with role confusion or invalid canonical inputs", ->
+    it := subject ->
+      logical := logical_case_identity {
+        declaration_path: "spec/checkout.spec.civet", structural_ordinals: [0], case_ordinal: 0
+      }
+      execution := execution_attempt_identity {
+        run_instance: "run-a", logical_case: logical, attempt_ordinal: 0
+      }
+      [
+        -> logical_case_identity {
+          declaration_path: "/tmp/spec.civet", structural_ordinals: [0], case_ordinal: 0
+        }
+        -> logical_case_identity {
+          declaration_path: "../outside.spec.civet", structural_ordinals: [0], case_ordinal: 0
+        }
+        -> logical_case_identity {
+          declaration_path: "spec\\windows.civet", structural_ordinals: [0], case_ordinal: 0
+        }
+        -> logical_case_identity {
+          declaration_path: "spec/a.civet", structural_ordinals: [-1], case_ordinal: 0
+        }
+        -> logical_case_identity {
+          declaration_path: "spec/a.civet", structural_ordinals: [0], case_ordinal: 0.5
+        }
+        -> execution_attempt_identity {
+          run_instance: "https://label.invalid", logical_case: logical, attempt_ordinal: 0
+        }
+        -> baseline_artifact_identity execution as any
+        -> produced_artifact_identity logical, logical as any
+      ]
+
+    it "rejects outside paths, bad ordinals, display run labels, and crossed roles", (attempts) ->
+      for attempt of attempts
+        attempt should throw_error Error

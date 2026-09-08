@@ -2,9 +2,11 @@ import { after, before, context, describe, include, subject, should, eq, MATCH_W
 import {
   expectation, predicate, raw_action, scenario, state_observation, visitor_plan,
 } from "../dist/browser-ir.js"
-import { register_browser_driver } from "../dist/browser-composition.js"
+import { register_browser_driver as register_internal_browser_driver } from "../dist/browser-registry.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
+
+register_browser_driver := (driver: any) => register_internal_browser_driver driver, {}
 
 describe "browser matcher composition root", ->
   context "without a registered driver", ->

@@ -1,5 +1,6 @@
 import {
-  describe, context, subject, should, eq, be, include, throw_error, MATCH_WITH_CONTEXT, refuses_negation,
+  describe, context, subject, should, eq, be, include, have_length, throw_error,
+  MATCH_WITH_CONTEXT, refuses_negation,
 } from "#civetan"
 import { cli } from "./support.civet"
 import {
@@ -34,7 +35,7 @@ import {
 # [x] An Expectation snapshots its positive and complementary DriverAssertion
 # S6 TDD list:
 # [x] all_of is a contextual ActionMatcher and refuses should_not
-# [x] empty, nested, and non-browser members have stable diagnostics
+# [x] empty/non-browser members have diagnostics; nested compounds flatten at construction
 
 # S3: URL and runtime mutation semantics
 # Contract
@@ -834,6 +835,9 @@ describe "browser IR", ->
     it := subject ->
       page := resource_ref<unknown, "page"> "page", "main"
       one := expectation state_observation(page, { kind: "title" }, "title"), predicate("is Saved", -> true)
+      selected := target { kind: "test-id", value: "save" }
+      action := atomic_action { kind: "click", target: selected }
+      factory := -> one
       combined := all_of one
       diagnose := (make: () -> unknown) ->
         try
@@ -845,8 +849,14 @@ describe "browser IR", ->
         combined
         refusal: refuses_negation combined
         empty: diagnose -> all_of()
-        nested: diagnose -> all_of combined
-        ordinary: diagnose -> all_of(eq("Saved") as any)
+        nested: all_of combined
+        invalid: [
+          diagnose -> all_of(123 as any)
+          diagnose -> all_of(selected as any)
+          diagnose -> all_of(action as any)
+          diagnose -> all_of(factory as any)
+          diagnose -> all_of(eq("Saved") as any)
+        ]
       }
 
     it "is contextual and explains every unsupported composition", (result: any) ->
@@ -854,8 +864,10 @@ describe "browser IR", ->
       (MATCH_WITH_CONTEXT in result.combined) should eq true
       result.refusal.includes("write separate positive expectations") should eq true
       result.empty.includes("at least one") should eq true
-      result.nested.includes("nested all_of") should eq true
-      result.ordinary.includes("browser Expectation") should eq true
+      result.nested.family should eq "all-of"
+      result.nested.expectations should have_length 1
+      result.nested.expectations.0 should be result.combined.expectations.0
+      result.invalid.every((message: string) => message.includes "browser Expectation") should eq true
 
   context "within_time around all_of", ->
     it := subject ->

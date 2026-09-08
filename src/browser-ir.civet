@@ -8,6 +8,7 @@ import {
 } from "./matcher.civet"
 import type { ComputedBrowserRuntime, DriverAssertion, RawBrowserRuntime } from "./browser-driver.civet"
 import { match_registered_browser_expectation } from "./browser-composition.civet"
+import { exact_object, finite_number_value, optional, pass_value } from "./browser-options.civet"
 
 /** Browser-test descriptors stay pure; their contextual matcher delegates execution at run time. */
 
@@ -519,6 +520,12 @@ export interface IndexedTargetOptions
 export item_number := (number: number, options: IndexedTargetOptions): Target<"strict-one"> =>
   unless Number.isInteger(number) and number >= 1
     throw new Error "item_number is one-based and needs a positive integer"
+  exact_object options, "item_number options", {
+    fields: { "in": ((value, label) =>
+      held := value as { readonly family?: unknown }
+      throw new Error `${label} needs a Target` unless held?.family is "target") }
+    required: ["in"]
+  }
   base_target := options["in"]
   base := clone_recipe base_target.recipe
   index := number - 1
@@ -529,6 +536,12 @@ export item_number := (number: number, options: IndexedTargetOptions): Target<"s
 export at_index := (index: number, options: IndexedTargetOptions): Target<"strict-one"> =>
   unless Number.isInteger(index) and index >= 0
     throw new Error "at_index is zero-based and needs a non-negative integer"
+  exact_object options, "at_index options", {
+    fields: { "in": ((value, label) =>
+      held := value as { readonly family?: unknown }
+      throw new Error `${label} needs a Target` unless held?.family is "target") }
+    required: ["in"]
+  }
   base_target := options["in"]
   base := clone_recipe base_target.recipe
   recipe := Object.freeze { kind: "nth" as const, base, index }
@@ -677,6 +690,8 @@ export type RawActionBody = (runtime: RawBrowserRuntime) => unknown | Promise<un
 export interface RawActionOptions
   readonly outputs?: readonly ResourceRef<any>[]
   readonly timeout_ms?: number
+  /** @internal Marks the public raw_playwright_action forwarding boundary. */
+  readonly playwright?: true
 
 export interface RawAction
   readonly family: "action"
@@ -684,6 +699,7 @@ export interface RawAction
   readonly run: RawActionBody
   readonly outputs: readonly ResourceRef<unknown>[]
   readonly timeout_ms?: number
+  readonly playwright?: true
   readonly description: string
   readonly source: SourceSpan
 
@@ -1055,7 +1071,11 @@ export raw_action := (
     throw new Error "raw_action needs a description"
   timeout_ms := action_timeout options.timeout_ms, "raw action"
   outputs := Object.freeze([...(options.outputs ?? [])]) as readonly ResourceRef<unknown>[]
-  base := { family: "action" as const, kind: "raw" as const, run, outputs, timeout_ms, description }
+  base := {
+    family: "action" as const, kind: "raw" as const, run, outputs, timeout_ms
+    ...(options.playwright ? { playwright: true as const } : {})
+    description
+  }
   with_source base, new Error()
 
 export wait_action := (duration_ms: number): WaitAction =>
@@ -1165,7 +1185,8 @@ export type StateQuery =
 /** One event vocabulary; observations decide whether they want its first, all, or zero matches. */
 export type BrowserEventQuery =
   | { readonly kind: "request", readonly method?: string, readonly url?: BrowserURLPattern }
-  | { readonly kind: "response", readonly status?: number, readonly url?: BrowserURLPattern }
+  | { readonly kind: "response", readonly method?: string, readonly status?: number,
+      readonly url?: BrowserURLPattern }
   | { readonly kind: "popup", readonly url?: BrowserURLPattern }
   | { readonly kind: "download", readonly filename?: TextPattern }
   | { readonly kind: "dialog" }
@@ -1241,6 +1262,21 @@ clone_observation_pattern := (pattern: TextPattern, label: string): TextPattern 
 
 clone_event_query := (query: BrowserEventQuery): BrowserEventQuery =>
   kind := (query as { kind?: unknown })?.kind
+  field_names := if kind is "request" or kind is "response"
+    kind is "request" ? ["kind", "method", "url"] : ["kind", "method", "status", "url"]
+  else if kind is "popup" or kind is "websocket"
+    ["kind", "url"]
+  else if kind is "download"
+    ["kind", "filename"]
+  else if kind is "console"
+    ["kind", "level", "message"]
+  else if kind is "page-error" or kind is "websocket-frame" or kind is "dialog" or kind is "worker"
+    ["kind"]
+  else
+    undefined
+  if field_names
+    fields := Object.fromEntries field_names.map (name) => [name, pass_value]
+    exact_object query, `${kind} event query`, { fields }
   if kind is "console"
     supplied := query as Extract<BrowserEventQuery, { readonly kind: "console" }>
     level := supplied.level
@@ -1259,11 +1295,14 @@ clone_event_query := (query: BrowserEventQuery): BrowserEventQuery =>
     return Object.freeze { kind, method, url }
   if kind is "response"
     supplied := query as Extract<BrowserEventQuery, { readonly kind: "response" }>
+    method := supplied.method
+    if method is not undefined and typeof method is not "string"
+      throw new Error "a response stream query method needs a string"
     status := supplied.status
     if status is not undefined and (not Number.isInteger(status) or status < 100 or status > 999)
       throw new Error "a response stream query status needs an integer from 100 through 999"
     url := clone_url_pattern(supplied.url, "a response stream query URL") if supplied.url
-    return Object.freeze { kind, status, url }
+    return Object.freeze { kind, method, status, url }
   if kind is "popup"
     supplied := query as Extract<BrowserEventQuery, { readonly kind: "popup" }>
     url := clone_url_pattern(supplied.url, "a popup event query URL") if supplied.url
@@ -1296,6 +1335,7 @@ export observation_query_key := (query: ObservationQuery): string =>
     parts.push `method=${query.method}` if query.method is not undefined
     parts.push `url=${url_pattern_key query.url}` if query.url
   else if query.kind is "response"
+    parts.push `method=${query.method}` if query.method is not undefined
     parts.push `status=${query.status}` if query.status is not undefined
     parts.push `url=${url_pattern_key query.url}` if query.url
   else if query.kind is "download"
@@ -1387,7 +1427,18 @@ export type NegationPolicy =
   { readonly kind: "complement", readonly driver_assertion?: DriverAssertion }
   | { readonly kind: "refused", readonly reason: string }
 
-export interface ObservedExpectation<T> extends ActionMatcher
+/** Public executable top: callers do not need to know whether it is a leaf or compound. */
+export interface Expectation extends ActionMatcher
+  readonly family: "expectation" | "all-of"
+  readonly timeout?: number
+  readonly description: string
+  readonly source: SourceSpan
+  readonly [BROWSER_MATCHER]: true
+  readonly [MATCH_WITH_CONTEXT]: (
+    action: () => Awaitable<unknown>, context: ActionMatchContext
+  ) => Awaitable<MatchResult>
+
+export interface ObservedExpectation<T> extends Expectation
   readonly family: "expectation"
   readonly expectation_kind: "observation"
   readonly observation: Observation<T>
@@ -1406,7 +1457,7 @@ export type RawExpectationBody = (
   runtime: RawBrowserRuntime, polarity: "positive" | "complement"
 ) => Awaitable<MatchResult>
 
-export interface RawExpectation extends ActionMatcher
+export interface RawExpectation extends Expectation
   readonly family: "expectation"
   readonly expectation_kind: "raw"
   readonly run: RawExpectationBody
@@ -1427,7 +1478,7 @@ export type ComputedExpectationBody = (
   runtime: ComputedBrowserRuntime, polarity: "positive" | "complement"
 ) => Awaitable<MatchResult>
 
-export interface ComputedExpectation extends ActionMatcher
+export interface ComputedExpectation extends Expectation
   readonly family: "expectation"
   readonly expectation_kind: "computed"
   readonly run: ComputedExpectationBody
@@ -1442,7 +1493,17 @@ export interface ComputedExpectation extends ActionMatcher
     action: () => Awaitable<unknown>, context: ActionMatchContext
   ) => Awaitable<MatchResult>
 
-export type Expectation<T> = ObservedExpectation<T> | ComputedExpectation | RawExpectation
+/** @internal Existentially erased observed leaf used only at the executor boundary. */
+export interface ErasedObservedExpectation extends Expectation
+  readonly family: "expectation"
+  readonly expectation_kind: "observation"
+  readonly observation: Observation<unknown>
+  readonly predicate: Predicate<unknown>
+  readonly driver_assertion?: DriverAssertion
+  readonly negation: NegationPolicy
+
+/** @internal Executable leaf after its value/provenance type has been erased. */
+export type BrowserLeafExpectation = ErasedObservedExpectation | ComputedExpectation | RawExpectation
 
 export interface ExpectationOptions
   readonly timeout?: number
@@ -1504,7 +1565,8 @@ export expectation := <T>(
   test := (_action: () => Awaitable<unknown>): Awaitable<MatchResult> => result()
   contextual := (
     action: () => Awaitable<unknown>, context: ActionMatchContext
-  ): Awaitable<MatchResult> => match_registered_browser_expectation action, base as Expectation<T>, context
+  ): Awaitable<MatchResult> => match_registered_browser_expectation(
+    action, base as unknown as BrowserLeafExpectation, context)
   base := {
     family: "expectation" as const
     expectation_kind: "observation" as const
@@ -1524,11 +1586,14 @@ export expectation := <T>(
   with_source(base, new Error()) as ObservedExpectation<T>
 
 export interface RawExpectationOptions
-  readonly timeout?: number
+  readonly timeout_ms?: number
   readonly resources?: readonly ResourceRef<any>[]
   readonly targets?: readonly Target[]
 
-export interface ComputedExpectationOptions extends RawExpectationOptions
+export interface ComputedExpectationOptions
+  readonly timeout?: number
+  readonly resources?: readonly ResourceRef<any>[]
+  readonly targets?: readonly Target[]
   readonly negation?: NegationPolicy
 
 export computed_expectation := (
@@ -1575,12 +1640,19 @@ export computed_expectation := (
 export raw_playwright_expectation := (
   description: string, run: RawExpectationBody,
   options: RawExpectationOptions = {}
-): Expectation<unknown> =>
+): Expectation =>
   unless description.trim()
     throw new Error "raw_playwright_expectation needs a description"
-  timeout := options.timeout
-  if timeout is not undefined and (not Number.isFinite(timeout) or timeout < 0)
-    throw new Error "raw_playwright_expectation timeout needs a non-negative number"
+  exact_object options, "raw_playwright_expectation options", {
+    fields: {
+      timeout_ms: optional finite_number_value
+      resources: optional pass_value
+      targets: optional pass_value
+    }
+  }
+  timeout := options.timeout_ms
+  if timeout is not undefined and timeout < 0
+    throw new Error "raw_playwright_expectation timeout_ms needs a non-negative number"
   resources := Object.freeze([...(options.resources ?? [])]) as readonly ResourceRef<unknown>[]
   unless resources.every (ref) => ref?.family is "resource-ref"
     throw new Error "raw_playwright_expectation resources need ResourceRef values"
@@ -1613,10 +1685,9 @@ export raw_playwright_expectation := (
   with_source(base, new Error()) as RawExpectation
 
 export function within_time<A extends Action>(milliseconds: number, step: A): A
-export function within_time<T>(milliseconds: number, step: Expectation<T>): Expectation<T>
-export function within_time(milliseconds: number, step: AllOfExpectation): AllOfExpectation
+export function within_time(milliseconds: number, step: Expectation): Expectation
 export function within_time(
-  milliseconds: number, step: Action | Expectation<unknown> | AllOfExpectation
+  milliseconds: number, step: Action | Expectation
 )
   unless typeof milliseconds is "number" and Number.isFinite(milliseconds) and milliseconds > 0
     throw new Error "within_time needs a positive finite number of milliseconds"
@@ -1627,13 +1698,18 @@ export function within_time(
   existing := step.family is "action" ? step.timeout_ms : step.timeout
   if existing is not undefined
     throw new Error "within_time cannot wrap a step that already has a time limit"
-  if step.family is "expectation" and step.expectation_kind is "observation"
-    observed := step.observation
-    if observed.temporal is "stream" and observed.quantifier is "none" and
-        observed.window.kind is "scenario-stream"
-      throw new Error "within_time cannot bound never because never must measure the complete scenario window"
+  if step.family is "expectation"
+    leaf := step as BrowserLeafExpectation
+    if leaf.expectation_kind is not "observation"
+      undefined
+    else
+      observed := leaf.observation
+      if observed.temporal is "stream" and observed.quantifier is "none" and
+          observed.window.kind is "scenario-stream"
+        throw new Error "within_time cannot bound never because never must measure the complete scenario window"
   if step.family is "all-of"
-    contains_never := step.expectations.some (expected) =>
+    compound := step as AllOfExpectation
+    contains_never := compound.expectations.some (expected) =>
       return false unless expected.expectation_kind is "observation"
       observed := expected.observation
       observed.temporal is "stream" and observed.quantifier is "none" and
@@ -1651,16 +1727,18 @@ export function within_time(
       action: () => Awaitable<unknown>, context: ActionMatchContext
     ): Awaitable<MatchResult> => match_registered_browser_expectation action, bounded!, context
     bounded = draft as BrowserExpectation
-  if step.family is "expectation" and step.negation.kind is "refused"
-    mark_refuses_negation draft, step.negation.reason
+  if step.family is "expectation"
+    leaf := step as BrowserLeafExpectation
+    if leaf.negation.kind is "refused"
+      mark_refuses_negation draft, leaf.negation.reason
   if step.family is "all-of"
     mark_refuses_negation draft,
       "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
   with_source draft, new Error()
 
-export interface AllOfExpectation extends ActionMatcher
+export interface AllOfExpectation extends Expectation
   readonly family: "all-of"
-  readonly expectations: readonly Expectation<unknown>[]
+  readonly expectations: readonly BrowserLeafExpectation[]
   readonly timeout?: number
   readonly description: string
   readonly source: SourceSpan
@@ -1669,16 +1747,17 @@ export interface AllOfExpectation extends ActionMatcher
     action: () => Awaitable<unknown>, context: ActionMatchContext
   ) => Awaitable<MatchResult>
 
-export all_of := (...members: unknown[]): AllOfExpectation =>
+export all_of := (...members: Expectation[]): Expectation =>
   unless members.length
     throw new Error "all_of needs at least one browser Expectation"
-  expectations: Expectation<unknown>[] := []
+  expectations: BrowserLeafExpectation[] := []
   for member of members
     if (member as any)?.family is "all-of"
-      throw new Error "nested all_of is not supported; put every expectation in one all_of block"
+      expectations.push ...(member as AllOfExpectation).expectations
+      continue
     unless (member as any)?.family is "expectation"
       throw new Error "all_of accepts only a browser Expectation"
-    expectations.push member as Expectation<unknown>
+    expectations.push member as BrowserLeafExpectation
   stable := Object.freeze [...expectations]
   description := `all of (${stable.map((expected) => expected.description).join ", "})`
   result := (): MatchResult => ({ pass: false, detail: NO_EXECUTOR })
@@ -1701,7 +1780,7 @@ export all_of := (...members: unknown[]): AllOfExpectation =>
     "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
   with_source(base, new Error()) as AllOfExpectation
 
-type BrowserExpectation = Expectation<unknown> | AllOfExpectation
+type BrowserExpectation = BrowserLeafExpectation | AllOfExpectation
 
 export interface VisitorPlan
   readonly ref: ResourceRef<unknown, "visitor">
@@ -1730,7 +1809,10 @@ export visitor_plan := (label: string, options: VisitorPlanOptions = {}): Visito
   base := { ref, context, page, base_url, description }
   with_source base, options.source ?? new Error()
 
-export interface Scenario
+declare class ScenarioIdentity
+  private identity: void
+
+export interface Scenario extends ScenarioIdentity
   readonly family: "scenario"
   readonly [EXECUTION_PLAN]: true
   readonly description: string
@@ -1778,7 +1860,7 @@ export scenario := (
     [EXECUTION_PLAN]: true as const
     description
   }
-  result := with_source base, new Error()
+  result := with_source(base, new Error()) as Scenario
   scenario_executions.set result, execution
   result
 

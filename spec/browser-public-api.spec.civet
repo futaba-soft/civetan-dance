@@ -11,7 +11,6 @@ import * as core from "civetan-dance"
 VALUES := [
   "browse", "visitor_context"
   "page_ref", "frame_ref", "response_ref", "request_ref", "download_ref", "websocket_ref", "worker_ref"
-  "the_page"
   "button", "link", "textbox", "combobox", "searchbox", "checkbox", "radio", "dialog"
   "heading", "status", "iframe"
   "by_role", "by_label", "by_placeholder", "by_alt_text", "by_title", "by_test_id"

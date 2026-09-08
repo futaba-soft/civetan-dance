@@ -782,7 +782,10 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             screenshot := (selected?: ResolvedTarget): Promise<Uint8Array> =>
               attempt_driver.screenshot selected, deadline.budget()
             signal := deadline.signal
-            { browser, context, page, signal, deadline, get, bind, defer, resolve, screenshot }
+            {
+              browser: browser as any, context: context as any, page: page as any
+              signal, deadline, get, bind, defer, resolve, screenshot
+            }
           collect_artifacts: async (reason: "passed" | "failed" | "timed-out") =>
             ensure_attempt_open "collect artifacts"
             artifact_reasons.push reason

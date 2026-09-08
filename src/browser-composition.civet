@@ -12,14 +12,20 @@ import {
   browser_registration, register_browser_driver as register_driver,
   type BrowserDriverRegistrationHandle,
 } from "./browser-registry.civet"
+import type { PlaywrightConfiguration } from "./browser-playwright.civet"
+import {
+  playwright_driver_for, type PlaywrightDriverToken,
+} from "./browser-playwright-token.civet"
 export type { BrowserDriverRegistrationHandle } from "./browser-registry.civet"
 attempt_ordinals := new WeakMap<CaseExecution, number>
 
-/** Setup API for the shipped Playwright backend or another driver meeting the contract. */
-export register_browser_driver := <Configuration extends BrowserRunConfiguration>(
-  driver: BrowserDriver<Configuration>,
-  configuration: Configuration = DEFAULT_BROWSER_RUN_CONFIGURATION as Configuration
-): BrowserDriverRegistrationHandle => register_driver driver, configuration
+/** Setup API for the opaque token created by the shipped Playwright factory. */
+export register_browser_driver := (
+  token: PlaywrightDriverToken,
+  configuration: PlaywrightConfiguration = DEFAULT_BROWSER_RUN_CONFIGURATION as PlaywrightConfiguration
+): BrowserDriverRegistrationHandle =>
+  driver := playwright_driver_for<PlaywrightConfiguration> token
+  register_driver driver, configuration
 
 describe_error := (error: unknown): string =>
   error instanceof Error ? error.message : String error

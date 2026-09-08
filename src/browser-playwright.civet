@@ -35,6 +35,12 @@ import {
   type ResolvedTarget, type ResourceRead, type ResourceReadResult, type ResourceRegistry, type RunScope,
 } from "./browser-driver.civet"
 import { plain_text } from "./browser-executor.civet"
+import {
+  create_playwright_driver_token, type PlaywrightDriverToken,
+} from "./browser-playwright-token.civet"
+import {
+  boolean_value, exact_object, one_of_values, optional, plain_object_value, string_value,
+} from "./browser-options.civet"
 import { mkdir } from "node:fs/promises"
 import { dirname } from "node:path"
 import type { LaunchOptions, BrowserContextOptions, Download, Response } from "playwright"
@@ -87,6 +93,19 @@ has_own := (value: object, key: PropertyKey): boolean => Object.hasOwn value, ke
 
 validate_playwright_configuration := (configuration: BrowserRunConfiguration): void =>
   settings := configuration as PlaywrightConfiguration
+  exact_object settings, "Playwright configuration", {
+    fields: {
+      project: optional string_value
+      browser: optional one_of_values(["chromium", "firefox", "webkit"])
+      headless: optional boolean_value
+      base_url: optional string_value
+      launch_options: optional plain_object_value
+      context_options: optional plain_object_value
+      artifacts: optional string_value
+      trace: optional one_of_values(["off", "on", "on-failure"])
+      aria_snapshot: optional one_of_values(["off", "on-failure"])
+    }
+  }
   launch := settings.launch_options as object | undefined
   if launch and has_own launch, "headless"
     throw new Error "launch_options.headless is owned by civetan; use top-level headless"
@@ -313,7 +332,7 @@ assert_with := async (
 
 # ═══ The driver ══════════════════════════════════════════════════════════
 
-export create_playwright_driver := (): BrowserDriver<PlaywrightConfiguration> =>
+create_unmarked_playwright_driver := (): BrowserDriver<PlaywrightConfiguration> =>
   contract_version: BROWSER_DRIVER_CONTRACT_VERSION
   name: "playwright"
   validate_configuration: validate_playwright_configuration
@@ -335,6 +354,9 @@ export create_playwright_driver := (): BrowserDriver<PlaywrightConfiguration> =>
           `Playwright ${name} registration and recovery failed`
       throw registration_error
     run
+
+export create_playwright_driver := (): PlaywrightDriverToken =>
+  create_playwright_driver_token create_unmarked_playwright_driver()
 
 run_driver := (
   initial_browser: Browser, expect: Expect, settings: PlaywrightConfiguration,

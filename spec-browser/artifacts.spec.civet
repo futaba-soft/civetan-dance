@@ -7,6 +7,7 @@ import { isAbsolute, join, relative, resolve } from "node:path"
 import type { Page } from "playwright"
 import { allocate_browser_attempt } from "../dist/browser-driver.js"
 import { create_playwright_driver } from "civetan-dance/browser"
+import { playwright_driver_for } from "../dist/browser-playwright-token.js"
 import { visitor_plan } from "../dist/browser-ir.js"
 import { create_case_execution } from "../dist/execution.js"
 
@@ -22,7 +23,8 @@ run_attempt := async (name: string, failed: boolean, multiple_visitors: boolean)
   visitors = [alice, bob] if multiple_visitors
   primary .= alice.page
   primary = bob.page if multiple_visitors
-  run := await create_playwright_driver().start_run {
+  driver := playwright_driver_for create_playwright_driver()
+  run := await driver.start_run {
     browser: "chromium", headless: true, artifacts: artifact_root
   }, execution.run
   ordinal .= 2

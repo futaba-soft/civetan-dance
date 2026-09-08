@@ -1,0 +1,140 @@
+{
+  "fixture_schema": 1,
+  "global_schema": 9,
+  "examples": [
+    {
+      "status": "passed",
+      "browser": {
+        "browser_schema": 1,
+        "result": {
+          "verdict": "passed",
+          "driver": { "name": "playwright", "browser": "chromium" },
+          "configuration": {
+            "identity": "cfg1_checkout_chromium",
+            "effective": { "project": "desktop", "browser": "chromium", "headless": true }
+          },
+          "steps": [
+            {
+              "id": "step_01",
+              "kind": "action",
+              "phase": "run",
+              "status": "passed",
+              "measurement": {
+                "kind": "action",
+                "action": "capture",
+                "owner": { "kind": "scenario-primary" },
+                "capture": {
+                  "kind": "response",
+                  "filter": {
+                    "kind": "response",
+                    "method": "POST",
+                    "status": 201,
+                    "url": { "kind": "exact", "value": "https://example.test/orders" }
+                  }
+                },
+                "trigger": "click"
+              }
+            },
+            {
+              "id": "step_02",
+              "kind": "observation",
+              "phase": "prepare",
+              "status": "passed",
+              "measurement": {
+                "kind": "observation",
+                "scope": { "kind": "scenario-primary" },
+                "window": "scenario",
+                "query": {
+                  "kind": "request",
+                  "method": "POST",
+                  "url": { "kind": "exact", "value": "https://example.test/orders" }
+                }
+              },
+              "evidence": [
+                { "kind": "request", "method": "POST", "url": "https://example.test/orders" }
+              ]
+            },
+            {
+              "id": "step_03",
+              "kind": "expectation",
+              "phase": "settle",
+              "status": "passed",
+              "measurement": {
+                "kind": "expectation",
+                "expectation": "screenshot",
+                "subject": { "kind": "scenario-primary" },
+                "masks": [
+                  { "kind": "resource", "resource_kind": "page", "label": "receipt" }
+                ]
+              }
+            },
+            {
+              "id": "step_04",
+              "kind": "action",
+              "phase": "run",
+              "status": "passed",
+              "measurement": {
+                "kind": "action",
+                "action": "route",
+                "pattern": { "kind": "regex", "source": "\\/api\\/orders", "flags": "i" },
+                "outcome": { "kind": "continue", "method": "POST" }
+              }
+            }
+          ],
+          "attachments": [
+            {
+              "kind": "screenshot",
+              "role": "actual",
+              "name": "checkout",
+              "path": ".civetan/artifacts/checkout.png",
+              "mime": "image/png"
+            }
+          ],
+          "collectors": [
+            { "collector": "screenshot", "outcome": "saved", "attachment": 0 },
+            { "collector": "trace", "outcome": "disabled" },
+            { "collector": "video", "outcome": "absent", "reason": "no video was produced" },
+            { "collector": "download", "outcome": "failed", "message": "download was unavailable" }
+          ]
+        }
+      }
+    },
+    {
+      "status": "failed",
+      "browser": {
+        "browser_schema": 1,
+        "result": {
+          "verdict": "failed",
+          "driver": { "name": "playwright", "browser": "firefox" },
+          "configuration": {
+            "identity": "cfg1_checkout_firefox",
+            "effective": { "project": "mobile", "browser": "firefox", "headless": false }
+          },
+          "steps": [
+            {
+              "id": "step_05",
+              "kind": "expectation",
+              "phase": "settle",
+              "status": "failed",
+              "measurement": {
+                "kind": "raw",
+                "role": "expectation",
+                "boundary": "playwright"
+              },
+              "evidence": [
+                { "kind": "response", "method": "GET", "status": 500, "url": "https://example.test/orders" },
+                { "kind": "console", "level": "error", "message": "checkout failed" },
+                { "kind": "page-error", "message": "render failed" }
+              ]
+            }
+          ],
+          "attachments": [],
+          "collectors": [
+            { "collector": "trace", "outcome": "timed-out", "message": "trace stop exceeded its budget" }
+          ]
+        }
+      }
+    }
+  ],
+  "production_writer": "deferred-to-g6-phase-c"
+}

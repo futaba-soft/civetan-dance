@@ -15,11 +15,13 @@ import {
 
 # Fix request A TDD list:
 # [x] the public clock exposes only freeze, advance, and resume
-import { register_browser_driver } from "../dist/browser-composition.js"
+import { register_browser_driver as register_internal_browser_driver } from "../dist/browser-registry.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { scenario_execution } from "../dist/browser-ir.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
 import { documentation, type CaseEvent } from "../dist/reporter.js"
+
+register_browser_driver := (driver: any) => register_internal_browser_driver driver, {}
 
 # S8a TDD list:
 # [x] browse constructs a Visitor descriptor without allocating a browser
@@ -547,11 +549,11 @@ describe "the canonical vocabulary", ->
   context "negation policy", ->
     it := subject ->
       {
-        state: show(button "Save").negation
-        request: send_request(method: "POST").negation
-        console: log_console(level: "error").negation
-        errors: raise_page_error.negation
-        screenshot: match_screenshot("checkout").negation
+        state: (show(button "Save") as any).negation
+        request: (send_request(method: "POST") as any).negation
+        console: (log_console(level: "error") as any).negation
+        errors: (raise_page_error as any).negation
+        screenshot: (match_screenshot("checkout") as any).negation
       }
 
     it "complements a state and refuses an event or a stream", (policy: any) ->

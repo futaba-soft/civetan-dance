@@ -1,0 +1,88 @@
+import { context, describe, subject, should, eq, include, throw_error } from "#civetan"
+import {
+  expectation, predicate, raw_playwright_expectation, scenario, state_observation, visitor_plan,
+} from "../dist/browser-ir.js"
+import { execute_browser_matcher } from "../dist/browser-executor.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { create_case_execution, run_with_execution } from "../dist/execution.js"
+import { raw_playwright_action } from "../dist/browser-vocabulary.js"
+import { register_browser_driver } from "../dist/browser-composition.js"
+import { create_playwright_driver } from "../dist/browser-playwright.js"
+
+# Phase A / A5 TDD list:
+# [x] a raw expectation callback is rejected before invocation for a non-Playwright driver
+# [x] a raw action callback is rejected before invocation for a non-Playwright driver
+# [x] only a factory-created Playwright token can cross the public registration boundary
+# [x] raw runtime exposes native Playwright resources and typed public refs
+# [x] ContextRef is the named visitor_context return type
+
+describe "the Playwright raw boundary", ->
+  it := subject async ->
+    calls .= 0
+    visitor := visitor_plan "Alice"
+    expected := raw_playwright_expectation "inspect native page", ->
+      calls++
+      { pass: true }
+    fake := create_fake_browser_driver()
+    execution := create_case_execution 1_000
+    completion := await run_with_execution execution, ->
+      execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+        execute_browser_matcher(
+          (-> scenario [visitor], visitor.page, []), expected, fake, attempt
+        )
+    await execution.run.close()
+    { calls, outcome: completion.outcome }
+
+  it "rejects a non-Playwright driver before invoking the callback", (result: any) ->
+    result.calls should eq 0
+    result.outcome.status should eq "rejected"
+    result.outcome.reason.message should include "Playwright driver"
+
+describe "a Playwright raw action on another driver", ->
+  it := subject async ->
+    calls .= 0
+    visitor := visitor_plan "Alice"
+    action := raw_playwright_action "inspect native page", -> calls++
+    expected := expectation(
+      state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+      predicate<boolean>("ready", -> true)
+    )
+    fake := create_fake_browser_driver()
+    execution := create_case_execution 1_000
+    completion := await run_with_execution execution, ->
+      execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+        execute_browser_matcher(
+          (-> scenario [visitor], visitor.page, [action]), expected, fake, attempt
+        )
+    await execution.run.close()
+    { calls, outcome: completion.outcome, transcript: fake.transcript }
+
+  it "rejects before allocation or callback invocation", (result: any) ->
+    result.calls should eq 0
+    result.transcript should eq []
+    result.outcome.status should eq "rejected"
+    result.outcome.reason.message should include "Playwright driver"
+
+describe "public Playwright registration provenance", ->
+  it := subject ->
+    driver := create_playwright_driver()
+    handle := register_browser_driver driver
+    handle.cancel()
+    forged := { ...driver }
+    -> register_browser_driver forged as any
+
+  it "accepts the factory value but synchronously rejects its structural clone", (register_clone) ->
+    register_clone should throw_error Error, /factory-created Playwright driver/
+
+  context "for other structural impostors", ->
+    it := subject ->
+      token := create_playwright_driver()
+      [
+        -> register_browser_driver({} as any)
+        -> register_browser_driver(Object.assign({}, token) as any)
+        -> register_browser_driver(new class DriverImpostor {} as any)
+      ]
+
+    it "rejects literals, Object.assign copies, and class instances synchronously", (attempts) ->
+      for attempt of attempts
+        attempt should throw_error Error, /factory-created Playwright driver/

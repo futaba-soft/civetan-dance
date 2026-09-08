@@ -14,6 +14,7 @@ import {
   execute_browser_matcher, prepare_browser_run, settle_browser_run,
 } from "../dist/browser-executor.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { create_playwright_driver_token } from "../dist/browser-playwright-token.js"
 import {
   AllocationTimeoutError, create_case_execution, run_with_execution,
 } from "../dist/execution.js"
@@ -397,6 +398,7 @@ describe "browser executor", ->
       before := calls.length
       visitor := visitor_plan "Alice"
       fake := create_fake_browser_driver()
+      create_playwright_driver_token fake
       execution := create_case_execution 1_000
       completion := await run_with_execution execution, ->
         execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
@@ -3091,6 +3093,7 @@ describe "what a raw expectation found", ->
     expected := raw_playwright_expectation "compare the body", ->
       { pass: false, actual: { a: 1 }, expected: { a: 2 } }
     fake := create_fake_browser_driver()
+    create_playwright_driver_token fake
     execution := create_case_execution 1_000
     completion := await run_with_execution execution, ->
       execution.run_attempt { ordinal: 95, retry: 0 }, (attempt) ->
@@ -3132,6 +3135,7 @@ describe "a failure whose expected side holds a matcher", ->
     expected := raw_playwright_expectation "compare the body", ->
       { pass: false, actual: { id: 7, name: "Alice" }, expected: { id: any(Number), name: "Bob" } }
     fake := create_fake_browser_driver()
+    create_playwright_driver_token fake
     execution := create_case_execution 1_000
     completion := await run_with_execution execution, ->
       execution.run_attempt { ordinal: 96, retry: 0 }, (attempt) ->

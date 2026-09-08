@@ -1,0 +1,31 @@
+import type { BrowserDriver } from "./browser-driver.civet"
+
+# Declaration-only private identity makes literals and object spread fail structurally without
+# putting any enumerable brand on the runtime value. WeakMap membership is the runtime half.
+declare class PlaywrightDriverIdentity
+  private identity: void
+
+export interface PlaywrightDriverToken extends PlaywrightDriverIdentity
+
+playwright_drivers := new WeakSet<object>
+drivers_by_token := new WeakMap<PlaywrightDriverToken, BrowserDriver<any>>
+
+export create_playwright_driver_token := <Configuration extends object>(
+  driver: BrowserDriver<Configuration>
+): PlaywrightDriverToken =>
+  token := Object.freeze({}) as PlaywrightDriverToken
+  playwright_drivers.add driver
+  drivers_by_token.set token, driver
+  token
+
+export playwright_driver_for := <Configuration extends object>(
+  token: PlaywrightDriverToken
+): BrowserDriver<Configuration> =>
+  driver := drivers_by_token.get token
+  unless driver
+    throw new Error "register_browser_driver needs a factory-created Playwright driver"
+  driver as BrowserDriver<Configuration>
+
+export is_playwright_driver := (driver: unknown): boolean =>
+  !!driver and (typeof driver is "object" or typeof driver is "function") and
+    playwright_drivers.has(driver as object)
