@@ -12,8 +12,9 @@ import {
 } from "./intercept.civet"
 import { current_phase, inside_execution, set_phase } from "./context.civet"
 import {
-  CleanupTimeoutError, create_case_execution, create_run_scope, current_execution, run_with_execution,
-  type Deadline,
+  assert_process_run_available, await_owned_call, CleanupTimeoutError, create_case_execution,
+  create_deadline, create_run_scope, current_execution, observe_owned_await, run_with_execution,
+  start_owned_call, start_owned_child_call, start_owned_resource_cleanup, type Deadline,
 } from "./execution.civet"
 import { flush_snapshots, reset_sweep_state, set_case, set_new_snapshots, set_update_mode, sweep }
   from "./snapshot.civet"
@@ -146,6 +147,12 @@ type Around = (run: () => Promise<void>) => Awaitable<unknown>
 interface SuiteHook
   body: Thunk
   where?: Src
+interface OwnedCaseCleanup
+  body: Thunk
+  resource_id: string
+type CaseCleanup =
+  | { body: Thunk, owner: "none" }
+  | { body: Thunk, owner: "live_resource", resource_id: string }
 interface Group extends Mode
   name: string
   parent?: Group
@@ -157,6 +164,7 @@ interface Group extends Mode
   children: (Group | Example)[]
   before: Thunk[]
   after: Thunk[]
+  owned_after: OwnedCaseCleanup[]
   /** Disposers for values owned by this group's givens. */
   release: Thunk[]
   before_all: SuiteHook[]
@@ -165,7 +173,7 @@ interface Group extends Mode
   steps: Step[]
 
 root: Group := {
-  name: "", children: [], before: [], after: [], release: [], before_all: [], after_all: [],
+  name: "", children: [], before: [], after: [], owned_after: [], release: [], before_all: [], after_all: [],
   around: [], steps: [], expects_error: new Set
 }
 has_only .= false
@@ -203,7 +211,7 @@ define := (name: string | Function, body: () => void, mode: Mode): void =>
   g: Group := {
     name: typeof name is "string" ? name : named_after name
     parent: current, expects_error: new Set
-    children: [], before: [], after: [], release: [], before_all: [], after_all: [],
+    children: [], before: [], after: [], owned_after: [], release: [], before_all: [], after_all: [],
     around: [], steps: [], ...mode
   }
   if mode.only
@@ -239,7 +247,7 @@ export begin_file := (name: string): (() => void) =>
   collecting "begin_file"
   g: Group := {
     name, parent: root, file: true, expects_error: new Set
-    children: [], before: [], after: [], release: [], before_all: [], after_all: [], around: [], steps: []
+    children: [], before: [], after: [], owned_after: [], release: [], before_all: [], after_all: [], around: [], steps: []
   }
   root.children.push g
   previous := current
@@ -263,6 +271,12 @@ export before := (fn: Thunk): void =>
 export after := (fn: Thunk): void =>
   collecting "after"
   current.after.push fn
+  return
+/** Register a case unwind that is the declared owner of one live resource. */
+export after_owned := (resource_id: string, fn: Thunk): void =>
+  collecting "after_owned"
+  throw new Error "after_owned needs a non-empty resource_id" unless resource_id.trim()
+  current.owned_after.push { body: fn, resource_id }
   return
 export before_all := (fn: Thunk): void =>
   collecting "before_all"
@@ -564,7 +578,8 @@ verdict := (desc: string, r: MatchResult, negated: boolean, at?: Site, soft = fa
 judge := (desc: string, result: Awaitable<MatchResult>, negated: boolean,
           at: Site, soft: boolean, invert = negated): void =>
   if is_thenable result
-    pending.push (result as Promise<MatchResult>).then (r) =>
+    owned := start_owned_child_call => result as Promise<MatchResult>
+    pending.push owned.then (r) =>
       verdict desc, r, negated, at, soft, invert
     return
   verdict desc, result as MatchResult, negated, at, soft, invert
@@ -848,7 +863,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
   limit := options.timeout ?? 5000
   cleanup_limit := options.cleanup_timeout ?? 2000
   retries := options.retries ?? 0
-  run_scope := create_run_scope cleanup_limit
+  run_scope := create_run_scope cleanup_limit, true
   totals := blank()
   timed_out .= false
   failures: CaseRef[] := []
@@ -939,10 +954,15 @@ run_body := (options: RunOptions): Promise<Summary> =>
       expired .= false
       try
         try
-          await deadline Promise.resolve(hook.body()), hook_limit, kind
-        catch error
-          errors.push error
-          if error instanceof TimeoutError
+          # architecture: opaque-owned-producer the user-defined suite hook is the owned leaf
+          hook_call := start_owned_call => Promise.resolve(hook.body()).then => undefined
+          hook_result := await await_owned_call create_deadline(hook_limit), => hook_call
+          observe_owned_await run_scope, `${kind} ${scope}`, hook_result, hook_call
+          verdict := hook_result.verdict
+          if verdict.kind is "error"
+            errors.push verdict.error
+          else if verdict.kind is "timeout" or verdict.kind is "aborted"
+            errors.push new TimeoutError kind, hook_limit
             timed_out = true
             expired = true
         # Do not wait again for work that already exceeded the deadline.
@@ -978,13 +998,25 @@ run_body := (options: RunOptions): Promise<Summary> =>
     failed
 
   walk := (
-    g: Group, hooks: Thunk[], afters: Thunk[], arounds: Around[],
+    g: Group, hooks: Thunk[], afters: CaseCleanup[], arounds: Around[],
     chain: Group[], steps: Step[], depth: number, prefix: string, dropped: boolean,
     stopped: boolean,
   ) =>
     emit { type: "group", name: g.name, depth } if g !== root and not g.file
     hs := [...hooks, ...g.before]
-    af := [...g.after, ...g.release, ...afters]   # innermost first, and holdings last
+    # Semantic `after` defaults to owner:none. Generated given releases and `after_owned`
+    # declare live-resource ownership before acquisition can escape.
+    af: CaseCleanup[] := [
+      ...g.owned_after.map (entry) => ({
+        body: entry.body, owner: "live_resource" as const, resource_id: entry.resource_id
+      })
+      ...g.after.map (body) => ({ body, owner: "none" as const })
+      ...g.release.map((body, index) => ({
+        body, owner: "live_resource" as const,
+        resource_id: `given ${g.name || "root"} ${index + 1}`
+      }))
+      ...afters
+    ]
     ar := [...arounds, ...g.around]
     ch := [...chain, g]
     st := [...steps, ...g.steps]
@@ -1162,15 +1194,29 @@ run_body := (options: RunOptions): Promise<Summary> =>
               finally
                 # Abort first so managed operations can stop, then close any attempt still alive.
                 await stop_execution()
-              if run_gate "hook"
-                for fn of af
-                  try
-                    await deadline Promise.resolve(fn()), cleanup_limit, "after"
-                  catch e
-                    fail "cleanup", e
-                    timed_out = true if e instanceof TimeoutError
-                  finally
-                    await settle "cleanup"
+              # Cleanup-only unwind is not a semantic hook gate. Once registered, it runs once
+              # in LIFO traversal even after poison, and its completion/liveness stay separate.
+              for cleanup of af
+                try
+                  await execution.with_stage "cleanup", async =>
+                    if cleanup.owner is "live_resource"
+                      call := start_owned_resource_cleanup =>
+                        # architecture: opaque-owned-producer the user-defined cleanup callback is the owned leaf
+                        Promise.resolve(cleanup.body()).then => undefined
+                      result := await await_owned_call create_deadline(cleanup_limit), => call
+                      observe_owned_await run_scope, `cleanup ${cleanup.resource_id}`, result, call
+                      verdict := result.verdict
+                      throw verdict.error if verdict.kind is "error"
+                      if verdict.kind is "timeout" or verdict.kind is "aborted"
+                        throw new TimeoutError "after", cleanup_limit
+                    else
+                      await deadline Promise.resolve(cleanup.body()), cleanup_limit, "after"
+                    return
+                catch e
+                  fail "cleanup", e
+                  timed_out = true if e instanceof TimeoutError
+                finally
+                  await settle "cleanup"
               // The tool's cleanup wraps the user's: spies stay until every after has run.
               for e of restore_spies()
                 fail "cleanup", e
@@ -1356,6 +1402,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
 
 /** Run the collected tree. Shared runner state permits only one run at a time. */
 export run := (options: RunOptions = {}): Promise<Summary> =>
+  assert_process_run_available()
   throw new Error "run() is already in progress" if run_active
   run_active = true
   try
@@ -1369,6 +1416,7 @@ export mark := () =>
   children := root.children.length
   before_hooks := root.before.length
   after_hooks := root.after.length
+  owned_after_hooks := root.owned_after.length
   releases := root.release.length
   before_all_hooks := root.before_all.length
   after_all_hooks := root.after_all.length
@@ -1381,6 +1429,7 @@ export mark := () =>
     root.children.length = children
     root.before.length = before_hooks
     root.after.length = after_hooks
+    root.owned_after.length = owned_after_hooks
     root.release.length = releases
     root.before_all.length = before_all_hooks
     root.after_all.length = after_all_hooks
@@ -1405,6 +1454,7 @@ export reset := (): void =>
   root.children.length = 0
   root.before.length = 0
   root.after.length = 0
+  root.owned_after.length = 0
   root.before_all.length = 0
   root.after_all.length = 0
   root.around.length = 0

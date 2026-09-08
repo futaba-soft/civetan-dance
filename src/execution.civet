@@ -47,23 +47,225 @@ export interface OwnedCall<T>
   readonly stopped: Promise<void>
   request_stop(reason: "deadline" | "abort"): void
 
-/** Adapt work whose Promise settlement is itself proof that all of that work stopped. */
-export start_owned_call := <T>(operation: () => Awaitable<T>): OwnedCall<T> =>
-  answer := Promise.resolve().then operation
-  stopped := answer.then((-> return), (-> return))
+export interface OwnedCapsuleStarted
+  readonly kind: "capsule_started"
+  readonly token: symbol
+
+export class OwnedCallTokenError extends Error
+  readonly code: "owned-call-token-unknown" | "owned-call-token-duplicate"
+  @(code: OwnedCallTokenError["code"])
+    super code is "owned-call-token-unknown"
+      ? "owned call has no token from the canonical constructor"
+      : "owned call token was consumed more than once"
+    @name = "OwnedCallTokenError"
+    @code = code
+
+owned_call_tokens := new WeakMap<object, symbol>
+consumed_owned_calls := new WeakSet<object>
+owned_capsule_recorder := new AsyncLocalStorage<(record: OwnedCapsuleStarted) => void>
+
+register_owned_call_token := <T>(call: OwnedCall<T>): OwnedCall<T> =>
+  owned_call_tokens.set call, Symbol "civetan.owned-call"
+  call
+
+consume_owned_call_token := (call: OwnedCall<unknown>): void =>
+  token := owned_call_tokens.get call as object
+  recorder := owned_capsule_recorder.getStore()
+  unless token
+    throw new OwnedCallTokenError "owned-call-token-unknown" if recorder
+    return # compatibility for focused capsule doubles outside production
+  if consumed_owned_calls.has call as object
+    throw new OwnedCallTokenError "owned-call-token-duplicate"
+  consumed_owned_calls.add call as object
+  recorder? Object.freeze { kind: "capsule_started" as const, token }
+  return
+
+/** @internal Observe exact capsule starts while exercising a closed facade matrix. */
+export with_owned_capsule_recorder := async <T>(
+  record: (entry: OwnedCapsuleStarted) => void, body: () => Awaitable<T>
+): Promise<T> =>
+  owned_capsule_recorder.run record, async => await body()
+
+export interface OwnedCallGroup
+  /** Register synchronously, then invoke the producer. */
+  start<T>(operation: () => Awaitable<T>): Promise<T>
+  /** Close to new entries and observe every answer without short-circuiting. */
+  close(): Promise<void>
+  readonly stopped: Promise<void>
+
+/** @internal A dynamic group for native work born in callbacks. */
+export create_owned_call_group := (): OwnedCallGroup =>
+  open .= true
+  calls: OwnedCall<unknown>[] := []
+  closing: Promise<void> | undefined .= undefined
+  stop_confirmation: Promise<void> | undefined .= undefined
+  start := <T>(operation: () => Awaitable<T>): Promise<T> =>
+    throw new Error "owned call group is closed" unless open
+    call := create_synchronous_owned_call operation, true, (created) =>
+      calls.push created
+      register_owned_call_token created
+      consume_owned_call_token created
+      return
+    # Observe rejection immediately; close() still retains and reports its exact outcome.
+    call.answer.catch => undefined
+    call.answer
+  close := (): Promise<void> =>
+    return closing if closing
+    open = false
+    closing = Promise.allSettled(calls.map (call) => call.answer).then (outcomes) =>
+      failures := outcomes.filter((outcome) => outcome.status is "rejected") as PromiseRejectedResult[]
+      if failures.length
+        throw new AggregateError failures.map((failure) => failure.reason),
+          "owned callback work failed"
+      return
+    closing
+  group := { start, close } as OwnedCallGroup
+  Object.defineProperty group, "stopped", {
+    enumerable: true
+    get: =>
+      stop_confirmation ??= Promise.resolve().then(=> close(); return).then =>
+        Promise.all(calls.map (call) => call.stopped).then -> return
+  }
+  group
+
+/**
+ * Turn callback-group shutdown into one cleanup product: answer failure and independent stop
+ * evidence remain separate even when one response rejects before another stops.
+ */
+export start_owned_group_cleanup := (
+  group: OwnedCallGroup, stop_arrivals?: () => Awaitable<void>
+): OwnedCall<void> =>
+  base := create_owned_call (async =>
+    stop_result := await Promise.resolve().then(=> stop_arrivals?()).then(
+      -> ({ kind: "fulfilled" as const })
+      (reason) => ({ kind: "rejected" as const, reason })
+    )
+    group_result := await group.close().then(
+      -> ({ kind: "fulfilled" as const })
+      (reason) => ({ kind: "rejected" as const, reason })
+    )
+    failures := [stop_result, group_result].filter((result) => result.kind is "rejected") as ({
+      kind: "rejected", reason: unknown
+    }[])
+    if failures.length
+      throw new AggregateError failures.map((failure) => failure.reason),
+        "owned callback group cleanup failed"
+    return
+  ), true
+  stopped := Promise.all([base.stopped, group.stopped]).then -> return
+  register_owned_call_token Object.freeze {
+    answer: base.answer, stopped, request_stop: base.request_stop
+  }
+
+interface OwnedChildRegistry
+  register(call: OwnedCall<unknown>): void
+
+owned_child_storage := new AsyncLocalStorage<OwnedChildRegistry>
+
+create_owned_child_registry := (): OwnedChildRegistry & {
+  close(): void
+  readonly stopped: Promise<void>
+} =>
+  open .= true
+  pending := new Set<OwnedCall<unknown>>
+  confirm_stopped: (() => void) | undefined .= undefined
+  stopped := new Promise<void> (resolve) -> confirm_stopped = resolve
+  finish_if_stopped := (): void =>
+    confirm_stopped!() if not open and pending.size is 0
+    return
+  register := (call: OwnedCall<unknown>): void =>
+    throw new Error "owned child registry is closed" unless open
+    pending.add call
+    call.stopped.then(
+      -> pending.delete call; finish_if_stopped(); return
+      -> return # rejected stop observation is not evidence that the child stopped
+    )
+    return
+  close := (): void =>
+    open = false
+    finish_if_stopped()
+    return
+  Object.freeze { register, close, stopped }
+
+create_owned_call := <T>(operation: () => Awaitable<T>, rejection_stops: boolean): OwnedCall<T> =>
+  children := create_owned_child_registry()
+  answer := Promise.resolve().then =>
+    owned_child_storage.run children, async => await operation()
+  # No child can be registered after the body settles. Its answer is deliberately independent
+  # of this closure: a short-circuiting aggregate may reject while a child remains live.
+  answer.then((-> children.close()), (-> children.close()))
+  body_stopped := rejection_stops
+    ? answer.then((-> return), (-> return))
+    : answer.then((-> return), (-> new Promise<void> -> return))
+  stopped := body_stopped.then => children.stopped
   Object.freeze { answer, stopped, request_stop: (_reason: "deadline" | "abort") -> return }
+
+create_synchronous_owned_call := <T>(
+  operation: () => Awaitable<T>, rejection_stops: boolean,
+  before_start: (call: OwnedCall<T>) => void
+): OwnedCall<T> =>
+  children := create_owned_child_registry()
+  resolve_answer: ((value: T | PromiseLike<T>) => void) | undefined .= undefined
+  reject_answer: ((reason?: unknown) => void) | undefined .= undefined
+  answer := new Promise<T> (resolve, reject) =>
+    resolve_answer = resolve
+    reject_answer = reject
+    return
+  answer.then((-> children.close()), (-> children.close()))
+  body_stopped := rejection_stops
+    ? answer.then((-> return), (-> return))
+    : answer.then((-> return), (-> new Promise<void> -> return))
+  stopped := body_stopped.then => children.stopped
+  call := Object.freeze {
+    answer, stopped, request_stop: (_reason: "deadline" | "abort") -> return
+  }
+  # Registration and token consumption happen before the native producer can run.
+  before_start call
+  try
+    produced := owned_child_storage.run children, operation
+    Promise.resolve(produced).then resolve_answer!, reject_answer!
+  catch error
+    reject_answer! error
+  call
+
+/** Adapt work whose Promise settlement and every registered child's stop prove it stopped. */
+export start_owned_call := <T>(operation: () => Awaitable<T>): OwnedCall<T> =>
+  register_owned_call_token create_owned_call(operation, true)
+
+/**
+ * Start a child before invoking its producer and register it with the active capsule.
+ * Native adapters use this rather than exposing `OwnedCall.answer` outside this module.
+ */
+export start_owned_child_call := <T>(operation: () => Awaitable<T>): Promise<T> =>
+  parent := owned_child_storage.getStore()
+  # Direct conformance probes can invoke an adapter without the executor facade. They still
+  # receive a complete standalone capsule; production syntax is separately required to have
+  # an enclosing owner, so this fallback cannot legitimize a production bypass.
+  child := create_synchronous_owned_call operation, true, (created) =>
+    register_owned_call_token created
+    parent?.register created
+    consume_owned_call_token created
+    return
+  child.answer
 
 /** Adapt resource cleanup conservatively: rejection is not evidence that the resource stopped. */
 export start_owned_resource_cleanup := (operation: () => Awaitable<void>): OwnedCall<void> =>
-  answer := Promise.resolve().then operation
-  stopped := new Promise<void> (resolve) =>
-    answer.then((-> resolve()), (-> return))
-    return
-  Object.freeze { answer, stopped, request_stop: (_reason: "deadline" | "abort") -> return }
+  register_owned_call_token create_owned_call(operation, false)
+
+owned_operation_answer := async <T>(operation: () => Awaitable<T>): Promise<T> =>
+  call := start_owned_call operation
+  consume_owned_call_token call
+  outcome := await call.answer.then(
+    (value) => ({ kind: "value" as const, value })
+    (error) => ({ kind: "error" as const, error })
+  )
+  await call.stopped
+  return outcome.value if outcome.kind is "value"
+  throw outcome.error
 
 /** Mark setup/cleanup work whose lifetime is transferred to an enclosing ownership scope. */
 export register_transferred_owner := <T>(operation: () => Awaitable<T>): Awaitable<T> =>
-  operation()
+  owned_operation_answer operation
 
 export type StopRequestObservation =
   | Readonly<{ kind: "not_requested" }>
@@ -136,6 +338,7 @@ export await_owned_call := async <T>(
     return finish boundary_verdict(), now()
 
   call := start()
+  consume_owned_call_token call
   answer := call.answer.then(
     (value) => observed_answer = Object.freeze {
       kind: "value" as const, value, observed_at: now()
@@ -343,6 +546,7 @@ export create_cleanup_scope := (
         completion: CleanupCompletion .= undefined as unknown as CleanupCompletion
         try
           call = entry.owned_cleanup()
+          consume_owned_call_token call
           await bounded call.answer, label
           completion = Object.freeze { kind: "completed" as const }
         catch error
@@ -541,13 +745,24 @@ export type RunScope = CleanupScope & {
   ): void
 }
 
+process_run_quarantined .= false
+
+/** @internal Refuse reuse after a runner-owned scope lost stop evidence. */
+export assert_process_run_available := (): void =>
+  if process_run_quarantined
+    throw new Error "run() is quarantined because a prior run still owns unconfirmed work; start a new process"
+  return
+
 /** @internal Construct the cleanup scope shared by every case in one run. */
-export create_run_scope := (cleanup_limit_ms?: number): RunScope =>
+export create_run_scope := (cleanup_limit_ms?: number, process_owned = false): RunScope =>
   first_cause: PoisonCause | undefined .= undefined
   pending := new Set<string>
   next_pending .= 0
   poison := (cause: PoisonCause, stopped?: Promise<void>): void =>
     first_cause ??= Object.freeze { ...cause }
+    # The runner's definition/snapshot/interception state is process-global. Choose the safe
+    # policy from the design: once its run loses quiescence, only a new process is fresh enough.
+    process_run_quarantined = true if process_owned
     token := `owner-${++next_pending}`
     pending.add token
     if stopped
@@ -594,6 +809,16 @@ export create_run_scope := (cleanup_limit_ms?: number): RunScope =>
     enumerable: true, get: => run_safety_decision run.safety
   }
   run
+
+/** @internal Carry a capsule's pending owner into the run without exposing `.stopped`. */
+export observe_owned_await := <T>(
+  run: RunScope, operation: string, result: OwnedAwaitResult<T>, call: OwnedCall<T>
+): void =>
+  if result.ownership.kind is "underlying_work_pending"
+    run.poison Object.freeze({
+      kind: "owned_call_pending" as const, operation
+    }), call.stopped
+  return
 
 create_attempt_scope := (
   identity: AttemptIdentity, deadline: Deadline, run: RunScope, cleanup_limit_ms?: number
@@ -717,12 +942,12 @@ export create_shared_allocation := <T>(
   close_work: Promise<void> | undefined .= undefined
   raw: Promise<T> | undefined .= undefined
   release_once := (held: T): Promise<void> =>
-    release_work ??= Promise.resolve().then => release held
+    release_work ??= owned_operation_answer => release held
   start := (): Promise<T> =>
     return raw if raw
     if abandoned
       return Promise.reject managed_allocation_timeout `start ${label}`
-    raw = Promise.resolve().then allocate
+    raw = owned_operation_answer allocate
     recovery := raw.then(
       async (held) =>
         if abandoned
@@ -824,7 +1049,7 @@ export await_owned_allocation := async <T>(
     async (value) =>
       return unless late
       try
-        await release value
+        await owned_operation_answer => release value
       catch error
         attempt.report_left_running()
         throw error
@@ -834,7 +1059,7 @@ export await_owned_allocation := async <T>(
   # The scope owns recovery before the timed wait begins. If timeout closes the scope before
   # allocation answers, this is what waits for and reports the late cleanup.
   registration := attempt.defer (=> recovery), label: `recover late ${label}`
-  work = Promise.resolve().then allocate
+  work = owned_operation_answer allocate
   signal := budget.signal
   timer_timeout := budget.deadline_is_signaled ? undefined : timeout
   timed_out: Promise<never> := new Promise (_resolve, reject) =>

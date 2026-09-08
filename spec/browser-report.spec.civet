@@ -23,21 +23,21 @@ failed := {
     extras: [{ phase: "after", message: "context close failed" }]
     browser: {
       steps: [{
-        id: "action-1", kind: "action" as const, text: 'visit "/dashboard"'
+        id: "action-1", kind: "action" as const, role: "action" as const, text: 'visit "/dashboard"'
         status: "passed" as const
         source: { file: "spec/save.spec.civet", line: 14, text: 'visit "/dashboard"' }
       }, {
-        id: "observation-1", kind: "observation" as const, text: "request POST /api/save"
+        id: "observation-1", kind: "observation" as const, role: "expectation" as const, text: "request POST /api/save"
         status: "armed" as const
         source: { file: "spec/save.spec.civet", line: 15, text: "request POST /api/save" }
         detail: "armed direct-before-scenario"
       }, {
-        id: "action-2", kind: "action" as const, text: 'click button "Save"'
+        id: "action-2", kind: "action" as const, role: "action" as const, text: 'click button "Save"'
         status: "failed" as const
         source: { file: "spec/save.spec.civet", line: 16, text: 'click button "Save"' }
         detail: "strict target matched 2 elements"
       }, {
-        id: "expectation-1", kind: "expectation" as const, text: "show Saved"
+        id: "expectation-1", kind: "expectation" as const, role: "expectation" as const, text: "show Saved"
         status: "skipped" as const
         source: { file: "spec/save.spec.civet", line: 18, text: "show Saved" }
         detail: "not judged: Action failed"
@@ -62,7 +62,7 @@ plain_failure := (detail: string, text = "click button \"Save\"") => ({
     extras: []
     browser: {
       steps: [{
-        id: "action-1", kind: "action" as const, text
+        id: "action-1", kind: "action" as const, role: "action" as const, text
         status: "failed" as const
         source: { file: "spec/save.spec.civet", line: 16, text }
         detail
@@ -107,7 +107,7 @@ describe "browser failure documentation", ->
     raw := { ...failed, failure: { ...failed.failure, browser: {
       ...failed.failure.browser
       steps: [{
-        id: "expectation-1", kind: "raw" as const, text: "inspect raw page"
+        id: "expectation-1", kind: "raw" as const, role: "expectation" as const, text: "inspect raw page"
         status: "failed" as const
         source: { file: "spec/save.spec.civet", line: 18, text: "raw expectation" }
         detail: "raw verdict"
@@ -120,11 +120,28 @@ describe "browser failure documentation", ->
       text should include "Then\n    ✗ inspect raw page"
       text should_not include "When\n    ✗ inspect raw page"
 
+  context "a raw step whose opaque id resembles the other role", ->
+    misleading := { ...failed, failure: { ...failed.failure, browser: {
+      ...failed.failure.browser
+      steps: [{
+        id: "action-misleading", kind: "raw" as const, role: "expectation" as const
+        text: "inspect raw page", status: "failed" as const
+        source: { file: "spec/save.spec.civet", line: 18, text: "raw expectation" }
+        detail: "raw verdict"
+      }]
+      attachments: []
+    } } } as any as CaseEvent
+    it := subject -> lines_for(misleading).join "\n"
+
+    it "dispatches from the closed role rather than parsing the id", (text) ->
+      text should include "Then\n    ✗ inspect raw page"
+      text should_not include "When\n    ✗ inspect raw page"
+
   context "a failed expectation with comparison evidence", ->
     compared := { ...failed, failure: { ...failed.failure, browser: {
       ...failed.failure.browser
       steps: [{
-        id: "expectation-1", kind: "expectation" as const, text: "match_screenshot checkout"
+        id: "expectation-1", kind: "expectation" as const, role: "expectation" as const, text: "match_screenshot checkout"
         status: "failed" as const
         source: { file: "spec/save.spec.civet", line: 18, text: 'match_screenshot "checkout"' }
         detail: "12 pixels differ"
@@ -161,7 +178,7 @@ describe "browser failure documentation", ->
     absent := { ...failed, failure: { ...failed.failure, browser: {
       ...failed.failure.browser
       steps: [{
-        id: "expectation-1", kind: "expectation" as const
+        id: "expectation-1", kind: "expectation" as const, role: "expectation" as const
         text: "never send_request POST /analytics during scenario window"
         status: "failed" as const
         source: { file: "spec/save.spec.civet", line: 18,

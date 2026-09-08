@@ -97,6 +97,7 @@ export interface BrowserReportStepV1
   readonly kind: BrowserStepKindV1
   readonly phase: BrowserStepPhaseV1
   readonly status: "armed" | "passed" | "failed" | "skipped"
+  readonly failure_reason?: "mask_owner_mismatch"
   readonly measurement: BrowserMeasurementV1
   readonly evidence?: readonly BrowserEventEvidenceV1[]
   readonly group_path?: readonly BrowserExpectationGroupV1[]
@@ -146,9 +147,45 @@ export interface BrowserReportEnvelopeV1
   readonly browser_schema: 1
   readonly result: BrowserCaseResultV1
 
+MAX_REPORT_NORMALIZATION_NODES := 100_000
+MAX_REPORT_NORMALIZATION_BYTES := 8 * 1024 * 1024
+MAX_REPORT_NORMALIZATION_DEPTH := 64
+
+interface JsonSnapshotState
+  readonly seen: WeakMap<object, unknown>
+  readonly active: WeakSet<object>
+  nodes: number
+  bytes: number
+
+array_limit := (label: string): { readonly maximum: number, readonly name: string } | undefined =>
+  return { maximum: 10_000, name: "steps" } if label is "browser envelope.result.steps"
+  return { maximum: 1_000, name: "attachments" } if label is "browser envelope.result.attachments"
+  return { maximum: 64, name: "collectors" } if label is "browser envelope.result.collectors"
+  return { maximum: 20, name: "evidence" } if label.endsWith ".evidence"
+  return { maximum: 16, name: "group_path" } if label.endsWith ".group_path"
+  return { maximum: 64, name: "masks" } if label.endsWith ".masks"
+  undefined
+
+charge_snapshot := (state: JsonSnapshotState, nodes: number, bytes: number): void =>
+  state.nodes += nodes
+  state.bytes += bytes
+  if state.nodes > MAX_REPORT_NORMALIZATION_NODES
+    throw new Error `browser report normalization node budget exceeds ${MAX_REPORT_NORMALIZATION_NODES}`
+  if state.bytes > MAX_REPORT_NORMALIZATION_BYTES
+    throw new Error `browser report normalization byte budget exceeds ${MAX_REPORT_NORMALIZATION_BYTES}`
+  return
+
 json_snapshot := (
-  value: unknown, label: string, seen = new WeakMap<object, unknown>, active = new WeakSet<object>
+  value: unknown, label: string,
+  state: JsonSnapshotState = {
+    seen: new WeakMap<object, unknown>, active: new WeakSet<object>, nodes: 0, bytes: 0
+  },
+  depth = 0
 ): unknown =>
+  if depth > MAX_REPORT_NORMALIZATION_DEPTH
+    throw new Error `browser report normalization depth exceeds ${MAX_REPORT_NORMALIZATION_DEPTH}`
+  text_bytes := typeof value is "string" ? Buffer.byteLength(value, "utf8") : 0
+  charge_snapshot state, 1, text_bytes
   return value if value is null or typeof value is "string" or typeof value is "boolean"
   if typeof value is "number"
     throw new Error `${label} needs a finite JSON number` unless Number.isFinite value
@@ -156,17 +193,21 @@ json_snapshot := (
   unless typeof value is "object"
     throw new Error `${label} needs a JSON value`
   object := value as object
-  if seen.has object
-    throw new Error `${label} cannot contain a cycle` if active.has object
-    return seen.get object
-  active.add object
+  if state.seen.has object
+    throw new Error `${label} cannot contain a cycle` if state.active.has object
+    return state.seen.get object
+  state.active.add object
   if Array.isArray value
+    limit := array_limit label
+    if limit and value.length > limit.maximum
+      throw new Error `${label} ${limit.name} exceeds ${limit.maximum} entries`
     copy: unknown[] := []
-    seen.set object, copy
+    state.seen.set object, copy
     keys := Reflect.ownKeys value
     for key of keys
       throw new Error `${label} has an unsupported symbol key` if typeof key is "symbol"
       continue if key is "length"
+      charge_snapshot state, 0, Buffer.byteLength(key, "utf8")
       index := Number key
       unless Number.isInteger(index) and index >= 0 and index < value.length and String(index) is key
         throw new Error `${label} has non-JSON array field ${key}`
@@ -176,25 +217,26 @@ json_snapshot := (
       unless Object.hasOwn(descriptor, "value") and descriptor.enumerable
         throw new Error `${label}[${index}] needs an enumerable data property`
       throw new Error `${label}[${index}] cannot be undefined` if descriptor.value is undefined
-      copy.push json_snapshot descriptor.value, `${label}[${index}]`, seen, active
-    active.delete object
+      copy.push json_snapshot descriptor.value, `${label}[${index}]`, state, depth + 1
+    state.active.delete object
     return Object.freeze copy
   prototype := Object.getPrototypeOf value
   unless prototype is Object.prototype or prototype is null
     throw new Error `${label} needs a plain JSON object`
   copy: Record<string, unknown> := Object.create null
-  seen.set object, copy
+  state.seen.set object, copy
   for key of Reflect.ownKeys value
     throw new Error `${label} has an unsupported symbol key` if typeof key is "symbol"
+    charge_snapshot state, 0, Buffer.byteLength(key, "utf8")
     descriptor := Object.getOwnPropertyDescriptor(value, key)!
     unless Object.hasOwn(descriptor, "value") and descriptor.enumerable
       throw new Error `${label}.${key} needs an enumerable data property`
     throw new Error `${label}.${key} cannot be undefined` if descriptor.value is undefined
     Object.defineProperty copy, key, {
-      value: json_snapshot(descriptor.value, `${label}.${key}`, seen, active)
+      value: json_snapshot(descriptor.value, `${label}.${key}`, state, depth + 1)
       enumerable: true, writable: false, configurable: false
     }
-  active.delete object
+  state.active.delete object
   Object.freeze copy
 
 record := (value: unknown, label: string, keys: readonly string[]): Record<string, unknown> =>
@@ -391,11 +433,14 @@ validate_group_path := (value: unknown, label: string): void =>
 
 validate_step := (value: unknown, label: string): void =>
   held := record value, label,
-    ["id", "kind", "phase", "status", "measurement", "evidence", "group_path"]
+    ["id", "kind", "phase", "status", "failure_reason", "measurement", "evidence", "group_path"]
   bounded_string required(held, "id", label), `${label}.id`, 128
   one_of required(held, "kind", label), ["action", "observation", "expectation"], `${label}.kind`
   one_of required(held, "phase", label), ["prepare", "run", "settle"], `${label}.phase`
   one_of required(held, "status", label), ["armed", "passed", "failed", "skipped"], `${label}.status`
+  if held.failure_reason is not undefined
+    throw new Error `${label}.failure_reason belongs only to failed steps` unless held.status is "failed"
+    one_of held.failure_reason, ["mask_owner_mismatch"], `${label}.failure_reason`
   measurement := required held, "measurement", label
   validate_measurement measurement, `${label}.measurement`
   measurement_kind := (measurement as any).kind

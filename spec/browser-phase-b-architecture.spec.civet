@@ -1,8 +1,25 @@
 import { context, describe, subject, should, eq, include } from "#civetan"
-import { inspect_browser_await_files } from "../scripts/browser-await-architecture.mjs"
-import { inspect_browser_production_architecture } from "../scripts/browser-await-architecture.mjs"
+import { spawnSync } from "node:child_process"
+import {
+  CANONICAL_AWAITABLE_METHODS, CANONICAL_INTERFACES, inspect_browser_await_files,
+  inspect_browser_production_architecture, list_browser_architecture_waivers,
+} from "../scripts/browser-await-architecture.mjs"
+import { BROWSER_DRIVER_AWAITABLE_METHODS } from "../dist/browser-driver.js"
 
 describe "the browser await architecture checker", ->
+  context "its canonical interface scope", ->
+    it := subject -> [...CANONICAL_INTERFACES].sort()
+    it "matches the complete awaitable facade inventory", (names) ->
+      names should eq Object.keys(BROWSER_DRIVER_AWAITABLE_METHODS).sort()
+
+    it "matches every method in the closed awaitable facade inventory", ->
+      scanned := Object.fromEntries Object.entries(CANONICAL_AWAITABLE_METHODS).map(
+        ([owner, methods]: [string, ReadonlySet<string>]) -> [owner, [...methods].sort()] as const)
+      declared := Object.fromEntries Object.entries(BROWSER_DRIVER_AWAITABLE_METHODS).map(
+        ([owner, methods]: [string, Record<string, true>]) ->
+          [owner, Object.keys(methods).sort()] as const)
+      scanned should eq declared
+
   it := subject -> inspect_browser_await_files [
     "spec/.fixtures/browser-phase-b/direct-driver-await.ts"
   ]
@@ -11,6 +28,107 @@ describe "the browser await architecture checker", ->
     findings.length should eq 1
     findings.0.message should include "BrowserAttemptDriver.resolve"
     findings.0.message should include "owned deadline boundary"
+
+  context "an aggregate hidden inside an owned boundary", ->
+    it := subject -> inspect_browser_await_files [
+      "spec/.fixtures/browser-phase-b/aggregate-driver-bypass.ts"
+    ]
+
+    it "rejects every individually unowned aggregate leaf", (findings: any[]) ->
+      findings.length should eq 2
+      findings.0.message should include "BrowserAttemptDriver.resolve"
+      findings.1.message should include "BrowserAttemptDriver.read"
+
+  context "native work hidden inside owned producers", ->
+    it := subject -> inspect_browser_await_files [
+      "spec/.fixtures/browser-phase-b/native-aggregate-bypasses.ts"
+      "spec/.fixtures/browser-phase-b/native-multiple-start-bypass.ts"
+    ]
+
+    it "rejects every unowned leaf in all four Promise aggregators", (findings: any[]) ->
+      aggregate := findings.filter (finding) ->
+        finding.file.endsWith "native-aggregate-bypasses.ts"
+      aggregate.length should eq 8
+      aggregate.every((finding) -> finding.message.includes("Page.")) should eq true
+
+    it "rejects native calls started separately before either is awaited", (findings: any[]) ->
+      multiple := findings.filter (finding) ->
+        finding.file.endsWith "native-multiple-start-bypass.ts"
+      multiple.length should eq 2
+      multiple.0.message should include "Page.title"
+      multiple.1.message should include "Page.content"
+
+  context "a producer that delegates its start", ->
+    it := subject -> inspect_browser_await_files [
+      "spec/.fixtures/browser-phase-b/native-transitive-bypass.ts"
+      "spec/.fixtures/browser-phase-b/native-untrackable-bypass.ts"
+    ]
+
+    it "follows a local imported helper to its native start", (findings: any[]) ->
+      transitive := findings.filter (finding) ->
+        finding.file.endsWith "native-transitive-bypass-helper.ts"
+      transitive.length should eq 1
+      transitive.0.message should include "Page.title"
+
+    it "rejects a call whose implementation and type were erased", (findings: any[]) ->
+      opaque := findings.filter (finding) ->
+        finding.file.endsWith "native-untrackable-bypass.ts"
+      opaque.length should eq 1
+      opaque.0.message should include "cannot prove"
+
+  context "the production source compiler path", ->
+    it := subject -> inspect_browser_production_architecture {
+      injection: {
+        file: "browser-playwright.civet"
+        after: '    page := registry.get(scope.ref) as Page'
+        code: '    await own_native_call((=> Promise.all([page.title(), page.url()])) as any)'
+      }
+    }
+
+    it "rejects the exact injected aggregate against the real source graph", (findings: any[]) ->
+      findings.length should eq 1
+      findings.0.message should include "Page.title"
+
+  context "the command-line scan", ->
+    it := subject -> spawnSync process.execPath, [
+      "scripts/browser-await-architecture.mjs"
+      "spec/.fixtures/browser-phase-b/native-aggregate-bypasses.ts"
+    ], { encoding: "utf8" }
+
+    it "prints findings and exits non-zero", (result: any) ->
+      result.status should eq 1
+      result.stdout should include "Page.title"
+
+  context "explicit opaque-producer waivers", ->
+    it := subject -> list_browser_architecture_waivers()
+
+    it "lists every production use with its reason", (waivers: any[]) ->
+      waivers.length should eq 9
+      waivers.every((waiver) -> waiver.file.startsWith("src/") and waiver.line > 0 and
+        waiver.reason.length > 0) should eq true
+      waivers.map((waiver) -> waiver.file).filter(
+        (file) -> file is "src/browser-driver.civet").length should eq 1
+      waivers.map((waiver) -> waiver.file).filter(
+        (file) -> file is "src/browser-executor.civet").length should eq 6
+      waivers.map((waiver) -> waiver.file).filter(
+        (file) -> file is "src/index.civet").length should eq 2
+
+  context "adversarial call forms", ->
+    it := subject -> inspect_browser_await_files [
+      "spec/.fixtures/browser-phase-b/adversarial-driver-bypasses.ts"
+      "spec/.fixtures/browser-phase-b/adversarial-native-callback.ts"
+      "spec/.fixtures/browser-phase-b/aliased-reexport-bypass.ts"
+    ]
+
+    it "rejects semantic bypasses rather than approved spellings", (findings: any[]) ->
+      messages := findings.map((finding) -> finding.message)
+      messages.filter((message) -> message.includes("BrowserAttemptDriver.resolve")).length should eq 5
+      messages.filter((message) -> message.includes("BrowserAttemptDriver.read")).length should eq 1
+      messages.filter((message) -> message.includes("RawBrowserRuntime.screenshot")).length should eq 1
+      messages.filter((message) -> message.includes("BrowserArtifactSink.write")).length should eq 1
+      messages.filter((message) -> message.includes("OwnedCall.answer")).length should eq 1
+      messages.filter((message) -> message.includes("OwnedCall.stopped")).length should eq 1
+      messages.filter((message) -> message.includes("Dialog.dismiss")).length should eq 1
 
   context "the production browser boundary", ->
     it := subject -> inspect_browser_production_architecture()

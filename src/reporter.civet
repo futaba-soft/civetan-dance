@@ -31,12 +31,14 @@ export interface Failure
 export interface BrowserStepRecord
   readonly id: string
   readonly kind: "action" | "observation" | "expectation" | "raw"
+  readonly role: "action" | "expectation"
   readonly text: string
   readonly status: "armed" | "passed" | "failed" | "skipped"
   readonly duration?: number
   readonly source: Location & { readonly column?: number, readonly text: string }
   readonly target?: string
   readonly detail?: string
+  readonly failure_reason?: "mask_owner_mismatch"
 
 export interface BrowserAttachment
   readonly kind: "screenshot" | "trace" | "video" | "download" | "log" | "aria-snapshot"
@@ -261,10 +263,18 @@ browser_source_ok := (v: unknown): boolean =>
 browser_step_ok := (v: unknown): boolean =>
   return false unless v and typeof v is "object"
   step := v as BrowserStepRecord
+  return false unless Object.keys(v).every (key) => [
+    "id", "kind", "role", "text", "status", "duration", "source", "target", "detail", "failure_reason"
+  ].includes key
+  reason_ok := step.failure_reason is undefined or (
+    step.status is "failed" and step.failure_reason is "mask_owner_mismatch")
   str(step.id) and one_of(["action", "observation", "expectation", "raw"])(step.kind) and
+    one_of(["action", "expectation"])(step.role) and
+    (step.role is "action" ? step.kind is "action" or step.kind is "raw" : step.kind is not "action") and
     str(step.text) and one_of(["armed", "passed", "failed", "skipped"])(step.status) and
     (step.duration is undefined or finite step.duration) and browser_source_ok(step.source) and
-    (step.target is undefined or str step.target) and (step.detail is undefined or str step.detail)
+    (step.target is undefined or str step.target) and (step.detail is undefined or str step.detail) and
+    reason_ok
 
 browser_attachment_ok := (v: unknown): boolean =>
   return false unless v and typeof v is "object"
@@ -278,8 +288,14 @@ browser_ok := (v: unknown): boolean =>
   return true if v is undefined
   return false unless v and typeof v is "object"
   browser := v as BrowserFailurePayload
-  Array.isArray(browser.steps) and browser.steps.every(browser_step_ok) and
+  return false unless Array.isArray(browser.steps) and browser.steps.every(browser_step_ok) and
     Array.isArray(browser.attachments) and browser.attachments.every(browser_attachment_ok)
+  ids := new Set browser.steps.map (step) => step.id
+  ids.size is browser.steps.length
+
+/** @internal The same closed payload validator used by worker transcript inspection. */
+export validate_browser_failure_payload := (value: unknown): value is BrowserFailurePayload =>
+  browser_ok value
 
 story_ok := (v: unknown): boolean =>
   v is undefined or (Array.isArray(v) and v.every (s) =>
@@ -430,11 +446,8 @@ export documentation := (out: Out, style: Style): Reporter =>
     browser := f?.browser
     told_then .= false
     if browser
-      actions := browser.steps.filter (step) => step.kind is "action" or
-        (step.kind is "raw" and step.id.startsWith("action-"))
-      observations := browser.steps.filter (step) =>
-        step.kind is "observation" or step.kind is "expectation" or
-          (step.kind is "raw" and step.id.startsWith("expectation-"))
+      actions := browser.steps.filter (step) => step.role is "action"
+      observations := browser.steps.filter (step) => step.role is "expectation"
       symbol := (step: BrowserStepRecord): string =>
         step.status is "passed" ? "✓" : step.status is "failed" ? "✗" :
           step.status is "armed" ? "○" : "-"
@@ -453,7 +466,7 @@ export documentation := (out: Out, style: Style): Reporter =>
         for step of steps
           # Named rather than counted: several skipped expectations printed the same
           # sentence several times, and which ones went unjudged was the part that mattered.
-          text := if step.id.startsWith("expectation-") and step.status is "skipped"
+          text := if step.role is "expectation" and step.status is "skipped"
             `${step.text}  (not judged)`
           else
             step.text

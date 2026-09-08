@@ -615,6 +615,29 @@ not redacted. Treat user-authored names, reports, and traces as sensitive when t
 
 ## Deadlines
 
+### Static ownership check
+
+`node scripts/browser-await-architecture.mjs` compiles every `src/*.civet` module to temporary
+TypeScript and exits non-zero when it finds an ownership violation. The check uses TypeScript
+declaration identity, not method-name spelling. Its closed canonical-driver method inventory is
+tested against `BROWSER_DRIVER_AWAITABLE_METHODS`; promised Playwright methods are identified from
+Playwright's declarations.
+
+For those identified calls, the check requires the complete call to be the body of a zero-argument
+producer passed directly to the matching ownership constructor. It also inspects the producer
+body, all four Promise aggregators (`all`, `allSettled`, `race`, and `any`), separately started
+calls, and implementations in reachable local TypeScript modules. An asynchronous or `any`-typed
+call whose implementation cannot be followed is rejected.
+
+This is a static guarantee over the compiled Civet graph, not a proof about arbitrary JavaScript at
+runtime. It cannot see work hidden by reflection, `eval`, mutation after type checking, unscanned
+`.mjs` code, or the internals of dependencies. A typed synchronous dependency call is trusted not
+to return awaitable work. User-supplied callbacks and an internal structurally typed ownership
+capsule cannot be followed to an implementation. Each such exception must use the single local
+form `architecture: opaque-owned-producer <reason>`; the comment applies only to the nearby owned
+producer. `node scripts/browser-await-architecture.mjs --list-waivers` lists every use. There is no
+unannotated fallback for an opaque awaitable call.
+
 Actions and expectations share the case deadline (`-t`), and a per-step timeout can only
 shorten it. Put the same `within_time` combinator around either kind of step:
 

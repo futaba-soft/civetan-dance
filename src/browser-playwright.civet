@@ -16,11 +16,12 @@ import {
 } from "./browser-ir.civet"
 import type {
   Cleanup, CleanupMetadata, CleanupRegistration, Deadline, OperationBudget, AttemptScope,
-  SharedAllocation,
+  OwnedCallGroup, SharedAllocation,
 } from "./execution.civet"
 import {
   await_owned_allocation, create_shared_allocation, is_execution_deadline_reached,
-  register_transferred_owner, start_owned_resource_cleanup,
+  create_owned_call_group, register_transferred_owner, start_owned_child_call,
+  start_owned_group_cleanup, start_owned_resource_cleanup,
 } from "./execution.civet"
 import {
   BrowserDriverDiagnostic, BROWSER_DRIVER_CONTRACT_VERSION, DEFAULT_BROWSER_ARTIFACT_ROOT,
@@ -47,7 +48,9 @@ import {
 } from "./browser-options.civet"
 import { mkdir } from "node:fs/promises"
 import { dirname } from "node:path"
-import type { LaunchOptions, BrowserContextOptions, Download, Response } from "playwright"
+import type {
+  LaunchOptions, BrowserContextOptions, Dialog, Download, Response, Route,
+} from "playwright"
 
 /** Playwright's own names, referenced as types only. */
 type Playwright = typeof import("playwright")
@@ -154,7 +157,7 @@ launched := async (
   playwright: Playwright, name: BrowserName, settings: PlaywrightConfiguration
 ): Promise<Browser> =>
   try
-    await own_native_call playwright[name].launch playwright_launch_options settings
+    await own_native_call => playwright[name].launch playwright_launch_options settings
   catch cause
     message := cause instanceof Error ? cause.message : String cause
     if MISSING_EXECUTABLE.test message
@@ -209,8 +212,9 @@ query_event_name := (kind: string): string =>
  */
 delegated_timeout := (budget: OperationBudget): number => budget.timeout_ms ?? 0
 
-/** Preserve the native Promise as settlement evidence at the Playwright adapter boundary. */
-own_native_call := <T>(answer: Promise<T>): Promise<T> => answer
+/** Start and register the native Promise before exposing its answer to adapter sequencing. */
+own_native_call := <T>(producer: () => Promise<T>, callback_group?: OwnedCallGroup): Promise<T> =>
+  callback_group ? callback_group.start(producer) : start_owned_child_call(producer)
 
 with_budget_timeout := <T>(promise: Promise<T>, budget: OperationBudget,
                             failure: () => Error): Promise<T> =>
@@ -376,7 +380,7 @@ run_driver := (
   closing: Promise<void> | undefined .= undefined
   close_browser := async (held: Browser): Promise<void> =>
     try
-      await own_native_call held.close()
+      await own_native_call => held.close()
     catch error
       throw error unless already_closed error
     return
@@ -448,9 +452,9 @@ run_driver := (
         context_options.baseURL = base_url if base_url
         context := await await_owned_allocation attempt, budget,
           `create playwright context ${visitor.ref.label}`,
-          (=> session.newContext context_options as any), (async (late_context) =>
+          (=> own_native_call(=> session.newContext context_options as any)), (async (late_context) =>
             try
-              await late_context.close()
+              await own_native_call => late_context.close()
             catch error
               throw error unless already_closed error
             return
@@ -461,12 +465,12 @@ run_driver := (
           if traced?.active
             traced.active = false
             try
-              await own_native_call traced.context.tracing.stop()
+              await own_native_call => traced.context.tracing.stop()
             catch error
               trace_failure = error
           close_failure: unknown .= undefined
           try
-            await own_native_call context.close()
+            await own_native_call => context.close()
           catch error
             close_failure = error unless already_closed error
           if trace_failure is not undefined and close_failure is not undefined
@@ -479,20 +483,22 @@ run_driver := (
         contexts.set visitor.context.id, context
         context_bases.set context, base_url is "" ? undefined : base_url
         if (settings.trace ?? "on-failure") is not "off"
-          await own_native_call context.tracing.start { screenshots: true, snapshots: true, sources: true }
+          await own_native_call => context.tracing.start {
+            screenshots: true, snapshots: true, sources: true
+          }
           traced_contexts.push { context, visitor: visitor.ref.label, active: true }
         page := await await_owned_allocation attempt, budget,
-          `create playwright page ${visitor.ref.label}`, (=> context.newPage()),
+          `create playwright page ${visitor.ref.label}`, (=> own_native_call(=> context.newPage())),
           (async (late_page) =>
             try
-              await late_page.close()
+              await own_native_call => late_page.close()
             catch error
               throw error unless already_closed error
             return
           )
         close_page := once async =>
           try
-            await own_native_call page.close()
+            await own_native_call => page.close()
           catch error
             throw error unless already_closed error
           return
@@ -587,7 +593,9 @@ attempt_driver := (
   attachments: BrowserAttachment[] := []
   page_trees := new WeakMap<Page, object>
   generations := new WeakMap<Page, { current: object }>
-  generation_listeners: { page: Page, listener: (frame: Frame) => void }[] := []
+  generation_listeners: {
+    page: Page, navigation: (frame: Frame) => void, crash: () => void
+  }[] := []
   generation_tracked := new WeakSet<Page>
   owner_for_page := (page: Page, frame: object = page): ResolvedTargetOwner =>
     tree .= page_trees.get page
@@ -601,11 +609,13 @@ attempt_driver := (
     unless generation_tracked.has page
       generation_tracked.add page
       if typeof (page as any).on is "function" and typeof (page as any).mainFrame is "function"
-        listener := (navigated: Frame): void =>
+        navigation := (navigated: Frame): void =>
           generation!.current = {} if navigated is page.mainFrame()
           return
-        page.on "framenavigated", listener
-        generation_listeners.push { page, listener }
+        crash := (): void => generation!.current = {}; return
+        page.on "framenavigated", navigation
+        page.on "crash", crash
+        generation_listeners.push { page, navigation, crash }
     observed := generation.current
     Object.freeze {
       page_tree: tree, frame, generation: observed
@@ -653,11 +663,11 @@ attempt_driver := (
     return locator_of(parent, scope.container) if scope.kind is "within"
     boundary := locator_of parent, scope.iframe
     description := scope_description scope
-    count := await with_budget_timeout own_native_call(boundary.count()), budget, => new BrowserDriverDiagnostic(
+    count := await with_budget_timeout own_native_call((=> boundary.count())), budget, => new BrowserDriverDiagnostic(
       "browser-target-timeout", `frame boundary ${description} could not be measured in time`)
     ensure_strict_one_cardinality description, count, true
     tag := await with_budget_timeout own_native_call(
-      boundary.evaluate((element) => element.tagName)), budget,
+      => boundary.evaluate((element) => element.tagName)), budget,
       => new BrowserDriverDiagnostic(
         "browser-target-timeout", `frame boundary ${description} could not be inspected in time`)
     unless String(tag).toLowerCase() is "iframe"
@@ -679,42 +689,42 @@ attempt_driver := (
       url := resolve_url_pattern command.url, base_for_page(primary), "visit URL"
       if url instanceof RegExp
         throw new BrowserDriverDiagnostic "browser-visit-url-invalid", "visit cannot navigate to a RegExp"
-      await own_native_call primary.goto url, { timeout }
+      await own_native_call => primary.goto url, { timeout }
       return
     if command.kind is "go-back"
-      await own_native_call primary.goBack { timeout }
+      await own_native_call => primary.goBack { timeout }
       return
     if command.kind is "go-forward"
-      await own_native_call primary.goForward { timeout }
+      await own_native_call => primary.goForward { timeout }
       return
     if command.kind is "reload"
-      await own_native_call primary.reload { timeout }
+      await own_native_call => primary.reload { timeout }
       return
     if command.kind is "click"
-      await own_native_call first!.click { ...wait, button: command.mouse_button ?? "left" }
+      await own_native_call => first!.click { ...wait, button: command.mouse_button ?? "left" }
       return
     if command.kind is "check"
-      await own_native_call first!.check wait
+      await own_native_call => first!.check wait
       return
     if command.kind is "uncheck"
-      await own_native_call first!.uncheck wait
+      await own_native_call => first!.uncheck wait
       return
     if command.kind is "hover"
-      await own_native_call first!.hover wait
+      await own_native_call => first!.hover wait
       return
     if command.kind is "fill"
-      await own_native_call first!.fill command.value, wait
+      await own_native_call => first!.fill command.value, wait
       return
     if command.kind is "select"
-      await own_native_call first!.selectOption command.values as any, wait
+      await own_native_call => first!.selectOption command.values as any, wait
       return
     if command.kind is "press"
-      await own_native_call first!.press command.key, wait
+      await own_native_call => first!.press command.key, wait
       return
     if command.kind is "upload"
-      await own_native_call first!.setInputFiles command.files as any, wait
+      await own_native_call => first!.setInputFiles command.files as any, wait
       return
-    await own_native_call first!.dragTo operands.1!.native as Locator, wait
+    await own_native_call => first!.dragTo operands.1!.native as Locator, wait
     return
   assert := async (
     assertion: DriverAssertion, subject: ResolvedTarget | ResourceRef<unknown>,
@@ -728,7 +738,7 @@ attempt_driver := (
       else
         registry.get(subject as ResourceRef<unknown>) as Page
     if assertion.kind is "aria-snapshot"
-      snapshot := own_native_call (native as Locator).ariaSnapshot {
+      snapshot := own_native_call => (native as Locator).ariaSnapshot {
         timeout: delegated_timeout budget
       }
       actual := await with_budget_timeout snapshot, budget, => new BrowserDriverDiagnostic(
@@ -758,17 +768,17 @@ attempt_driver := (
     query := observation.query
     if scope.kind is "target"
       locator := locator_of await scope_for(scope.target.scope, budget), scope.target.recipe
-      return (await own_native_call locator.isVisible()) as unknown as T if query.kind is "visible"
+      return (await own_native_call(=> locator.isVisible())) as unknown as T if query.kind is "visible"
       wait := { timeout: delegated_timeout budget }
-      return (await own_native_call locator.textContent wait) as unknown as T if query.kind is "text"
-      return (await own_native_call locator.inputValue wait) as unknown as T if query.kind is "value"
-      return (await own_native_call locator.count()) as unknown as T if query.kind is "count"
-      return (await own_native_call locator.isChecked wait) as unknown as T if query.kind is "checked"
-      return (await own_native_call locator.isEnabled wait) as unknown as T if query.kind is "enabled"
-      return (await own_native_call locator.ariaSnapshot wait) as unknown as T
+      return (await own_native_call(=> locator.textContent wait)) as unknown as T if query.kind is "text"
+      return (await own_native_call(=> locator.inputValue wait)) as unknown as T if query.kind is "value"
+      return (await own_native_call(=> locator.count())) as unknown as T if query.kind is "count"
+      return (await own_native_call(=> locator.isChecked wait)) as unknown as T if query.kind is "checked"
+      return (await own_native_call(=> locator.isEnabled wait)) as unknown as T if query.kind is "enabled"
+      return (await own_native_call(=> locator.ariaSnapshot wait)) as unknown as T
     page := registry.get(scope.ref) as Page
     return page.url() as unknown as T if query.kind is "url"
-    (await own_native_call page.title()) as unknown as T
+    (await own_native_call(=> page.title())) as unknown as T
   read_resource := async <Q extends ResourceRead>(
     query: Q, budget: OperationBudget
   ): Promise<ResourceReadResult<Q>> =>
@@ -777,13 +787,13 @@ attempt_driver := (
     native := registry.get query.ref
     return (native as Response).status() as ResourceReadResult<Q> if query.kind is "response-status"
     if query.kind is "response-json"
-      return await with_budget_timeout(own_native_call((native as Response).json()), budget, =>
+      return await with_budget_timeout(own_native_call((=> (native as Response).json())), budget, =>
         new BrowserDriverDiagnostic "browser-resource-read-timeout",
           `response JSON ${JSON.stringify query.ref.label} did not finish in time`
       ) as ResourceReadResult<Q>
     return (native as Download).suggestedFilename() as ResourceReadResult<Q> if
       query.kind is "download-filename"
-    await with_budget_timeout(own_native_call((native as Download).path()), budget, =>
+    await with_budget_timeout(own_native_call((=> (native as Download).path())), budget, =>
       new BrowserDriverDiagnostic "browser-resource-read-timeout",
         `download path ${JSON.stringify query.ref.label} did not finish in time`
     ) as ResourceReadResult<Q>
@@ -794,21 +804,28 @@ attempt_driver := (
     open "take a screenshot"
     timeout := delegated_timeout budget
     subject_owner := selected?.owner ?? owner_for_page(primary)
-    for masked of options.mask ?? []
-      assert_screenshot_mask_owner subject_owner, masked.owner
+    masks := Object.freeze [...(options.mask ?? [])]
+    validate_snapshot := (): void =>
+      assert_screenshot_mask_owner subject_owner, masked.owner for masked of masks
+      return
+    validate_snapshot()
+    for masked of masks
       continue if masked.target.cardinality is "many"
       count := await with_budget_timeout own_native_call(
-        (masked.native as Locator).count()), budget, =>
+        => (masked.native as Locator).count()), budget, =>
         new BrowserDriverDiagnostic "browser-target-timeout",
           `target ${masked.target.description} could not be measured in time`
       ensure_strict_one_cardinality masked.target.description, count
+    # Cardinality yields to navigation/crash callbacks. Recheck the identical captured owners,
+    # with no await before the native screenshot method is synchronously invoked.
+    validate_snapshot()
     capture_options := {
       timeout, animations: options.animations, caret: options.caret, scale: options.scale
-      mask: options.mask?.map (masked) => masked.native as Locator
+      mask: masks.map (masked) => masked.native as Locator
     }
     return await own_native_call(
-      (selected.native as Locator).screenshot capture_options) if selected
-    await own_native_call primary.screenshot capture_options
+      => (selected.native as Locator).screenshot capture_options) if selected
+    await own_native_call => primary.screenshot capture_options
   arm := async <T>(
     observation: EventObservation<T> | StreamObservation<T>, registry_: ResourceRegistry,
     budget: OperationBudget
@@ -1064,31 +1081,48 @@ attempt_driver := (
     unexpected: unknown .= undefined
     release: ((dialog: unknown) => void) | undefined .= undefined
     seen := new Promise<unknown> (resolve) => release = resolve
-    responses: Promise<void>[] := []
-    listener := (dialog: any): void =>
+    response_group := create_owned_call_group()
+    responses := new Map<unknown, Promise<void>>
+    detach := (): void =>
+      return if disposed
+      disposed = true
+      emitter.off "dialog", listener
+      return
+    listener := (dialog: Dialog): void =>
       count++
       if count is 1
         first = dialog
         release! dialog
         response := if action.handler is "dismiss-dialog"
-          Promise.resolve dialog.dismiss()
+          own_native_call((=> dialog.dismiss()), response_group)
         else if action.handler is "answer-dialog"
-          Promise.resolve dialog.accept(action.options.answer as string)
+          own_native_call((=> dialog.accept(action.options.answer as string)), response_group)
         else
-          Promise.resolve dialog.accept()
-        responses.push response
+          own_native_call((=> dialog.accept()), response_group)
+        responses.set dialog as unknown, response
       else
         unexpected = dialog
         # Never leave an unexpected modal blocking the page while its diagnostic is retained.
-        responses.push Promise.resolve(dialog.dismiss()).catch => return
+        own_native_call((=> dialog.dismiss()), response_group).catch => undefined
       return
+    # Own the callback group before publishing the listener. Cleanup detaches first, closes the
+    # arrival gate, and then observes every response without Promise.all short-circuiting.
+    attempt.defer_owned (=>
+      detach()
+      start_owned_group_cleanup response_group
+    ), label: `dispose dialog handler ${action.description}`,
+      resource_id: `dialog responses ${action.description}`
     emitter.on "dialog", listener
     wait := (wait_budget: OperationBudget): Promise<unknown> => with_budget_timeout seen, wait_budget, =>
       new BrowserDriverDiagnostic "browser-dialog-missing",
         `dialog handler ${action.description} observed no dialog`
     respond := async (_dialog: unknown, _action: HandlerAction,
-                      respond_budget: OperationBudget): Promise<void> =>
-      await with_budget_timeout Promise.all(responses), respond_budget, =>
+      respond_budget: OperationBudget): Promise<void> =>
+      response := responses.get _dialog
+      unless response
+        throw new BrowserDriverDiagnostic "browser-dialog-response-missing",
+          `dialog handler ${action.description} has no owned response`
+      await with_budget_timeout response, respond_budget, =>
         new BrowserDriverDiagnostic "browser-dialog-response-timeout",
           `dialog handler ${action.description} did not finish responding in time`
       return
@@ -1098,10 +1132,9 @@ attempt_driver := (
         throw new BrowserDriverDiagnostic "browser-dialog-unexpected",
           `dialog handler ${action.description} observed an unexpected second dialog`
       return
-    dispose := (): void =>
-      return if disposed
-      disposed = true
-      emitter.off "dialog", listener
+    dispose := async (): Promise<void> =>
+      detach()
+      await response_group.close()
       return
     void budget
     { wait, respond, verify_single, dispose }
@@ -1119,38 +1152,54 @@ attempt_driver := (
       else if pattern.kind is "matching-regex"
         new RegExp pattern.value.source, pattern.value.flags
       else pattern.value
-      handler := async (route: any): Promise<void> =>
+      route_group := create_owned_call_group()
+      handler := async (route: Route): Promise<void> =>
         outcome := mutation.outcome
         if outcome.kind is "abort"
-          await own_native_call route.abort()
+          await own_native_call (=> route.abort()), route_group
         else if outcome.kind is "fulfill"
-          await own_native_call route.fulfill outcome.options
+          await own_native_call (=> route.fulfill outcome.options), route_group
         else
           options := outcome.options
-          continued := if options.url
-            { ...options, url: resolve_url_pattern(options.url, base_for_page(primary), "route continue URL") }
-          else options
-          await own_native_call route.continue continued
+          continued_url: string | undefined .= undefined
+          if options.url
+            resolved_url := resolve_url_pattern(
+              options.url, base_for_page(primary), "route continue URL")
+            unless typeof resolved_url is "string"
+              throw new BrowserDriverDiagnostic "browser-route-url-invalid",
+                "route continue URL must resolve to a string"
+            continued_url = resolved_url
+          continued := {
+            ...(continued_url is undefined ? {} : { url: continued_url })
+            ...(options.method is undefined ? {} : { method: options.method })
+            ...(options.headers is undefined ? {} : { headers: { ...options.headers } })
+            ...(options.postData is undefined ? {} : { postData: options.postData })
+          }
+          await own_native_call (=> route.continue continued), route_group
         return
-      await bounded own_native_call(context.route(url, handler))
-      attempt.defer (=> own_native_call(context.unroute(url, handler))),
+      attempt.defer_owned (=> start_owned_group_cleanup route_group,
+        (=> own_native_call(=> context.unroute(url, handler)))),
         label: `remove route ${action.description}`
+        resource_id: `route handlers ${action.description}`
+      await bounded own_native_call(=> context.route(url, handler))
       return
     if mutation.kind is "permissions"
       await bounded own_native_call(
-        context.grantPermissions(mutation.permissions, { origin: mutation.origin }))
-      attempt.defer (=> own_native_call(context.clearPermissions())),
+        => context.grantPermissions(mutation.permissions, { origin: mutation.origin }))
+      attempt.defer_owned (=> start_owned_resource_cleanup(
+        => own_native_call(=> context.clearPermissions()))),
         label: `clear permissions ${action.description}`
+        resource_id: `permissions ${action.description}`
       return
     if mutation.kind is "connectivity"
-      await bounded own_native_call(context.setOffline mutation.offline)
+      await bounded own_native_call(=> context.setOffline mutation.offline)
       return
     if mutation.kind is "clock"
       page := primary
       clock := page.clock
-      await bounded(own_native_call(clock.setFixedTime(mutation.time))) if mutation.operation is "freeze"
-      await bounded(own_native_call(clock.fastForward(mutation.milliseconds))) if mutation.operation is "advance"
-      await bounded(own_native_call(clock.resume())) if mutation.operation is "resume"
+      await bounded(own_native_call(=> clock.setFixedTime(mutation.time))) if mutation.operation is "freeze"
+      await bounded(own_native_call(=> clock.fastForward(mutation.milliseconds))) if mutation.operation is "advance"
+      await bounded(own_native_call(=> clock.resume())) if mutation.operation is "resume"
       return
   raw_runtime := (registry_: ResourceRegistry, options?: RawRuntimeOptions): RawBrowserRuntime =>
     open "hand out the raw runtime"
@@ -1189,8 +1238,8 @@ attempt_driver := (
     failed := reason is not "passed"
     if failed
       try
-        bytes := await own_native_call primary.screenshot { fullPage: true }
-        attachment := await artifact_sink.write {
+        bytes := await own_native_call => primary.screenshot { fullPage: true }
+        attachment := await start_owned_child_call => artifact_sink.write {
           kind: "screenshot", role: "failure", name: "primary page"
           file: "page.png", bytes, mime: "image/png"
         }
@@ -1202,8 +1251,8 @@ attempt_driver := (
           # Role + accessible-name vocabulary is the same coordinate system as a failure such
           # as `button "Save" matched 2 elements`. Beside that failure this is far shorter and
           # more immediately readable than the page's complete HTML.
-          snapshot := await own_native_call primary.ariaSnapshot()
-          attachment := await artifact_sink.write {
+          snapshot := await own_native_call => primary.ariaSnapshot()
+          attachment := await start_owned_child_call => artifact_sink.write {
             kind: "aria-snapshot", file: "aria-snapshot.txt"
             bytes: Buffer.from(snapshot, "utf8"), mime: "text/plain"
           }
@@ -1223,10 +1272,10 @@ attempt_driver := (
             kind: "trace", file: `trace-${index + 1}-${visitor}.zip`, mime: "application/zip"
           }
           await mkdir dirname(attachment.path), recursive: true
-          await own_native_call traced.context.tracing.stop { path: attachment.path }
+          await own_native_call => traced.context.tracing.stop { path: attachment.path }
           attachments.push attachment
         else
-          await own_native_call traced.context.tracing.stop()
+          await own_native_call => traced.context.tracing.stop()
       catch
         # Trace collection is diagnostic and cannot replace the case's primary result.
     { attachments }
@@ -1235,7 +1284,9 @@ attempt_driver := (
       return if closed
       closed = true
       for tracked of generation_listeners
-        tracked.page.off "framenavigated", tracked.listener if typeof (tracked.page as any).off is "function"
+        if typeof (tracked.page as any).off is "function"
+          tracked.page.off "framenavigated", tracked.navigation
+          tracked.page.off "crash", tracked.crash
       generation_listeners.length = 0
       return
   {

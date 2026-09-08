@@ -15,6 +15,8 @@ import {
 } from "../dist/browser-executor.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_playwright_driver_token } from "../dist/browser-playwright-token.js"
+import { project_browser_failure } from "../dist/browser-composition.js"
+import { validate_browser_failure_payload } from "../dist/reporter.js"
 import {
   AllocationTimeoutError, create_case_execution, run_with_execution,
 } from "../dist/execution.js"
@@ -717,6 +719,40 @@ describe "browser executor", ->
 
       it "attributes the report to the page subject, never its mask", (step: any) ->
         step.target should eq "Alice page"
+
+    context "when a page screenshot mask belongs to another page", ->
+      it := subject async ->
+        alice := visitor_plan "Alice"
+        bob := visitor_plan "Bob"
+        masked := within bob.page, by_css ".clock"
+        expected := match_screenshot "cross-owner mask", mask: [masked]
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 119, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [alice, bob], alice.page, []), expected, fake, attempt
+            )
+        await execution.run.close()
+        result := (completion.outcome as any).value
+        projected := project_browser_failure result
+        payload := (projected as any).browser
+        changed := structuredClone payload
+        changed.steps.-1.unknown = true
+        {
+          result, payload, valid: validate_browser_failure_payload(payload)
+          unknown_valid: validate_browser_failure_payload(changed)
+          screenshot_calls: fake.transcript.filter((entry: any) -> entry.op is "screenshot")
+        }
+
+      it "projects the typed reason through the real producer and closed validator", (out: any) ->
+        step := out.payload.steps.-1
+        step.status should eq "failed"
+        step.failure_reason should eq "mask_owner_mismatch"
+        step.target should eq "Alice page"
+        out.screenshot_calls should eq []
+        out.valid should eq true
+        out.unknown_valid should eq false
 
     context "with stable capture options and a mask", ->
       it := subject async ->

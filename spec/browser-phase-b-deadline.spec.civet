@@ -2,7 +2,9 @@
 # This file exercises the one verdict/ownership capsule before any executor call-site migration.
 import { context, describe, given, subject, should, eq } from "#civetan"
 import {
-  await_owned_call, create_deadline, type DeadlineClock,
+  await_owned_call, create_deadline, start_owned_call, start_owned_child_call,
+  with_owned_capsule_recorder,
+  type DeadlineClock,
 } from "../dist/execution.js"
 
 manual_clock := () ->
@@ -26,6 +28,56 @@ manual_clock := () ->
   { clock, advance_to }
 
 describe "the owned deadline capsule", ->
+  context "with the conformance recorder active", ->
+    result := given async ->
+      records: any[] := []
+      value := await with_owned_capsule_recorder ((record) -> records.push record; return),
+        (async -> await await_owned_call create_deadline(1_000), => start_owned_call => "recorded")
+      { records, value }
+
+    it := subject -> await result()
+
+    it "consumes one unique call token and emits one capsule_started record", (out: any) ->
+      out.value.verdict.value should eq "recorded"
+      out.records.length should eq 1
+      out.records.0.kind should eq "capsule_started"
+      (typeof out.records.0.token is "symbol") should eq true
+
+    it "rejects an unknown hand-built OwnedCall while recording", async ->
+      error: any .= undefined
+      try
+        await with_owned_capsule_recorder (-> return), (async ->
+          await await_owned_call create_deadline(1_000), -> {
+            answer: Promise.resolve "unregistered"
+            stopped: Promise.resolve()
+            request_stop: -> return
+          }
+        )
+      catch failure
+        error = failure
+      error.code should eq "owned-call-token-unknown"
+
+  context "when an aggregate rejects while a native child remains live", ->
+    result := given async ->
+      { clock, advance_to } := manual_clock()
+      never := new Promise<never> -> return
+      failure := new Error "first child rejected"
+      work := await_owned_call create_deadline(5, undefined, clock), => start_owned_call =>
+        Promise.all [
+          start_owned_child_call => Promise.reject failure
+          start_owned_child_call => never
+        ]
+      await new Promise<void> (resolve) -> setImmediate resolve
+      advance_to 5
+      { result: await work, failure }
+
+    it := subject -> await result()
+
+    it "keeps the business error but reports the live sibling as pending", (out: any) ->
+      out.result.verdict.kind should eq "error"
+      out.result.verdict.error should eq out.failure
+      out.result.ownership.kind should eq "underlying_work_pending"
+
   context "when its answer and stop are observed before the deadline", ->
     result := given ->
       deadline := create_deadline 1_000
