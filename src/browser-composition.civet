@@ -42,12 +42,13 @@ with_cleanup_failures := (
     cleanup_failures: Object.freeze [...cleanup_failures]
   }
 
-with_browser_failure := (result: BrowserSettleResult): MatchResult =>
+/** @internal The production projection consumed by the runner/reporters. */
+export project_browser_failure := (result: BrowserSettleResult): MatchResult =>
   browser: BrowserFailurePayload := Object.freeze {
-    steps: Object.freeze result.steps.map (step) => Object.freeze {
-      ...step
-      source: Object.freeze { ...step.source }
-    }
+    steps: Object.freeze result.steps.map (step) =>
+      { group_path, ...produced } := step
+      void group_path # schema 9 has no public compound-group field
+      Object.freeze { ...produced, source: Object.freeze { ...step.source } }
     attachments: Object.freeze result.attachments.map (attachment) =>
       Object.freeze { ...attachment }
   }
@@ -80,7 +81,7 @@ export match_registered_browser_expectation := async (
         context.polarity, registration.configuration, "caller"
       )
     if completion.outcome.status is "fulfilled"
-      result := with_browser_failure completion.outcome.value
+      result := project_browser_failure completion.outcome.value
       return with_cleanup_failures result, completion.cleanup_failures
     result: MatchResult := { pass: false, detail: describe_error completion.outcome.reason }
     with_cleanup_failures result, completion.cleanup_failures

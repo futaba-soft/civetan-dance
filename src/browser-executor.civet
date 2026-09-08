@@ -13,13 +13,14 @@ import {
   type BrowserArtifactSink, type BrowserAttachment, type BrowserDriver,
   type BrowserRunConfiguration, type ExpectedResourceBinding,
   type ComputedBrowserRuntime, type DriverAssertion, type DriverAssertionResult,
+  is_browser_preflight_failure,
   type RawBrowserRuntime, type ResolvedTarget,
   type ResourceRead, type ResourceReadResult, type ResourceRegistry,
 } from "./browser-driver.civet"
 import {
   await_owned_call, current_execution, ExecutionDeadlineReached, is_owned_allocation_timeout,
   managed_allocation_timeout,
-  start_owned_call,
+  start_owned_call, start_owned_child_call,
   type AttemptScope, type Deadline, type DeadlineClock, type OperationBudget, type OwnedAwaitResult,
 } from "./execution.civet"
 import { is_playwright_driver } from "./browser-playwright-token.civet"
@@ -34,12 +35,15 @@ export interface BrowserExpectationGroupRecord
 export interface BrowserStepRecord
   readonly id: string
   readonly kind: "action" | "observation" | "expectation" | "raw"
+  /** Closed documentation lane; IDs remain opaque identifiers. */
+  readonly role: "action" | "expectation"
   readonly text: string
   readonly status: "armed" | "passed" | "failed" | "skipped"
   readonly duration?: number
   readonly source: SourceSpan
   readonly target?: string
   readonly detail?: string
+  readonly failure_reason?: "mask_owner_mismatch"
   readonly group_path?: readonly BrowserExpectationGroupRecord[]
 
 export interface PreparedRun
@@ -554,6 +558,7 @@ poll_state := async (
       value := await await_owned(
         (=> prepared.attempt.read(observation, time_left(deadline, expected.description))),
         deadline, expected.description)
+      # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
       accepted .= await await_owned (=> expected.predicate.test value), deadline,
         expected.description
       time_left deadline, expected.description
@@ -568,6 +573,7 @@ poll_state := async (
     value := await await_owned(
       (=> prepared.attempt.read(observation, time_left(deadline, expected.description))),
       deadline, expected.description)
+    # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
     accepted .= await await_owned (=> expected.predicate.test value), deadline,
       expected.description
     time_left deadline, expected.description
@@ -708,13 +714,13 @@ export prepare_browser_run := async (
           frozen.set observation, close_stream
         detail := `armed ${armed!.arm.mode}`
         steps.push {
-          id, kind: "observation", text, status: "armed", source, target, detail,
+          id, kind: "observation", role: "expectation", text, status: "armed", source, target, detail,
           group_path: group_paths[expected_index]
         }
       catch error
         detail := plain_text error
         step: BrowserStepRecord := {
-          id, kind: "observation", text, status: "failed", source, target, detail,
+          id, kind: "observation", role: "expectation", text, status: "failed", source, target, detail,
           group_path: group_paths[expected_index]
         }
         steps.push step
@@ -838,7 +844,7 @@ export prepare_browser_run := async (
         text := action.description
         source := browser_step_source action.source, planned
         target := action_target action, planned
-        steps.push { id, kind, text, status: "skipped", source, target }
+        steps.push { id, kind, role: "action", text, status: "skipped", source, target }
         index++
         continue
       started := performance.now()
@@ -851,7 +857,7 @@ export prepare_browser_run := async (
       try
         await perform_action action
         duration = performance.now() - started
-        steps.push { id, kind, text, status: "passed", duration, source, target }
+        steps.push { id, kind, role: "action", text, status: "passed", duration, source, target }
       catch cause
         duration = performance.now() - started
         composite := cause as Partial<CompositeActionFailure>
@@ -860,7 +866,9 @@ export prepare_browser_run := async (
           ? composite.cleanup_failures
           : []
         detail := plain_text primary
-        step: BrowserStepRecord := { id, kind, text, status: "failed", duration, source, target, detail }
+        step: BrowserStepRecord := {
+          id, kind, role: "action", text, status: "failed", duration, source, target, detail
+        }
         error := new BrowserActionFailure `browser action failed: ${text}`, { cause: primary },
           cleanup_failures
         steps.push step
@@ -957,6 +965,7 @@ export settle_browser_run := async (
       steps.push {
         id: `expectation-${index + 1}`
         kind: expected.expectation_kind is "raw" ? "raw" : "expectation"
+        role: "expectation"
         text: expected.description
         status: "skipped"
         source: browser_step_source(expected.source, prepared.scenario)
@@ -1023,6 +1032,7 @@ export settle_browser_run := async (
           runtime := prepared.attempt.raw_runtime prepared.registry, {
             page: plan.primary, context: primary_visitor.context, deadline: expectation_deadline
           }
+          # architecture: opaque-owned-producer the author-defined canonical computation is the owned leaf
           result := await await_owned (=> expected.run(runtime, polarity)), expectation_deadline,
             expected.description
           unless result.pass
@@ -1037,7 +1047,7 @@ export settle_browser_run := async (
               result.detail ?? `raw Playwright expectation did not satisfy ${expected.description}`
               undefined, false, compared
             )
-          step: BrowserStepRecord := { id, kind: "raw", text: expected.description,
+          step: BrowserStepRecord := { id, kind: "raw", role: "expectation", text: expected.description,
             status: "passed", source, target, group_path: prepared.group_paths[index] }
           return { step, registered_attachments }
         if expected.expectation_kind is "computed"
@@ -1077,10 +1087,11 @@ export settle_browser_run := async (
               attachment := if evidence.role is "expected"
                 prepared.artifacts.reference evidence
               else
-                await prepared.artifacts.write evidence
+                await start_owned_child_call => prepared.artifacts.write evidence
               registered_attachments.push attachment
               return
           }
+          # architecture: opaque-owned-producer the author-defined canonical computation is the owned leaf
           result := await await_owned (=> expected.run(runtime, polarity)), expectation_deadline,
             expected.description
           unless result.pass
@@ -1092,7 +1103,7 @@ export settle_browser_run := async (
               result.detail ?? `computed expectation did not satisfy ${expected.description}`
               undefined, false, compared
             )
-          step: BrowserStepRecord := { id, kind: "expectation", text: expected.description,
+          step: BrowserStepRecord := { id, kind: "expectation", role: "expectation", text: expected.description,
             status: "passed", source, target, group_path: prepared.group_paths[index] }
           return { step, registered_attachments }
         observation := expected.observation
@@ -1140,6 +1151,7 @@ export settle_browser_run := async (
             => observer.wait time_left(expectation_deadline, expected.description)
             expectation_deadline, expected.description
           )
+          # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
           pass := await await_owned (=> expected.predicate.test value), expectation_deadline,
             expected.description
           time_left(expectation_deadline, expected.description)
@@ -1163,6 +1175,7 @@ export settle_browser_run := async (
               time_left(expectation_deadline, expected.description)
             value = await await_owned (=> observer.freeze()), expectation_deadline,
               expected.description
+          # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
           pass := await await_owned (=> expected.predicate.test value), expectation_deadline,
             expected.description
           time_left(expectation_deadline, expected.description)
@@ -1175,14 +1188,16 @@ export settle_browser_run := async (
                 `expected ${expected.description}`
             throw new BrowserExecutorDiagnostic "browser-expectation-failed",
               `observed stream did not satisfy ${expected.description}`
-        step: BrowserStepRecord := { id, kind: "expectation", text: expected.description,
+        step: BrowserStepRecord := { id, kind: "expectation", role: "expectation", text: expected.description,
           status: "passed", source, target, group_path: prepared.group_paths[index] }
         return { step, registered_attachments }
       catch error
         detail := plain_text error
         kind := expected.expectation_kind is "raw" ? "raw" as const : "expectation" as const
-        step: BrowserStepRecord := { id, kind, text: expected.description,
-          status: "failed", source, target, detail, group_path: prepared.group_paths[index] }
+        failure_reason := is_browser_preflight_failure(error) ? error.reason : undefined
+        step: BrowserStepRecord := { id, kind, role: "expectation", text: expected.description,
+          status: "failed", source, target, detail, failure_reason,
+          group_path: prepared.group_paths[index] }
         failure: BrowserExpectationFailure := {
           expectation: expected, error, step, group_path: prepared.group_paths[index]
         }

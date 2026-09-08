@@ -7,7 +7,9 @@ import {
   runtime_mutation_action, state_observation, stream_observation, target, text_pattern,
   url_pattern, url_string_pattern, within, within_frame,
 } from "../dist/browser-ir.js"
-import { create_case_execution, create_run_scope } from "../dist/execution.js"
+import {
+  create_case_execution, create_run_scope, with_owned_capsule_recorder,
+} from "../dist/execution.js"
 import { visitor_plan } from "../dist/browser-ir.js"
 import {
   BrowserDriverDiagnostic, acquire_browser_run, allocate_browser_attempt, browser_resource_kind,
@@ -614,6 +616,7 @@ describe "fake browser primary page", ->
 
       it "rejects before the backend screenshot operation", (out: any) ->
         out.error.code should eq "browser-mask-owner-mismatch"
+        out.error.reason should eq "mask_owner_mismatch"
         out.transcript.filter((entry: any) -> entry.op is "screenshot") should eq []
 
     context "when screenshot masks belong to different frames in the same live page tree", ->
@@ -1504,6 +1507,90 @@ describe "scripted fake browser driver", ->
           first_event: "first event", second_event: "second event"
         }
 
+    context "every fake route with colliding prose", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        first_target := target { kind: "css", selector: "#same" }
+        second_target := target { kind: "css", selector: "#same" }
+        first_assertion := { kind: "visible" } as any
+        second_assertion := { kind: "visible" } as any
+        response := resource_ref<unknown, "response"> "response", "same response"
+        first_query := { kind: "response-status" as const, ref: response }
+        second_query := { kind: "response-status" as const, ref: response }
+        first_capture := capture_action "response", response, atomic_action({ kind: "reload" })
+        second_capture := capture_action "response", response, atomic_action({ kind: "reload" })
+        first_dialog := handler_action "accept-dialog", atomic_action({ kind: "reload" })
+        second_dialog := handler_action "accept-dialog", atomic_action({ kind: "reload" })
+        fake := create_fake_browser_driver {
+          assertions: new Map [
+            [first_assertion, [{ pass: true, actual: "first assertion" }]]
+            [second_assertion, [{ pass: true, actual: "second assertion" }]]
+          ]
+          resource_reads: new Map [[first_query, [201]], [second_query, [202]]]
+          screenshots: new Map [[first_target, [[1]]], [second_target, [[2]]]]
+          captures: new Map [
+            [first_capture, { value: { answer: "first capture" } }]
+            [second_capture, { value: { answer: "second capture" } }]
+          ]
+          dialogs: new Map [[first_dialog, { count: 1 }], [second_dialog, { count: 2 }]]
+        } as any
+        execution := create_case_execution 500
+        run := await fake.start_run {}, execution.run, execution.deadline.budget()
+        completion := await execution.run_attempt { ordinal: 119, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          allocation.registry.bind response, identify_browser_resource({}, "response")
+          first_resolved := await allocation.driver.resolve first_target, scope.deadline.budget()
+          second_resolved := await allocation.driver.resolve second_target, scope.deadline.budget()
+          first_capture_arm := await allocation.driver.arm_capture first_capture, scope.deadline.budget()
+          second_capture_arm := await allocation.driver.arm_capture second_capture, scope.deadline.budget()
+          first_dialog_arm := await allocation.driver.arm_dialog first_dialog, scope.deadline.budget()
+          second_dialog_arm := await allocation.driver.arm_dialog second_dialog, scope.deadline.budget()
+          second_dialog_rejected .= false
+          await second_dialog_arm.wait scope.deadline.budget()
+          try await second_dialog_arm.verify_single scope.deadline.budget()
+          catch then second_dialog_rejected = true
+          result := {
+            assertions: [
+              (await allocation.driver.assert(first_assertion, first_resolved, "positive",
+                scope.deadline.budget())).actual
+              (await allocation.driver.assert(second_assertion, second_resolved, "positive",
+                scope.deadline.budget())).actual
+            ]
+            reads: [
+              await allocation.driver.read_resource first_query, scope.deadline.budget()
+              await allocation.driver.read_resource second_query, scope.deadline.budget()
+            ]
+            screenshots: [
+              [...await allocation.driver.screenshot(first_resolved, scope.deadline.budget())]
+              [...await allocation.driver.screenshot(second_resolved, scope.deadline.budget())]
+            ]
+            captures: [
+              (await first_capture_arm.wait(scope.deadline.budget()) as any).answer
+              (await second_capture_arm.wait(scope.deadline.budget()) as any).answer
+            ]
+            dialogs: [
+              !!await first_dialog_arm.wait(scope.deadline.budget()), second_dialog_rejected
+            ]
+          }
+          await first_capture_arm.dispose()
+          await second_capture_arm.dispose()
+          await first_dialog_arm.dispose()
+          await second_dialog_arm.dispose()
+          allocation.settled "passed"
+          result
+        await execution.run.close()
+        throw completion.outcome.reason if completion.outcome.status is "rejected"
+        (completion.outcome as any).value
+
+      it "selects assertions, resource reads, screenshots, captures, and dialogs by identity", (result) ->
+        result should eq {
+          assertions: ["first assertion", "second assertion"]
+          reads: [201, 202]
+          screenshots: [[1], [2]]
+          captures: ["first capture", "second capture"]
+          dialogs: [true, true]
+        }
+
     context "multiple matching emissions", ->
       it := subject async ->
         fake := create_fake_browser_driver {
@@ -2077,6 +2164,68 @@ describe "what the Playwright boundary hands over", ->
         out.error?.code should eq "browser-mask-owner-mismatch"
         out.calls should eq []
 
+    context "when generation changes during async mask cardinality preflight", ->
+      it := subject async ->
+        run_case := async (event: "framenavigated" | "crash", during_count: boolean) ->
+          calls: string[] := []
+          listeners := new Map<string, (value?: unknown) => void>
+          main_frame := {}
+          context_: any .= undefined
+          locator: any .= undefined
+          page: any .= undefined
+          locator = {
+            count: async ->
+              listeners.get(event)?(event is "framenavigated" ? main_frame : undefined) if during_count
+              1
+            screenshot: async -> calls.push "locator screenshot"; Uint8Array.from [1]
+          }
+          page = {
+            close: async -> return
+            context: -> context_
+            locator: -> locator
+            screenshot: async -> calls.push "page screenshot"; Uint8Array.from [1]
+            mainFrame: -> main_frame
+            isClosed: -> false
+            on: (name: string, listener: (value?: unknown) => void) -> listeners.set name, listener; page
+            off: (name: string) -> listeners.delete name; page
+          }
+          context_ = {
+            tracing: { start: async -> return, stop: async -> return }
+            newPage: async -> page
+            close: async -> return
+          }
+          browser := { close: async -> return, isConnected: -> true, newContext: async -> context_ }
+          run := create_playwright_run_driver browser, {}, { trace: "off" }
+          execution := create_case_execution 1_000
+          visitor := visitor_plan "Alice"
+          completion := await execution.run_attempt { ordinal: 118, retry: 0 }, async (scope) ->
+            allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+            selected := await allocation.driver.resolve(
+              target({ kind: "css", selector: "#panel" }), scope.deadline.budget())
+            mask := await allocation.driver.resolve(
+              target({ kind: "css", selector: ".clock" }), scope.deadline.budget())
+            listeners.get(event)?(event is "framenavigated" ? main_frame : undefined) unless during_count
+            error: any .= undefined
+            try
+              await allocation.driver.screenshot selected, scope.deadline.budget(), mask: [mask]
+            catch caught
+              error = caught
+            allocation.settled "passed"
+            { error, calls }
+          await execution.run.close()
+          (completion.outcome as any).value
+        [
+          await run_case("crash", false)
+          await run_case("crash", true)
+          await run_case("framenavigated", true)
+        ]
+
+      it "rejects crash and check/use races without a screenshot call", (outcomes: any[]) ->
+        outcomes.map((out) -> out.error?.reason) should eq [
+          "mask_owner_mismatch", "mask_owner_mismatch", "mask_owner_mismatch"
+        ]
+        outcomes.map((out) -> out.calls) should eq [[], [], []]
+
   judged := async (limit_ms: number, thrown?: Error) ->
     recording := recorder thrown
     run := create_playwright_run_driver minimal_browser(), recording.expect, { trace: "off" }
@@ -2178,8 +2327,9 @@ describe "what the Playwright boundary hands over", ->
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
         action := handler_action "accept-dialog", atomic_action({ kind: "reload" })
         armed := await allocation.driver.arm_dialog action, scope.deadline.budget()
+        finish_response: (() => void) | undefined .= undefined
         listeners.get("dialog")! {
-          accept: -> new Promise<void> => return
+          accept: -> new Promise<void> (resolve) -> finish_response = resolve
           dismiss: async -> return
         }
         dialog := await armed.wait scope.deadline.budget()
@@ -2190,6 +2340,7 @@ describe "what the Playwright boundary hands over", ->
         catch cause
           cause as BrowserDriverDiagnostic
         elapsed := performance.now() - started
+        finish_response!()
         await armed.dispose()
         allocation.settled "passed"
         { error, elapsed }
@@ -2199,3 +2350,104 @@ describe "what the Playwright boundary hands over", ->
     it "stops waiting for Playwright at the given budget", (out: any) ->
       out.error.code should eq "browser-dialog-response-timeout"
       (out.elapsed < 70) should eq true
+
+  context "when a trigger fails after opening a dialog", ->
+    it := subject async ->
+      listeners := new Map<string, (value: unknown) => void>
+      context_: any .= undefined
+      page: any := {
+        close: async -> return
+        context: -> context_
+        on: (event: string, listener: (value: unknown) => void) -> listeners.set event, listener
+        off: (event: string, listener: (value: unknown) => void) ->
+          listeners.delete event if listeners.get(event) is listener
+      }
+      context_ = {
+        tracing: { start: async -> return, stop: async -> return }
+        newPage: async -> page
+        route: async -> return
+        close: async -> return
+      }
+      browser := { close: async -> return, isConnected: -> true, newContext: async -> context_ }
+      run := create_playwright_run_driver browser, {}, { trace: "off" }
+      execution := create_case_execution 1_000
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 113, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        action := handler_action "accept-dialog", atomic_action({ kind: "reload" })
+        armed := await allocation.driver.arm_dialog action, scope.deadline.budget()
+        finish_response: (() => void) | undefined .= undefined
+        response := new Promise<void> (resolve) -> finish_response = resolve
+        records: any[] := []
+        await with_owned_capsule_recorder ((record) -> records.push record; return), (async ->
+          listeners.get("dialog")! { accept: -> response, dismiss: async -> return }
+        )
+        # The trigger failed here: executor leaves the handler body and calls only dispose.
+        disposed .= false
+        disposal := Promise.resolve(armed.dispose()).then -> disposed = true; return
+        await new Promise<void> (resolve) -> setImmediate resolve
+        drained_before_response := disposed
+        finish_response!()
+        await disposal
+        allocation.settled "failed"
+        { drained_before_response, records }
+      await execution.run.close()
+      throw completion.outcome.reason if completion.outcome.status is "rejected"
+      (completion.outcome as any).value
+
+    it "keeps dispose pending until the callback-started response is drained", (out: any) ->
+      out.drained_before_response should eq false
+      out.records.length should eq 1
+      out.records.0.kind should eq "capsule_started"
+
+  context "when concurrent route callbacks do not all stop", ->
+    it := subject async ->
+      route_handler: ((route: any) => Promise<void>) | undefined .= undefined
+      unroute_calls .= 0
+      context_: any .= undefined
+      page: any := {
+        close: async -> return
+        context: -> context_
+        url: -> "https://example.test/"
+        on: -> return
+        off: -> return
+      }
+      context_ = {
+        tracing: { start: async -> return, stop: async -> return }
+        newPage: async -> page
+        route: async (_pattern: unknown, handler: (route: any) => Promise<void>) ->
+          route_handler = handler; return
+        unroute: async -> unroute_calls += 1; return
+        close: async -> return
+      }
+      browser := { close: async -> return, isConnected: -> true, newContext: async -> context_ }
+      run := create_playwright_run_driver browser, {}, { trace: "off" }
+      execution := create_case_execution 1_000, undefined, 20
+      visitor := visitor_plan "Alice"
+      first_error := new Error "first route rejected"
+      completion := await execution.run_attempt { ordinal: 114, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        mutation := runtime_mutation_action {
+          kind: "route", pattern: { kind: "matching-glob", value: "**/*" }, outcome: { kind: "abort" }
+        }
+        await allocation.driver.mutate mutation, scope.deadline.budget()
+        records: any[] := []
+        await with_owned_capsule_recorder ((record) -> records.push record; return), (async ->
+          route_handler!({ abort: -> Promise.reject first_error }).catch => undefined
+          route_handler!({ abort: -> new Promise<void> -> return }).catch => undefined
+          return
+        )
+        allocation.settled "failed"
+        records
+      { completion, safety: execution.run.safety, unroute_calls, first_error,
+        records: (completion.outcome as any).value }
+
+    it "drains without short-circuiting and poisons on the pending leaf", (out: any) ->
+      out.unroute_calls should eq 1
+      out.safety.kind should eq "poisoned"
+      out.safety.liveness should eq "owned_work_pending"
+      out.records.length should eq 2
+      out.records.every((record: any) -> record.kind is "capsule_started") should eq true
+      out.completion.cleanup_results.some((result: any) ->
+        result.ownership.owns_live_resource and
+        result.ownership.stop.kind is "underlying_work_pending") should eq true

@@ -139,6 +139,11 @@ export type TranscriptEntry =
   | { readonly op: "close-attempt" }
   | { readonly op: "close-run" }
 
+export type FakeIdentityScript<I extends object, V> =
+  | ReadonlyMap<I, V>
+  /** @deprecated Compatibility only. Prefer a ReadonlyMap keyed by the descriptor object. */
+  | Readonly<Record<string, V>>
+
 export interface FakeBrowserScript
   readonly artifacts?: readonly BrowserAttachment[]
   readonly fail_start_run?: unknown
@@ -151,7 +156,7 @@ export interface FakeBrowserScript
     ReadonlyMap<Target | ScopeRecipe, number>
   /** `false` scripts a strict-one element that exists but is not an iframe. */
   readonly frame_elements?: Readonly<Record<string, boolean>> | ReadonlyMap<ScopeRecipe, boolean>
-  readonly assertions?: Readonly<Record<string, readonly DriverAssertionResult[]>>
+  readonly assertions?: FakeIdentityScript<DriverAssertion, readonly DriverAssertionResult[]>
   /**
    * Answer only once the budget is spent, the way a delegated assertion does.
    *
@@ -162,13 +167,13 @@ export interface FakeBrowserScript
   readonly reads?: Readonly<Record<string, readonly unknown[]>> |
     ReadonlyMap<object, readonly unknown[]>
   /** The first entry is the immutable attempt value; repeated reads return it unchanged. */
-  readonly resource_reads?: Readonly<Record<string, readonly unknown[]>>
+  readonly resource_reads?: FakeIdentityScript<ResourceRead, readonly unknown[]>
   /** One entry per capture, so a spec can make two shots differ or agree. */
-  readonly screenshots?: Readonly<Record<string, readonly (readonly number[])[]>>
+  readonly screenshots?: FakeIdentityScript<Target | ResourceRef<unknown>, readonly (readonly number[])[]>
   readonly observers?: Readonly<Record<string, FakeObserverScript>> |
     ReadonlyMap<object, FakeObserverScript>
-  readonly captures?: Readonly<Record<string, FakeCaptureScript>>
-  readonly dialogs?: Readonly<Record<string, FakeDialogScript>>
+  readonly captures?: FakeIdentityScript<CaptureAction, FakeCaptureScript>
+  readonly dialogs?: FakeIdentityScript<HandlerAction, FakeDialogScript>
   readonly ancestor_observations?: readonly string[]
   readonly fail_start_attempt?: {
     readonly attempt: number
@@ -233,9 +238,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
   transcript: TranscriptEntry[] := []
   budgets: FakeBudgetEntry[] := []
   artifact_reasons: ("passed" | "failed" | "timed-out")[] := []
-  assertion_positions := new Map<string, number>
+  assertion_positions := new Map<string | object, number>
   read_positions := new Map<string | object, number>
-  shots := new Map<string, number>
+  shots := new Map<string | object, number>
   next_id .= 0
   resource := (kind: ResourceKind): FakeResource =>
     value := Object.freeze { id: next_id++, kind }
@@ -247,15 +252,6 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
     execution_if_any()?.require_stage operation,
       ["case", "allocate", "prepare", "run", "settle", "cleanup"]
     return
-  take := <T>(scripted: Readonly<Record<string, readonly T[]>> | undefined,
-              positions: Map<string, number>, key: string, operation: string): T =>
-    values := scripted?.[key]
-    at := positions.get(key) ?? 0
-    unless values and at < values.length
-      throw new BrowserDriverDiagnostic "browser-fake-script-missing",
-        `fake browser has no scripted ${operation} result for ${JSON.stringify key}`
-    positions.set key, at + 1
-    values[at]
   scripted_entry := <T>(
     scripted: Readonly<Record<string, T>> | ReadonlyMap<object, T> | undefined,
     identity: object, legacy_keys: readonly string[]
@@ -514,7 +510,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               ensure_target_cardinality subject as ResolvedTarget, visibility
             description := assertion_description assertion
             transcript.push { op: "assert", assertion: description, polarity }
-            answer := take script.assertions, assertion_positions, assertion.kind, "assertion"
+            assertion_entry := scripted_entry script.assertions, assertion, [assertion.kind]
+            answer := take_entry(
+              assertion_entry, assertion_positions, assertion.kind, "assertion")
             if script.assertions_take_their_budget and budget.timeout_ms is not undefined
               await new Promise<void> (resolve) =>
                 setTimeout (=> resolve()), budget.timeout_ms! + 1
@@ -544,11 +542,11 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             key := resource_read_key query
             registry.get query.ref
             transcript.push { op: "resource-read", query: query.kind, resource: query.ref.label }
-            values := script.resource_reads?.[key]
-            unless values?.length
+            entry := scripted_entry script.resource_reads, query, [key]
+            unless entry?.value.length
               throw new BrowserDriverDiagnostic "browser-fake-script-missing",
                 `fake browser has no scripted resource read result for ${JSON.stringify key}`
-            values[0] as ResourceReadResult<Q>
+            entry.value[0] as ResourceReadResult<Q>
           screenshot: async (
             selected: ResolvedTarget | undefined, budget: OperationBudget,
             options: BrowserScreenshotOptions<ResolvedTarget> = {}
@@ -568,13 +566,15 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
                 mask: options.mask?.map (masked) => masked.target.description
               }
             }
-            scripted := script.screenshots?.[described] ?? script.screenshots?.page
-            unless scripted
+            screenshot_identity := selected?.target ?? primary
+            entry := scripted_entry script.screenshots, screenshot_identity,
+              selected ? [described] : [described, "page"]
+            unless entry
               throw new BrowserDriverDiagnostic "browser-fake-script-missing",
                 `fake browser has no scripted screenshot for ${JSON.stringify described}`
-            taken := shots.get(described) ?? 0
-            shots.set described, taken + 1
-            Uint8Array.from scripted[Math.min taken, scripted.length - 1]
+            taken := shots.get(entry.key) ?? 0
+            shots.set entry.key, taken + 1
+            Uint8Array.from entry.value[Math.min(taken, entry.value.length - 1)]
           arm: async <T>(observation: EventObservation<T> | StreamObservation<T>,
                          registry: ResourceRegistry,
                          budget: OperationBudget): Promise<ArmedObserver<T>> =>
@@ -695,7 +695,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             ensure_attempt_open "arm capture"
             remember_budget "arm", budget
             description := action.description
-            scripted := script.captures?.[description]
+            scripted := scripted_entry(script.captures, action, [description])?.value
             unless scripted
               throw new BrowserDriverDiagnostic "browser-fake-script-missing",
                 `fake browser has no scripted capture result for ${JSON.stringify description}`
@@ -736,7 +736,7 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             ensure_attempt_open "arm dialog handler"
             remember_budget "arm", budget
             description := action.description
-            scripted := script.dialogs?.[description]
+            scripted := scripted_entry(script.dialogs, action, [description])?.value
             unless scripted
               throw new BrowserDriverDiagnostic "browser-fake-script-missing",
                 `fake browser has no scripted dialog result for ${JSON.stringify description}`

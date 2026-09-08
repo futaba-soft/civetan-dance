@@ -18,7 +18,7 @@
 # [x] compressed IDAT input is bounded and trailing zlib-stream junk is rejected
 # [x] conformance probes are bounded; assertion launch stays separate so failures cannot become skips
 import { after_all, context, describe, subject, should, should_not, eq, include, throw_error } from "#civetan"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
@@ -26,8 +26,12 @@ import { deflateSync, inflateSync } from "node:zlib"
 import { set_case, set_update_mode } from "../dist/snapshot.js"
 import { match_screenshot, reached_baselines } from "../dist/browser-vocabulary.js"
 import {
-  baseline_path, compare_pixels, decode_png, diff_pixels, encode_png,
+  baseline_path, compare_pixels, create_baseline_store, decode_png, decode_png_inspected,
+  diff_pixels, encode_png,
 } from "../dist/browser-screenshot.js"
+
+PNG_SKIPPED_LIMIT := 1024 * 1024
+PNG_FILE_LIMIT := 16_777_216 * 4 + 16_384 + 65_536 + PNG_SKIPPED_LIMIT + 65_536
 
 paeth := (left: number, up: number, up_left: number): number ->
   p := left + up - up_left
@@ -85,12 +89,14 @@ png := (
   header[9] = damage.colour ?? 6      # RGBA
   header[12] = damage.interlace ?? 0
   written := Math.max height, damage.rows ?? height
-  raw := new Uint8Array written * (1 + width * 4)
+  colour := damage.colour ?? 6
+  channels := colour is 6 ? 4 : colour is 2 ? 3 : colour is 0 ? 1 : 4
+  raw := new Uint8Array written * (1 + width * channels)
   at .= 0
   for y of [0...written]
     raw[at++] = filter
     for x of [0...width]
-      for c of [0...4]
+      for c of [0...channels]
         actual := fill[c]
         left := x > 0 ? fill[c] : 0
         up := y > 0 ? fill[c] : 0
@@ -104,7 +110,7 @@ png := (
   # The header promises `height` rows; this is how many are written. Fewer is a picture cut
   # short, more is one whose header understates it — and the CRC covers whichever, so neither
   # can be made by editing a finished file.
-  kept := raw.subarray 0, (damage.rows ?? height) * (1 + width * 4)
+  kept := raw.subarray 0, (damage.rows ?? height) * (1 + width * channels)
   parts := [
     Uint8Array.from [137, 80, 78, 71, 13, 10, 26, 10]
     chunk "IHDR", header
@@ -211,6 +217,46 @@ describe "a recorded picture", ->
       it "refuses the alpha semantics explicitly", (read) ->
         read should throw_error Error, /tRNS.*transparency/
 
+    context "with an optional suggested palette", ->
+      it := subject ->
+        palette := chunk "PLTE", Uint8Array.from [0, 0, 0, 255, 255, 255]
+        for colour of [2, 6]
+          decoded := decode_png insert_before_idat(
+            png(1, 1, [10, 20, 30, 255], 0, { colour }), palette)
+          { colour, pixel: [...decoded.data] }
+
+      it "accepts one well-formed PLTE before IDAT for RGB and RGBA", (results) ->
+        results should eq [
+          { colour: 2, pixel: [10, 20, 30, 255] }
+          { colour: 6, pixel: [10, 20, 30, 255] }
+        ]
+
+    context "with a forbidden or malformed suggested palette", ->
+      it := subject ->
+        original := png 1, 1, [10, 20, 30, 255]
+        valid := chunk "PLTE", Uint8Array.from [0, 0, 0]
+        signature := original.subarray 0, 8
+        without_signature := original.subarray 8
+        [
+          -> decode_png insert_before_idat(insert_before_idat(original, valid), valid)
+          -> decode_png insert_before_idat(
+            png(1, 1, [10, 10, 10, 255], 0, colour: 0), valid)
+          -> decode_png insert_before_idat(original, chunk("PLTE", new Uint8Array))
+          -> decode_png insert_before_idat(original, chunk("PLTE", Uint8Array.from [1, 2]))
+          -> decode_png insert_before_idat(original,
+            chunk("PLTE", new Uint8Array 257 * 3))
+          -> decode_png join_bytes [signature, valid, without_signature]
+          -> decode_png insert_after_idat original, valid
+        ]
+
+      it "rejects duplicate, greyscale, malformed, before-IHDR, and after-IDAT PLTE", (reads) ->
+        patterns := [
+          /more than one PLTE/, /greyscale.*PLTE/, /non-zero/, /divisible by three/,
+          /256/, /PLTE.*before.*IHDR/, /PLTE.*after IDAT/
+        ]
+        for [index, read] of reads.entries()
+          read should throw_error Error, patterns[index]
+
     context "with dimensions too large to trust from a baseline", ->
       it := subject -> [
         -> decode_png png(1, 1, [0, 0, 0, 255], 0, claimed_width: 16_385)
@@ -262,6 +308,40 @@ describe "a recorded picture", ->
     it "bounds IDAT bytes and rejects data after the zlib stream", (reads) ->
       reads.0 should throw_error Error, /compressed image data.*limit/
       reads.1 should throw_error Error, /after the zlib stream/
+
+  context "whose IDAT is rejectable from its header", ->
+    it := subject ->
+      original := png 1, 1, [10, 20, 30, 255]
+      valid := with_idat original, new Uint8Array 2048
+      damaged := valid.slice()
+      damaged[41] ^= 0xff
+      for bytes of [valid, damaged]
+        walked: string[] := []
+        read := -> decode_png_inspected bytes,
+          crc: (kind, _bytes) -> walked.push kind
+        { read, walked }
+
+    it "rejects valid-CRC and damaged-CRC over-limit bodies without walking either IDAT", (probes) ->
+      for probe of probes
+        probe.read should throw_error Error, /compressed image data.*limit/
+        probe.walked.filter((kind) -> kind is "IDAT") should eq []
+
+  context "with input or skipped metadata beyond the fixed parser budget", ->
+    it := subject ->
+      original := png 1, 1, [10, 20, 30, 255]
+      metadata := chunk "tEXt", new Uint8Array PNG_SKIPPED_LIMIT + 1
+      walked: string[] := []
+      {
+        oversized_file: -> decode_png new Uint8Array PNG_FILE_LIMIT + 1
+        oversized_metadata: -> decode_png_inspected insert_before_idat(original, metadata),
+          crc: (kind, _bytes) -> walked.push kind
+        walked
+      }
+
+    it "rejects total bytes at entry and skipped bytes before their CRC body walk", (probe) ->
+      probe.oversized_file should throw_error Error, /file limit/
+      probe.oversized_metadata should throw_error Error, /skipped chunks.*limit/
+      probe.walked.filter((kind) -> kind is "tEXt") should eq []
 
   # A chunk cannot claim more than the file holds and still carry a checksum that agrees, so
    # the way a real file reaches this is by being cut off partway through one.
@@ -524,6 +604,25 @@ describe "a recorded picture", ->
         path should_not include "secret"
         path should include "token-visible"
         path should include "variant-kept"
+
+describe "an oversized baseline file", ->
+  ROOT := mkdtempSync join(tmpdir(), "civetan-large-baseline-")
+  IDENTITY := {
+    file: join(ROOT, "large.spec.civet"), path: ["an oversized baseline file"]
+    name: "large", platform: process.platform
+  }
+  after_all ->
+    rmSync ROOT, recursive: true, force: true
+    return
+
+  it := subject ->
+    store := create_baseline_store()
+    path := store.write IDENTITY, Uint8Array.from [1]
+    truncateSync path, PNG_FILE_LIMIT + 1
+    -> store.read IDENTITY
+
+  it "is rejected from stat before the baseline is allocated and read", (read) ->
+    read should throw_error Error, /file limit/
 
 describe "an unstable screenshot update", ->
   ROOT := mkdtempSync join(tmpdir(), "civetan-unstable-update-")

@@ -459,8 +459,8 @@ describe "core execution capsule", ->
         out.laterCases should eq 0
         out.statuses should eq ["failed", "skipped"]
 
-      probe "does not call hooks or normal finalization", (out: any) ->
-        out.afterHooks should eq 0
+      probe "runs registered cleanup unwind but not semantic finalization", (out: any) ->
+        out.afterHooks should eq 1
         out.afterAllHooks should eq 0
         out.finalizers should eq 0
         out.timedOut should eq true
@@ -470,6 +470,27 @@ describe "core execution capsule", ->
 
       probe "does not invoke the registered baseline sweeper", (out: any) ->
         out.baselineSweeps should eq 0
+
+    context "when a timed-out suite hook still owns work", ->
+      probe := subject async ->
+        child := await successful_node_script(
+          "spec/.fixtures/browser-phase-b/suite-hook-quarantine.mjs")
+        JSON.parse child.stdout
+
+      probe "quarantines a second in-process run before it executes hooks or cases", (out: any) ->
+        out.firstTimedOut should eq true
+        out.hookCalls should eq 1
+        out.caseCalls should eq 0
+        out.secondError should include "quarantined"
+
+    context "cleanup-only unwind after poison", ->
+      probe := subject async ->
+        child := await successful_node_script(
+          "spec/.fixtures/browser-phase-b/poison-cleanup-unwind.mjs")
+        JSON.parse child.stdout
+
+      probe "runs generated and explicitly owned cleanup exactly once", (out: any) ->
+        out should eq { givenReleases: 1, ownedAfters: 1, cases: 1, timedOut: true }
 
     context "when a live resource close rejects without stop evidence", ->
       probe := subject async ->

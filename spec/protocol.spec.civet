@@ -150,11 +150,11 @@ describe "worker transcripts", ->
   context "with a browser failure payload", ->
     browser :=
       steps: [{
-        id: "action-1", kind: "action", text: 'visit "/dashboard"', status: "passed"
+        id: "action-1", kind: "action", role: "action", text: 'visit "/dashboard"', status: "passed"
         source: { file: "a.spec.civet", line: 4, column: 3, text: 'visit "/dashboard"' }
         target: "page", duration: 1
       }, {
-        id: "expectation-1", kind: "expectation", text: "show Saved", status: "failed"
+        id: "expectation-1", kind: "expectation", role: "expectation", text: "show Saved", status: "failed"
         source: { file: "a.spec.civet", line: 5, text: "show Saved" }
         detail: "not visible"
       }]
@@ -197,6 +197,12 @@ describe "worker transcripts", ->
     it "continues to reject an unknown attachment kind", ->
       error := why(start, { ...failed, failure: { ...failed.failure,
         browser: { ...browser, attachments: [{ kind: "har", path: "failure.har" }] } } }, done)
+      error should include "cannot render"
+
+    it "validates opaque step id uniqueness separately from role", ->
+      duplicate := { ...browser.steps.1, id: browser.steps.0.id }
+      error := why(start, { ...failed, failure: { ...failed.failure,
+        browser: { ...browser, steps: [browser.steps.0, duplicate] } } }, done)
       error should include "cannot render"
 
     it "uses public schema 9", -> SCHEMA should eq 9

@@ -84,9 +84,11 @@ export acquire_browser_run := async <Configuration extends BrowserRunConfigurati
       timeout_ms: undefined, deadline_at: undefined, signal: scope.signal
     }
     allocation = create_shared_allocation `start ${driver.name} browser run`,
-      (=> driver.start_run configuration, scope, run_budget), (async (run) => await run.close())
+      (=> driver.start_run configuration, scope, run_budget),
+      (async (run) => await register_transferred_owner(=> run.close()))
     by_configuration.set configuration, allocation
     try
+      # architecture: opaque-owned-producer SharedAllocation.close is implemented by the internal ownership capsule
       scope.defer_owned (=> start_owned_resource_cleanup(=> allocation!.close())),
         label: `close ${driver.name} browser run allocation`
         resource_id: `${driver.name} browser run allocation`
@@ -205,7 +207,7 @@ export assert_screenshot_mask_owner := (
 ): void =>
   unless subject.live() and mask.live() and subject.page_tree is mask.page_tree and
       subject.generation is mask.generation
-    throw new BrowserDriverDiagnostic "browser-mask-owner-mismatch",
+    throw new BrowserPreflightFailure "mask_owner_mismatch",
       "screenshot mask must belong to the subject's live page generation"
 
 export interface DriverAssertionResult
@@ -513,6 +515,49 @@ export interface BrowserAttemptDriver
   /** Concurrent and later calls share one Promise outcome and one underlying close effect. */
   close(): Promise<void>
 
+type AwaitableDriverMethodKeys<T> = {
+  [K in keyof T]-?: T[K] extends (...args: any[]) => infer R
+    ? Extract<R, PromiseLike<unknown>> extends never ? never : K
+    : never
+}[keyof T]
+
+type ExactAwaitableDriverMethodTable<T> = Readonly<
+  Record<AwaitableDriverMethodKeys<T>, true>
+>
+
+/**
+ * Closed inventory shared by facade construction/conformance. `satisfies` makes a newly added
+ * awaitable SPI method a compile error until it is given an ownership route, while excess keys
+ * are rejected as well. Within its documented static-analysis scope, the architecture checker
+ * establishes that production reaches these awaitable SPI methods only through the corresponding
+ * ownership constructors; docs/browser-testing.md records its limits and explicit waivers.
+ */
+export BROWSER_DRIVER_AWAITABLE_METHODS := Object.freeze {
+  BrowserDriver: Object.freeze { start_run: true }
+  BrowserRunDriver: Object.freeze { start_attempt: true, invalidate: true, close: true }
+  BrowserAttemptDriver: Object.freeze {
+    resolve: true, act: true, mutate: true, assert: true, read: true, read_resource: true
+    screenshot: true, arm: true, arm_capture: true, arm_dialog: true
+    collect_artifacts: true, close: true
+  }
+  ArmedObserver: Object.freeze { wait: true, freeze: true, dispose: true }
+  ArmedCapture: Object.freeze { wait: true, dispose: true }
+  ArmedDialog: Object.freeze { wait: true, respond: true, verify_single: true, dispose: true }
+  ComputedBrowserRuntime: Object.freeze { read_resource: true, screenshot: true, attach: true }
+  RawBrowserRuntime: Object.freeze { resolve: true, screenshot: true }
+  BrowserArtifactSink: Object.freeze { write: true }
+} as const satisfies {
+  readonly BrowserDriver: ExactAwaitableDriverMethodTable<BrowserDriver<any>>
+  readonly BrowserRunDriver: ExactAwaitableDriverMethodTable<BrowserRunDriver>
+  readonly BrowserAttemptDriver: ExactAwaitableDriverMethodTable<BrowserAttemptDriver>
+  readonly ArmedObserver: ExactAwaitableDriverMethodTable<ArmedObserver<unknown>>
+  readonly ArmedCapture: ExactAwaitableDriverMethodTable<ArmedCapture<unknown>>
+  readonly ArmedDialog: ExactAwaitableDriverMethodTable<ArmedDialog>
+  readonly ComputedBrowserRuntime: ExactAwaitableDriverMethodTable<ComputedBrowserRuntime>
+  readonly RawBrowserRuntime: ExactAwaitableDriverMethodTable<RawBrowserRuntime>
+  readonly BrowserArtifactSink: ExactAwaitableDriverMethodTable<BrowserArtifactSink>
+}
+
 export interface ResourceRegistry
   /** Stage resources allocated before observation arming; publish them together afterwards. */
   stage<T>(ref: ResourceRef<T>, value: T): void
@@ -575,6 +620,21 @@ export class BrowserDriverDiagnostic extends Error
     super message, options
     @name = "BrowserDriverDiagnostic"
     @code = code
+
+export type BrowserPreflightFailureReason = "mask_owner_mismatch"
+
+preflight_failures := new WeakSet<object>
+
+export class BrowserPreflightFailure extends BrowserDriverDiagnostic
+  readonly reason: BrowserPreflightFailureReason
+  @(reason: BrowserPreflightFailureReason, message: string)
+    super "browser-mask-owner-mismatch", message
+    @name = "BrowserPreflightFailure"
+    @reason = reason
+    preflight_failures.add @
+
+export is_browser_preflight_failure := (error: unknown): error is BrowserPreflightFailure =>
+  Boolean(error and typeof error is "object" and preflight_failures.has error as object)
 
 /** Shared strict-one verdicts keep fake and browser diagnostics on the same contract. */
 export ensure_strict_one_cardinality := (
@@ -717,7 +777,7 @@ export allocate_browser_attempt := async (
   try
     driver = await await_owned_allocation attempt, budget, "start browser attempt",
       (=> run.start_attempt visitors, primary, attempt, registry, budget, artifacts),
-      (async (late) => await late.close())
+      (async (late) => await register_transferred_owner(=> late.close()))
   catch error
     registry[REGISTRY_DISPOSE]()
     throw error

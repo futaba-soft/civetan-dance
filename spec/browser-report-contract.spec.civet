@@ -76,6 +76,21 @@ describe "browser report v1 golden contract", ->
       for attempt of attempts
         attempt should throw_error Error, /browser_schema|unsupported browser schema|unknown field/
 
+  context "with the minimal owner-mismatch failure seam", ->
+    it := subject ->
+      failed := structuredClone golden().examples[1].browser
+      failed.result.steps.-1.failure_reason = "mask_owner_mismatch"
+      passed := changed (copy) ->
+        copy.result.steps.0.failure_reason = "mask_owner_mismatch"
+      unknown := structuredClone golden().examples[1].browser
+      unknown.result.steps.-1.failure_reason = "backend_failed"
+      { failed, passed, unknown }
+
+    it "accepts only mask_owner_mismatch on a failed step", ({ failed, passed, unknown }) ->
+      validate_browser_report_envelope_v1 failed
+      (-> validate_browser_report_envelope_v1 passed) should throw_error Error, /failed steps/
+      (-> validate_browser_report_envelope_v1 unknown) should throw_error Error, /one of/
+
   context "with event evidence that was not safely projected", ->
     it := subject -> [
       -> validate_browser_report_envelope_v1 changed (copy) ->
@@ -195,6 +210,36 @@ describe "browser report v1 golden contract", ->
         for attempt of attempts
           attempt should throw_error Error,
             /cannot be undefined|enumerable data property|symbol key|cycle|array hole|finite JSON number/
+
+    context "before traversing attacker-sized input", ->
+      it := subject ->
+        deep: any := {}
+        cursor: any .= deep
+        for _ of [0...65]
+          cursor.next = {}
+          cursor = cursor.next
+        [
+          -> validate_browser_report_envelope_v1 changed (copy) ->
+            copy.result.steps = new Array 10_001
+          -> validate_browser_report_envelope_v1 changed (copy) ->
+            copy.result.attachments = new Array 1_001
+          -> validate_browser_report_envelope_v1 changed (copy) ->
+            copy.result.collectors = new Array 65
+          -> validate_browser_report_envelope_v1 changed (copy) -> copy.extra = deep
+          -> validate_browser_report_envelope_v1 changed (copy) ->
+            copy.extra = "x".repeat(8 * 1024 * 1024 + 1)
+          -> validate_browser_report_envelope_v1 changed (copy) ->
+            copy.extra = Array.from({ length: 100_001 }, -> null)
+        ]
+
+      it "enforces known array caps plus global depth, byte, and node budgets first", (attempts) ->
+        patterns := [
+          /steps exceeds 10000 entries/, /attachments exceeds 1000 entries/,
+          /collectors exceeds 64 entries/, /normalization depth/, /normalization byte budget/,
+          /normalization node budget/
+        ]
+        for [index, attempt] of attempts.entries()
+          attempt should throw_error Error, patterns[index]
 
   context "when collector diagnostics disagree with the primary verdict", ->
     it := subject ->

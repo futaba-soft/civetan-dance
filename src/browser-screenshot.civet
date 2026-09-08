@@ -6,7 +6,7 @@
  * beside the spec, when it may be written, and what "different" means are civetan's, and they
  * follow the same rules the text snapshots already do.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { basename, dirname, join, resolve } from "node:path"
 import { deflateSync, inflateSync } from "node:zlib"
 import { createHash } from "node:crypto"
@@ -23,6 +23,8 @@ MAX_PNG_WIDTH := 16_384
 MAX_PNG_HEIGHT := 16_384
 MAX_PNG_PIXELS := 16_777_216
 MAX_PNG_COMPRESSED_BYTES := MAX_PNG_PIXELS * 4 + MAX_PNG_HEIGHT + 65_536
+MAX_PNG_SKIPPED_BYTES := 1024 * 1024
+MAX_PNG_BYTES := MAX_PNG_COMPRESSED_BYTES + MAX_PNG_SKIPPED_BYTES + 65_536
 
 checked_pixel_count := (width: number, height: number): number =>
   unless Number.isSafeInteger(width) and width > 0
@@ -38,15 +40,6 @@ checked_pixel_count := (width: number, height: number): number =>
     throw new Error `PNG carries ${pixels} pixels, exceeding the ${MAX_PNG_PIXELS} pixel limit`
   pixels
 
-/**
- * The critical chunks this reads, plus the one it may skip.
- *
- * A palette is critical, and legal beside truecolour as a suggestion a reader may ignore —
- * which this does, since it refuses the colour type that would need one. Any other critical
- * chunk is one a reader must understand, so not understanding it means refusing the file.
- */
-SKIPPABLE := new Set ["PLTE"]
-
 crc_table := (): Uint32Array =>
   table := new Uint32Array 256
   for n of [0...256]
@@ -59,7 +52,10 @@ crc_table := (): Uint32Array =>
 CRC_TABLE := crc_table()
 
 /** A chunk carries its own checksum, and a baseline damaged in place is what it catches. */
-crc32 := (bytes: Uint8Array, from: number, to: number): number =>
+crc32 := (
+  bytes: Uint8Array, from: number, to: number, observe?: (bytes: number) => void
+): number =>
+  observe? to - from
   value .= 0xffffffff
   for i of [from...to]
     value = CRC_TABLE[(value ^ bytes[i]) & 255] ^ (value >>> 8)
@@ -115,7 +111,17 @@ export encode_png := (pixels: Pixels): Uint8Array =>
  * Anything else is refused by name rather than guessed at, because a picture read wrongly
  * would compare wrongly and the report would be confident about it.
  */
-export decode_png := (bytes: Uint8Array): Pixels =>
+export interface PngDecodeInspection
+  /** Audit seam: called by the CRC helper only when a chunk earns a body walk. */
+  readonly crc?: (kind: string, bytes: number) => void
+
+export decode_png := (bytes: Uint8Array): Pixels => decode_png_inspected bytes
+
+export decode_png_inspected := (
+  bytes: Uint8Array, inspection: PngDecodeInspection = {}
+): Pixels =>
+  if bytes.byteLength > MAX_PNG_BYTES
+    throw new Error `this PNG carries ${bytes.byteLength} bytes, exceeding the ${MAX_PNG_BYTES}-byte file limit`
   for i of [0...PNG_SIGNATURE.length]
     unless bytes[i] is PNG_SIGNATURE[i]
       throw new Error "not a PNG"
@@ -128,6 +134,8 @@ export decode_png := (bytes: Uint8Array): Pixels =>
   parts: Uint8Array[] := []
   compressed_size .= 0
   compressed_limit .= 0
+  skipped_size .= 0
+  plte_seen .= false
   state: "signature" | "header" | "data" | "end" .= "signature"
   at .= 8
   while at < bytes.length
@@ -139,42 +147,31 @@ export decode_png := (bytes: Uint8Array): Pixels =>
     if length > bytes.length - at - 12
       throw new Error "this PNG has a chunk running past the end of the file"
     kind := String.fromCharCode bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]
-    body := bytes.subarray at + 8, at + 8 + length
-    unless crc32(bytes, at + 4, at + 8 + length) is view.getUint32 at + 8 + length
-      throw new Error `this PNG's ${kind} chunk is damaged`
+
+    # Reject from length and state before a body CRC walk. Only accepted chunks earn integrity
+    # validation, and only validated chunks may mutate parser state.
     if kind is "IHDR"
       throw new Error "this PNG has more than one IHDR" unless state is "signature"
       throw new Error "this PNG has an IHDR that is not 13 bytes" unless length is 13
-      state = "header"
-      width = view.getUint32 at + 8
-      height = view.getUint32 at + 12
-      checked_pixel_count width, height
-      # Browser output and civetan's encoder stay near or below the scanline size even for
-      # incompressible pictures. Leave small files useful headroom, but never let a tiny IHDR
-      # authorize input-sized copies of an arbitrary IDAT payload.
-      scanline_ceiling := height * (1 + width * 4)
-      compressed_limit = Math.min MAX_PNG_COMPRESSED_BYTES, Math.max(1024, scanline_ceiling * 2)
-      depth = bytes[at + 16]
-      colour = bytes[at + 17]
-      unless bytes[at + 18] is 0 and bytes[at + 19] is 0
-        throw new Error "this comparison reads PNGs compressed and filtered the standard way"
-      interlace = bytes[at + 20]
     else if kind is "IDAT"
       unless state is "header" or state is "data"
         throw new Error "this PNG carries image data before its header"
-      state = "data"
-      compressed_size += length
-      if compressed_size > compressed_limit
-        throw new Error `this PNG carries ${compressed_size} bytes of compressed image data, `
+      if length > compressed_limit - compressed_size
+        throw new Error `this PNG carries ${compressed_size + length} bytes of compressed image data, `
           + `exceeding the ${compressed_limit}-byte limit`
-      parts.push body
+    else if kind is "PLTE"
+      throw new Error "this PNG has a PLTE before its IHDR" if state is "signature"
+      throw new Error "this PNG has a PLTE after IDAT" if state is "data"
+      throw new Error "this PNG has more than one PLTE" if plte_seen
+      throw new Error "a greyscale PNG cannot carry PLTE" if colour is 0
+      throw new Error "this PNG needs a non-zero PLTE length" if length is 0
+      throw new Error "this PNG has a PLTE length that is not divisible by three" if length % 3
+      throw new Error "this PNG has a PLTE with more than 256 entries" if length / 3 > 256
+      if length + 12 > MAX_PNG_SKIPPED_BYTES - skipped_size
+        throw new Error `this PNG's skipped chunks exceed the ${MAX_PNG_SKIPPED_BYTES}-byte limit`
     else if kind is "IEND"
       throw new Error "this PNG ends before its image data" unless state is "data"
       throw new Error "this PNG has a non-zero IEND" unless length is 0
-      state = "end"
-      at += 12 + length
-      throw new Error "this PNG carries bytes after IEND" unless at is bytes.length
-      break
     else if state is "signature"
       throw new Error "this PNG does not start with its IHDR"
     else if state is "data"
@@ -183,20 +180,55 @@ export decode_png := (bytes: Uint8Array): Pixels =>
       throw new Error `this PNG has a ${kind} chunk after IDAT`
     else if kind is "tRNS"
       throw new Error "this PNG has a tRNS transparency chunk, which this comparison does not support"
-    else if kind.charCodeAt(0) < 97 and not SKIPPABLE.has kind
+    else if kind.charCodeAt(0) < 97
       # Uppercase means critical: a reader that does not understand it must not pretend to.
       throw new Error `this PNG has a ${kind} chunk, which this comparison cannot read past`
+    else if length + 12 > MAX_PNG_SKIPPED_BYTES - skipped_size
+      throw new Error `this PNG's skipped chunks exceed the ${MAX_PNG_SKIPPED_BYTES}-byte limit`
+
+    body := bytes.subarray at + 8, at + 8 + length
+    observer := inspection.crc ? ((walked: number) -> inspection.crc! kind, walked) : undefined
+    unless crc32(bytes, at + 4, at + 8 + length, observer) is view.getUint32 at + 8 + length
+      throw new Error `this PNG's ${kind} chunk is damaged`
+
+    if kind is "IHDR"
+      width = view.getUint32 at + 8
+      height = view.getUint32 at + 12
+      checked_pixel_count width, height
+      depth = bytes[at + 16]
+      colour = bytes[at + 17]
+      interlace = bytes[at + 20]
+      unless depth is 8
+        throw new Error `this comparison reads 8-bit PNGs, and this one is ${depth}-bit`
+      unless colour is 0 or colour is 2 or colour is 6
+        throw new Error `this comparison reads greyscale, RGB and RGBA PNGs, not colour type ${colour}`
+      unless bytes[at + 18] is 0 and bytes[at + 19] is 0
+        throw new Error "this comparison reads PNGs compressed and filtered the standard way"
+      unless interlace is 0
+        throw new Error "this comparison reads non-interlaced PNGs"
+      # Leave small images useful headroom, but never let their header authorize arbitrary input.
+      scanline_ceiling := height * (1 + width * 4)
+      compressed_limit = Math.min MAX_PNG_COMPRESSED_BYTES, Math.max(1024, scanline_ceiling * 2)
+      state = "header"
+    else if kind is "IDAT"
+      compressed_size += length
+      parts.push body
+      state = "data"
+    else if kind is "PLTE"
+      skipped_size += 12 + length
+      plte_seen = true
+    else if kind is "IEND"
+      state = "end"
+      at += 12 + length
+      throw new Error "this PNG carries bytes after IEND" unless at is bytes.length
+      break
+    else
+      skipped_size += 12 + length
     at += 12 + length
   throw new Error "this PNG has no IHDR" if state is "signature"
   throw new Error "this PNG has no image data" if state is "header"
   throw new Error "this PNG does not end" unless state is "end"
-  unless depth is 8
-    throw new Error `this comparison reads 8-bit PNGs, and this one is ${depth}-bit`
-  unless interlace is 0
-    throw new Error "this comparison reads non-interlaced PNGs"
   channels := colour is 6 ? 4 : colour is 2 ? 3 : colour is 0 ? 1 : 0
-  unless channels
-    throw new Error `this comparison reads greyscale, RGB and RGBA PNGs, not colour type ${colour}`
   # `parts` are views into the caller's bytes; concatenate once rather than copying every IDAT
   # separately and then copying all of those copies again.
   joined := Buffer.concat parts, compressed_size
@@ -413,6 +445,9 @@ export create_baseline_store := (): BaselineStore =>
   read := (identity: BaselineIdentity): Uint8Array | undefined =>
     path := baseline_path identity
     return undefined unless existsSync path
+    size := statSync(path).size
+    if size > MAX_PNG_BYTES
+      throw new Error `this PNG carries ${size} bytes, exceeding the ${MAX_PNG_BYTES}-byte file limit`
     new Uint8Array readFileSync path
   write := (identity: BaselineIdentity, bytes: Uint8Array): string =>
     path := baseline_path identity
