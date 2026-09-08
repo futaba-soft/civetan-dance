@@ -1,0 +1,80 @@
+/** Shared validation for civetan-owned public option and effective-configuration shapes. */
+
+export type OptionValueValidator = (value: unknown, label: string) => void
+
+export pass_value: OptionValueValidator := (_value, _label) => undefined
+
+export interface ExactObjectShape
+  readonly fields: Readonly<Record<string, OptionValueValidator>>
+  readonly required?: readonly string[]
+  readonly exactly_one_of?: readonly (readonly string[])[]
+  readonly at_most_one_of?: readonly (readonly string[])[]
+
+plain_object := (value: unknown): value is Record<string, unknown> =>
+  return false unless value and typeof value is "object" and not Array.isArray value
+  prototype := Object.getPrototypeOf value
+  prototype is Object.prototype or prototype is null
+
+/** Validate before reading a public descriptor's fields, so no condition can be dropped. */
+export exact_object := (
+  value: unknown, boundary: string, shape: ExactObjectShape
+): Readonly<Record<string, unknown>> =>
+  unless plain_object value
+    throw new Error `${boundary} needs an options object: a plain object without inherited keys`
+  allowed := new Set Reflect.ownKeys(shape.fields)
+  for key of Reflect.ownKeys value
+    unless allowed.has key
+      throw new Error `${boundary} has unknown key ${String key}`
+  for key of shape.required ?? []
+    unless Object.hasOwn value, key
+      throw new Error `${boundary} requires key ${key}`
+  for keys of shape.exactly_one_of ?? []
+    count := keys.filter((key) => Object.hasOwn(value, key)).length
+    unless count is 1
+      throw new Error `${boundary} needs exactly one of ${keys.join ", "}`
+  for keys of shape.at_most_one_of ?? []
+    count := keys.filter((key) => Object.hasOwn(value, key)).length
+    if count > 1
+      throw new Error `${boundary} accepts at most one of ${keys.join ", "}`
+  for [key, validate] of Object.entries shape.fields
+    validate value[key], `${boundary} ${key}` if Object.hasOwn value, key
+  value
+
+export optional := (validate: OptionValueValidator): OptionValueValidator => (value, label) =>
+  validate value, label unless value is undefined
+
+export string_value: OptionValueValidator := (value, label) =>
+  throw new Error `${label} needs a string` unless typeof value is "string"
+
+export boolean_value: OptionValueValidator := (value, label) =>
+  throw new Error `${label} needs a boolean` unless typeof value is "boolean"
+
+export finite_number_value: OptionValueValidator := (value, label) =>
+  unless typeof value is "number" and Number.isFinite value
+    throw new Error `${label} needs a finite number`
+
+export integer_between := (minimum: number, maximum: number): OptionValueValidator => (value, label) =>
+  unless typeof value is "number" and Number.isInteger(value) and value >= minimum and value <= maximum
+    throw new Error `${label} needs an integer from ${minimum} through ${maximum}`
+
+export string_or_regex_value: OptionValueValidator := (value, label) =>
+  unless typeof value is "string" or value instanceof RegExp
+    throw new Error `${label} needs a string or RegExp`
+
+export one_of_values := (accepted: readonly unknown[]): OptionValueValidator => (value, label) =>
+  unless accepted.includes value
+    throw new Error `${label} needs one of ${accepted.map((item) => JSON.stringify item).join ", "}`
+
+export plain_object_value: OptionValueValidator := (value, label) =>
+  throw new Error `${label} needs a plain object` unless plain_object value
+
+export string_record_value: OptionValueValidator := (value, label) =>
+  throw new Error `${label} needs a plain object` unless plain_object value
+  for key of Reflect.ownKeys value
+    unless typeof key is "string" and typeof value[key] is "string"
+      throw new Error `${label} needs string keys and string values`
+
+export array_of := (validate: OptionValueValidator): OptionValueValidator => (value, label) =>
+  throw new Error `${label} needs an array` unless Array.isArray value
+  for [index, item] of value.entries()
+    validate item, `${label}[${index}]`

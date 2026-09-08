@@ -1,4 +1,5 @@
 import type { Awaitable } from "./matcher.civet"
+import type { Browser, BrowserContext, Page } from "playwright"
 import { createHash, randomUUID } from "node:crypto"
 import { mkdir, rename, rm, writeFile } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
@@ -134,7 +135,11 @@ export browser_query_matches := (
     return not query.url or matches_url(
       query.url, String(driver_member(value, "url")), base_url, "request URL")
   if query.kind is "response"
+    request := driver_member value, "request"
+    method := String driver_member(request, "method")
     status := Number driver_member(value, "status")
+    return false if query.method is not undefined and
+      method.toUpperCase() is not query.method.toUpperCase()
     return false if query.status is not undefined and status is not query.status
     return not query.url or matches_url(
       query.url, String(driver_member(value, "url")), base_url, "response URL")
@@ -207,9 +212,9 @@ export interface ArmedDialog
   dispose(): Awaitable<void>
 
 export interface RawBrowserRuntime
-  readonly browser: unknown
-  readonly context: unknown
-  readonly page: unknown
+  readonly browser: Browser
+  readonly context: BrowserContext
+  readonly page: Page
   readonly signal: AbortSignal
   readonly deadline: Deadline
   get<T>(ref: ResourceRef<T>): T

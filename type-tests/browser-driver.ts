@@ -7,6 +7,7 @@ import type {
 } from '../dist/browser-driver.js';
 import type { ResourceRef, Target } from '../dist/browser-ir.js';
 import { url_pattern } from '../dist/browser-ir.js';
+import type { Browser, BrowserContext, Page } from 'playwright';
 
 const assertions: DriverAssertion[] = [
   { kind: 'visible' },
@@ -36,8 +37,12 @@ void incompatibleVersion;
 
 declare const attempt: BrowserAttemptDriver;
 declare const runtime: RawBrowserRuntime;
-const opaquePage: unknown = runtime.page;
-void opaquePage;
+const nativeBrowser: Browser = runtime.browser;
+const nativeContext: BrowserContext = runtime.context;
+const nativePage: Page = runtime.page;
+void nativeBrowser;
+void nativeContext;
+void nativePage;
 declare const pageRef: ResourceRef<unknown, 'page'>;
 declare const responseRef: ResourceRef<unknown, 'response'>;
 declare const downloadRef: ResourceRef<unknown, 'download'>;
@@ -52,9 +57,7 @@ void rawSignal;
 void rawRemaining;
 void rawResolved;
 
-// @ts-expect-error core declarations deliberately expose no Playwright page methods
 runtime.page.goto('/');
-// @ts-expect-error driver implementations must narrow their own native values
 attempt.raw_runtime({} as never).context.newPage();
 
 declare const computed: ComputedBrowserRuntime;

@@ -1,0 +1,357 @@
+# Phase A A1/P1/P2 shared exact-object validation.
+#
+# TDD list:
+# [x] a minimal public option constructor rejects a typo before constructing IR
+# [x] non-object, array, inherited key, and unknown own key are rejected
+# [x] required, mutually exclusive, finite union, primitive, and nested plain-object rules work
+# [x] diagnostics name both the public boundary and the failed condition/key
+# [x] Playwright-owned nested objects remain opaque after the civetan-owned top-level check
+import { describe, subject, should, eq, throw_error } from "#civetan"
+import {
+  accept_dialog, at_index, be_checked, be_enabled, button, by_role, capture_download,
+  capture_popup, capture_response, click, download, download_ref, drag, fill, filtered,
+  grant_permissions, have_count, have_filename, have_json, have_status, have_text, have_title,
+  have_url, have_value, iframe, item_number, log_console, match_screenshot, open_popup,
+  page_ref, press, receive_response, remain_hidden, response_ref, route, select, send_request,
+  text, upload,
+  raw_playwright_action, raw_playwright_expectation,
+} from "../dist/browser-public.js"
+import { browser_capture_matches, browser_query_matches } from "../dist/browser-driver.js"
+import { event_observation, resource_ref } from "../dist/browser-ir.js"
+import {
+  boolean_value, exact_object, finite_number_value, one_of_values, optional,
+  plain_object_value, string_value,
+} from "../dist/browser-options.js"
+
+describe "an unknown by_role option", ->
+  it := subject -> -> by_role "button", { many: true, mnay: true } as any
+
+  it "is rejected at the descriptor boundary instead of being ignored", (construct) ->
+    construct should throw_error Error, /by_role options.*unknown key mnay/
+
+describe "a response observation with a method condition", ->
+  it := subject -> receive_response({ method: "POST", status: 201 } as any)
+
+  it "keeps the method in the executable query", (expected: any) ->
+    expected.observation.query.method should eq "POST"
+
+  describe "with a non-string method", ->
+    it := subject -> -> receive_response { method: 7 } as any
+
+    it "rejects the condition while constructing the descriptor", (construct) ->
+      construct should throw_error Error, /response.*method.*string/
+
+  describe "with a misspelled condition", ->
+    it := subject -> -> receive_response { method: "POST", stats: 201 } as any
+
+    it "rejects the unknown condition instead of measuring a weaker query", (construct) ->
+      construct should throw_error Error, /receive_response options.*unknown key stats/
+
+  describe "beside response capture", ->
+    it := subject ->
+      query := (receive_response method: "POST").observation.query
+      capture := capture_response(response_ref("saved"), {
+        from: click(button("Save")), method: "POST"
+      })
+      matching := { request: -> { method: -> "post" }, status: -> 201, url: -> "https://example.test/save" }
+      other := { request: -> { method: -> "GET" }, status: -> 201, url: -> "https://example.test/save" }
+      [
+        browser_query_matches(query, matching), browser_capture_matches(capture, matching)
+        browser_query_matches(query, other), browser_capture_matches(capture, other)
+      ]
+
+    it "uses the same case-insensitive method predicate", (results) ->
+      results should eq [true, true, false, false]
+
+describe "the shared exact-object boundary", ->
+  shape := { fields: { many: optional boolean_value } }
+
+  it := subject -> [
+    -> exact_object null, "probe options", shape
+    -> exact_object [], "probe options", shape
+    -> exact_object Object.create({ many: true }), "probe options", shape
+    -> exact_object { mystery: true }, "probe options", shape
+  ]
+
+  it "rejects non-objects, arrays, inherited keys, and unknown own keys", (constructors) ->
+    for [index, construct] of constructors.entries()
+      construct should throw_error Error, [
+        /probe options.*plain object/
+        /probe options.*plain object/
+        /probe options.*inherited keys/
+        /probe options.*unknown key mystery/
+      ][index]
+
+  describe "with composable field rules", ->
+    contract := {
+      fields: {
+        kind: one_of_values ["one", "two"]
+        label: string_value
+        count: finite_number_value
+        nested: plain_object_value
+        left: optional boolean_value
+        right: optional boolean_value
+      }
+      required: ["kind", "label", "count", "nested"]
+      exactly_one_of: [["left", "right"]]
+    }
+
+    it := subject ->
+      value := { kind: "one", label: "ready", count: 2, nested: {}, left: true }
+      [value, exact_object(value, "probe contract", contract)]
+
+    it "accepts a complete primitive/union/nested shape and preserves its identity", ([value, checked]) ->
+      (checked is value) should eq true
+
+    describe "when one contract condition is false", ->
+      base := { kind: "one", label: "ready", count: 2, nested: {}, left: true }
+      it := subject -> [
+        -> exact_object { kind: "one", count: 2, nested: {}, left: true }, "probe contract", contract
+        -> exact_object { ...base, left: true, right: false }, "probe contract", contract
+        -> exact_object { ...base, kind: "three" }, "probe contract", contract
+        -> exact_object { ...base, label: 7 }, "probe contract", contract
+        -> exact_object { ...base, count: Infinity }, "probe contract", contract
+        -> exact_object { ...base, nested: [] }, "probe contract", contract
+      ]
+
+      it "names required/exclusive/union/primitive/nested failures at their boundary", (checks) ->
+        for [index, check] of checks.entries()
+          check should throw_error Error, [
+            /probe contract.*requires key label/
+            /probe contract.*exactly one of left, right/
+            /probe contract kind.*one of/
+            /probe contract label.*string/
+            /probe contract count.*finite number/
+            /probe contract nested.*plain object/
+          ][index]
+
+  describe "a Playwright-owned nested options object", ->
+    it := subject ->
+      value := { launch_options: { future_playwright_key: { nested: true } } }
+      exact_object value, "Playwright configuration", {
+        fields: { launch_options: optional plain_object_value }
+      }
+
+    it "is opaque after civetan validates its top-level container", (checked) ->
+      (checked.launch_options as any).future_playwright_key.nested should eq true
+
+describe "raw Playwright timeout options", ->
+  it := subject -> [
+    raw_playwright_action("act", (->), timeout_ms: 25)
+    raw_playwright_expectation("expect", (-> { pass: true }), { timeout_ms: 25 } as any)
+  ]
+
+  it "use timeout_ms for both actions and expectations", ([action, expectation]: any[]) ->
+    action.timeout_ms should eq 25
+    expectation.timeout should eq 25
+
+  describe "using the other spelling", ->
+    it := subject -> [
+      -> raw_playwright_action("act", (->), { timeout: 25 } as any)
+      -> raw_playwright_expectation("expect", (-> { pass: true }), { timeout: 25 } as any)
+    ]
+
+    it "rejects it on both descriptors", (constructors) ->
+      for construct of constructors
+        construct should throw_error Error, /raw_playwright_.*options.*unknown key timeout/
+
+  describe "with both spellings", ->
+    it := subject -> [
+      -> raw_playwright_action("act", (->), { timeout_ms: 25, timeout: 25 } as any)
+      -> raw_playwright_expectation("expect", (-> { pass: true }), {
+        timeout_ms: 25, timeout: 25
+      } as any)
+    ]
+
+    it "rejects the ambiguous object synchronously", (constructors) ->
+      for construct of constructors
+        construct should throw_error Error, /unknown key timeout/
+
+  describe "with a non-finite or negative value", ->
+    it := subject -> [
+      -> raw_playwright_action("act", (->), timeout_ms: NaN)
+      -> raw_playwright_action("act", (->), timeout_ms: Infinity)
+      -> raw_playwright_action("act", (->), timeout_ms: -1)
+      -> raw_playwright_expectation("expect", (-> { pass: true }), timeout_ms: NaN)
+      -> raw_playwright_expectation("expect", (-> { pass: true }), timeout_ms: Infinity)
+      -> raw_playwright_expectation("expect", (-> { pass: true }), timeout_ms: -1)
+    ]
+
+    it "rejects every value before a descriptor exists", (constructors) ->
+      for construct of constructors
+        construct should throw_error Error, /timeout_ms.*(finite|non-negative)/
+
+  describe "with another unknown key", ->
+    it := subject -> [
+      -> raw_playwright_action("act", (->), { outputs: [], tiemout_ms: 25 } as any)
+      -> raw_playwright_expectation("expect", (-> { pass: true }), {
+        resources: [], tiemout_ms: 25
+      } as any)
+    ]
+
+    it "rejects the typo on both descriptors", (constructors) ->
+      for construct of constructors
+        construct should throw_error Error, /unknown key tiemout_ms/
+
+describe "download filename patterns", ->
+  it := subject ->
+    expression := /report\.csv/g
+    expression.lastIndex = 6
+    observed := download({ filename: expression } as any)
+    captured := capture_download(download_ref("report"), {
+      from: click(button("Download")), filename: expression
+    } as any)
+    native := { suggestedFilename: -> "report.csv" }
+    {
+      results: [
+        browser_query_matches(observed.observation.query, native)
+        browser_query_matches(observed.observation.query, native)
+        browser_capture_matches(captured, native)
+        browser_capture_matches(captured, native)
+      ]
+      source_index: expression.lastIndex
+      observation_pattern: (observed.observation.query as any).filename.value
+      capture_pattern: captured.options.filename!.value
+    }
+
+  it "clones RegExp state and matches observation/capture repeatedly with one semantics", (made) ->
+    made.results should eq [true, true, true, true]
+    made.source_index should eq 6
+    (made.observation_pattern is made.capture_pattern) should eq false
+
+describe "filter options", ->
+  it := subject -> -> filtered(by_role("row", many: true), {
+    text_containing: "Alice", text_contians: "ignored"
+  } as any)
+
+  it "rejects a misspelled condition instead of weakening the filter", (construct) ->
+    construct should throw_error Error, /filtered options.*unknown key text_contians/
+
+describe "event observation option families", ->
+  it := subject -> [
+    -> send_request { methd: "POST" } as any
+    -> receive_response { stats: 500 } as any
+    -> download { filname: "report.csv" } as any
+    -> open_popup { urll: "/receipt" } as any
+    -> log_console { mesage: "failed" } as any
+  ]
+
+  it "rejects an unknown key in each family", (constructors) ->
+    for construct of constructors
+      construct should throw_error Error, /options.*unknown key/
+
+  describe "with a malformed known condition", ->
+    it := subject -> [
+      -> send_request { method: 1 } as any
+      -> receive_response { status: 99 } as any
+      -> download { filename: {} } as any
+      -> open_popup { url: 7 } as any
+      -> log_console { message: [] } as any
+    ]
+
+    it "rejects each shape at descriptor construction", (constructors) ->
+      for construct of constructors
+        construct should throw_error Error, /options.*needs/
+
+describe "capture option families", ->
+  trigger := click button "Open"
+  it := subject -> [
+    -> capture_popup(page_ref("popup"), { from: trigger, urll: "/receipt" } as any)
+    -> capture_response(response_ref("response"), { from: trigger, stats: 201 } as any)
+    -> capture_download(download_ref("file"), { from: trigger, filname: "x" } as any)
+  ]
+
+  it "rejects an unknown filter before constructing the capture action", (constructors) ->
+    for construct of constructors
+      construct should throw_error Error, /capture_.*options.*unknown key/
+
+  describe "with malformed known fields", ->
+    it := subject -> [
+      -> capture_popup(page_ref("popup"), { from: "click" } as any)
+      -> capture_response(response_ref("response"), { from: trigger, status: 42 } as any)
+      -> capture_download(download_ref("file"), { from: trigger, filename: {} } as any)
+      -> capture_download(download_ref("file"), {
+        from: trigger, "in": response_ref("wrong owner")
+      } as any)
+    ]
+
+    it "rejects action, filter, and owner shapes synchronously", (constructors) ->
+      for construct of constructors
+        construct should throw_error Error, /capture_.*options.*needs/
+
+describe "page-scoped state options", ->
+  it := subject -> [
+    -> have_url("/receipt", { ni: page_ref("receipt") } as any)
+    -> have_title("Receipt", { ni: page_ref("receipt") } as any)
+  ]
+
+  it "rejects a misspelled page scope instead of reading the primary page", (constructors) ->
+    for construct of constructors
+      construct should throw_error Error, /have_.*options.*unknown key ni/
+
+describe "route option families", ->
+  it := subject -> [
+    -> route { matching: "**/*", abort: true, silent: true } as any
+    -> route { matching: "**/*", fulfill: { status: 200, stats: 201 } } as any
+    -> route { matching: "**/*", continue: { method: "POST", methd: "GET" } } as any
+  ]
+
+  it "rejects unknown outer and nested keys", (constructors) ->
+    for construct of constructors
+      construct should throw_error Error, /route .*unknown key/
+
+  describe "with malformed known fields", ->
+    it := subject -> [
+      -> route { matching: 7, abort: true } as any
+      -> route { matching: "**/*", abort: false } as any
+      -> route { matching: "**/*", fulfill: { status: 99 } } as any
+      -> route { matching: "**/*", fulfill: { headers: { x: 7 } } } as any
+      -> route { matching: "**/*", continue: { url: /api/ } } as any
+    ]
+
+    it "rejects each value before cloning route IR", (constructors) ->
+      for construct of constructors
+        construct should throw_error Error, /route .*needs/
+
+describe "IR query cloning", ->
+  it := subject -> -> event_observation(
+    resource_ref("page", "primary"),
+    { kind: "response", method: "POST", stats: 201 } as any,
+    "response"
+  )
+
+  it "rejects a condition the public constructor would reject", (construct) ->
+    construct should throw_error Error, /response event query.*unknown key stats/
+
+describe "the remaining public option families", ->
+  target := button "Save"
+  rows := by_role "row", many: true
+  trigger := click target
+  it := subject -> [
+    -> text { exactly: "Saved", typo: true } as any
+    -> iframe { titled: "Payment", typo: true } as any
+    -> click { target, typo: true } as any
+    -> fill "x", { "in": target, typo: true } as any
+    -> select "x", { "in": target, typo: true } as any
+    -> press "Enter", { "in": target, typo: true } as any
+    -> upload "x", { to: target, typo: true } as any
+    -> drag { from: target, to: target, typo: true } as any
+    -> accept_dialog { from: trigger, typo: true } as any
+    -> grant_permissions [], { to: "https://example.test", typo: true } as any
+    -> remain_hidden target, { for_ms: 1, typo: true } as any
+    -> have_text "Saved", { "in": target, typo: true } as any
+    -> have_value "Saved", { "in": target, typo: true } as any
+    -> have_count 1, { "in": rows, typo: true } as any
+    -> be_checked { "in": target, typo: true } as any
+    -> be_enabled { "in": target, typo: true } as any
+    -> have_status 200, { "in": response_ref("response"), typo: true } as any
+    -> have_json {}, { "in": response_ref("response"), typo: true } as any
+    -> have_filename "x", { "in": download_ref("download"), typo: true } as any
+    -> match_screenshot "checkout", { scale: "css", typo: true } as any
+    -> item_number 1, { "in": rows, typo: true } as any
+    -> at_index 0, { "in": rows, typo: true } as any
+  ]
+
+  it "rejects unknown keys rather than constructing weaker descriptors", (constructors) ->
+    for construct of constructors
+      construct should throw_error Error, /unknown key typo/

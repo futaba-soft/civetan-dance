@@ -1,0 +1,25 @@
+{
+  "algorithm": "sha256-base64url",
+  "encoding_version": 1,
+  "logical": {
+    "tuple": ["civetan.browser.logical-case", 1, "spec/checkout.spec.civet", [2, 0, 3], 1],
+    "token": "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU"
+  },
+  "other_slot": {
+    "tuple": ["civetan.browser.logical-case", 1, "spec/checkout.spec.civet", [2, 0, 3], 2],
+    "token": "lcid1_ggMq8x5QORjlJK2Pzt24goUEPZQAxRVcxeuUKI9BZro"
+  },
+  "attempt_0": {
+    "tuple": ["civetan.browser.execution-attempt", 1, "run-fixture-a", "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU", 0],
+    "token": "eaid1_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
+  },
+  "retry_1": {
+    "tuple": ["civetan.browser.execution-attempt", 1, "run-fixture-a", "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU", 1],
+    "token": "eaid1_wr7uC7YQvV6EBBqh4z3b4iZoPouhgLALmVd6-3stVzM"
+  },
+  "other_run": {
+    "tuple": ["civetan.browser.execution-attempt", 1, "run-fixture-b", "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU", 0],
+    "token": "eaid1_eIYttNpTPT6mHo7KBrUN1QEde7oWTqT_7tG-KUCbRS0"
+  },
+  "production_integration": "deferred-to-g7-g8"
+}

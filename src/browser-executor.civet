@@ -1,8 +1,8 @@
 import type { Awaitable } from "./matcher.civet"
 import {
   type Action, type AllOfExpectation, type BrowserURLPattern, type CapturePopupFilter,
-  type CaptureResponseFilter, type ComputedExpectation, type Expectation, type Observation,
-  type ObservedExpectation,
+  type BrowserLeafExpectation, type CaptureResponseFilter, type ComputedExpectation, type Observation,
+  type Expectation, type ObservedExpectation,
   type ResourceRef, type Scenario, type ScopeRecipe,
   browser_base_url, resolve_url_pattern, scenario_default_page, scope_description,
   scenario_execution, type SourceSpan, type Target,
@@ -17,8 +17,10 @@ import {
 } from "./browser-driver.civet"
 import {
   current_execution, ExecutionDeadlineReached, is_owned_allocation_timeout,
+  managed_allocation_timeout,
   type AttemptScope, type Deadline, type DeadlineClock, type OperationBudget,
 } from "./execution.civet"
+import { is_playwright_driver } from "./browser-playwright-token.civet"
 
 export interface BrowserStepRecord
   readonly id: string
@@ -39,7 +41,7 @@ export interface PreparedRun
   readonly frozen: ReadonlyMap<Observation<unknown>, Promise<unknown>>
   /** Event/stream scopes found unbound at the exact end of Run. */
   readonly unbound: ReadonlyMap<Observation<unknown>, unknown>
-  readonly deadlines: ReadonlyMap<Expectation<any>, Deadline>
+  readonly deadlines: ReadonlyMap<BrowserLeafExpectation, Deadline>
   readonly scenario_completed_at: number
   readonly steps: readonly BrowserStepRecord[]
   readonly attachments: readonly BrowserAttachment[]
@@ -47,7 +49,7 @@ export interface PreparedRun
   settled(outcome: "passed" | "failed"): void
 
 export type ScenarioThunk = () => Awaitable<Scenario>
-export type BrowserExpectationMatcher = Expectation<any> | AllOfExpectation
+export type BrowserExpectationMatcher = Expectation
 
 /**
  * Validate only references this attempt can reach. Module-level declarations may reuse names;
@@ -55,7 +57,7 @@ export type BrowserExpectationMatcher = Expectation<any> | AllOfExpectation
  * same way. Re-visiting one ID is ordinary graph traversal and remains legal.
  */
 validate_resource_names := (
-  planned: Scenario, expectations: readonly Expectation<any>[]
+  planned: Scenario, expectations: readonly BrowserLeafExpectation[]
 ): void =>
   plan := scenario_execution planned
   visited := new Set<symbol>
@@ -126,7 +128,7 @@ validate_resource_names := (
   return
 
 validate_scenario_urls := (
-  planned: Scenario, expectations: readonly Expectation<any>[], configuration: BrowserRunConfiguration
+  planned: Scenario, expectations: readonly BrowserLeafExpectation[], configuration: BrowserRunConfiguration
 ): void =>
   plan := scenario_execution planned
   supplied_base := (configuration as { readonly base_url?: unknown }).base_url
@@ -397,7 +399,7 @@ dispose_after := async <T>(
   value as T
 
 export interface BrowserExpectationFailure
-  readonly expectation: Expectation<unknown>
+  readonly expectation: BrowserLeafExpectation
   readonly error: unknown
   readonly step: BrowserStepRecord
 
@@ -582,15 +584,23 @@ poll_state := async (
     await pause_before_retry deadline
 
 export prepare_browser_run := async (
-  subject: ScenarioThunk, expectations: readonly Expectation<any>[], driver: BrowserDriver,
+  subject: ScenarioThunk, expectation_tops: readonly Expectation[], driver: BrowserDriver,
   attempt: AttemptScope, configuration: BrowserRunConfiguration = DEFAULT_BROWSER_RUN_CONFIGURATION,
   expectation_parent: Deadline = attempt.deadline
 ): Promise<PreparedRun> =>
+  expectations := expectation_tops as unknown as readonly BrowserLeafExpectation[]
   execution := current_execution "prepare a browser run"
   planned := await execution.with_stage "plan", => subject()
   unless planned?.family is "scenario"
     throw new Error "browser subject must return a Scenario"
   plan := scenario_execution planned
+  contains_raw_action := (action: Action): boolean =>
+    return true if action.kind is "raw" and action.playwright is true
+    return contains_raw_action action.trigger if action.kind is "capture" or action.kind is "handler"
+    false
+  if plan.actions.some(contains_raw_action) and not is_playwright_driver driver
+    throw new BrowserExecutorDiagnostic "browser-playwright-driver-required",
+      "raw_playwright_action requires the package Playwright driver"
   validate_resource_names planned, expectations
   expected_bindings: ExpectedResourceBinding[] := []
   collect_bindings := (action: Action): void =>
@@ -611,7 +621,14 @@ export prepare_browser_run := async (
   allocation := await execution.with_stage "allocate", async =>
     # Allocate is one ownership boundary. Reading the deadline again between its run and
     # attempt halves could turn the same expiry into an unrelated "deadline expired" error.
-    budget := attempt.deadline.budget()
+    let budget: OperationBudget
+    try
+      budget = attempt.deadline.budget()
+    catch error
+      # Expiry before allocation starts is still an Allocate-stage timeout. No backend work
+      # was started, so the managed timeout also carries the honest quiescence boundary.
+      throw managed_allocation_timeout "browser allocation" if error instanceof ExecutionDeadlineReached
+      throw error
     run := await acquire_browser_run driver, configuration, execution.run, attempt, budget
     allocate_browser_attempt run, plan.visitors, plan.primary, attempt, expected_bindings,
       undefined, [{ ref: scenario_default_page, to: plan.primary }], budget, true
@@ -620,7 +637,7 @@ export prepare_browser_run := async (
   observers := new Map<Observation<unknown>, ArmedObserver<unknown>>
   frozen := new Map<Observation<unknown>, Promise<unknown>>
   unbound := new Map<Observation<unknown>, unknown>
-  expectation_deadlines := new Map<Expectation<any>, Deadline>
+  expectation_deadlines := new Map<BrowserLeafExpectation, Deadline>
   await execution.with_stage "prepare", async =>
     observer_index .= 0
     for expected of expectations
@@ -893,9 +910,10 @@ export prepare_browser_run := async (
   }
 
 export settle_browser_run := async (
-  prepared: PreparedRun, expectations: readonly Expectation<any>[],
+  prepared: PreparedRun, expectation_tops: readonly Expectation[],
   polarity: "positive" | "complement" = "positive", deadline?: Deadline
 ): Promise<BrowserSettleResult> =>
+  expectations := expectation_tops as unknown as readonly BrowserLeafExpectation[]
   execution := current_execution "settle a browser run"
   parent := deadline ?? execution.deadline
   plan := scenario_execution prepared.scenario
@@ -917,7 +935,7 @@ export settle_browser_run := async (
     pending as Promise<ResourceReadResult<Q>>
   skip_unjudged := (reason: string): void =>
     expectations.forEach (candidate, index) =>
-      expected := candidate as Expectation<unknown>
+      expected := candidate as BrowserLeafExpectation
       target := if expected.expectation_kind is "raw"
         plan.primary.label
       else if expected.expectation_kind is "computed"
@@ -955,7 +973,7 @@ export settle_browser_run := async (
     }
   await execution.with_stage "settle", async =>
     outcomes := await Promise.all expectations.map async (candidate, index) =>
-      expected := candidate as Expectation<unknown>
+      expected := candidate as BrowserLeafExpectation
       registered_attachments: BrowserAttachment[] := []
       id := `expectation-${index + 1}`
       source := browser_step_source expected.source, prepared.scenario
@@ -1203,12 +1221,17 @@ export execute_browser_matcher := async (
 ): Promise<BrowserSettleResult> =>
   execution := current_execution "execute a browser matcher"
   body := async (): Promise<BrowserSettleResult> =>
-    expectations := matcher.family is "all-of" ? matcher.expectations : [matcher]
-    if matcher.family is "all-of" and polarity is "complement"
+    executable := matcher as unknown as BrowserLeafExpectation | AllOfExpectation
+    expectations := executable.family is "all-of" ? executable.expectations : [executable]
+    if expectations.some((expected) => expected.expectation_kind is "raw") and
+        not is_playwright_driver driver
+      throw new BrowserExecutorDiagnostic "browser-playwright-driver-required",
+        "raw_playwright_expectation requires the package Playwright driver"
+    if executable.family is "all-of" and polarity is "complement"
       throw new BrowserExecutorDiagnostic "browser-negation-refused",
         "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
-    matcher_deadline := matcher.family is "all-of"
-      ? bounded_deadline(attempt.deadline, matcher.timeout)
+    matcher_deadline := executable.family is "all-of"
+      ? bounded_deadline(attempt.deadline, executable.timeout)
       : attempt.deadline
     try
       prepared: PreparedRun .= undefined as unknown as PreparedRun
@@ -1227,7 +1250,7 @@ export execute_browser_matcher := async (
         attempt.confirm_quiescent()
       settled
     finally
-      close_bounded_deadline matcher_deadline if matcher.family is "all-of" and
-        matcher.timeout is not undefined
+      close_bounded_deadline matcher_deadline if executable.family is "all-of" and
+        executable.timeout is not undefined
   return await body() if coordination is "caller"
   execution.exclusive "browser matcher", body

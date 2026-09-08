@@ -1,0 +1,45 @@
+import { describe, subject, should, eq, throw_error } from "#civetan"
+import { scenario_execution } from "../dist/browser-ir.js"
+import { browse, visitor_context } from "../dist/browser-vocabulary.js"
+
+# Phase A / A6 TDD list:
+# [x] runtime already rejects literal, spread, and Object.assign visitor impostors
+# [x] runtime already rejects literal, spread, and Object.assign scenario impostors
+# [x] public types reject the same six impostors without an enumerable brand
+# [ ] factory Visitor / Scenario keep .does(), ContextRef, and execution working
+
+describe "browser descriptor provenance", ->
+  it := subject ->
+    visitor := browse()
+    plan := visitor.does()
+    visitor_impostors := [
+      { family: "visitor", does: visitor.does }
+      { ...visitor }
+      Object.assign {}, visitor
+    ]
+    scenario_impostors := [
+      { family: plan.family, description: plan.description, source: plan.source }
+      { ...plan }
+      Object.assign {}, plan
+    ]
+    {
+      visitors: visitor_impostors.map (held) -> -> visitor_context held as any
+      scenarios: scenario_impostors.map (held) -> -> scenario_execution held as any
+    }
+
+  it "rejects literal and cloned values at both runtime WeakMap boundaries", (attempts) ->
+    for attempt of [...attempts.visitors, ...attempts.scenarios]
+      attempt should throw_error Error, /created by civetan-dance|returned by browse/
+
+describe "factory-created browser descriptors", ->
+  it := subject ->
+    visitor := browse "https://example.test"
+    context := visitor_context visitor
+    plan := visitor.does()
+    execution := scenario_execution plan
+    { visitor, context, plan, execution }
+
+  it "keeps .does(), ContextRef identity, and Scenario execution connected", (made) ->
+    (made.context is visitor_context(made.visitor)) should eq true
+    made.plan.family should eq "scenario"
+    (made.execution.visitors[0].context is made.context) should eq true

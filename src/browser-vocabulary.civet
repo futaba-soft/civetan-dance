@@ -14,6 +14,12 @@ import type {
 } from "playwright"
 import { recording_for, register_sweeper } from "./snapshot.civet"
 import {
+  array_of, boolean_value, exact_object, finite_number_value, integer_between, optional,
+  one_of_values, pass_value, plain_object_value, string_or_regex_value, string_record_value,
+  string_value,
+  type OptionValueValidator,
+} from "./browser-options.civet"
+import {
   baseline_path, compare_pixels, create_baseline_store, decode_png, diff_pixels, drop_baselines,
   encode_png,
   validate_compare_options, type CompareOptions,
@@ -38,6 +44,7 @@ export {
 } from "./browser-ir.civet"
 
 export type PageRef = ResourceRef<Page, "page">
+export type ContextRef = ResourceRef<BrowserContext, "context">
 export type FrameRef = ResourceRef<Frame, "frame">
 export type ResponseRef = ResourceRef<Response, "response">
 export type RequestRef = ResourceRef<Request, "request">
@@ -45,10 +52,34 @@ export type DownloadRef = ResourceRef<Download, "download">
 export type WebSocketRef = ResourceRef<WebSocket, "websocket">
 export type WorkerRef = ResourceRef<Worker, "worker">
 
+target_value: OptionValueValidator := (value, label) =>
+  held := value as { readonly family?: unknown }
+  throw new Error `${label} needs a Target` unless held?.family is "target"
+
+resource_ref_value := (...kinds: string[]): OptionValueValidator => (value, label) =>
+  held := value as { readonly family?: unknown, readonly kind?: string }
+  unless held?.family is "resource-ref" and kinds.includes held.kind!
+    throw new Error `${label} needs a ${kinds.join(" or ")} ResourceRef`
+
+page_ref_value := resource_ref_value "page"
+
+action_value: OptionValueValidator := (value, label) =>
+  held := value as { readonly family?: unknown }
+  throw new Error `${label} needs an Action` unless held?.family is "action"
+
+exact_in_target := (value: unknown, boundary: string): void =>
+  exact_object value, boundary, { fields: { "in": target_value }, required: ["in"] }
+
+exact_to_target := (value: unknown, boundary: string): void =>
+  exact_object value, boundary, { fields: { to: target_value }, required: ["to"] }
+
 # ═══ Visitors and named resources ════════════════════════════════════════
 
-/** The user-facing visitor is a pure descriptor with the canonical Scenario constructor. */
-export interface Visitor
+declare class VisitorIdentity
+  private identity: void
+
+/** The user-facing visitor is a factory-created descriptor with the canonical constructor. */
+export interface Visitor extends VisitorIdentity
   readonly family: "visitor"
   does(...actions: Action[]): Scenario
 
@@ -63,15 +94,15 @@ visitor_plans := new WeakMap<Visitor, VisitorPlan>
 export browse := (url?: string): Visitor =>
   plan := visitor_plan "primary", { base_url: url }
   does := (...actions: Action[]): Scenario => scenario [plan], plan.page, actions
-  visitor := Object.freeze { family: "visitor" as const, does }
+  visitor := Object.freeze({ family: "visitor" as const, does }) as Visitor
   visitor_plans.set visitor, plan
   visitor
 
 /** The browser context owned by a visitor, for context-scoped captures. */
-export visitor_context := (visitor: Visitor): ResourceRef<BrowserContext, "context"> =>
+export visitor_context := (visitor: Visitor): ContextRef =>
   plan := visitor_plans.get visitor
   throw new Error "visitor_context needs a Visitor returned by browse" unless plan
-  plan.context as ResourceRef<BrowserContext, "context">
+  plan.context as ContextRef
 
 /**
  * A reference is a name, not a thing. What it stands for exists only while one attempt runs,
@@ -87,7 +118,7 @@ export websocket_ref := (label: string): WebSocketRef =>
 export worker_ref := (label: string): WorkerRef => resource_ref<Worker, "worker"> "worker", label
 
 /** The scenario's own page, for the expectations that read a page rather than an element. */
-export the_page := scenario_default_page
+the_page := scenario_default_page
 
 # ═══ Targets ═════════════════════════════════════════════════════════════
 
@@ -129,6 +160,9 @@ export type RoleCardinality<M extends boolean | undefined> =
 export by_role := <M extends boolean | undefined = undefined>(
   role: string, options: ByRoleOptions<M> = {} as ByRoleOptions<M>
 ): Target<RoleCardinality<M>> =>
+  exact_object options, "by_role options", {
+    fields: { name: optional(string_value), many: optional(boolean_value) }
+  }
   recipe := options.name is undefined
     ? { kind: "role" as const, role }
     : { kind: "role" as const, role, name: text_pattern options.name }
@@ -168,6 +202,15 @@ export type TextTargetOptions =
  * rule silently, and every other selector here matches exactly for the same reason.
  */
 export text := (options: TextTargetOptions): Target<"strict-one"> =>
+  exact_object options, "text options", {
+    fields: {
+      exactly: optional string_value
+      containing: optional string_value
+      matching: optional ((value, label) =>
+        throw new Error `${label} needs a RegExp` unless value instanceof RegExp)
+    }
+    exactly_one_of: [["exactly", "containing", "matching"]]
+  }
   if options.exactly is not undefined
     pattern := text_pattern options.exactly
     description := `text exactly: ${JSON.stringify options.exactly}`
@@ -206,10 +249,16 @@ export filtered := <C extends Cardinality>(
 ): Target<C> =>
   unless base?.family is "target"
     throw new Error "filtered base needs a Target"
-  prototype := Object.getPrototypeOf(options) if options and typeof options is "object"
-  unless options and typeof options is "object" and not Array.isArray(options) and
-      (prototype is Object.prototype or prototype is null)
-    throw new Error "filtered needs an options object"
+  exact_object options, "filtered options", {
+    fields: {
+      having: optional target_value
+      not_having: optional target_value
+      text_exactly: optional string_value
+      text_containing: optional string_value
+      text_matching: optional ((value, label) =>
+        throw new Error `${label} needs a RegExp` unless value instanceof RegExp)
+    }
+  }
   supplied := options as any
   for key of ["having", "not_having"]
     relative := supplied[key]
@@ -257,6 +306,7 @@ export interface IframeOptions
 
 /** An iframe element is named before `within_frame` crosses its browsing-context boundary. */
 export iframe := (options: IframeOptions): Target<"strict-one"> =>
+  exact_object options, "iframe options", { fields: { titled: string_value }, required: ["titled"] }
   title := text_pattern options.titled
   target { kind: "iframe", titled: title },
     { description: `iframe titled: ${JSON.stringify options.titled}` }
@@ -289,6 +339,13 @@ export click := (selected: Target<"strict-one"> | ClickOptions): ClickAction =>
   if (selected as Target).family is "target"
     return atomic_action({ kind: "click", target: selected as Target<"strict-one"> }) as ClickAction
   options := selected as ClickOptions
+  exact_object options, "click options", {
+    fields: {
+      target: target_value
+      mouse_button: optional one_of_values(["left", "right", "middle"])
+    }
+    required: ["target"]
+  }
   atomic_action({
     kind: "click", target: options.target, mouse_button: options.mouse_button
   }) as ClickAction
@@ -310,15 +367,19 @@ export interface ToTarget
 # `fill field "Email", with: "alice"` — Civet binds `with:` to the target call instead, so the
 # line reads as a fill and compiles as something else. The corpus records that form as rejected.
 export fill := (value: string, where: InTarget): AtomicAction =>
+  exact_in_target where, "fill options"
   atomic_action { kind: "fill", target: where["in"], value }
 
 export select := (value: string | readonly string[], where: InTarget): AtomicAction =>
+  exact_in_target where, "select options"
   atomic_action { kind: "select", target: where["in"], values: value }
 
 export press := (key: string, where: InTarget): AtomicAction =>
+  exact_in_target where, "press options"
   atomic_action { kind: "press", target: where["in"], key }
 
 export upload := (files: string | readonly string[], where: ToTarget): AtomicAction =>
+  exact_to_target where, "upload options"
   atomic_action { kind: "upload", target: where.to, files }
 
 export interface DragOptions
@@ -326,6 +387,9 @@ export interface DragOptions
   readonly to: Target<"strict-one">
 
 export drag := (options: DragOptions): AtomicAction =>
+  exact_object options, "drag options", {
+    fields: { from: target_value, to: target_value }, required: ["from", "to"]
+  }
   atomic_action { kind: "drag", from: options.from, to: options.to }
 
 # ═══ Composite actions ═══════════════════════════════════════════════════
@@ -337,9 +401,17 @@ export interface FromTrigger
  * A dialog handler is bound to the action that provokes it. Installed on its own it could be
  * left behind, and it could not tell "the dialog was handled" from "no dialog ever came".
  */
-export accept_dialog := (options: FromTrigger) => handler_action "accept-dialog", options.from
-export dismiss_dialog := (options: FromTrigger) => handler_action "dismiss-dialog", options.from
+exact_trigger := (options: unknown, boundary: string): void =>
+  exact_object options, boundary, { fields: { from: action_value }, required: ["from"] }
+
+export accept_dialog := (options: FromTrigger) =>
+  exact_trigger options, "accept_dialog options"
+  handler_action "accept-dialog", options.from
+export dismiss_dialog := (options: FromTrigger) =>
+  exact_trigger options, "dismiss_dialog options"
+  handler_action "dismiss-dialog", options.from
 export answer_dialog := (answer: string, options: FromTrigger) =>
+  exact_trigger options, "answer_dialog options"
   handler_action "answer-dialog", options.from, { answer }
 
 export interface CapturePopupOptions extends FromTrigger
@@ -347,6 +419,14 @@ export interface CapturePopupOptions extends FromTrigger
   readonly "in"?: ResourceRef<any, "page" | "context">
 
 export capture_popup := (into: ResourceRef<any, "page">, options: CapturePopupOptions) =>
+  exact_object options, "capture_popup options", {
+    fields: {
+      from: action_value
+      url: optional string_or_regex_value
+      "in": optional resource_ref_value("page", "context")
+    }
+    required: ["from"]
+  }
   capture_action "popup", into, options.from, {
     url: url_pattern(options.url, "capture popup URL") if options.url is not undefined
     "in": options["in"]
@@ -361,6 +441,16 @@ export interface CaptureResponseOptions extends FromTrigger
 export capture_response := (
   into: ResourceRef<any, "response">, options: CaptureResponseOptions
 ) =>
+  exact_object options, "capture_response options", {
+    fields: {
+      from: action_value
+      method: optional string_value
+      url: optional string_or_regex_value
+      status: optional integer_between(100, 999)
+      "in": optional resource_ref_value("page", "context")
+    }
+    required: ["from"]
+  }
   rest: Record<string, unknown> := {
     method: options.method
     url: url_pattern(options.url, "capture response URL") if options.url is not undefined
@@ -370,12 +460,20 @@ export capture_response := (
   capture_action "response", into, options.from, rest
 
 export interface CaptureDownloadOptions extends FromTrigger
-  readonly filename?: string
+  readonly filename?: string | RegExp
   readonly "in"?: ResourceRef<any, "page">
 
 export capture_download := (
   into: ResourceRef<any, "download">, options: CaptureDownloadOptions
 ) =>
+  exact_object options, "capture_download options", {
+    fields: {
+      from: action_value
+      filename: optional string_or_regex_value
+      "in": optional page_ref_value
+    }
+    required: ["from"]
+  }
   rest: Record<string, unknown> := { filename: options.filename, "in": options["in"] }
   capture_action "download", into, options.from, rest
 
@@ -395,7 +493,18 @@ export interface RawActionOptions
 
 export raw_playwright_action := (
   description: string, run: RawActionBody, options: RawActionOptions = {}
-) => raw_action description, run, options as never
+) =>
+  resource_ref_value: OptionValueValidator := (value, label) =>
+    held := value as { readonly family?: unknown }
+    unless held?.family is "resource-ref"
+      throw new Error `${label} needs a ResourceRef`
+  exact_object options, "raw_playwright_action options", {
+    fields: {
+      outputs: optional array_of(resource_ref_value)
+      timeout_ms: optional finite_number_value
+    }
+  }
+  raw_action description, run, { ...options, playwright: true } as never
 
 # ═══ Runtime mutations ═══════════════════════════════════════════════════
 
@@ -417,8 +526,16 @@ export type RouteOptions =
   )
 
 export route := (options: RouteOptions): Action =>
-  unless options and typeof options is "object"
-    throw new Error "route needs matching: or exactly:, and one outcome"
+  exact_object options, "route options", {
+    fields: {
+      matching: optional string_or_regex_value
+      exactly: optional string_value
+      abort: optional one_of_values([true])
+      fulfill: optional plain_object_value
+      continue: optional plain_object_value
+    }
+    exactly_one_of: [["matching", "exactly"], ["abort", "fulfill", "continue"]]
+  }
   patterns := Number(Object.hasOwn(options, "matching")) + Number(Object.hasOwn(options, "exactly"))
   unless patterns is 1
     throw new Error "route needs exactly one of matching: or exactly:"
@@ -436,6 +553,24 @@ export route := (options: RouteOptions): Action =>
     throw new Error "route fulfill: needs an options object"
   if Object.hasOwn(options, "continue") and not plain(options.continue)
     throw new Error "route continue: needs an options object"
+  if Object.hasOwn options, "fulfill"
+    exact_object options.fulfill, "route fulfill options", {
+      fields: {
+        status: optional integer_between(100, 999)
+        contentType: optional string_value
+        body: optional string_value
+        headers: optional string_record_value
+      }
+    }
+  if Object.hasOwn options, "continue"
+    exact_object options.continue, "route continue options", {
+      fields: {
+        url: optional string_value
+        method: optional string_value
+        headers: optional string_record_value
+        postData: optional string_value
+      }
+    }
   pattern := if options.matching instanceof RegExp
     { kind: "matching-regex" as const, value: options.matching }
   else if options.matching is not undefined
@@ -457,9 +592,9 @@ export route := (options: RouteOptions): Action =>
 
 export grant_permissions := (
   permissions: readonly string[], options: { readonly to?: string } = {}
-) => runtime_mutation_action {
-  kind: "permissions", permissions, origin: options.to
-}
+) =>
+  exact_object options, "grant_permissions options", { fields: { to: optional string_value } }
+  runtime_mutation_action { kind: "permissions", permissions, origin: options.to }
 
 export go_offline: Action := runtime_mutation_action { kind: "connectivity", offline: true }
 export go_online: Action := runtime_mutation_action { kind: "connectivity", offline: false }
@@ -474,7 +609,7 @@ export resume_time: Action := runtime_mutation_action { kind: "clock", operation
 
 # ═══ State expectations ══════════════════════════════════════════════════
 
-export show := (selected: Target): Expectation<boolean> =>
+export show := (selected: Target): Expectation =>
   observation := state_observation<boolean> selected, { kind: "visible" },
     `visibility of ${selected.description}`
   expectation(
@@ -488,7 +623,10 @@ export show := (selected: Target): Expectation<boolean> =>
 /** Continuous absence, said with the interval it has to hold for. */
 export remain_hidden := (
   selected: Target, options: { readonly for_ms: number }
-): Expectation<boolean> =>
+): Expectation =>
+  exact_object options, "remain_hidden options", {
+    fields: { for_ms: finite_number_value }, required: ["for_ms"]
+  }
   observation := state_observation<boolean>(
     selected, { kind: "visible" }, `visibility of ${selected.description}`
     continuous_window options.for_ms
@@ -507,7 +645,7 @@ export interface OnPage
 
 page_state := (
   page: ResourceRef<any, "page">, kind: "url" | "title", expected: string | RegExp
-): Expectation<string> =>
+): Expectation =>
   observation := state_observation<string> page, { kind }, `${kind} of ${page.label}`
   shown := expected instanceof RegExp ? expected.toString() :
     JSON.stringify(kind is "url" ? url_for_description(expected) : expected)
@@ -522,16 +660,18 @@ page_state := (
     driver_assertion: assertion
   )
 
-export have_url := (expected: string | RegExp, where: OnPage = {}): Expectation<string> =>
+export have_url := (expected: string | RegExp, where: OnPage = {}): Expectation =>
+  exact_object where, "have_url options", { fields: { "in": optional page_ref_value } }
   page_state where["in"] ?? the_page, "url", expected
 
-export have_title := (expected: string | RegExp, where: OnPage = {}): Expectation<string> =>
+export have_title := (expected: string | RegExp, where: OnPage = {}): Expectation =>
+  exact_object where, "have_title options", { fields: { "in": optional page_ref_value } }
   page_state where["in"] ?? the_page, "title", expected
 
 target_state := <T>(
   selected: Target, kind: "text" | "value" | "count" | "checked" | "enabled",
   expected: T, described: string, assertion: unknown
-): Expectation<T> =>
+): Expectation =>
   observation := state_observation<T> selected, { kind }, `${kind} of ${selected.description}`
   expectation(
     observation
@@ -540,14 +680,16 @@ target_state := <T>(
     driver_assertion: assertion as never
   )
 
-export have_text := (expected: string, where: InTarget): Expectation<string> =>
+export have_text := (expected: string, where: InTarget): Expectation =>
+  exact_in_target where, "have_text options"
   target_state<string>(
     where["in"], "text", expected
     `have_text ${JSON.stringify expected} in ${where["in"].description}`
     { kind: "text", expected: text_pattern expected }
   )
 
-export have_value := (expected: string, where: InTarget): Expectation<string> =>
+export have_value := (expected: string, where: InTarget): Expectation =>
+  exact_in_target where, "have_value options"
   target_state<string>(
     where["in"], "value", expected
     `have_value ${JSON.stringify expected} in ${where["in"].description}`
@@ -556,7 +698,8 @@ export have_value := (expected: string, where: InTarget): Expectation<string> =>
 
 export have_count := (
   expected: number, where: { readonly "in": Target<"many"> }
-): Expectation<number> =>
+): Expectation =>
+  exact_in_target where, "have_count options"
   unless where?.["in"]?.family is "target" and where["in"].cardinality is "many"
     throw new Error "have_count needs a many target; declare the collection with many: true"
   target_state<number>(
@@ -565,13 +708,15 @@ export have_count := (
     { kind: "count", expected }
   )
 
-export be_checked := (where: InTarget): Expectation<boolean> =>
+export be_checked := (where: InTarget): Expectation =>
+  exact_in_target where, "be_checked options"
   target_state<boolean>(
     where["in"], "checked", true, `be_checked in ${where["in"].description}`
     { kind: "checked", expected: true }
   )
 
-export be_enabled := (where: InTarget): Expectation<boolean> =>
+export be_enabled := (where: InTarget): Expectation =>
+  exact_in_target where, "be_enabled options"
   target_state<boolean>(
     where["in"], "enabled", true, `be_enabled in ${where["in"].description}`
     { kind: "enabled", expected: true }
@@ -615,101 +760,136 @@ export interface RequestOptions
   readonly url?: string | RegExp
   readonly "in"?: ResourceRef<any, "page">
 
-export send_request := (options: RequestOptions = {}): FirstEventExpectation<any> =>
+export send_request := (options: RequestOptions = {}): FirstEventExpectation<unknown> =>
+  exact_object options, "send_request options", {
+    fields: {
+      method: optional string_value
+      url: optional string_or_regex_value
+      "in": optional page_ref_value
+    }
+  }
   url := url_for options.url, "send_request URL"
   described := tidy `send_request ${options.method ?? ""} ${said_url options.url}`
-  observation := event_observation<any>(
+  observation := event_observation<unknown>(
     options["in"] ?? the_page, { kind: "request", method: options.method, url }, described
   )
   expectation(
     observation
-    predicate<any>("matched", => true)
+    predicate<unknown>("matched", => true)
     description: described
     negation: { kind: "refused", reason: REFUSED_EVENT }
-  ) as FirstEventExpectation<any>
+  ) as FirstEventExpectation<unknown>
 
 export interface ResponseOptions
+  readonly method?: string
   readonly status?: number
   readonly url?: string | RegExp
   readonly "in"?: ResourceRef<any, "page">
 
-export receive_response := (options: ResponseOptions = {}): FirstEventExpectation<any> =>
+export receive_response := (options: ResponseOptions = {}): FirstEventExpectation<unknown> =>
+  exact_object options, "receive_response options", {
+    fields: {
+      method: optional string_value
+      status: optional integer_between(100, 999)
+      url: optional string_or_regex_value
+      "in": optional page_ref_value
+    }
+  }
   url := url_for options.url, "receive_response URL"
-  described := tidy `receive_response ${options.status ?? ""} ${said_url options.url}`
-  observation := event_observation<any>(
-    options["in"] ?? the_page, { kind: "response", status: options.status, url }, described
+  described := tidy `receive_response ${options.method ?? ""} ${options.status ?? ""} ${said_url options.url}`
+  observation := event_observation<unknown>(
+    options["in"] ?? the_page,
+    { kind: "response", method: options.method, status: options.status, url }, described
   )
   expectation(
     observation
-    predicate<any>("matched", => true)
+    predicate<unknown>("matched", => true)
     description: described
     negation: { kind: "refused", reason: REFUSED_EVENT }
-  ) as FirstEventExpectation<any>
+  ) as FirstEventExpectation<unknown>
 
 export interface DownloadOptions
-  readonly filename?: string
+  readonly filename?: string | RegExp
   readonly "in"?: ResourceRef<any, "page">
 
-export download := (options: DownloadOptions = {}): FirstEventExpectation<any> =>
+export download := (options: DownloadOptions = {}): FirstEventExpectation<unknown> =>
+  exact_object options, "download options", {
+    fields: {
+      filename: optional string_or_regex_value
+      "in": optional page_ref_value
+    }
+  }
   filename := pattern_for options.filename
   described := `download ${options.filename ?? "any"}`
-  observation := event_observation<any>(
+  observation := event_observation<unknown>(
     options["in"] ?? the_page, { kind: "download", filename }, described
   )
   expectation(
     observation
-    predicate<any>("matched", => true)
+    predicate<unknown>("matched", => true)
     description: described
     negation: { kind: "refused", reason: REFUSED_EVENT }
-  ) as FirstEventExpectation<any>
+  ) as FirstEventExpectation<unknown>
 
 export interface PopupOptions
   readonly url?: string | RegExp
   readonly "in"?: ResourceRef<any, "page">
 
-export open_popup := (options: PopupOptions = {}): FirstEventExpectation<any> =>
+export open_popup := (options: PopupOptions = {}): FirstEventExpectation<unknown> =>
+  exact_object options, "open_popup options", {
+    fields: { url: optional(string_or_regex_value), "in": optional(page_ref_value) }
+  }
   url := url_for options.url, "open_popup URL"
   described := `open_popup ${said_url(options.url) or "any"}`
-  observation := event_observation<any> options["in"] ?? the_page, { kind: "popup", url }, described
+  observation := event_observation<unknown> options["in"] ?? the_page, { kind: "popup", url }, described
   expectation(
     observation
-    predicate<any>("matched", => true)
+    predicate<unknown>("matched", => true)
     description: described
     negation: { kind: "refused", reason: REFUSED_EVENT }
-  ) as FirstEventExpectation<any>
+  ) as FirstEventExpectation<unknown>
 
 export interface ConsoleOptions
   readonly level?: string
   readonly message?: string | RegExp
   readonly "in"?: ResourceRef<any, "page">
 
-export log_console := (options: ConsoleOptions = {}): AllEventExpectation<any[]> =>
+export log_console := (options: ConsoleOptions = {}): AllEventExpectation<readonly unknown[]> =>
+  exact_object options, "log_console options", {
+    fields: {
+      level: optional string_value
+      message: optional string_or_regex_value
+      "in": optional page_ref_value
+    }
+  }
   message := pattern_for options.message
   described := tidy `log_console ${options.level ?? ""} ${said options.message}`
-  observation := stream_observation<any[]>(
+  observation := stream_observation<readonly unknown[]>(
     options["in"] ?? the_page, { kind: "console", level: options.level, message }, described
   )
   expectation(
     observation
-    predicate<any[]>("matched", (values) => values.length > 0)
+    predicate<readonly unknown[]>("matched", (values) => values.length > 0)
     description: described
     negation: { kind: "refused", reason: REFUSED_STREAM }
-  ) as AllEventExpectation<any[]>
+  ) as AllEventExpectation<readonly unknown[]>
 
-export raise_page_error: FirstEventExpectation<any> := expectation(
-  event_observation<any> the_page, { kind: "page-error" }, "raise_page_error"
-  predicate<any>("matched", => true)
+export raise_page_error: FirstEventExpectation<unknown> := expectation(
+  event_observation<unknown> the_page, { kind: "page-error" }, "raise_page_error"
+  predicate<unknown>("matched", => true)
   description: "raise_page_error"
   negation: { kind: "refused", reason: REFUSED_EVENT }
-) as FirstEventExpectation<any>
+) as FirstEventExpectation<unknown>
 
 export type TemporalObservedExpectation<T = unknown> = ObservedExpectation<T> & {
   readonly observation: EventObservation<T> | StreamObservation<T>
 }
-export type TemporalExpectationFactory = () => TemporalObservedExpectation<any>
+type TemporalExpectation =
+  TemporalObservedExpectation<unknown> | TemporalObservedExpectation<readonly unknown[]>
+export type TemporalExpectationFactory = () => TemporalExpectation
 
 export never_expectation := (
-  input: TemporalObservedExpectation<any> | TemporalExpectationFactory
+  input: TemporalExpectation | TemporalExpectationFactory
 ): ObservedExpectation<readonly unknown[]> =>
   observed := typeof input is "function" ? input() : input
   unless observed?.expectation_kind is "observation"
@@ -747,7 +927,10 @@ computed_polarity := (matches: boolean, polarity: "positive" | "complement"): bo
  */
 export have_status := (
   expected: number, where: { readonly "in": ResourceRef<any, "response"> }
-): Expectation<unknown> =>
+): Expectation =>
+  exact_object where, "have_status options", {
+    fields: { "in": resource_ref_value("response") }, required: ["in"]
+  }
   computed_expectation(
     `have_status ${expected} in ${where["in"].label}`
     (runtime, polarity) =>
@@ -758,7 +941,10 @@ export have_status := (
 
 export have_json := (
   expected: unknown, where: { readonly "in": ResourceRef<any, "response"> }
-): Expectation<unknown> =>
+): Expectation =>
+  exact_object where, "have_json options", {
+    fields: { "in": resource_ref_value("response") }, required: ["in"]
+  }
   computed_expectation(
     `have_json in ${where["in"].label}`
     async (runtime, polarity) =>
@@ -774,7 +960,10 @@ export have_json := (
 
 export have_filename := (
   expected: string, where: { readonly "in": ResourceRef<any, "download"> }
-): Expectation<unknown> =>
+): Expectation =>
+  exact_object where, "have_filename options", {
+    fields: { "in": resource_ref_value("download") }, required: ["in"]
+  }
   computed_expectation(
     `have_filename ${JSON.stringify expected} in ${where["in"].label}`
     async (runtime, polarity) =>
@@ -815,7 +1004,20 @@ export type ScreenshotOptions = CompareOptions & {
  * picture; when a baseline may be written, when it may be replaced, and what counts as a
  * difference follow the rules the recorded text snapshots already follow.
  */
-export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expectation<unknown> =>
+export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expectation =>
+  exact_object options, "match_screenshot options", {
+    fields: {
+      "in": optional target_value
+      animations: optional one_of_values(["disabled", "allow"])
+      caret: optional one_of_values(["hide", "initial"])
+      mask: optional array_of(target_value)
+      scale: optional one_of_values(["css", "device"])
+      per_channel: optional pass_value
+      max_changed: optional pass_value
+      max_ratio: optional pass_value
+    }
+    at_most_one_of: [["max_changed", "max_ratio"]]
+  }
   validate_compare_options options
   selected := options["in"]
   masks := Object.freeze [...(options.mask ?? [])]

@@ -1,0 +1,8 @@
+{
+  "schema": 9,
+  "browser": {
+    "browser_schema": 1,
+    "result": {}
+  },
+  "production_writer": "deferred-to-g6-phase-c"
+}

@@ -1,6 +1,8 @@
 import {
   BROWSER_DRIVER_CONTRACT_VERSION, type BrowserDriver, type BrowserRunConfiguration,
 } from "./browser-driver.civet"
+import { boolean_value, exact_object, one_of_values, optional } from "./browser-options.civet"
+import { is_playwright_driver } from "./browser-playwright-token.civet"
 
 export interface BrowserDriverRegistration
   readonly driver: BrowserDriver<any>
@@ -64,6 +66,22 @@ snapshot_value := (value: unknown, seen: WeakMap<object, unknown>): unknown =>
 snapshot_configuration := (configuration: BrowserRunConfiguration): BrowserRunConfiguration =>
   snapshot_value(configuration, new WeakMap) as BrowserRunConfiguration
 
+/** Pure base + CLI normalization. The returned identity is the only effective run snapshot. */
+export normalize_browser_configuration := (
+  base: BrowserRunConfiguration, override: Partial<BrowserRunConfiguration>
+): BrowserRunConfiguration =>
+  draft: Record<PropertyKey, unknown> := Object.create Object.getPrototypeOf base
+  for source of [base, override]
+    for key of Reflect.ownKeys source
+      descriptor := Object.getOwnPropertyDescriptor(source, key)!
+      Object.defineProperty draft, key, {
+        value: Reflect.get(source, key)
+        enumerable: descriptor.enumerable
+        writable: true
+        configurable: true
+      }
+  snapshot_configuration draft
+
 /**
  * What the run says about the browser, over what a setup module said.
  *
@@ -72,14 +90,34 @@ snapshot_configuration := (configuration: BrowserRunConfiguration): BrowserRunCo
  * ignored them left the flags doing nothing at all.
  */
 overrides: Partial<BrowserRunConfiguration> .= {}
+override_generation: object .= {}
+effective_registrations := new WeakMap<BrowserDriverRegistration, {
+  readonly generation: object
+  readonly registration: BrowserDriverRegistration
+}>()
 
 export set_browser_overrides := (values: Partial<BrowserRunConfiguration>): void =>
-  overrides = { ...values }
+  exact_object values, "browser CLI overrides", {
+    fields: {
+      browser: optional one_of_values(["chromium", "firefox", "webkit"])
+      headless: optional boolean_value
+    }
+  }
+  overrides = normalize_browser_configuration({}, values) as Partial<BrowserRunConfiguration>
+  override_generation = {}
   return
 
 overridden := (registration: BrowserDriverRegistration): BrowserDriverRegistration =>
   return registration unless Object.keys(overrides).length
-  { ...registration, configuration: Object.freeze { ...registration.configuration, ...overrides } }
+  unless is_playwright_driver registration.driver
+    throw new Error `browser driver ${JSON.stringify registration.driver.name} does not support browser CLI overrides`
+  known := effective_registrations.get registration
+  return known.registration if known?.generation is override_generation
+  configuration := normalize_browser_configuration registration.configuration, overrides
+  registration.driver.validate_configuration configuration
+  effective := Object.freeze { ...registration, configuration }
+  effective_registrations.set registration, { generation: override_generation, registration: effective }
+  effective
 
 export register_browser_driver := <Configuration extends BrowserRunConfiguration>(
   driver: BrowserDriver<Configuration>, configuration: Configuration

@@ -1,0 +1,121 @@
+import { createHash } from "node:crypto"
+import { posix } from "node:path"
+
+/** Phase A contract only: runner allocation, artifact paths, and sink reservation are deferred. */
+export ARTIFACT_IDENTITY_ENCODING_VERSION := 1 as const
+
+LOGICAL_CASE_IDENTITY: unique symbol := Symbol "civetan.logical-case-identity"
+EXECUTION_ATTEMPT_IDENTITY: unique symbol := Symbol "civetan.execution-attempt-identity"
+
+export type LogicalCaseIdentity = string & {
+  readonly [LOGICAL_CASE_IDENTITY]: "logical-case"
+}
+export type ExecutionAttemptIdentity = string & {
+  readonly [EXECUTION_ATTEMPT_IDENTITY]: "execution-attempt"
+}
+
+export interface LogicalCaseIdentityInput
+  /** POSIX path relative to the repository root. */
+  readonly declaration_path: string
+  /** Ordinals assigned in the declaration tree before selection/sharding. */
+  readonly structural_ordinals: readonly number[]
+  /** Enumeration slot within that declaration. */
+  readonly case_ordinal: number
+
+export interface ExecutionAttemptIdentityInput
+  /** Runner-owned invocation identity, not a label, URL, credential, or physical path. */
+  readonly run_instance: string
+  readonly logical_case: LogicalCaseIdentity
+  /** Reserved monotonically before the attempt starts. */
+  readonly attempt_ordinal: number
+
+export interface BaselineArtifactIdentity
+  readonly logical_case: LogicalCaseIdentity
+
+export interface ProducedArtifactIdentity
+  readonly logical_case: LogicalCaseIdentity
+  readonly execution_attempt: ExecutionAttemptIdentity
+
+ordinal := (value: unknown, label: string): number =>
+  unless typeof value is "number" and Number.isSafeInteger(value) and value >= 0
+    throw new Error `${label} needs a non-negative safe integer`
+  value
+
+exact_input := (value: unknown, label: string, keys: readonly string[]): void =>
+  unless value and typeof value is "object" and not Array.isArray value and
+      (Object.getPrototypeOf(value) is Object.prototype or Object.getPrototypeOf(value) is null)
+    throw new Error `${label} needs a plain object`
+  for key of Reflect.ownKeys value
+    throw new Error `${label} has unknown field ${String key}` unless
+      typeof key is "string" and keys.includes key
+
+normalize_declaration_path := (value: unknown): string =>
+  unless typeof value is "string" and value.length
+    throw new Error "declaration_path needs a repository-relative POSIX path"
+  if value.includes("\\") or value.includes("\0") or posix.isAbsolute(value) or
+      /^[A-Za-z]:/.test value
+    throw new Error "declaration_path needs a repository-relative POSIX path"
+  normalized := posix.normalize value
+  if normalized is "." or normalized is ".." or normalized.startsWith "../"
+    throw new Error "declaration_path escapes the repository root"
+  normalized.replace /^\.\//, ""
+
+digest := (tuple: readonly unknown[]): string =>
+  createHash("sha256").update(JSON.stringify(tuple), "utf8").digest "base64url"
+
+export logical_case_identity := (input: LogicalCaseIdentityInput): LogicalCaseIdentity =>
+  exact_input input, "logical case identity", [
+    "declaration_path", "structural_ordinals", "case_ordinal"
+  ]
+  path := normalize_declaration_path input.declaration_path
+  unless Array.isArray input.structural_ordinals
+    throw new Error "structural_ordinals needs an array"
+  ordinals := input.structural_ordinals.map (value, index) =>
+    ordinal value, `structural_ordinals[${index}]`
+  slot := ordinal input.case_ordinal, "case_ordinal"
+  tuple := ["civetan.browser.logical-case", 1, path, ordinals, slot]
+  `lcid1_${digest tuple}` as LogicalCaseIdentity
+
+logical_token := (value: unknown): LogicalCaseIdentity =>
+  unless typeof value is "string" and /^lcid1_[A-Za-z0-9_-]{43}$/.test value
+    throw new Error "logical_case needs a version-1 logical case identity"
+  value as LogicalCaseIdentity
+
+execution_token := (value: unknown): ExecutionAttemptIdentity =>
+  unless typeof value is "string" and /^eaid1_[A-Za-z0-9_-]{43}$/.test value
+    throw new Error "execution_attempt needs a version-1 execution attempt identity"
+  value as ExecutionAttemptIdentity
+
+export execution_attempt_identity := (
+  input: ExecutionAttemptIdentityInput
+): ExecutionAttemptIdentity =>
+  exact_input input, "execution attempt identity", [
+    "run_instance", "logical_case", "attempt_ordinal"
+  ]
+  unless typeof input.run_instance is "string" and
+      /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test input.run_instance
+    throw new Error "run_instance needs a runner-owned opaque identifier"
+  logical := logical_token input.logical_case
+  attempt := ordinal input.attempt_ordinal, "attempt_ordinal"
+  tuple := ["civetan.browser.execution-attempt", 1, input.run_instance, logical, attempt]
+  `eaid1_${digest tuple}` as ExecutionAttemptIdentity
+
+export baseline_artifact_identity := (
+  logical_case: LogicalCaseIdentity
+): BaselineArtifactIdentity => Object.freeze {
+  logical_case: logical_token logical_case
+}
+
+export produced_artifact_identity := (
+  logical_case: LogicalCaseIdentity, execution_attempt: ExecutionAttemptIdentity
+): ProducedArtifactIdentity => Object.freeze {
+  logical_case: logical_token logical_case
+  execution_attempt: execution_token execution_attempt
+}
+
+# A label is an existing display projection. This function only removes userinfo from every
+# ordinary URL authority already present; it never appends query, header, or body material.
+export redact_browser_label := (label: string): string =>
+  unless typeof label is "string"
+    throw new Error "browser label needs a string"
+  label.replace /([A-Za-z][A-Za-z0-9+.-]*:\/\/)([^\s/?#<>"'`]*@)/g, "$1"

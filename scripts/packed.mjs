@@ -154,37 +154,12 @@ try {
   asked("browser globals install the collision-free surface", () =>
     run(civetan, ["spec"], { cwd: consumer }).includes("1 passed") || "it did not pass")
 
-  // Exercise the installed CLI's private bridge, not a source import or a registry helper.
-  // The probe driver is registered by setup after the CLI's default Playwright driver, so
-  // start_run receives exactly the configuration selected for the case. It stops there: this
-  // check is about CLI selection, not a fourth browser-engine run inside the package test.
-  put("setup.mjs",
-    'import { writeFileSync } from "node:fs"\n'
-    + 'import { register_browser_driver } from "civetan-dance/browser"\n'
-    + 'const registration = register_browser_driver({\n'
-    + '  contract_version: 5, name: "packed CLI browser flag probe",\n'
-    + '  validate_configuration() {},\n'
-    + '  async start_run(configuration) {\n'
-    + '    writeFileSync(new URL("browser-flags.json", import.meta.url), JSON.stringify(configuration))\n'
-    + '    throw new Error("browser flag probe complete")\n'
-    + '  },\n'
-    + '}, { browser: "chromium", headless: true })\n'
-    + 'export default () => () => registration.cancel()\n')
-  put("civetconfig.json",
-    '{ "parseOptions": { "coffeeComment": true, "operators": ["should", "should_not"] } }\n')
-  put("spec/a.spec.civet",
-    'import { describe, subject, should } from "civetan-dance"\n'
-    + 'import { browse, raise_page_error } from "civetan-dance/browser"\n\n'
-    + 'describe "browser flags", ->\n  it := subject -> browse().does()\n'
-    + '  it should raise_page_error\n')
-  asked("the packed CLI applies --browser and --headed through its private override bridge", () => {
-    try {
-      run(civetan, ["spec", "-j", "1", "--setup", "setup.mjs",
-        "--browser", "firefox", "--headed"], { cwd: consumer })
-    } catch {}
-    const selected = JSON.parse(readFileSync(join(consumer, "browser-flags.json"), "utf8"))
-    return selected.browser === "firefox" && selected.headless === false
-      || `received ${JSON.stringify(selected)}`
+  asked("packed registration rejects an arbitrary structural backend", () => {
+    const message = node(consumer,
+      'const { register_browser_driver } = await import("civetan-dance/browser")\n'
+      + 'try { register_browser_driver({ contract_version: 5 }) }\n'
+      + 'catch (error) { console.log(error.message) }')
+    return message.includes("factory-created Playwright driver") || message
   })
 
   console.log("\n  types")
@@ -230,12 +205,12 @@ try {
   put("browser.ts",
     'import { browse, create_playwright_driver, page_ref, request_ref, raw_playwright_action,\n'
     + '  register_browser_driver, visitor_context, websocket_ref, worker_ref,\n'
-    + '  type BrowserDriver, type BrowserDriverRegistrationHandle, type DownloadRef,\n'
+    + '  type BrowserDriverRegistrationHandle, type ContextRef, type DownloadRef,\n'
     + '  type FrameRef, type PageRef, type PlaywrightConfiguration, type RawActionBody,\n'
     + '  type RawBrowserRuntime, type RawExpectationBody, type RequestRef, type ResourceRef,\n'
     + '  type ResponseRef, type WebSocketRef, type WorkerRef } from "civetan-dance/browser"\n'
-    + 'import type { Page, Request, WebSocket, Worker } from "playwright"\n'
-    + 'const visitor = browse()\nvisitor_context(visitor)\nbutton("Save")\n'
+    + 'import type { Browser, BrowserContext, Page, Request, WebSocket, Worker } from "playwright"\n'
+    + 'const visitor = browse()\nconst context: ContextRef = visitor_context(visitor)\nbutton("Save")\n'
     + '// @ts-expect-error Visitor does not expose its execution plan\nvisitor.plan\n'
     + 'const page: PageRef = page_ref("typed page")\n'
     + 'const request: RequestRef = request_ref("typed request")\n'
@@ -245,18 +220,21 @@ try {
     + 'declare const nativeRequest: Request; declare const nativeSocket: WebSocket\n'
     + 'declare const nativeWorker: Worker\n'
     + 'const action: RawActionBody = (runtime: RawBrowserRuntime) => {\n'
+    + '  const browser: Browser = runtime.browser; const primaryContext: BrowserContext = runtime.context\n'
+    + '  const primaryPage: Page = runtime.page\n'
     + '  runtime.bind(request, nativeRequest); runtime.bind(socket, nativeSocket)\n'
     + '  runtime.bind(worker, nativeWorker)\n'
     + '  const native: Page = runtime.get(page); const readRequest: Request = runtime.get(request)\n'
     + '  const readSocket: WebSocket = runtime.get(socket); const readWorker: Worker = runtime.get(worker)\n'
+    + '  void browser; void primaryContext; void primaryPage\n'
     + '  void native; void readRequest; void readSocket; void readWorker\n}\n'
     + 'raw_playwright_action("read typed refs", action, { outputs: [page, request, socket, worker] })\n'
     + 'const expectation: RawExpectationBody = async (_runtime, polarity) => ({ pass: polarity === "positive" })\n'
     + 'void expectation\n'
-    + 'const driver: BrowserDriver<PlaywrightConfiguration> = create_playwright_driver()\n'
+    + 'const driver: ReturnType<typeof create_playwright_driver> = create_playwright_driver()\n'
     + 'const handle: BrowserDriverRegistrationHandle = register_browser_driver(driver, {})\n'
     + 'handle.cancel()\n'
-    + 'void generic\n'
+    + 'void generic; void context\n'
     + 'declare const frame: FrameRef; declare const response: ResponseRef; declare const download: DownloadRef\n'
     + 'void frame; void response; void download\n')
   asked("the declarations and the globals entry typecheck", () => {
@@ -286,7 +264,7 @@ try {
     return (!missing.length && !extra.length) || `missing ${missing} / extra ${extra}`
   })
   const BROWSER_TYPES = [
-    "Action", "BrowserDriver", "BrowserDriverRegistrationHandle", "BrowserName", "DownloadRef",
+    "Action", "BrowserDriverRegistrationHandle", "BrowserName", "ContextRef", "DownloadRef",
     "Expectation", "FrameRef", "PageRef", "PlaywrightConfiguration", "RawActionBody",
     "RawBrowserRuntime", "RawExpectationBody", "RequestRef", "ResourceRef", "ResponseRef",
     "Scenario", "ScreenshotOptions", "Target", "Visitor", "WebSocketRef", "WorkerRef",

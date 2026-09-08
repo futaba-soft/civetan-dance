@@ -1,4 +1,4 @@
-import { register_browser_driver } from "civetan-dance/browser"
+import { register_browser_driver } from "../../dist/browser-registry.js"
 import { create_fake_browser_driver } from "../../dist/browser-fake.js"
 import { identify_browser_resource } from "../../dist/browser-driver.js"
 
