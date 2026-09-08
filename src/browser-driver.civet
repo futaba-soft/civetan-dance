@@ -14,7 +14,8 @@ import type {
   OperationBudget, RunScope as ExecutionRunScope, SharedAllocation,
 } from "./execution.civet"
 import {
-  await_owned_allocation, create_shared_allocation,
+  await_owned_allocation, create_shared_allocation, register_transferred_owner,
+  start_owned_resource_cleanup,
 } from "./execution.civet"
 import { recording_for } from "./snapshot.civet"
 
@@ -86,7 +87,9 @@ export acquire_browser_run := async <Configuration extends BrowserRunConfigurati
       (=> driver.start_run configuration, scope, run_budget), (async (run) => await run.close())
     by_configuration.set configuration, allocation
     try
-      scope.defer (=> allocation!.close()), label: `close ${driver.name} browser run allocation`
+      scope.defer_owned (=> start_owned_resource_cleanup(=> allocation!.close())),
+        label: `close ${driver.name} browser run allocation`
+        resource_id: `${driver.name} browser run allocation`
     catch registration_error
       try
         await allocation.close()
@@ -179,9 +182,31 @@ export browser_capture_matches := (
   not popup.url or matches_url(
     popup.url, String(driver_member(value, "url")), base_url, "capture popup URL")
 
+/** Classify popup-ness from measured opener topology, never from an event name or URL. */
+export browser_popup_candidate_matches := (candidate: unknown, owner: unknown): boolean =>
+  opener := driver_member candidate, "opener"
+  return false unless opener
+  return true if opener is owner
+  driver_member(opener, "context") is owner
+
 export interface ResolvedTarget
   readonly target: Target
   readonly native: unknown
+  readonly owner: ResolvedTargetOwner
+
+export interface ResolvedTargetOwner
+  readonly page_tree: object
+  readonly frame: object
+  readonly generation: object
+  live(): boolean
+
+export assert_screenshot_mask_owner := (
+  subject: ResolvedTargetOwner, mask: ResolvedTargetOwner
+): void =>
+  unless subject.live() and mask.live() and subject.page_tree is mask.page_tree and
+      subject.generation is mask.generation
+    throw new BrowserDriverDiagnostic "browser-mask-owner-mismatch",
+      "screenshot mask must belong to the subject's live page generation"
 
 export interface DriverAssertionResult
   readonly pass: boolean
@@ -497,8 +522,11 @@ export interface ResourceRegistry
   /** Read the same monotonic clock used by bound_at. */
   now(): number
   has(ref: ResourceRef<unknown>): boolean
-  on_bind<T>(ref: ResourceRef<T>, listener: (binding: BindingInfo<T>) => void): CleanupRegistration
+  on_bind<T>(ref: ResourceRef<T>, listener: (binding: BindingInfo<T>) => void): CancellationRegistration
   activate_bindings(): void
+
+export interface CancellationRegistration
+  cancel(): void
 
 export interface BindingInfo<T>
   readonly value: T
@@ -636,7 +664,7 @@ export create_resource_registry := (
   has := (ref: ResourceRef<unknown>): boolean =>
     ensure_active "inspect a resource"
     values.has resolve_id(ref)
-  on_bind := <T>(ref: ResourceRef<T>, listener: (binding: BindingInfo<T>) => void): CleanupRegistration =>
+  on_bind := <T>(ref: ResourceRef<T>, listener: (binding: BindingInfo<T>) => void): CancellationRegistration =>
     ensure_active "observe a resource binding"
     id := resolve_id ref
     # Not `active`: that one says whether the registry is still open, and this one says
@@ -698,7 +726,7 @@ export allocate_browser_attempt := async (
   outcome: "passed" | "failed" .= "failed"
   attempt.defer (async =>
     reason := attempt.deadline.signal.aborted ? "timed-out" as const : outcome
-    collected := await driver.collect_artifacts reason
+    collected := await register_transferred_owner(=> driver.collect_artifacts reason)
     attachments.push ...collected.attachments
     return
   ), label: "collect browser attempt artifacts"

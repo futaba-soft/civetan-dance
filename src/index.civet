@@ -853,6 +853,10 @@ run_body := (options: RunOptions): Promise<Summary> =>
   timed_out .= false
   failures: CaseRef[] := []
   began := performance.now()
+  run_can_continue := (): boolean => not timed_out and run_scope.decision.safe_to_continue
+  run_can_finalize := (): boolean => run_scope.decision.safe_to_finalize
+  run_gate := (gate: keyof typeof run_scope.decision): boolean =>
+    not timed_out and run_scope.decision[gate]
 
   caught := options.captured
   # Emitted next to the case that produced it, so the two are never far apart
@@ -860,7 +864,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
     return unless caught?.length
     # Work that timed out is still running. Attributing its output to whichever case
     # happens to be next would be a lie, so it goes no further than here
-    if timed_out
+    if not run_can_continue()
       caught.length = 0
       return
     for stream of ["stdout", "stderr"] as const
@@ -1025,7 +1029,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
           continue
 
         # Skip later cases because timed-out work still shares this process.
-        if timed_out
+        if not run_gate "next_case"
           totals.skipped++
           emit { ...base, status: "skipped", duration: 0 }
           continue
@@ -1158,14 +1162,15 @@ run_body := (options: RunOptions): Promise<Summary> =>
               finally
                 # Abort first so managed operations can stop, then close any attempt still alive.
                 await stop_execution()
-              for fn of af
-                try
-                  await deadline Promise.resolve(fn()), cleanup_limit, "after"
-                catch e
-                  fail "cleanup", e
-                  timed_out = true if e instanceof TimeoutError
-                finally
-                  await settle "cleanup"
+              if run_gate "hook"
+                for fn of af
+                  try
+                    await deadline Promise.resolve(fn()), cleanup_limit, "after"
+                  catch e
+                    fail "cleanup", e
+                    timed_out = true if e instanceof TimeoutError
+                  finally
+                    await settle "cleanup"
               // The tool's cleanup wraps the user's: spies stay until every after has run.
               for e of restore_spies()
                 fail "cleanup", e
@@ -1243,7 +1248,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
             ? { retry, status: final.status, duration: final.duration, failure: final.failure }
             : { retry, status: final.status, duration: final.duration }
           records.push record
-          break if final.status is "passed" or timed_out or left_running
+          break if final.status is "passed" or not run_gate("retry") or left_running
         result .= final as CaseEvent
         if records.length > 1
           duration := records.reduce ((sum, record) => sum + record.duration), 0
@@ -1258,6 +1263,9 @@ run_body := (options: RunOptions): Promise<Summary> =>
         emit result
         # Attribute output from every attempt to the owning spec.
         spill where_from
+    # after_all is the suite's unwind path. Even a poisoned run may have resources partly
+    # acquired by before_all, so attempt that unwind under its cleanup limit. Poison remains
+    # latched, and suite_hooks reports any cleanup failure without resuming normal work.
     if active
       all_after := g.file ? [...g.after_all, ...root.after_all] : g.after_all
       await suite_hooks "after_all", all_after, scope, trail, owner, depth, cleanup_limit
@@ -1291,6 +1299,8 @@ run_body := (options: RunOptions): Promise<Summary> =>
   catch error
     totals.runtime_errors++
     emit { type: "runtime-error", phase: "close", message: describe_error error }
+  poisoned := not run_can_finalize()
+  timed_out = true if poisoned
   # The spec files this run reached, so a snapshot file no case opened can be recognised.
   ran: string[] := []
   for c of root.children
@@ -1298,7 +1308,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
   # Do not write snapshots while timed-out work may still mutate values.
   nothing := { written: 0, obsolete: [] as string[], dropped: [] as string[],
                conflicts: [] as string[] }
-  snaps := timed_out ? nothing : flush_snapshots(ran)
+  snaps := run_gate("snapshot_flush") ? flush_snapshots(ran) : nothing
   emit { type: "note", level: "info", text: "Snapshots updated" } if snaps.written
   if snaps.dropped.length
     emit { type: "note", level: "info", text:
@@ -1307,8 +1317,9 @@ run_body := (options: RunOptions): Promise<Summary> =>
     emit { type: "note", level: "warn", text:
       `${snaps.obsolete.length} snapshots are no longer used (-u tidies them up)` }
   # Whatever else the run records follows the same rules; nothing answers when nothing owns any.
-  swept := timed_out or not whole_run ? { obsolete: 0, dropped: 0 }
-    : sweep ran, !!options.update_snapshots
+  swept := run_gate("baseline_sweep") and whole_run
+    ? sweep(ran, !!options.update_snapshots)
+    : { obsolete: 0, dropped: 0 }
   if swept.dropped
     emit { type: "note", level: "info", text:
       `${swept.dropped} screenshot baselines are no longer used and were removed` }
@@ -1320,12 +1331,15 @@ run_body := (options: RunOptions): Promise<Summary> =>
       `${snaps.conflicts.length} files changed while this run was reading them, so what it`
       + ` recorded was not written: ${snaps.conflicts.join ", "}` }
   # Every note comes before run-end, so a consumer can stop reading there
-  if timed_out
+  if poisoned
+    emit { type: "note", level: "warn", text: "Owned work could not be confirmed stopped in time."
+      + " The run remains poisoned; later cases, snapshots, baselines, and normal finalization were skipped" }
+  else if timed_out
     emit { type: "note", level: "warn", text: "Work that timed out has not been stopped."
       + " Nothing after it ran, its snapshots were not written,"
       + " and anything the stray work prints is dropped" }
   # Close the module runtime before run-end, using the cleanup limit.
-  if options.finalize
+  if options.finalize and run_scope.decision.normal_finalizer
     try
       await deadline Promise.resolve(options.finalize()), cleanup_limit, "close"
     catch error

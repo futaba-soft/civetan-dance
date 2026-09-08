@@ -33,6 +33,32 @@ run_actions := async (limit_ms: number, actions: any[]) ->
   { prepared: (completion.outcome as any).value, transcript: fake.transcript, elapsed }
 
 describe "wait", ->
+  context "when a polling pause would wake at the owned deadline", ->
+    it := subject async ->
+      now .= 0
+      timers: { callback: () -> void, cancelled: boolean }[] := []
+      clock := {
+        now: -> now
+        schedule: (callback: () -> void, _delay: number) ->
+          handle := { callback, cancelled: false }
+          timers.push handle
+          handle
+        cancel: (handle: any) -> handle.cancelled = true; return
+      }
+      deadline := create_deadline 5, undefined, clock
+      outcome := pause_before_retry(deadline, 5, clock).then(
+        -> "resolved"
+        -> "rejected"
+      )
+      count_before_boundary := timers.length
+      now = 5
+      timers.0.callback()
+      { count_before_boundary, outcome: await outcome }
+
+    it "uses only the deadline alarm and cannot commit a wake-up value", (out: any) ->
+      out.count_before_boundary should eq 1
+      out.outcome should eq "rejected"
+
   context "when the host timer fires before the measuring clock reaches the duration", ->
     it := subject async ->
       now .= 0

@@ -39,13 +39,219 @@ export interface Deadline
   remaining_ms(): number | undefined
   budget(local_limit_ms?: number): OperationBudget
   expired(): boolean
+  /** Read the same clock which owns this deadline. */
+  now(): number
+
+export interface OwnedCall<T>
+  readonly answer: Promise<T>
+  readonly stopped: Promise<void>
+  request_stop(reason: "deadline" | "abort"): void
+
+/** Adapt work whose Promise settlement is itself proof that all of that work stopped. */
+export start_owned_call := <T>(operation: () => Awaitable<T>): OwnedCall<T> =>
+  answer := Promise.resolve().then operation
+  stopped := answer.then((-> return), (-> return))
+  Object.freeze { answer, stopped, request_stop: (_reason: "deadline" | "abort") -> return }
+
+/** Adapt resource cleanup conservatively: rejection is not evidence that the resource stopped. */
+export start_owned_resource_cleanup := (operation: () => Awaitable<void>): OwnedCall<void> =>
+  answer := Promise.resolve().then operation
+  stopped := new Promise<void> (resolve) =>
+    answer.then((-> resolve()), (-> return))
+    return
+  Object.freeze { answer, stopped, request_stop: (_reason: "deadline" | "abort") -> return }
+
+/** Mark setup/cleanup work whose lifetime is transferred to an enclosing ownership scope. */
+export register_transferred_owner := <T>(operation: () => Awaitable<T>): Awaitable<T> =>
+  operation()
+
+export type StopRequestObservation =
+  | Readonly<{ kind: "not_requested" }>
+  | Readonly<{ kind: "requested", requested_at: number }>
+  | Readonly<{ kind: "request_failed", requested_at: number, error: unknown }>
+
+export type StoppedOwnership = Readonly<{
+  kind: "stopped_confirmed"
+  stopped_at: number
+  stop_request: StopRequestObservation
+}>
+
+export type PendingOwnership = Readonly<{
+  kind: "underlying_work_pending"
+  observed_until: number
+  stop_request: StopRequestObservation
+}>
+
+export type PostBoundaryAnswer<T> =
+  | Readonly<{ kind: "value", value: T, observed_at: number }>
+  | Readonly<{ kind: "error", error: unknown, observed_at: number }>
+
+export type OwnedAwaitResult<T> = Readonly<{
+  verdict: Readonly<{ kind: "value", value: T, observed_at: number }>
+  ownership: StoppedOwnership
+  readonly post_boundary_answer?: never
+}> | Readonly<{
+  verdict:
+    | Readonly<{ kind: "error", error: unknown, observed_at: number }>
+    | Readonly<{ kind: "timeout", deadline_at: number }>
+    | Readonly<{ kind: "aborted", reason: unknown, observed_at: number }>
+  ownership: StoppedOwnership | PendingOwnership
+  /** A settled answer retained as evidence only; it never replaces timeout/abort. */
+  readonly post_boundary_answer?: PostBoundaryAnswer<T>
+}>
+
+const OWNED_STOP_GRACE_MS = 25
+
+/** @internal The sole consumer of an owned asynchronous call. */
+export await_owned_call := async <T>(
+  deadline: Deadline, start: () => OwnedCall<T>
+): Promise<OwnedAwaitResult<T>> =>
+  now := (): number => deadline.now()
+  stop_request: StopRequestObservation .= Object.freeze { kind: "not_requested" as const }
+  observed_answer: PostBoundaryAnswer<T> | undefined .= undefined
+  finish := (
+    verdict: any, stopped_at?: number, observed_until = now(),
+    post_boundary_answer?: PostBoundaryAnswer<T>
+  ): OwnedAwaitResult<T> =>
+    ownership := stopped_at is undefined
+      ? Object.freeze {
+          kind: "underlying_work_pending" as const, observed_until, stop_request
+        }
+      : Object.freeze {
+          kind: "stopped_confirmed" as const, stopped_at, stop_request
+        }
+    Object.freeze {
+      verdict, ownership, ...(post_boundary_answer ? { post_boundary_answer } : {})
+    } as OwnedAwaitResult<T>
+  boundary_verdict := () =>
+    if deadline.expired() or is_execution_deadline_reached deadline.signal.reason
+      return Object.freeze {
+        kind: "timeout" as const, deadline_at: deadline.deadline_at ?? now()
+      }
+    Object.freeze {
+      kind: "aborted" as const, reason: deadline.signal.reason, observed_at: now()
+    }
+
+  if deadline.expired() or deadline.signal.aborted
+    return finish boundary_verdict(), now()
+
+  call := start()
+  answer := call.answer.then(
+    (value) => observed_answer = Object.freeze {
+      kind: "value" as const, value, observed_at: now()
+    }
+    (error) => observed_answer = Object.freeze {
+      kind: "error" as const, error, observed_at: now()
+    }
+  )
+  stopped := call.stopped.then(
+    -> ({ kind: "stopped" as const, stopped_at: now() })
+    (error) => ({ kind: "stop_error" as const, error, observed_at: now() })
+  )
+  abort_listener: (() => void) | undefined .= undefined
+  boundary := new Promise<{ kind: "boundary" }> (resolve) =>
+    abort_listener = -> resolve { kind: "boundary" }; return
+    if deadline.signal.aborted
+      resolve { kind: "boundary" }
+    else
+      deadline.signal.addEventListener "abort", abort_listener!, once: true
+    return
+
+  request_stop := (reason: "deadline" | "abort"): void =>
+    requested_at := now()
+    try
+      call.request_stop reason
+      stop_request = Object.freeze { kind: "requested" as const, requested_at }
+    catch error
+      stop_request = Object.freeze { kind: "request_failed" as const, requested_at, error }
+    return
+
+  observe_after_boundary := async (): Promise<Awaited<typeof stopped> | undefined> =>
+    let timer: ReturnType<typeof setTimeout>
+    observed := await Promise.race [
+      stopped.finally => clearTimeout timer
+      new Promise<undefined> (resolve) =>
+        timer = setTimeout((-> resolve undefined), OWNED_STOP_GRACE_MS)
+    ]
+    observed
+
+  try
+    first := await Promise.race [answer, boundary]
+    if first.kind is "boundary" or first.observed_at >= (deadline.deadline_at ?? Infinity) or
+        deadline.expired() or deadline.signal.aborted
+      verdict := boundary_verdict()
+      request_stop verdict.kind is "timeout" ? "deadline" : "abort"
+      stop := await observe_after_boundary()
+      return finish verdict, stop?.kind is "stopped" ? stop.stopped_at : undefined,
+        undefined, observed_answer
+
+    verdict: OwnedAwaitResult<T>["verdict"] .= first.kind is "value"
+      ? Object.freeze { kind: "value" as const, value: first.value, observed_at: first.observed_at }
+      : Object.freeze { kind: "error" as const, error: first.error, observed_at: first.observed_at }
+    stop_or_boundary := await Promise.race [stopped, boundary]
+    if stop_or_boundary.kind is "stopped" and
+        stop_or_boundary.stopped_at < (deadline.deadline_at ?? Infinity) and
+        not deadline.expired() and not deadline.signal.aborted
+      return finish verdict, stop_or_boundary.stopped_at
+    if verdict.kind is "error" and stop_or_boundary.kind is "stop_error"
+      return finish verdict
+
+    # Value without pre-deadline stop is never success. An already latched error stays error.
+    boundary_outcome := boundary_verdict()
+    verdict = boundary_outcome if verdict.kind is "value"
+    request_stop boundary_outcome.kind is "timeout" ? "deadline" : "abort"
+    stop := stop_or_boundary.kind is "stopped"
+      ? stop_or_boundary
+      : await observe_after_boundary()
+    finish verdict, stop?.kind is "stopped" ? stop.stopped_at : undefined,
+      undefined, observed_answer
+  finally
+    deadline.signal.removeEventListener "abort", abort_listener! if abort_listener
 
 export interface CleanupMetadata
   readonly label: string
   readonly source?: Src
+  readonly owner?: "none"
 
-export interface CleanupRegistration
+export interface OwnedCleanupMetadata
+  readonly label: string
+  readonly source?: Src
+  readonly resource_id: string
+
+export type CleanupOwnerRegistration =
+  | Readonly<{ owner: "none", cleanup_id: string }>
+  | Readonly<{ owner: "live_resource", cleanup_id: string, resource_id: string }>
+
+export type CleanupCompletion =
+  | Readonly<{ kind: "completed" }>
+  | Readonly<{ kind: "failed", error: unknown }>
+
+export type CleanupOwnership =
+  | Readonly<{ owns_live_resource: false }>
+  | Readonly<{
+      owns_live_resource: true
+      stop:
+        | Readonly<{ kind: "stopped_confirmed", stopped_at: number,
+            stop_request: StopRequestObservation }>
+        | Readonly<{ kind: "underlying_work_pending", observed_until: number,
+            stop_request: StopRequestObservation }>
+    }>
+
+export type CleanupResult = Readonly<{
+  cleanup_id: string
+  completion: CleanupCompletion
+  ownership: CleanupOwnership
+}>
+
+export type CleanupSafetyClass = "no_live_owner" | "owned_stopped" | "owned_stop_unconfirmed"
+
+export classify_cleanup_result := (result: CleanupResult): CleanupSafetyClass =>
+  return "no_live_owner" unless result.ownership.owns_live_resource
+  result.ownership.stop.kind is "stopped_confirmed" ? "owned_stopped" : "owned_stop_unconfirmed"
+
+export type CleanupRegistration = CleanupOwnerRegistration & {
   cancel(): void
+}
 
 export interface CleanupFailure
   readonly label: string
@@ -61,51 +267,144 @@ export class CleanupTimeoutError extends Error
 export interface CleanupScope
   readonly id: symbol
   defer(cleanup: Cleanup, metadata: CleanupMetadata): CleanupRegistration
+  defer_owned(cleanup: () => OwnedCall<void>, metadata: OwnedCleanupMetadata): CleanupRegistration
   close(): Promise<CleanupFailure[]>
+  readonly results: readonly CleanupResult[]
+  readonly cleanup_results: readonly CleanupResult[]
 
 interface CleanupEntry
-  cleanup: Cleanup
-  metadata: CleanupMetadata
+  cleanup?: Cleanup
+  owned_cleanup?: () => OwnedCall<void>
+  metadata: CleanupMetadata | OwnedCleanupMetadata
+  registration: CleanupOwnerRegistration
   active: boolean
 
+type CleanupResultObserver = (
+  result: CleanupResult, stopped: Promise<void> | undefined, registration: CleanupOwnerRegistration
+) => void
+
 /** @internal Construct an independent LIFO cleanup registry. */
-export create_cleanup_scope := (entry_limit_ms?: number): CleanupScope =>
+export create_cleanup_scope := (
+  entry_limit_ms?: number, observe_result?: CleanupResultObserver
+): CleanupScope =>
   id := Symbol "civetan.cleanup-scope"
   entries: CleanupEntry[] := []
   closing: Promise<CleanupFailure[]> | undefined .= undefined
+  results: CleanupResult[] := []
+  next_cleanup_id .= 0
   defer := (cleanup: Cleanup, metadata: CleanupMetadata): CleanupRegistration =>
     throw new Error `cleanup scope is already closed; cannot defer ${metadata.label}` if closing
-    entry: CleanupEntry := { cleanup, metadata, active: true }
+    registration := Object.freeze {
+      owner: "none" as const, cleanup_id: `cleanup-${++next_cleanup_id}`
+    }
+    entry: CleanupEntry := { cleanup, metadata, registration, active: true }
     entries.push entry
     cancel := (): void =>
       entry.active = false
       return
-    { cancel }
+    Object.freeze { ...registration, cancel }
+  defer_owned := (
+    owned_cleanup: () => OwnedCall<void>, metadata: OwnedCleanupMetadata
+  ): CleanupRegistration =>
+    throw new Error `cleanup scope is already closed; cannot defer ${metadata.label}` if closing
+    unless metadata.resource_id.trim()
+      throw new Error "owned cleanup needs a resource_id"
+    registration := Object.freeze {
+      owner: "live_resource" as const
+      cleanup_id: `cleanup-${++next_cleanup_id}`
+      resource_id: metadata.resource_id
+    }
+    entry: CleanupEntry := { owned_cleanup, metadata, registration, active: true }
+    entries.push entry
+    cancel := (): void =>
+      entry.active = false
+      return
+    Object.freeze { ...registration, cancel }
   perform := async (): Promise<CleanupFailure[]> =>
     failures: CleanupFailure[] := []
+    bounded := async <T>(work: Promise<T>, label: string): Promise<T> =>
+      return await work if entry_limit_ms is undefined or entry_limit_ms <= 0
+      timer: ReturnType<typeof setTimeout> | undefined .= undefined
+      timed := new Promise<never> (_resolve, reject) =>
+        timer = setTimeout (=> reject new CleanupTimeoutError(label, entry_limit_ms)), entry_limit_ms
+        return
+      work.catch => undefined
+      try
+        await Promise.race [work, timed]
+      finally
+        clearTimeout timer if timer is not undefined
     while entries.length
       entry := entries.pop()!
       continue unless entry.active
       entry.active = false
-      try
-        work := Promise.resolve().then => entry.cleanup()
-        if entry_limit_ms is not undefined and entry_limit_ms > 0
-          timed := new Promise<never> (_resolve, reject) =>
-            timer := setTimeout (=> reject new CleanupTimeoutError(
-              entry.metadata.label, entry_limit_ms)), entry_limit_ms
-            work.finally(=> clearTimeout timer).catch => undefined
-            return
-          await Promise.race [work, timed]
-        else
-          await work
-      catch error
-        label := entry.metadata.label
-        failures.push { label, error }
+      label := entry.metadata.label
+      if entry.owned_cleanup
+        call: OwnedCall<void> | undefined .= undefined
+        completion: CleanupCompletion .= undefined as unknown as CleanupCompletion
+        try
+          call = entry.owned_cleanup()
+          await bounded call.answer, label
+          completion = Object.freeze { kind: "completed" as const }
+        catch error
+          completion = Object.freeze { kind: "failed" as const, error }
+          failures.push { label, error }
+        stop_request: StopRequestObservation .= Object.freeze { kind: "not_requested" as const }
+        request_stop := (): void =>
+          return unless call and stop_request.kind is "not_requested"
+          requested_at := performance.now()
+          try
+            call.request_stop "abort"
+            stop_request = Object.freeze { kind: "requested" as const, requested_at }
+          catch error
+            stop_request = Object.freeze { kind: "request_failed" as const, requested_at, error }
+          return
+        stopped_at: number | undefined .= undefined
+        if call
+          try
+            stopped_at = await bounded call.stopped.then(=> performance.now()),
+              `${label} stop confirmation`
+          catch
+            request_stop()
+        stop := stopped_at is undefined
+          ? Object.freeze {
+              kind: "underlying_work_pending" as const
+              observed_until: performance.now()
+              stop_request
+            }
+          : Object.freeze { kind: "stopped_confirmed" as const, stopped_at, stop_request }
+        result := Object.freeze {
+          cleanup_id: entry.registration.cleanup_id
+          completion
+          ownership: Object.freeze { owns_live_resource: true as const, stop }
+        }
+        results.push result
+        observe_result? result, call?.stopped, entry.registration
+      else
+        completion: CleanupCompletion .= Object.freeze { kind: "completed" as const }
+        try
+          await bounded Promise.resolve().then(=> entry.cleanup!()), label
+        catch error
+          completion = Object.freeze { kind: "failed" as const, error }
+          failures.push { label, error }
+        result := Object.freeze {
+          cleanup_id: entry.registration.cleanup_id
+          completion
+          ownership: Object.freeze { owns_live_resource: false as const }
+        }
+        results.push result
+        observe_result? result, undefined, entry.registration
     failures
   close := (): Promise<CleanupFailure[]> =>
     closing ??= perform()
     closing
-  { id, defer, close }
+  scope := { id, defer, defer_owned, close } as CleanupScope
+  Object.defineProperty scope, "cleanup_results", {
+    enumerable: true, get: => Object.freeze [...results]
+  }
+  Object.defineProperty scope, "results", {
+    enumerable: true, get: => Object.freeze [...results]
+  }
+  scope
 
 export type ExecutionStage =
   "case" | "plan" | "allocate" | "prepare" | "run" | "settle" | "cleanup"
@@ -134,6 +433,7 @@ export interface AttemptCompletion<T>
     | { status: "fulfilled", value: T }
     | { status: "rejected", reason: unknown }
   readonly cleanup_failures: readonly CleanupFailure[]
+  readonly cleanup_results: readonly CleanupResult[]
   readonly quiescent: boolean
 
 export interface CaseExecution
@@ -191,25 +491,114 @@ export run_with_execution := async <T>(execution: CaseExecution,
                                         body: () => Awaitable<T>): Promise<T> =>
   execution_storage.run execution, async => await body()
 
+export type PoisonCause =
+  | Readonly<{ kind: "owned_call_pending", operation: string }>
+  | Readonly<{
+      kind: "cleanup_stop_unconfirmed", cleanup_id: string, resource_id: string
+    }>
+
+export type RunSafety =
+  | Readonly<{ kind: "healthy" }>
+  | Readonly<{
+      kind: "poisoned"
+      first_cause: PoisonCause
+      liveness: "owned_work_pending" | "all_owned_work_stopped_after_poison"
+    }>
+
+export interface RunSafetyDecision
+  readonly safe_to_continue: boolean
+  readonly safe_to_finalize: boolean
+  readonly retry: boolean
+  readonly next_case: boolean
+  readonly hook: boolean
+  readonly snapshot_flush: boolean
+  readonly baseline_sweep: boolean
+  readonly normal_finalizer: boolean
+
+export run_safety_decision := (safety: RunSafety): RunSafetyDecision =>
+  safe := safety.kind is "healthy"
+  Object.freeze {
+    safe_to_continue: safe
+    safe_to_finalize: safe
+    retry: safe
+    next_case: safe
+    hook: safe
+    snapshot_flush: safe
+    baseline_sweep: safe
+    normal_finalizer: safe
+  }
+
 export type RunScope = CleanupScope & {
   readonly kind: "run"
   readonly signal: AbortSignal
+  readonly safety: RunSafety
+  readonly decision: RunSafetyDecision
+  /** @internal Latch current-run poison from an owned operation without stop evidence. */
+  poison(cause: PoisonCause, stopped?: Promise<void>): void
+  /** @internal Receive cleanup product facts from attempt and run scopes. */
+  observe_cleanup_result(
+    result: CleanupResult, stopped: Promise<void> | undefined, registration: CleanupOwnerRegistration
+  ): void
 }
 
 /** @internal Construct the cleanup scope shared by every case in one run. */
 export create_run_scope := (cleanup_limit_ms?: number): RunScope =>
-  scope := create_cleanup_scope cleanup_limit_ms
+  first_cause: PoisonCause | undefined .= undefined
+  pending := new Set<string>
+  next_pending .= 0
+  poison := (cause: PoisonCause, stopped?: Promise<void>): void =>
+    first_cause ??= Object.freeze { ...cause }
+    token := `owner-${++next_pending}`
+    pending.add token
+    if stopped
+      stopped.then(
+        (-> pending.delete token; return),
+        (-> return)
+      )
+    return
+  observe_cleanup_result := (
+    result: CleanupResult, stopped: Promise<void> | undefined, registration: CleanupOwnerRegistration
+  ): void =>
+    return unless classify_cleanup_result(result) is "owned_stop_unconfirmed"
+    ownership := result.ownership
+    return unless ownership.owns_live_resource
+    poison Object.freeze({
+      kind: "cleanup_stop_unconfirmed" as const
+      cleanup_id: result.cleanup_id
+      resource_id: registration.owner is "live_resource"
+        ? registration.resource_id
+        : "unknown resource"
+    }), stopped
+  scope := create_cleanup_scope cleanup_limit_ms, observe_cleanup_result
   controller := new AbortController()
   close_scope := scope.close
   close := (): Promise<CleanupFailure[]> =>
     controller.abort() unless controller.signal.aborted
     close_scope()
-  Object.assign scope, { kind: "run" as const, signal: controller.signal, close }
+  run := Object.assign(scope, {
+    kind: "run" as const, signal: controller.signal, close, poison, observe_cleanup_result
+  }) as RunScope
+  Object.defineProperty run, "safety", {
+    enumerable: true
+    get: => first_cause
+      ? Object.freeze {
+          kind: "poisoned" as const
+          first_cause
+          liveness: pending.size
+            ? "owned_work_pending" as const
+            : "all_owned_work_stopped_after_poison" as const
+        }
+      : Object.freeze { kind: "healthy" as const }
+  }
+  Object.defineProperty run, "decision", {
+    enumerable: true, get: => run_safety_decision run.safety
+  }
+  run
 
 create_attempt_scope := (
-  identity: AttemptIdentity, deadline: Deadline, cleanup_limit_ms?: number
+  identity: AttemptIdentity, deadline: Deadline, run: RunScope, cleanup_limit_ms?: number
 ): AttemptScope =>
-  scope := create_cleanup_scope cleanup_limit_ms
+  scope := create_cleanup_scope cleanup_limit_ms, run.observe_cleanup_result
   frozen_identity := Object.freeze { ...identity }
   quiescent .= false
   left_running .= false
@@ -218,6 +607,11 @@ create_attempt_scope := (
     quiescent = true
     return
   report_left_running := (): void =>
+    unless left_running
+      run.poison Object.freeze {
+        kind: "owned_call_pending" as const
+        operation: `attempt ${frozen_identity.ordinal}`
+      }
     left_running = true
     return
   track_left_running := (work: Promise<unknown>): void =>
@@ -481,9 +875,10 @@ export await_owned_allocation := async <T>(
 
 /** @internal Construct the state shared by one case and its attempts. */
 export create_case_execution := (
-  limit_ms: number, run: RunScope = create_run_scope(), cleanup_limit_ms?: number,
+  limit_ms: number, supplied_run?: RunScope, cleanup_limit_ms?: number,
   attempt_identity?: Omit<AttemptIdentity, "ordinal">, deadline_clock?: DeadlineClock
 ): ManagedCaseExecution =>
+  run := supplied_run ?? create_run_scope cleanup_limit_ms
   controller := new AbortController()
   deadline := create_deadline limit_ms, controller, deadline_clock
   active: AttemptScope[] := []
@@ -520,7 +915,7 @@ export create_case_execution := (
         : { ...merged, project: attempt_identity.project }
     else
       identity
-    attempt := create_attempt_scope effective, deadline, cleanup_limit_ms
+    attempt := create_attempt_scope effective, deadline, run, cleanup_limit_ms
     attempts_started++
     active.push attempt
     settle_body := async (): Promise<AttemptCompletion<T>["outcome"]> =>
@@ -534,11 +929,14 @@ export create_case_execution := (
     completed_cleanup_failures.push ...cleanup_failures
     at := active.indexOf attempt
     active.splice at, 1 if at >= 0
-    quiescent := attempt.quiescent and not attempt.left_running
+    attempt.report_left_running() if attempt.left_running
+    cleanup_safe := attempt.cleanup_results.every (result) =>
+      classify_cleanup_result(result) is not "owned_stop_unconfirmed"
+    quiescent := attempt.quiescent and not attempt.left_running and cleanup_safe
     attempts_run++
     attempts_at_rest++ if quiescent
     attempts_left_running++ if attempt.left_running
-    { outcome, cleanup_failures, quiescent }
+    { outcome, cleanup_failures, cleanup_results: attempt.cleanup_results, quiescent }
   abort := (): void =>
     controller.abort() unless controller.signal.aborted
     return
@@ -607,6 +1005,7 @@ export create_deadline := (
   expired := (): boolean =>
     remaining := remaining_ms()
     remaining is not undefined and remaining <= 0
+  now := (): number => clock.now()
   budget := (local_limit_ms?: number): OperationBudget =>
     now := clock.now()
     parent := deadline_at is undefined ? undefined : Math.max(0, deadline_at - now)
@@ -626,5 +1025,5 @@ export create_deadline := (
     }
   {
     started_at, deadline_at, signal, signal_drives_deadline: true
-    remaining_ms, budget, expired
+    remaining_ms, budget, expired, now
   }

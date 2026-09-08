@@ -1,0 +1,19 @@
+import { context, describe, subject, should, eq, include } from "#civetan"
+import { inspect_browser_await_files } from "../scripts/browser-await-architecture.mjs"
+import { inspect_browser_production_architecture } from "../scripts/browser-await-architecture.mjs"
+
+describe "the browser await architecture checker", ->
+  it := subject -> inspect_browser_await_files [
+    "spec/.fixtures/browser-phase-b/direct-driver-await.ts"
+  ]
+
+  it "rejects a deliberately direct canonical-driver await", (findings: any[]) ->
+    findings.length should eq 1
+    findings.0.message should include "BrowserAttemptDriver.resolve"
+    findings.0.message should include "owned deadline boundary"
+
+  context "the production browser boundary", ->
+    it := subject -> inspect_browser_production_architecture()
+
+    it "has no canonical-driver or Playwright Promise bypass", (findings: any[]) ->
+      findings should eq []

@@ -74,6 +74,7 @@ const OFF_THREAD = {
   names: () => names_arrived.then(() => names),
   options: (path, dialect) => options_for(path, dialect),
   compile: (path, source, dialect) => compile_civet({ path, source, dialect }),
+  compile_js: (path, source, dialect) => compile_civet({ path, source, dialect, js: true }),
 }
 const IN_THREAD = {
   list: () => listed,
@@ -88,6 +89,10 @@ const IN_THREAD = {
   },
   compile: (path, source, dialect) =>
     compile_civet_sync({ path, source, parseOptions: IN_THREAD.options(path, dialect).parseOptions }),
+  compile_js: (path, source, dialect) =>
+    compile_civet_sync({
+      path, source, parseOptions: IN_THREAD.options(path, dialect).parseOptions, js: true,
+    }),
 }
 
 const INTERCEPT = new URL("./intercept.civet", import.meta.url).href
@@ -278,10 +283,23 @@ const loader = (how) => (url, context, next) => {
       const kept = at && restore(at, source, path)
       if (kept) return forward(kept)
       return when(how.compile(path, source, dialect), ({ code, map }) => {
-        const stripped = strip_types(code, url, map)
-        // Cache before `forward`, which mutates the map while composing later transforms.
-        if (at) publish(at, JSON.stringify({ source: stripped, mappings: map.json(url).mappings }))
-        return forward({ code: stripped, map })
+        const publish_and_forward = (built) => {
+          // Cache before `forward`, which mutates the map while composing later transforms.
+          if (at) publish(at, JSON.stringify({
+            source: built.code, mappings: built.map.json(url).mappings,
+          }))
+          return forward(built)
+        }
+        return attempt(
+          () => ({ code: strip_types(code, url, map), map }),
+          publish_and_forward,
+          (error) => {
+            // Node 24.20+/26 removed transform mode. Recompile only syntax which strip mode
+            // rejected; files using native `using` stay on the position-preserving strip path.
+            if (error?.code !== "ERR_INVALID_ARG_VALUE") throw error
+            return when(how.compile_js(path, source, dialect), publish_and_forward)
+          },
+        )
       })
     })
   }

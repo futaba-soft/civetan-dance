@@ -1502,6 +1502,23 @@ export interface ComputedExpectation extends Expectation
     action: () => Awaitable<unknown>, context: ActionMatchContext
   ) => Awaitable<MatchResult>
 
+# Reporting ownership is execution metadata, not part of the public expectation record. `null`
+# deliberately means the scenario page; `undefined` means an ordinary computed expectation did
+# not nominate a subject and should retain the legacy target/resource fallback.
+computed_report_subjects := new WeakMap<ComputedExpectation, Target | null>
+
+/** @internal Preserve the thing measured separately from auxiliary targets such as masks. */
+export with_computed_report_subject := (
+  expectation: ComputedExpectation, subject: Target | null
+): ComputedExpectation =>
+  computed_report_subjects.set expectation, subject
+  expectation
+
+/** @internal See `with_computed_report_subject`. */
+export computed_report_subject := (
+  expectation: ComputedExpectation
+): Target | null | undefined => computed_report_subjects.get expectation
+
 /** @internal Existentially erased observed leaf used only at the executor boundary. */
 export interface ErasedObservedExpectation extends Expectation
   readonly family: "expectation"

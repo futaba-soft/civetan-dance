@@ -57,6 +57,14 @@ chunk := (kind: string, body: Uint8Array): Uint8Array ->
   view.setUint32 8 + body.length, crc out.subarray(4, 8 + body.length)
   out
 
+join_bytes := (parts: readonly Uint8Array[]): Uint8Array ->
+  joined := new Uint8Array parts.reduce ((size, part) -> size + part.length), 0
+  at .= 0
+  for part of parts
+    joined.set part, at
+    at += part.length
+  joined
+
 interface Damage
   /** Rows of data actually written, against the number the header claims. */
   readonly rows?: number
@@ -121,6 +129,26 @@ with_idat := (original: Uint8Array, body: Uint8Array): Uint8Array ->
     at += part.length
   joined
 
+insert_before_idat := (original: Uint8Array, extra: Uint8Array): Uint8Array ->
+  parts := [original.subarray(0, 33), extra, original.subarray(33)]
+  joined := new Uint8Array parts.reduce ((size, part) -> size + part.length), 0
+  at .= 0
+  for part of parts
+    joined.set part, at
+    at += part.length
+  joined
+
+insert_after_idat := (original: Uint8Array, extra: Uint8Array): Uint8Array ->
+  view := new DataView original.buffer, original.byteOffset, original.byteLength
+  after_idat := 45 + view.getUint32(33)
+  parts := [original.subarray(0, after_idat), extra, original.subarray(after_idat)]
+  joined := new Uint8Array parts.reduce ((size, part) -> size + part.length), 0
+  at .= 0
+  for part of parts
+    joined.set part, at
+    at += part.length
+  joined
+
 describe "a recorded picture", ->
   context "encoded by civetan", ->
     it := subject ->
@@ -164,6 +192,24 @@ describe "a recorded picture", ->
       pixels.width should eq 3
       pixels.height should eq 2
       [...pixels.data.slice 0, 4] should eq [10, 20, 30, 255]
+
+    context "with greyscale transparency in a tRNS chunk", ->
+      it := subject ->
+        transparent_grey := chunk "tRNS", Uint8Array.from [0, 10]
+        -> decode_png insert_before_idat(
+          png(1, 1, [10, 10, 10, 255], 0, colour: 0), transparent_grey)
+
+      it "refuses the alpha semantics explicitly", (read) ->
+        read should throw_error Error, /tRNS.*transparency/
+
+    context "with truecolour transparency in a tRNS chunk", ->
+      it := subject ->
+        transparent_rgb := chunk "tRNS", Uint8Array.from [0, 10, 0, 20, 0, 30]
+        -> decode_png insert_before_idat(
+          png(1, 1, [10, 20, 30, 255], 0, colour: 2), transparent_rgb)
+
+      it "refuses the alpha semantics explicitly", (read) ->
+        read should throw_error Error, /tRNS.*transparency/
 
     context "with dimensions too large to trust from a baseline", ->
       it := subject -> [
@@ -259,6 +305,48 @@ describe "a recorded picture", ->
     it "is read past what it may skip", (pixels) ->
       pixels.width should eq 2
       [...pixels.data.slice 0, 4] should eq [10, 20, 30, 255]
+
+  context "with an ancillary chunk after image data has begun", ->
+    it := subject ->
+      text := chunk "tEXt", Uint8Array.from [...Buffer.from("Comment\u0000late")]
+      -> decode_png insert_after_idat(png(1, 1, [10, 20, 30, 255]), text)
+
+    it "rejects the out-of-order transition", (read) ->
+      read should throw_error Error, /ancillary.*after IDAT/
+
+  context "with structurally invalid chunk transitions", ->
+    it := subject ->
+      original := png 1, 1, [10, 20, 30, 255]
+      view := new DataView original.buffer, original.byteOffset, original.byteLength
+      idat_end := 45 + view.getUint32(33)
+      signature := original.subarray 0, 8
+      ihdr := original.subarray 8, 33
+      idat := original.subarray 33, idat_end
+      iend := original.subarray idat_end
+      text := chunk "tEXt", Uint8Array.from [65]
+      duplicate_header := join_bytes [signature, ihdr, ihdr, idat, iend]
+      header_after_ancillary := join_bytes [signature, text, ihdr, idat, iend]
+      separated_data := join_bytes [signature, ihdr, idat, text, idat, iend]
+      nonempty_end := join_bytes [signature, ihdr, idat, chunk("IEND", Uint8Array.from [1])]
+      trailing := join_bytes [original, Uint8Array.from [0, 1, 2]]
+      end_before_data := join_bytes [signature, ihdr, iend]
+      [
+        -> decode_png duplicate_header
+        -> decode_png header_after_ancillary
+        -> decode_png separated_data
+        -> decode_png nonempty_end
+        -> decode_png trailing
+        -> decode_png end_before_data
+        -> decode_png original.subarray(0, idat_end)
+      ]
+
+    it "requires one first IHDR, one consecutive IDAT region, empty IEND, and immediate EOF", (reads) ->
+      patterns := [
+        /IHDR/, /IHDR/, /ancillary.*after IDAT/, /non-zero IEND/, /after IEND/,
+        /ends before.*image data/, /does not end/
+      ]
+      for [index, read] of reads.entries()
+        read should throw_error Error, patterns[index]
 
   context "carrying a chunk a reader has to understand and cannot", ->
     it := subject ->

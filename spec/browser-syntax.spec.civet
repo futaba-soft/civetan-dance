@@ -1,5 +1,13 @@
 import { compile } from "@danielx/civet"
-import { describe, context, subject, should, eq } from "#civetan"
+import { describe, context, subject, should, eq, include, throw_error } from "#civetan"
+import {
+  all_of as browser_all_of, button as browser_button, by_role as browser_by_role,
+  by_test_id as browser_by_test_id, click as browser_click, drag as browser_drag,
+  filtered as browser_filtered, first as browser_first,
+  never as browser_never,
+  open_popup as browser_open_popup, raise_page_error as browser_raise_page_error,
+  route as browser_route, show as browser_show,
+} from "../dist/browser-public.js"
 
 OPTIONS := {
   filename: "browser-syntax-corpus.civet"
@@ -12,6 +20,13 @@ OPTIONS := {
 
 compiled := async (source: string): Promise<string> =>
   await compile source, OPTIONS
+
+executed := async (source: string, bindings: Readonly<Record<string, unknown>>): Promise<void> =>
+  js := await compiled source
+  names := Object.keys bindings
+  values := names.map (name) => bindings[name]
+  new Function(...names, js)(...values)
+  return
 
 describe "browser syntax corpus", ->
   context "nested text options", ->
@@ -130,6 +145,98 @@ describe "browser syntax corpus", ->
     it := subject -> await compiled source
     it "preserves filter options through nested composition", (js) -> js should eq expected
 
+  context "a compound filtered target with its required target parentheses", ->
+    it := subject async ->
+      calls: unknown[] := []
+      scenario := {
+        does: (...actions: unknown[]) -> calls.push actions
+      }
+      check := (_subject: unknown, expectation: unknown) -> calls.push expectation
+      bindings := {
+        scenario
+        click: browser_click
+        filtered: browser_filtered
+        first: browser_first
+        by_role: browser_by_role
+        button: browser_button
+        should: check
+        show: browser_show
+        all_of: browser_all_of
+      }
+      await executed [
+        "scenario.does"
+        '  click first filtered (by_role "row", many: true), having: button "Delete"'
+        ""
+      ].join("\n"), bindings
+      await executed 'scenario should show first filtered (by_role "row", many: true), having: button "Delete"\n',
+        bindings
+      await executed [
+        "scenario should all_of"
+        '  show first filtered (by_role "row", many: true), having: button "Delete"'
+        ""
+      ].join("\n"), bindings
+      calls
+
+    it "reaches the real descriptor validators through does, should, and all_of", (calls: any[]) ->
+      calls.length should eq 3
+      calls.0.0.family should eq "action"
+      calls.1.family should eq "expectation"
+      calls.2.family should eq "all-of"
+      calls.0.0.command.target.recipe.base.has.role should eq "button"
+      calls.1.observation.scope.target.recipe.base.has.role should eq "button"
+
+  context "the ambiguous parenthesis-free compound filtered target", ->
+    it := subject async ->
+      try
+        await executed [
+          "scenario.does"
+          '  click first filtered by_role "row", many: true, having: button "Delete"'
+          ""
+        ].join("\n"), {
+          scenario: { does: -> return }
+          click: browser_click
+          first: browser_first
+          filtered: browser_filtered
+          by_role: browser_by_role
+          button: browser_button
+        }
+        "accepted"
+      catch error
+        (error as Error).message
+
+    it "compiles but is explicitly rejected by the absorbed-option runtime validator", (message) ->
+      message should include "by_role options"
+      message should include "having"
+
+  context "zero-argument event forms at their runtime validator", ->
+    it := subject async ->
+      calls: any[] := []
+      bindings := {
+        scenario: {}
+        should: (_subject: unknown, expectation: unknown) -> calls.push expectation
+        open_popup: browser_open_popup
+        raise_page_error: browser_raise_page_error
+        never: browser_never
+        all_of: browser_all_of
+      }
+      await executed "scenario should open_popup()\n", bindings
+      await executed "scenario should never open_popup\n", bindings
+      await executed [
+        "scenario should all_of"
+        "  open_popup()"
+        "  raise_page_error"
+        ""
+      ].join("\n"), bindings
+      calls
+
+    it "constructs positive, never, and all_of descriptors instead of passing factories", (calls) ->
+      calls.map((value) -> value.family) should eq ["expectation", "expectation", "all-of"]
+      calls.0.description should include "open_popup"
+      calls.1.observation.quantifier should eq "none"
+      calls.2.expectations.map((value: any) -> value.description) should eq [
+        "open_popup any", "raise_page_error"
+      ]
+
   context "route patterns and outcomes", ->
     source := [
       'route matching: "**/api/**", abort: true'
@@ -149,6 +256,34 @@ describe "browser syntax corpus", ->
     ].join "\n"
     it := subject -> await compiled source
     it "keeps route matching separate from its outcome", (js) -> js should eq expected
+
+    context "at runtime", ->
+      it := subject async ->
+        actions: any[] := []
+        bindings := {
+          scenario: { does: (...made: unknown[]) -> actions.push ...made }
+          route: browser_route
+        }
+        await executed [
+          "scenario.does"
+          '  route matching: "**/api/**", abort: true'
+          ""
+        ].join("\n"), bindings
+        legacy := try
+          await executed [
+            "scenario.does"
+            '  route "/api/save", fulfill: { status: 200 }'
+            ""
+          ].join("\n"), bindings
+          "accepted"
+        catch error
+          (error as Error).message
+        { canonical: actions.0, legacy }
+
+      it "accepts the canonical object and names the old spelling as runtime rejection", (out) ->
+        out.canonical.family should eq "action"
+        out.canonical.mutation.kind should eq "route"
+        out.legacy should include "route options"
 
   context "clock actions", ->
     source := [
@@ -302,7 +437,7 @@ describe "browser syntax corpus", ->
       '  upload "avatar.png", to: by_label "Avatar"'
       '  drag from: card("A"), to: column "Done"'
       '  click target: button("Menu"), mouse_button: "right"'
-      '  route "/api/save", fulfill: { status: 200 }'
+      '  route exactly: "/api/save", fulfill: { status: 200 }'
       "  go_offline"
       ""
     ].join "\n"
@@ -313,12 +448,30 @@ describe "browser syntax corpus", ->
       '  upload("avatar.png", {to: by_label("Avatar")}),'
       '  drag({from: card("A"), to: column("Done")}),'
       '  click({target: button("Menu"), mouse_button: "right"}),'
-      '  route("/api/save", {fulfill: { status: 200 }}),'
+      '  route({exactly: "/api/save", fulfill: { status: 200 }}),'
       "  go_offline)"
       ""
     ].join "\n"
     it := subject -> await compiled source
     it "keeps values bare and names uncommon options", (js) -> js should eq expected
+
+  context "the documentation Actions fence's named drag line", ->
+    it := subject async ->
+      actions: any[] := []
+      await executed [
+        "visitor.does"
+        '  drag from: by_test_id("card-a"), to: by_test_id "done-column"'
+        ""
+      ].join("\n"), {
+        visitor: { does: (...made: unknown[]) -> actions.push ...made }
+        drag: browser_drag
+        by_test_id: browser_by_test_id
+      }
+      actions.0
+
+    it "compiles in its scenario wrapper and reaches the drag validator", (action) ->
+      action.family should eq "action"
+      action.command.kind should eq "drag"
 
   context "the widened expectation grammar", ->
     source := [
