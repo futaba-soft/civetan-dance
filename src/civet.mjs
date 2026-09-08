@@ -192,19 +192,19 @@ export const cache_key = (path, source, options, identity = {}) => {
 }
 
 /** Compile synchronously after the caller has resolved parse options. */
-export const compile_civet_sync = ({ path, source, parseOptions }) => {
+export const compile_civet_sync = ({ path, source, parseOptions, js = false }) => {
   const { code, sourceMap } = compile(source, {
-    filename: path, sourceMap: true, parseOptions, sync: true,
+    filename: path, sourceMap: true, parseOptions, sync: true, js,
   })
   return { code, map: sourceMap }
 }
 
-export const compile_civet = async ({ path, source, dialect }) => {
+export const compile_civet = async ({ path, source, dialect, js = false }) => {
   const { config, parseOptions } = await options_for(path, dialect)
   // Keep TypeScript and JSX for the next stage. Native mode strips types; Vite transforms
   // both. Civet's JavaScript mode would reject `using`, which supported runtimes execute.
   const { code, sourceMap } = await compile(source, {
-    filename: path, sourceMap: true, parseOptions,
+    filename: path, sourceMap: true, parseOptions, js,
   })
   return { code, map: sourceMap, config, parseOptions }
 }

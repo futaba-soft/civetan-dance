@@ -208,7 +208,9 @@ describe "browser run coordinator", ->
         predicate<boolean>("ready", -> true)
         driver_assertion: { kind: "visible" }
       )
-      execution := create_case_execution 5, undefined, 50
+      # This is the real-clock counterpart of the deterministic test above. Leave enough
+      # scheduler margin for Plan while keeping allocation observably beyond the case bound.
+      execution := create_case_execution 50, undefined, 100
       completion := await run_with_execution execution, ->
         execution.run_attempt { ordinal: 99, retry: 0 }, (attempt) ->
           execute_browser_matcher(
@@ -219,7 +221,7 @@ describe "browser run coordinator", ->
 
     it := subject async ->
       managed := await run create_fake_browser_driver {
-        start_run: { kind: "delay", ms: 10 }
+        start_run: { kind: "delay", ms: 75 }
         assertions: { visible: [{ pass: true }] }
       }
       untrusted := await run create_fake_browser_driver {
@@ -697,6 +699,24 @@ describe "browser executor", ->
       result.pass should eq false
       result.steps.-1.kind should eq "expectation"
       result.steps.-1.detail should include "still changing"
+
+    context "when a page screenshot has only a mask target", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        masked := by_css ".clock"
+        expected := match_screenshot "masked page", mask: [masked]
+        fake := create_fake_browser_driver { screenshots: { page: [pixel_png(1), pixel_png(2)] } }
+        execution := create_case_execution 1_000
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 116, retry: 0 }, (attempt) ->
+            execute_browser_matcher(
+              (-> scenario [visitor], visitor.page, []), expected, fake, attempt
+            )
+        await execution.run.close()
+        (completion.outcome as any).value.steps.-1
+
+      it "attributes the report to the page subject, never its mask", (step: any) ->
+        step.target should eq "Alice page"
 
     context "with stable capture options and a mask", ->
       it := subject async ->
@@ -1773,6 +1793,42 @@ describe "browser executor", ->
       throw result.reason if result.reason
       result.completion.outcome.status should eq "fulfilled"
 
+    context "when the scenario thunk settles after its case deadline", ->
+      it := subject async ->
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 20
+        visitor := visitor_plan "Alice"
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 112, retry: 0 }, (attempt) ->
+            prepare_browser_run (async ->
+              await new Promise<void> (resolve) => setTimeout resolve, 25
+              scenario [visitor], visitor.page, []
+            ), [], fake, attempt
+        await execution.run.close()
+        { completion, transcript: fake.transcript }
+
+      it "keeps the plan timeout and never allocates from the late scenario", (out: any) ->
+        out.completion.outcome.status should eq "rejected"
+        out.completion.outcome.reason.code should eq "browser-plan-timeout"
+        out.transcript should eq []
+
+    context "when the scenario thunk never settles", ->
+      it := subject async ->
+        fake := create_fake_browser_driver()
+        execution := create_case_execution 20
+        never := new Promise<any> -> return
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 113, retry: 0 }, (attempt) ->
+            prepare_browser_run((-> never), [], fake, attempt)
+        await execution.run.close()
+        { completion, transcript: fake.transcript }
+
+      it "returns a pending-work plan timeout without touching the driver", (out: any) ->
+        out.completion.outcome.status should eq "rejected"
+        out.completion.outcome.reason.code should eq "browser-plan-timeout"
+        out.completion.outcome.reason.abandoned should eq true
+        out.transcript should eq []
+
     context "when the thunk tries to allocate a driver", ->
       it := subject async ->
         fake := create_fake_browser_driver()
@@ -2550,9 +2606,9 @@ describe "browser executor", ->
       await execution.run.close()
       (completion.outcome as any).value.failure.error.cause
 
-    it "keeps the local expiry as a typed execution deadline", (cause: any) ->
-      cause.name should eq "ExecutionDeadlineReached"
-      cause.code should eq "execution-deadline-reached"
+    it "does not adopt the trigger's late success", (cause: any) ->
+      cause.name should eq "BrowserExecutorDiagnostic"
+      cause.code should eq "browser-action-timeout"
 
   context "a Prepare failure", ->
     it := subject async ->
@@ -3013,15 +3069,13 @@ describe "browser executor", ->
       step.target should eq "Alice page"
 
 # Playwright-boundary regression list (found by porting a real suite):
-# [x] a delegated assertion that spends its whole budget still reports what it found
+# [x] a delegated failure may finish rendering at the boundary without admitting late success
 describe "a delegated assertion that answers exactly as its budget runs out", ->
-  it := subject async ->
+  judged := async (answer: any) ->
     visitor := visitor_plan "Alice"
     expected := have_title "Saved"
     fake := create_fake_browser_driver {
-      assertions: { title: [
-        { pass: false, detail: 'Expected string: "Saved"\nReceived string: "Draft"' }
-      ] }
+      assertions: { title: [answer] }
       assertions_take_their_budget: true
     }
     execution := create_case_execution 40
@@ -3034,12 +3088,22 @@ describe "a delegated assertion that answers exactly as its budget runs out", ->
     await execution.run.close()
     (completion.outcome as any).value
 
-  # A backend given the rest of the case answers exactly when the case has nothing left. Reading
-  # the clock before reading the answer turns every such failure into "ran out of time".
-  it "reports what the backend found, not that the clock ran out", (result: any) ->
-    result.pass should eq false
-    result.failures.0.error.code should eq "browser-expectation-failed"
-    result.failures.0.error.message should include 'Received string: "Draft"'
+  it := subject async ->
+    failure := await judged {
+      pass: false, detail: 'Expected string: "Saved"\nReceived string: "Draft"'
+    }
+    success := await judged { pass: true }
+    { failure, success }
+
+  it "keeps the backend's bounded failure answer", (result: any) ->
+    result.failure.pass should eq false
+    result.failure.failures.0.error.code should eq "browser-expectation-failed"
+    result.failure.failures.0.error.message should include 'Received string: "Draft"'
+
+  it "does not turn a newly late value into success", (result: any) ->
+    result.success.pass should eq false
+    result.success.failures.0.error.code should eq "browser-expectation-timeout"
+    result.success.failures.0.error.message should include "ran out of time"
 
 # Full-review regression: a window that has to hold for a while cannot be answered by asking
 # once. A delegated assertion returns the moment it is satisfied, which for an absence is
@@ -3094,10 +3158,10 @@ describe "an event that never arrives", ->
     await execution.run.close()
     completion
 
-  it "says what did not arrive, and leaves nothing running", (out: any) ->
+  it "keeps the deadline verdict and leaves nothing running", (out: any) ->
     out.outcome.value.pass should eq false
     # The backend owns the waiting, so it is the backend that says what it was waiting for.
-    out.outcome.value.failures.0.error.message should include "did not match in time"
+    out.outcome.value.failures.0.error.message should include "ran out of time"
     out.quiescent should eq true
 
 # Equality is the core's, and it already knows what two values being the same means. Comparing

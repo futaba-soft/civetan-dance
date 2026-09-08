@@ -4,7 +4,7 @@ import {
   type BrowserLeafExpectation, type CaptureResponseFilter, type ComputedExpectation, type Observation,
   type Expectation, type ObservedExpectation,
   type ResourceRef, type Scenario, type ScopeRecipe,
-  browser_base_url, resolve_url_pattern, scenario_default_page, scope_description,
+  browser_base_url, computed_report_subject, resolve_url_pattern, scenario_default_page, scope_description,
   scenario_execution, type SourceSpan, type Target,
 } from "./browser-ir.civet"
 import {
@@ -12,13 +12,15 @@ import {
   type ArmedObserver, type BrowserAttemptDriver,
   type BrowserArtifactSink, type BrowserAttachment, type BrowserDriver,
   type BrowserRunConfiguration, type ExpectedResourceBinding,
-  type ComputedBrowserRuntime, type DriverAssertion, type RawBrowserRuntime, type ResolvedTarget,
+  type ComputedBrowserRuntime, type DriverAssertion, type DriverAssertionResult,
+  type RawBrowserRuntime, type ResolvedTarget,
   type ResourceRead, type ResourceReadResult, type ResourceRegistry,
 } from "./browser-driver.civet"
 import {
-  current_execution, ExecutionDeadlineReached, is_owned_allocation_timeout,
+  await_owned_call, current_execution, ExecutionDeadlineReached, is_owned_allocation_timeout,
   managed_allocation_timeout,
-  type AttemptScope, type Deadline, type DeadlineClock, type OperationBudget,
+  start_owned_call,
+  type AttemptScope, type Deadline, type DeadlineClock, type OperationBudget, type OwnedAwaitResult,
 } from "./execution.civet"
 import { is_playwright_driver } from "./browser-playwright-token.civet"
 
@@ -235,6 +237,7 @@ bounded_deadline := (parent: Deadline, local_limit_ms?: number): Deadline | Boun
   expired := (): boolean =>
     remaining := remaining_ms()
     remaining is not undefined and remaining <= 0
+  now := (): number => performance.now()
   budget := (child_limit_ms?: number): OperationBudget =>
     now := performance.now()
     remaining := remaining_ms()
@@ -262,7 +265,7 @@ bounded_deadline := (parent: Deadline, local_limit_ms?: number): Deadline | Boun
     return
   {
     started_at, deadline_at, signal, signal_drives_deadline: true
-    remaining_ms, budget, expired, close
+    remaining_ms, budget, expired, now, close
   }
 
 close_bounded_deadline := (deadline: Deadline): void =>
@@ -301,80 +304,48 @@ export class BrowserExecutorDiagnostic extends Error
    * that the action failed.
    */
   readonly abandoned: boolean
+  readonly ownership?: OwnedAwaitResult<unknown>["ownership"]
   /** What the expectation wanted and what it found, when it said. */
   readonly compared?: { readonly actual: unknown, readonly expected: unknown }
   @(code: string, message: string, options?: ErrorOptions, abandoned = false,
-    compared?: { readonly actual: unknown, readonly expected: unknown })
+    compared?: { readonly actual: unknown, readonly expected: unknown },
+    ownership?: OwnedAwaitResult<unknown>["ownership"])
     super message, options
     @name = "BrowserExecutorDiagnostic"
     @code = code
     @abandoned = abandoned
     @compared = compared
-
-/**
- * How long work gets to stop of its own accord once its own deadline has passed.
- *
- * A backend handed a budget stops on it, within a tick of when this gives up waiting. Long
- * enough to see that happen, short enough that work which ignores its budget is still called
- * what it is.
- */
-STOPPING_GRACE_MS := 25
-
-settled_within := async <T>(work: Promise<T>, ms: number): Promise<
-  | { readonly status: "fulfilled", readonly value: T }
-  | { readonly status: "rejected", readonly reason: unknown }
-  | { readonly status: "pending" }
-> =>
-  done := work.then(
-    (value) => ({ status: "fulfilled" as const, value })
-    (reason) => ({ status: "rejected" as const, reason })
-  )
-  let timer: ReturnType<typeof setTimeout>
-  await Promise.race [
-    done.finally => clearTimeout timer
-    new Promise<{ readonly status: "pending" }> (resolve) =>
-      timer = setTimeout((() => resolve { status: "pending" }), ms)
-  ]
+    @ownership = ownership
 
 await_owned := async <T>(
   body: () => Awaitable<T>, deadline: Deadline, what: string,
   code = "browser-expectation-timeout"
 ): Promise<T> =>
-  if deadline.expired() or deadline.signal.aborted
-    # Nothing was started here, so nothing is left running.
-    throw deadline.signal.reason if code is "browser-action-timeout" and
-      deadline.signal.reason instanceof ExecutionDeadlineReached
-    throw new BrowserExecutorDiagnostic code, `${what} ran out of time`
-  work := Promise.resolve().then body
-  on_abort: (() => void) | undefined .= undefined
-  aborted := new Promise<never> (_resolve, reject) =>
-    on_abort = (): void =>
-      reject new BrowserExecutorDiagnostic(code, `${what} ran out of time`, undefined, true)
-      return
-    deadline.signal.addEventListener "abort", on_abort!, once: true
-    return
-  remaining := deadline.remaining_ms()
-  timer: ReturnType<typeof setTimeout> | undefined .= undefined
-  timed := new Promise<never> (_resolve, reject) =>
-    unless deadline.signal_drives_deadline or remaining is undefined
-      timer = setTimeout (=> reject new BrowserExecutorDiagnostic(
-        code, `${what} ran out of time`, undefined, true)), Math.ceil(Math.max(0, remaining))
-    return
-  try
-    await Promise.race [work, aborted, timed]
-  catch error
-    throw error unless error instanceof BrowserExecutorDiagnostic and error.abandoned
-    # The backend was given this same budget, so it is stopping too. Wait a moment to see it
-    # stop before saying it is still running: an event that never arrived is the ordinary
-    # browser failure, and calling it stray work would cost the rest of the file.
-    answer := await settled_within work, STOPPING_GRACE_MS
-    throw error if answer.status is "pending"
-    throw answer.reason if answer.status is "rejected"
-    answer.value
-  finally
-    # Both in the finally, so the listener and the timer go whichever of the three wins.
-    deadline.signal.removeEventListener "abort", on_abort! if on_abort
-    clearTimeout timer if timer is not undefined
+  result := await await_owned_call deadline, => start_owned_call body
+  verdict := result.verdict
+  return verdict.value if verdict.kind is "value"
+  throw verdict.error if verdict.kind is "error"
+  throw new BrowserExecutorDiagnostic code, `${what} ran out of time`, undefined,
+    result.ownership.kind is "underlying_work_pending", undefined, result.ownership
+
+/**
+ * A delegated assertion spends its whole budget while deciding a negative answer, then may
+ * need a turn to render what it found. Keep that answer-first contract without allowing a
+ * value which newly succeeds after the deadline to become success.
+ */
+await_delegated_assertion := async (
+  body: () => Awaitable<DriverAssertionResult>, deadline: Deadline, what: string
+): Promise<DriverAssertionResult> =>
+  result := await await_owned_call deadline, => start_owned_call body
+  verdict := result.verdict
+  return verdict.value if verdict.kind is "value"
+  throw verdict.error if verdict.kind is "error"
+  answer := result.post_boundary_answer
+  if verdict.kind is "timeout" and result.ownership.kind is "stopped_confirmed" and
+      answer?.kind is "value" and not answer.value.pass
+    return answer.value
+  throw new BrowserExecutorDiagnostic "browser-expectation-timeout", `${what} ran out of time`,
+    undefined, result.ownership.kind is "underlying_work_pending", undefined, result.ownership
 
 interface CompositeActionFailure
   readonly primary: unknown
@@ -520,12 +491,16 @@ export pause_before_retry := async (
   if remaining is not undefined and remaining <= 0
     throw new BrowserExecutorDiagnostic "browser-expectation-timeout",
       "browser expectation deadline expired"
+  deadline_owns_wake := remaining is not undefined and maximum_ms >= remaining
   delay .= maximum_ms
   delay = Math.min delay, remaining if remaining is not undefined
   finishes_at := clock.now() + delay
   await new Promise<void> (resolve, reject) =>
     timer: unknown .= undefined
     done := (): void =>
+      if deadline.signal.aborted or deadline.expired()
+        aborted()
+        return
       left := finishes_at - clock.now()
       if left > 0
         timer = clock.schedule done, Math.ceil left
@@ -543,7 +518,9 @@ export pause_before_retry := async (
       aborted()
       return
     deadline.signal.addEventListener "abort", aborted, once: true
-    timer = clock.schedule done, Math.ceil Math.max(0, delay)
+    # At the boundary the deadline signal is the sole alarm. This pause may observe it, but
+    # must not install a peer timer whose callback order could commit a wake-up value.
+    timer = clock.schedule(done, Math.ceil(Math.max(0, delay))) unless deadline_owns_wake
     return
   return
 
@@ -574,7 +551,9 @@ poll_state := async (
   if window.kind is "continuous"
     finishes_at := prepared.scenario_completed_at + window.for_ms
     while true
-      value := await prepared.attempt.read observation, time_left(deadline, expected.description)
+      value := await await_owned(
+        (=> prepared.attempt.read(observation, time_left(deadline, expected.description))),
+        deadline, expected.description)
       accepted .= await await_owned (=> expected.predicate.test value), deadline,
         expected.description
       time_left deadline, expected.description
@@ -586,7 +565,9 @@ poll_state := async (
       return if remaining_window <= 0
       await pause_before_retry deadline, Math.min(5, remaining_window)
   while true
-    value := await prepared.attempt.read observation, time_left(deadline, expected.description)
+    value := await await_owned(
+      (=> prepared.attempt.read(observation, time_left(deadline, expected.description))),
+      deadline, expected.description)
     accepted .= await await_owned (=> expected.predicate.test value), deadline,
       expected.description
     time_left deadline, expected.description
@@ -603,7 +584,8 @@ export prepare_browser_run := async (
 ): Promise<PreparedRun> =>
   expectations := expectation_tops as unknown as readonly BrowserLeafExpectation[]
   execution := current_execution "prepare a browser run"
-  planned := await execution.with_stage "plan", => subject()
+  planned := await execution.with_stage "plan", =>
+    await_owned subject, expectation_parent, "browser scenario plan", "browser-plan-timeout"
   unless planned?.family is "scenario"
     throw new Error "browser subject must return a Scenario"
   parents := expectation_parents ?? expectations.map => expectation_parent
@@ -717,8 +699,10 @@ export prepare_browser_run := async (
               remaining := Math.max 0, closes_at - allocation.registry.now()
               await pause_before_retry arm_deadline, remaining if remaining > 0
             if window.closes.kind is "first-match-or-deadline"
-              return await armed!.wait time_left(arm_deadline, expected.description)
-            await armed!.freeze()
+              return await await_owned(
+                (=> armed!.wait(time_left(arm_deadline, expected.description))),
+                arm_deadline, expected.description)
+            await await_owned (=> armed!.freeze()), arm_deadline, expected.description
           ), arm_deadline, expected.description)
           close_stream.catch => undefined
           frozen.set observation, close_stream
@@ -951,8 +935,10 @@ export settle_browser_run := async (
       resource_reads.set query.ref.id, by_kind
     pending .= by_kind.get query.kind
     unless pending
-      pending = Promise.resolve().then => prepared.attempt.read_resource query,
-        time_left(expectation_deadline, expected.description)
+      pending = await_owned(
+        (=> prepared.attempt.read_resource(
+          query, time_left(expectation_deadline, expected.description))),
+        expectation_deadline, expected.description)
       by_kind.set query.kind, pending
     pending as Promise<ResourceReadResult<Q>>
   skip_unjudged := (reason: string): void =>
@@ -961,7 +947,11 @@ export settle_browser_run := async (
       target := if expected.expectation_kind is "raw"
         plan.primary.label
       else if expected.expectation_kind is "computed"
-        expected.targets[0]?.description ?? expected.resources[0]?.label ?? plan.primary.label
+        subject := computed_report_subject expected
+        if subject is null
+          plan.primary.label
+        else
+          subject?.description ?? expected.targets[0]?.description ?? expected.resources[0]?.label ?? plan.primary.label
       else
         observation_target expected.observation
       steps.push {
@@ -1003,7 +993,11 @@ export settle_browser_run := async (
       target := if expected.expectation_kind is "raw"
         plan.primary.label
       else if expected.expectation_kind is "computed"
-        expected.targets[0]?.description ?? expected.resources[0]?.label ?? plan.primary.label
+        subject := computed_report_subject expected
+        if subject is null
+          plan.primary.label
+        else
+          subject?.description ?? expected.targets[0]?.description ?? expected.resources[0]?.label ?? plan.primary.label
       else
         observation_target expected.observation
       expectation_parent := prepared.parents[index] ?? parent
@@ -1063,16 +1057,22 @@ export settle_browser_run := async (
                   throw new BrowserExecutorDiagnostic "browser-computed-target-undeclared",
                     `computed expectation cannot screenshot undeclared target ${JSON.stringify target_.description}`
               resolved := selected
-                ? await prepared.attempt.resolve(selected,
-                    time_left(expectation_deadline, expected.description))
+                ? await await_owned(
+                    (=> prepared.attempt.resolve(
+                      selected, time_left(expectation_deadline, expected.description))),
+                    expectation_deadline, expected.description)
                 : undefined
               resolved_masks := await Promise.all (screenshot_options.mask ?? []).map (mask) =>
-                prepared.attempt.resolve mask,
-                  time_left(expectation_deadline, expected.description)
-              prepared.attempt.screenshot resolved,
-                time_left(expectation_deadline, expected.description), {
-                  ...screenshot_options, mask: resolved_masks
-                }
+                await_owned(
+                  (=> prepared.attempt.resolve(
+                    mask, time_left(expectation_deadline, expected.description))),
+                  expectation_deadline, expected.description)
+              await_owned(
+                (=> prepared.attempt.screenshot(
+                  resolved, time_left(expectation_deadline, expected.description), {
+                    ...screenshot_options, mask: resolved_masks
+                  })),
+                expectation_deadline, expected.description)
             attach: async (evidence): Promise<void> =>
               attachment := if evidence.role is "expected"
                 prepared.artifacts.reference evidence
@@ -1107,12 +1107,18 @@ export settle_browser_run := async (
           if assertion and not watched
             scope := observation.scope
             subject := if scope.kind is "target"
-              await prepared.attempt.resolve scope.target, time_left(expectation_deadline, expected.description)
+              await await_owned(
+                (=> prepared.attempt.resolve(
+                  scope.target, time_left(expectation_deadline, expected.description))),
+                expectation_deadline, expected.description)
             else
               prepared.registry.get scope.ref
               scope.ref
-            result := await prepared.attempt.assert assertion, subject, assert_polarity,
-              time_left(expectation_deadline, expected.description)
+            result := await await_delegated_assertion(
+              (=> prepared.attempt.assert(
+                assertion, subject, assert_polarity,
+                time_left(expectation_deadline, expected.description))),
+              expectation_deadline, expected.description)
             # What the backend said comes first. A delegated assertion waits out the budget it
             # was given, so the clock is spent exactly when it answers; reading the clock first
             # would replace "expected face 3, received face 2" with "ran out of time", which is
@@ -1228,6 +1234,8 @@ comparable := (value: unknown, depth = 0): boolean =>
 
 gave_up := (error: unknown, depth = 0): boolean =>
   return false if depth > 4 or not error or (typeof error is not "object")
+  ownership := (error as { ownership?: OwnedAwaitResult<unknown>["ownership"] }).ownership
+  return true if ownership?.kind is "underlying_work_pending"
   return true if (error as { abandoned?: unknown }).abandoned is true
   nested := (error as { cleanup_failures?: unknown }).cleanup_failures
   if Array.isArray nested

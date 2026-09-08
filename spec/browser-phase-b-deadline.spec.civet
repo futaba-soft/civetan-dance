@@ -1,0 +1,175 @@
+# Phase B / G3 TDD list lives in dev-docs/browser-phase-b-progress.md.
+# This file exercises the one verdict/ownership capsule before any executor call-site migration.
+import { context, describe, given, subject, should, eq } from "#civetan"
+import {
+  await_owned_call, create_deadline, type DeadlineClock,
+} from "../dist/execution.js"
+
+manual_clock := () ->
+  now .= 0
+  timers: { at: number, callback: () -> void, cancelled: boolean }[] := []
+  clock: DeadlineClock := {
+    now: -> now
+    schedule: (callback, delay_ms) ->
+      timer := { at: now + delay_ms, callback, cancelled: false }
+      timers.push timer
+      timer
+    cancel: (handle: any) -> handle.cancelled = true; return
+  }
+  advance_to := (target: number): void ->
+    for timer of timers.filter((entry) -> not entry.cancelled and entry.at <= target)
+      timer.cancelled = true
+      now = timer.at
+      timer.callback()
+    now = target
+    return
+  { clock, advance_to }
+
+describe "the owned deadline capsule", ->
+  context "when its answer and stop are observed before the deadline", ->
+    result := given ->
+      deadline := create_deadline 1_000
+      await await_owned_call deadline, ->
+        answer: Promise.resolve "measured"
+        stopped: Promise.resolve()
+        request_stop: -> return
+
+    it := subject -> await result()
+
+    it "returns the measured value with confirmed ownership", (value: any) ->
+      value.verdict.kind should eq "value"
+      value.verdict.value should eq "measured"
+      value.ownership.kind should eq "stopped_confirmed"
+      Object.isFrozen(value) should eq true
+      Object.isFrozen(value.verdict) should eq true
+      Object.isFrozen(value.ownership) should eq true
+
+  context "when the operation rejects before its deadline", ->
+    failure := new Error "backend refused"
+    result := given ->
+      await await_owned_call create_deadline(1_000), ->
+        answer: Promise.reject failure
+        stopped: Promise.resolve()
+        request_stop: -> return
+
+    it := subject -> await result()
+
+    it "keeps the operation error and confirms that work stopped", (value: any) ->
+      value.verdict.kind should eq "error"
+      value.verdict.error should eq failure
+      value.ownership.kind should eq "stopped_confirmed"
+
+  context "when a value arrives only after the absolute deadline", ->
+    result := given async ->
+      { clock, advance_to } := manual_clock()
+      answer_value: ((value: string) => void) | undefined .= undefined
+      answer := new Promise<string> (resolve) -> answer_value = resolve
+      stopped_value: (() => void) | undefined .= undefined
+      stopped := new Promise<void> (resolve) -> stopped_value = resolve
+      stop_requests: string[] := []
+      work := await_owned_call create_deadline(5, undefined, clock), ->
+        { answer, stopped, request_stop: (reason) -> stop_requests.push reason; return }
+      advance_to 5
+      answer_value! "too late"
+      stopped_value!()
+      { result: await work, stop_requests }
+
+    it := subject -> await result()
+
+    it "keeps timeout as the verdict and uses late settlement only as stop evidence", (out: any) ->
+      out.result.verdict.kind should eq "timeout"
+      out.result.ownership.kind should eq "stopped_confirmed"
+      out.stop_requests should eq ["deadline"]
+
+  context "when an error arrives only after the absolute deadline", ->
+    result := given async ->
+      { clock, advance_to } := manual_clock()
+      reject_answer: ((error: Error) => void) | undefined .= undefined
+      answer := new Promise<never> ((_resolve, reject) -> reject_answer = reject)
+      confirm_stop: (() => void) | undefined .= undefined
+      stopped := new Promise<void> (resolve) -> confirm_stop = resolve
+      late_error := new Error "too late to become the verdict"
+      work := await_owned_call create_deadline(5, undefined, clock), ->
+        { answer, stopped, request_stop: -> return }
+      advance_to 5
+      reject_answer! late_error
+      confirm_stop!()
+      { result: await work, late_error }
+
+    it := subject -> await result()
+
+    it "keeps timeout as the verdict and treats the late error as diagnostic only", (out: any) ->
+      out.result.verdict.kind should eq "timeout"
+      out.result.ownership.kind should eq "stopped_confirmed"
+      (out.result.verdict.error is undefined) should eq true
+
+  context "when work never settles", ->
+    result := given async ->
+      { clock, advance_to } := manual_clock()
+      never := new Promise<never> -> return
+      requests: string[] := []
+      work := await_owned_call create_deadline(5, undefined, clock), ->
+        answer: never
+        stopped: never
+        request_stop: (reason) -> requests.push reason; return
+      advance_to 5
+      { result: await work, requests }
+
+    it := subject -> await result()
+
+    it "returns a bounded timeout with explicit pending ownership", (out: any) ->
+      out.result.verdict.kind should eq "timeout"
+      out.result.ownership.kind should eq "underlying_work_pending"
+      out.result.ownership.stop_request.kind should eq "requested"
+      out.requests should eq ["deadline"]
+
+  context "when its parent is cancelled before the local deadline", ->
+    result := given async ->
+      { clock, advance_to } := manual_clock()
+      controller := new AbortController
+      answer := new Promise<never> -> return
+      confirm_stop: (() => void) | undefined .= undefined
+      stopped := new Promise<void> (resolve) -> confirm_stop = resolve
+      cancelled := new Error "parent cancelled"
+      work := await_owned_call create_deadline(100, controller, clock), ->
+        { answer, stopped,
+          request_stop: (reason) -> confirm_stop!() if reason is "abort"; return }
+      advance_to 3
+      controller.abort cancelled
+      { result: await work, cancelled }
+
+    it := subject -> await result()
+
+    it "returns aborted while preserving independent stop evidence", (out: any) ->
+      out.result.verdict.kind should eq "aborted"
+      out.result.verdict.reason should eq out.cancelled
+      out.result.ownership.kind should eq "stopped_confirmed"
+      out.result.ownership.stop_request.kind should eq "requested"
+
+  context "when answer and deadline are scheduled for the same clock instant", ->
+    result := given async ->
+      run_order := async (answer_first: boolean) ->
+        { clock, advance_to } := manual_clock()
+        resolve_answer: (() => void) | undefined .= undefined
+        answer := new Promise<string> (resolve) -> resolve_answer = -> resolve "boundary value"
+        deadline: any .= undefined
+        if answer_first
+          clock.schedule (-> resolve_answer!()), 5
+          deadline = create_deadline 5, undefined, clock
+        else
+          deadline = create_deadline 5, undefined, clock
+          clock.schedule (-> resolve_answer!()), 5
+        stopped := answer.then -> return
+        work := await_owned_call deadline, ->
+          { answer, stopped, request_stop: -> return }
+        advance_to 5
+        await work
+      [await run_order(true), await run_order(false)]
+
+    it := subject -> await result()
+
+    it "lets the deadline win under both callback registration orders", (values: any[]) ->
+      values.map((value) -> value.verdict.kind) should eq ["timeout", "timeout"]
+      values.map((value) -> value.ownership.kind) should eq [
+        "stopped_confirmed", "stopped_confirmed"
+      ]

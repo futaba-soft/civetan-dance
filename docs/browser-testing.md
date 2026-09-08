@@ -171,17 +171,18 @@ its own cardinality.
 ### Actions
 
 ```coffee
-visit "/dashboard"      # go_back, go_forward and reload take no argument and are written bare
-click button "Next"
-check checkbox "Subscribe"
-hover link "Account"
-fill "alice@example.com", in: textbox "Email"
-select "Admin", in: combobox "Role"
-press "Enter", in: searchbox "Search"
-upload "avatar.png", to: by_label "Avatar"
-drag from: by_test_id("card-a"), to: by_test_id "done-column"
-click target: button("Menu"), mouse_button: "right"
-wait 250
+visitor.does
+  visit "/dashboard"      # go_back, go_forward and reload take no argument and are written bare
+  click button "Next"
+  check checkbox "Subscribe"
+  hover link "Account"
+  fill "alice@example.com", in: textbox "Email"
+  select "Admin", in: combobox "Role"
+  press "Enter", in: searchbox "Search"
+  upload "avatar.png", to: by_label "Avatar"
+  drag from: by_test_id("card-a"), to: by_test_id "done-column"
+  click target: button("Menu"), mouse_button: "right"
+  wait 250
 ```
 
 The argument-free words `go_back`, `go_forward`, `reload`, `go_offline`, `go_online`, and

@@ -2,7 +2,8 @@ import { describe, context, subject, should, eq, be_greater_than, be, include,
          include_properties } from "#civetan"
 import {
   await_owned_allocation, create_shared_allocation, create_deadline, create_cleanup_scope,
-  create_case_execution, current_execution, run_with_execution,
+  create_case_execution, create_run_scope, current_execution, run_with_execution,
+  classify_cleanup_result,
   ExecutionDeadlineReached, is_execution_deadline_reached,
 } from "../dist/execution.js"
 import { successful_node_script, once } from "./support.civet"
@@ -284,6 +285,38 @@ describe "core execution capsule", ->
       reason.code should eq "execution-deadline-reached"
 
   context "a cleanup scope", ->
+    context "with independent completion and live-owner stop evidence", ->
+      it := subject async ->
+        scope := create_cleanup_scope 10
+        never := new Promise<void> -> return
+        scope.defer (-> throw new Error "artifact write failed"), label: "artifact", owner: "none"
+        scope.defer_owned (-> Object.freeze {
+          answer: Promise.reject new Error "close rejected"
+          stopped: Promise.resolve()
+          request_stop: -> return
+        }), label: "rejected close", resource_id: "context-1"
+        scope.defer_owned (-> Object.freeze {
+          answer: Promise.resolve()
+          stopped: never
+          request_stop: -> return
+        }), label: "acknowledged cancel", resource_id: "context-2"
+        await scope.close()
+        scope.results.map (result) => ({
+          cleanup_id: result.cleanup_id
+          completion: result.completion.kind
+          ownership: result.ownership.owns_live_resource
+            ? result.ownership.stop.kind
+            : "none"
+          safety: classify_cleanup_result result
+        })
+
+      it "does not infer stopped from cleanup success or live ownership from diagnostic failure", (results) ->
+        results.map((result) -> [result.completion, result.ownership, result.safety]) should eq [
+          ["completed", "underlying_work_pending", "owned_stop_unconfirmed"]
+          ["failed", "stopped_confirmed", "owned_stopped"]
+          ["failed", "none", "no_live_owner"]
+        ]
+
     it := subject async ->
       scope := create_cleanup_scope()
       order: string[] := []
@@ -352,6 +385,120 @@ describe "core execution capsule", ->
         result.failures[0].error.code should eq "cleanup-timeout"
 
   context "an attempt and its run", ->
+    context "when an owned cleanup answers without confirming stop", ->
+      it := subject async ->
+        run := create_run_scope 10
+        execution := create_case_execution 1_000, run, 10
+        stopped: (() => void) | undefined .= undefined
+        stop := new Promise<void> (resolve) -> stopped = resolve
+        completion := await execution.run_attempt { ordinal: 8, retry: 0 }, (attempt) ->
+          attempt.defer_owned (-> Object.freeze {
+            answer: Promise.resolve()
+            stopped: stop
+            request_stop: -> return
+          }), label: "close context", resource_id: "context-8"
+          attempt.confirm_quiescent()
+          return
+        poisoned := run.safety
+        stopped!()
+        await stop
+        await Promise.resolve()
+        called: string[] := []
+        called.push "retry" if run.decision.retry
+        called.push "next_case" if run.decision.next_case
+        called.push "hook" if run.decision.hook
+        called.push "snapshot_flush" if run.decision.snapshot_flush
+        called.push "baseline_sweep" if run.decision.baseline_sweep
+        called.push "normal_finalizer" if run.decision.normal_finalizer
+        { completion, poisoned, later: run.safety, decision: run.decision, called }
+
+      it "latches poison before retry and never restores current-run safety", (out: any) ->
+        out.completion.quiescent should eq false
+        out.poisoned.kind should eq "poisoned"
+        out.poisoned.first_cause.kind should eq "cleanup_stop_unconfirmed"
+        out.poisoned.liveness should eq "owned_work_pending"
+        out.later should include_properties {
+          kind: "poisoned", liveness: "all_owned_work_stopped_after_poison"
+        }
+        out.called should eq []
+        out.decision should eq {
+          safe_to_continue: false, safe_to_finalize: false
+          retry: false, next_case: false, hook: false
+          snapshot_flush: false, baseline_sweep: false, normal_finalizer: false
+        }
+
+    context "when ownerless diagnostic persistence fails", ->
+      it := subject async ->
+        run := create_run_scope 10
+        execution := create_case_execution 1_000, run, 10
+        completion := await execution.run_attempt { ordinal: 9, retry: 0 }, (attempt) ->
+          attempt.defer (-> throw new Error "artifact write failed"),
+            label: "write diagnostic", owner: "none"
+          attempt.confirm_quiescent()
+          return
+        { completion, safety: run.safety, decision: run.decision }
+
+      it "reports the failure without inventing a live owner", (out: any) ->
+        out.completion.cleanup_failures.0.label should eq "write diagnostic"
+        out.completion.quiescent should eq true
+        out.safety should eq { kind: "healthy" }
+        out.decision should eq {
+          safe_to_continue: true, safe_to_finalize: true
+          retry: true, next_case: true, hook: true
+          snapshot_flush: true, baseline_sweep: true, normal_finalizer: true
+        }
+
+    context "when owned work poisons the runner", ->
+      run := once async ->
+        child := await successful_node_script "spec/.fixtures/browser-phase-b/run-poison.mjs"
+        JSON.parse child.stdout
+      probe := subject async -> await run()
+
+      probe "does not retry or schedule the next case", (out: any) ->
+        out.attempts should eq 1
+        out.laterCases should eq 0
+        out.statuses should eq ["failed", "skipped"]
+
+      probe "does not call hooks or normal finalization", (out: any) ->
+        out.afterHooks should eq 0
+        out.afterAllHooks should eq 0
+        out.finalizers should eq 0
+        out.timedOut should eq true
+
+      probe "does not flush snapshots", (out: any) ->
+        out.snapshotExists should eq false
+
+      probe "does not invoke the registered baseline sweeper", (out: any) ->
+        out.baselineSweeps should eq 0
+
+    context "when a live resource close rejects without stop evidence", ->
+      probe := subject async ->
+        child := await successful_node_script(
+          "spec/.fixtures/browser-phase-b/rejected-resource-close.mjs")
+        JSON.parse child.stdout
+
+      probe "prevents a retry and preserves the cleanup failure", (out: any) ->
+        out.attempts should eq 1
+        out.recordedAttempts should eq 1
+        out.message should include "context close failed"
+        out.timedOut should eq true
+
+    context "when ownerless artifact persistence fails in the runner", ->
+      probe := subject async ->
+        child := await successful_node_script(
+          "spec/.fixtures/browser-phase-b/artifact-failure-retry.mjs")
+        JSON.parse child.stdout
+
+      probe "reports it but permits retries and later lifecycle work", (out: any) ->
+        out.attempts should eq 3
+        out.recordedAttempts should eq 3
+        out.message should include "artifact write failed"
+        out.laterCases should eq 1
+        out.afterHooks should eq 4
+        out.finalizers should eq 1
+        out.sweeps should eq 1
+        out.timedOut should eq false
+
     it := subject async ->
       execution := create_case_execution 0
       order: string[] := []

@@ -7,18 +7,22 @@ import {
   capture_resource_kind, observation_query_key, scenario_default_page, scope_description,
 } from "./browser-ir.civet"
 import {
-  execution_if_any, is_execution_deadline_reached, type AttemptScope, type OperationBudget,
+  execution_if_any, is_execution_deadline_reached, register_transferred_owner,
+  start_owned_call,
+  type AttemptScope, type OperationBudget,
 } from "./execution.civet"
 import {
   BROWSER_DRIVER_CONTRACT_VERSION, DEFAULT_BROWSER_ARTIFACT_ROOT,
-  BrowserDriverDiagnostic, browser_capture_matches,
-  browser_query_matches, ensure_strict_one_cardinality, identify_browser_resource,
+  BrowserDriverDiagnostic, browser_capture_matches, browser_popup_candidate_matches,
+  assert_screenshot_mask_owner, browser_query_matches, ensure_strict_one_cardinality,
+  identify_browser_resource,
   resource_read_key,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type BrowserArtifactSink,
   type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
   type BrowserScreenshotOptions,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
-  type DriverAssertionResult, type RawRuntimeOptions, type ResolvedTarget, type ResourceRead,
+  type DriverAssertionResult, type RawRuntimeOptions, type ResolvedTarget,
+  type ResolvedTargetOwner, type ResourceRead,
   type ResourceReadResult, type ResourceRegistry,
   type RunScope,
 } from "./browser-driver.civet"
@@ -30,6 +34,8 @@ interface FakeResource
 export interface FakePopupGraphPage
   readonly id: number
   url(): string
+  opener(): FakePopupGraphPage | null
+  context(): unknown
 
 export interface FakePopupGraphObservation
   bind_scope(page: FakePopupGraphPage): void
@@ -38,6 +44,7 @@ export interface FakePopupGraphObservation
 export interface FakePopupGraph
   readonly root: FakePopupGraphPage
   observe(): FakePopupGraphObservation
+  open_page(url: string): FakePopupGraphPage
   open_popup(opener: FakePopupGraphPage, url: string): FakePopupGraphPage
   popup_listener_count(page: FakePopupGraphPage): number
 
@@ -67,11 +74,13 @@ export create_fake_popup_graph := (): FakePopupGraph =>
     for listener of [...listeners.get(source)?.get(event) ?? []]
       listener value
     return
-  make_page := (url: string): FakePopupGraphPage =>
-    value := identify_browser_resource({ id: next_id++, url: -> url }, "page")
+  make_page := (url: string, opener: FakePopupGraphPage | null): FakePopupGraphPage =>
+    value := identify_browser_resource({
+      id: next_id++, url: -> url, opener: -> opener, context: -> context
+    }, "page")
     pages.push value
     value
-  root := make_page "about:blank"
+  root := make_page "about:blank", null
   observe := (): FakePopupGraphObservation =>
     scope: FakePopupGraphPage | undefined .= undefined
     values: FakePopupGraphPage[] := []
@@ -80,7 +89,7 @@ export create_fake_popup_graph := (): FakePopupGraph =>
       return if attached.has page as object
       attached.add page as object
       on page as object, "popup", (popup) =>
-        values.push popup if page is scope
+        values.push popup if page is scope and browser_popup_candidate_matches(popup, page)
         return
       return
     for page of pages
@@ -92,14 +101,18 @@ export create_fake_popup_graph := (): FakePopupGraph =>
       return
     freeze := (): readonly FakePopupGraphPage[] => Object.freeze [...values]
     { bind_scope, freeze }
+  open_page := (url: string): FakePopupGraphPage =>
+    page := make_page url, null
+    emit context, "page", page
+    page
   open_popup := (opener: FakePopupGraphPage, url: string): FakePopupGraphPage =>
-    popup := make_page url
+    popup := make_page url, opener
     emit context, "page", popup
     emit opener as object, "popup", popup
     popup
   popup_listener_count := (page: FakePopupGraphPage): number =>
     listeners.get(page as object)?.get("popup")?.size ?? 0
-  { root, observe, open_popup, popup_listener_count }
+  { root, observe, open_page, open_popup, popup_listener_count }
 
 export type TranscriptEntry =
   | { readonly op: "start-run" }
@@ -422,20 +435,32 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           ;(source as Readonly<Record<string, T>> | undefined)?.[description]
         target_count := (identity: Target | ScopeRecipe, description: string): number =>
           scripted_value(script.target_counts, identity, description) ?? 1
+        owner_generation := {}
+        page_trees := new Map<symbol, object>
+        owner_for := (ref: ResourceRef<unknown>, frame?: object): ResolvedTargetOwner =>
+          tree: object | undefined .= page_trees.get ref.id
+          unless tree
+            tree = {}
+            page_trees.set ref.id, tree
+          Object.freeze {
+            page_tree: tree, frame: frame ?? tree, generation: owner_generation
+            live: -> not closed
+          }
+        page_trees.set scenario_default_page.id, owner_for(primary).page_tree
         ensure_target_cardinality := (resolved: ResolvedTarget, allow_absence = false): void =>
           target := resolved.target
           count := target_count target, target.description
           if target.cardinality is "strict-one" and not (allow_absence and count is 0)
             ensure_strict_one_cardinality target.description, count
           return
-        ensure_target_scope := (scope: ScopeRecipe): string =>
+        ensure_target_scope := (scope: ScopeRecipe): { label: string, owner: ResolvedTargetOwner } =>
           if scope.kind is "scenario-default"
             registry.get primary
-            return primary.label
+            return { label: primary.label, owner: owner_for(primary) }
           if scope.kind is "resource"
             registry.get scope.ref
-            return scope.ref.label
-          owner := ensure_target_scope scope.parent
+            return { label: scope.ref.label, owner: owner_for(scope.ref) }
+          held .= ensure_target_scope scope.parent
           if scope.kind is "frame-element"
             description := scope_description scope
             count := target_count scope, description
@@ -444,15 +469,18 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             if is_frame is false
               throw new BrowserDriverDiagnostic "browser-frame-boundary-not-frame",
                 `frame boundary ${description} matched an element that is not an iframe`
-          owner
+            held = { label: held.label, owner: Object.freeze {
+              ...held.owner, frame: scope
+            } }
+          held
         attempt_driver: BrowserAttemptDriver := {
           resolve: async (target: Target, budget: OperationBudget): Promise<ResolvedTarget> =>
             ensure_attempt_open "resolve target"
             remember_budget "resolve", budget
             owner := ensure_target_scope target.scope
-            transcript.push { op: "resolve", target: target.description, page: owner }
+            transcript.push { op: "resolve", target: target.description, page: owner.label }
             native := Object.freeze { fake_target: target.description }
-            { target, native }
+            { target, native, owner: owner.owner }
           act: async (command: AtomicCommand, operands: readonly ResolvedTarget[],
                       budget: OperationBudget): Promise<void> =>
             ensure_attempt_open "act"
@@ -497,9 +525,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             remember_budget "read", budget
             observed_scope := observation.scope
             if observed_scope.kind is "target"
-              ensure_target_scope observed_scope.target.scope
+              observed_owner := ensure_target_scope observed_scope.target.scope
               ensure_target_cardinality(
-                { target: observed_scope.target, native: undefined },
+                { target: observed_scope.target, native: undefined, owner: observed_owner.owner },
                 observation.query.kind is "visible"
               )
             else
@@ -527,6 +555,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           ): Promise<Uint8Array> =>
             ensure_attempt_open "take a screenshot"
             remember_budget "screenshot", budget
+            subject_owner := selected?.owner ?? owner_for(primary)
+            for masked of options.mask ?? []
+              assert_screenshot_mask_owner subject_owner, masked.owner
             ensure_target_cardinality selected if selected
             ensure_target_cardinality masked for masked of options.mask ?? []
             described := selected ? selected.target.description : "page"
@@ -776,11 +807,11 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               else
                 ensure_scope scope.parent
               return
-            resolve := (target: Target): Promise<ResolvedTarget> =>
+            resolve := async (target: Target): Promise<ResolvedTarget> =>
               ensure_scope target.scope
-              attempt_driver.resolve target, deadline.budget()
-            screenshot := (selected?: ResolvedTarget): Promise<Uint8Array> =>
-              attempt_driver.screenshot selected, deadline.budget()
+              await register_transferred_owner(=> attempt_driver.resolve target, deadline.budget())
+            screenshot := async (selected?: ResolvedTarget): Promise<Uint8Array> =>
+              await register_transferred_owner(=> attempt_driver.screenshot selected, deadline.budget())
             signal := deadline.signal
             {
               browser: browser as any, context: context as any, page: page as any
@@ -800,7 +831,10 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           close: close_attempt
         }
         try
-          attempt.defer close_attempt, label: `close ${name} attempt`
+          # The fake flips its closed flag before its optional scripted rejection,
+          # so settlement is sufficient proof that no fake resource remains live.
+          attempt.defer_owned (=> start_owned_call close_attempt),
+            label: `close ${name} attempt`, resource_id: `${name} attempt`
         catch error
           try
             await close_attempt()
@@ -816,7 +850,8 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
       close
     }
     try
-      scope.defer close, label: `close ${name} browser run`
+      scope.defer_owned (=> start_owned_call close),
+        label: `close ${name} browser run`, resource_id: `${name} browser run`
     catch error
       try
         await close()

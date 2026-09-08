@@ -128,9 +128,7 @@ export decode_png := (bytes: Uint8Array): Pixels =>
   parts: Uint8Array[] := []
   compressed_size .= 0
   compressed_limit .= 0
-  header_seen .= false
-  data_seen .= false
-  end_seen .= false
+  state: "signature" | "header" | "data" | "end" .= "signature"
   at .= 8
   while at < bytes.length
     # Every step is checked against the file it is walking. A length taken on trust reads
@@ -145,10 +143,9 @@ export decode_png := (bytes: Uint8Array): Pixels =>
     unless crc32(bytes, at + 4, at + 8 + length) is view.getUint32 at + 8 + length
       throw new Error `this PNG's ${kind} chunk is damaged`
     if kind is "IHDR"
-      throw new Error "this PNG has more than one IHDR" if header_seen
-      throw new Error "this PNG does not start with its IHDR" unless at is 8
+      throw new Error "this PNG has more than one IHDR" unless state is "signature"
       throw new Error "this PNG has an IHDR that is not 13 bytes" unless length is 13
-      header_seen = true
+      state = "header"
       width = view.getUint32 at + 8
       height = view.getUint32 at + 12
       checked_pixel_count width, height
@@ -163,23 +160,36 @@ export decode_png := (bytes: Uint8Array): Pixels =>
         throw new Error "this comparison reads PNGs compressed and filtered the standard way"
       interlace = bytes[at + 20]
     else if kind is "IDAT"
-      throw new Error "this PNG carries image data before its header" unless header_seen
+      unless state is "header" or state is "data"
+        throw new Error "this PNG carries image data before its header"
+      state = "data"
       compressed_size += length
       if compressed_size > compressed_limit
         throw new Error `this PNG carries ${compressed_size} bytes of compressed image data, `
           + `exceeding the ${compressed_limit}-byte limit`
-      data_seen = true
       parts.push body
     else if kind is "IEND"
-      end_seen = true
+      throw new Error "this PNG ends before its image data" unless state is "data"
+      throw new Error "this PNG has a non-zero IEND" unless length is 0
+      state = "end"
+      at += 12 + length
+      throw new Error "this PNG carries bytes after IEND" unless at is bytes.length
       break
+    else if state is "signature"
+      throw new Error "this PNG does not start with its IHDR"
+    else if state is "data"
+      if kind.charCodeAt(0) >= 97
+        throw new Error `this PNG has an ancillary ${kind} chunk after IDAT`
+      throw new Error `this PNG has a ${kind} chunk after IDAT`
+    else if kind is "tRNS"
+      throw new Error "this PNG has a tRNS transparency chunk, which this comparison does not support"
     else if kind.charCodeAt(0) < 97 and not SKIPPABLE.has kind
       # Uppercase means critical: a reader that does not understand it must not pretend to.
       throw new Error `this PNG has a ${kind} chunk, which this comparison cannot read past`
     at += 12 + length
-  throw new Error "this PNG has no IHDR" unless header_seen
-  throw new Error "this PNG has no image data" unless data_seen
-  throw new Error "this PNG does not end" unless end_seen
+  throw new Error "this PNG has no IHDR" if state is "signature"
+  throw new Error "this PNG has no image data" if state is "header"
+  throw new Error "this PNG does not end" unless state is "end"
   unless depth is 8
     throw new Error `this comparison reads 8-bit PNGs, and this one is ${depth}-bit`
   unless interlace is 0

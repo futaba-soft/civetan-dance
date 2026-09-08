@@ -11,6 +11,7 @@ import { create_case_execution, create_run_scope } from "../dist/execution.js"
 import { visitor_plan } from "../dist/browser-ir.js"
 import {
   BrowserDriverDiagnostic, acquire_browser_run, allocate_browser_attempt, browser_resource_kind,
+  browser_popup_candidate_matches,
   create_resource_registry,
   identify_browser_resource, resource_read_key,
 } from "../dist/browser-driver.js"
@@ -21,6 +22,29 @@ import {
 } from "./browser-driver-conformance.civet"
 import { successful_node_script } from "./support.civet"
 import { set_case } from "../dist/snapshot.js"
+
+describe "popup topology classification", ->
+  it := subject ->
+    context_owner := {}
+    opener := { context: -> context_owner }
+    other_opener := { context: -> {} }
+    page_owner := opener
+    {
+      ordinary_in_context: browser_popup_candidate_matches({ opener: -> null }, context_owner)
+      popup_in_context: browser_popup_candidate_matches({ opener: -> opener }, context_owner)
+      wrong_context: browser_popup_candidate_matches({ opener: -> other_opener }, context_owner)
+      popup_from_page: browser_popup_candidate_matches({ opener: -> opener }, page_owner)
+      wrong_page: browser_popup_candidate_matches({ opener: -> other_opener }, page_owner)
+    }
+
+  it "requires an opener and matches it to the observing page or context", (result: any) ->
+    result should eq {
+      ordinary_in_context: false
+      popup_in_context: true
+      wrong_context: false
+      popup_from_page: true
+      wrong_page: false
+    }
 
 describe "typed captured-resource reads", ->
   it := subject ->
@@ -562,6 +586,76 @@ describe "fake browser primary page", ->
     entry.page should eq "Bob page"
 
   context "with a bound page scope", ->
+    context "when a screenshot mask belongs to another page", ->
+      it := subject async ->
+        alice := visitor_plan "Alice"
+        bob := visitor_plan "Bob"
+        selected := target { kind: "css", selector: "#panel" }
+        masked := within bob.page, target({ kind: "css", selector: ".clock" })
+        fake := create_fake_browser_driver {
+          screenshots: { [selected.description]: [[1, 2, 3]] }
+        }
+        execution := create_case_execution 1_000
+        run := await fake.start_run {}, execution.run, execution.deadline.budget()
+        completion := await execution.run_attempt { ordinal: 115, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [alice, bob], alice.page, scope
+          subject_target := await allocation.driver.resolve selected, scope.deadline.budget()
+          mask_target := await allocation.driver.resolve masked, scope.deadline.budget()
+          error: any .= undefined
+          try
+            await allocation.driver.screenshot subject_target, scope.deadline.budget(),
+              mask: [mask_target]
+          catch caught
+            error = caught
+          allocation.settled "failed"
+          error
+        await execution.run.close()
+        { error: (completion.outcome as any).value, transcript: fake.transcript }
+
+      it "rejects before the backend screenshot operation", (out: any) ->
+        out.error.code should eq "browser-mask-owner-mismatch"
+        out.transcript.filter((entry: any) -> entry.op is "screenshot") should eq []
+
+    context "when screenshot masks belong to different frames in the same live page tree", ->
+      it := subject async ->
+        visitor := visitor_plan "Alice"
+        selected := target { kind: "css", selector: "#panel" }
+        first_frame := target { kind: "iframe", titled: text_pattern("First") }
+        second_frame := target { kind: "iframe", titled: text_pattern("Second") }
+        child_mask := within_frame first_frame,
+          target({ kind: "css", selector: ".child-clock" })
+        sibling_mask := within_frame second_frame,
+          target({ kind: "css", selector: ".sibling-clock" })
+        fake := create_fake_browser_driver {
+          screenshots: { [selected.description]: [[1, 2, 3]] }
+        }
+        execution := create_case_execution 1_000
+        run := await fake.start_run {}, execution.run, execution.deadline.budget()
+        completion := await execution.run_attempt { ordinal: 118, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          subject_target := await allocation.driver.resolve selected, scope.deadline.budget()
+          child := await allocation.driver.resolve child_mask, scope.deadline.budget()
+          sibling := await allocation.driver.resolve sibling_mask, scope.deadline.budget()
+          bytes := await allocation.driver.screenshot subject_target, scope.deadline.budget(),
+            mask: [child, sibling]
+          allocation.settled "passed"
+          {
+            bytes: [...bytes]
+            same_tree: subject_target.owner.page_tree is child.owner.page_tree and
+              child.owner.page_tree is sibling.owner.page_tree
+            same_generation: subject_target.owner.generation is child.owner.generation and
+              child.owner.generation is sibling.owner.generation
+            distinct_frames: not (subject_target.owner.frame is child.owner.frame) and
+              not (child.owner.frame is sibling.owner.frame)
+          }
+        await execution.run.close()
+        throw completion.outcome.reason if completion.outcome.status is "rejected"
+        (completion.outcome as any).value
+
+      it "retains frame identity but accepts the page-tree/generation owner", (out: any) ->
+        out should eq { bytes: [1, 2, 3], same_tree: true, same_generation: true,
+          distinct_frames: true }
+
     it := subject async ->
       fake := create_fake_browser_driver()
       execution := create_case_execution 1_000
@@ -766,16 +860,18 @@ describe "fake popup resource graph", ->
     graph := create_fake_popup_graph()
     root := graph.root
     observed := graph.observe()
+    ordinary := graph.open_page "https://example.test/ordinary"
     parent := graph.open_popup root, "https://example.test/parent"
     observed.bind_scope parent
     child := graph.open_popup parent, "https://example.test/child"
     graph.open_popup child, "https://example.test/grandchild"
-    { values: observed.freeze(), parent, child,
+    { values: observed.freeze(), ordinary, parent, child,
       parent_listeners: graph.popup_listener_count(parent),
       child_listeners: graph.popup_listener_count(child) }
 
   it "uses context pages for discovery and opener popups for one owner-routed delivery", (result: any) ->
     result.values should eq [result.child]
+    result.values should_not include result.ordinary
     result.parent_listeners should eq 1
     result.child_listeners should eq 1
 
@@ -1883,9 +1979,15 @@ describe "what the Playwright boundary hands over", ->
     it := subject async ->
       calls: any[] := []
       context_: any .= undefined
+      mask_native := { kind: "mask locator", count: async -> 1 }
+      selected_native := {
+        screenshot: async (options: any) ->
+          calls.push { owner: "locator", options }; Uint8Array.from [2]
+      }
       page := {
         close: async -> return
         context: -> context_
+        locator: (selector: string) -> selector is ".clock" ? mask_native : selected_native
         screenshot: async (options: any) -> calls.push { owner: "page", options }; Uint8Array.from [1]
       }
       context_ = {
@@ -1900,15 +2002,10 @@ describe "what the Playwright boundary hands over", ->
       visitor := visitor_plan "Alice"
       completion := await execution.run_attempt { ordinal: 114, retry: 0 }, async (scope) ->
         allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
-        mask_native := { kind: "mask locator", count: async -> 1 }
-        mask := { native: mask_native, target: target({ kind: "css", selector: ".clock" }) } as any
-        selected_native := {
-          screenshot: async (options: any) ->
-            calls.push { owner: "locator", options }; Uint8Array.from [2]
-        }
-        selected := {
-          native: selected_native, target: target({ kind: "css", selector: "#panel" })
-        } as any
+        mask := await allocation.driver.resolve(
+          target({ kind: "css", selector: ".clock" }), scope.deadline.budget())
+        selected := await allocation.driver.resolve(
+          target({ kind: "css", selector: "#panel" }), scope.deadline.budget())
         options := {
           animations: "disabled" as const, caret: "hide" as const
           mask: [mask], scale: "css" as const
@@ -1917,10 +2014,12 @@ describe "what the Playwright boundary hands over", ->
         await allocation.driver.screenshot selected, scope.deadline.budget(), options
         allocation.settled "passed"
       await execution.run.close()
-      calls
+      { calls, completion }
 
-    it "maps all four options to page and locator screenshot calls", (calls: any[]) ->
-      calls.map((call) -> call.owner) should eq ["page", "locator"]
+    it "maps all four options to page and locator screenshot calls", (out: any) ->
+      throw out.completion.outcome.reason if out.completion.outcome.status is "rejected"
+      calls := out.calls
+      calls.map((call: any) -> call.owner) should eq ["page", "locator"]
       for call of calls
         call.options.animations should eq "disabled"
         call.options.caret should eq "hide"
@@ -1928,6 +2027,55 @@ describe "what the Playwright boundary hands over", ->
         call.options.mask.length should eq 1
         call.options.mask.0.kind should eq "mask locator"
         (call.options.timeout > 0) should eq true
+
+    context "after the page's locator generation is invalidated by navigation", ->
+      it := subject async ->
+        calls: any[] := []
+        listeners := new Map<string, (value: unknown) => void>
+        main_frame := {}
+        context_: any .= undefined
+        locator := {
+          count: async -> 1
+          screenshot: async (_options: any) -> calls.push "screenshot"; Uint8Array.from [1]
+        }
+        page := {
+          close: async -> return
+          context: -> context_
+          locator: -> locator
+          screenshot: async (_options: any) -> calls.push "page screenshot"; Uint8Array.from [1]
+          mainFrame: -> main_frame
+          on: (event: string, listener: (value: unknown) => void) -> listeners.set event, listener; page
+          off: (event: string) -> listeners.delete event; page
+        }
+        context_ = {
+          tracing: { start: async -> return, stop: async -> return }
+          newPage: async -> page
+          close: async -> return
+        }
+        browser := { close: async -> return, isConnected: -> true, newContext: async -> context_ }
+        run := create_playwright_run_driver browser, {}, { trace: "off" }
+        execution := create_case_execution 1_000
+        visitor := visitor_plan "Alice"
+        completion := await execution.run_attempt { ordinal: 117, retry: 0 }, async (scope) ->
+          allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+          selected := await allocation.driver.resolve(
+            target({ kind: "css", selector: "#panel" }), scope.deadline.budget())
+          mask := await allocation.driver.resolve(
+            target({ kind: "css", selector: ".clock" }), scope.deadline.budget())
+          listeners.get("framenavigated")? main_frame
+          error: any .= undefined
+          try
+            await allocation.driver.screenshot selected, scope.deadline.budget(), mask: [mask]
+          catch caught
+            error = caught
+          allocation.settled "passed"
+          { error, calls }
+        await execution.run.close()
+        (completion.outcome as any).value
+
+      it "rejects the stale owners before invoking Playwright screenshot", (out: any) ->
+        out.error?.code should eq "browser-mask-owner-mismatch"
+        out.calls should eq []
 
   judged := async (limit_ms: number, thrown?: Error) ->
     recording := recorder thrown

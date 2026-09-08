@@ -29,6 +29,7 @@ import {
   event_observation,
   expectation, handler_action, none_observation, predicate, raw_action,
   computed_expectation, raw_playwright_expectation, regex_pattern,
+  with_computed_report_subject,
   resource_ref, runtime_mutation_action, scenario, state_observation, stream_observation,
   url_for_description, url_pattern, url_string_pattern, wait_action,
   scenario_default_page, target, text_pattern, visitor_plan, within_frame,
@@ -1043,7 +1044,7 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
   }
   screenshot_targets := [...masks] as Target[]
   screenshot_targets.unshift selected if selected
-  computed_expectation(
+  expectation := computed_expectation(
     `match_screenshot ${JSON.stringify name}`
     async (runtime, polarity) =>
       # The project is the run's, not the spec's: a matrix decides which browser this picture
@@ -1109,3 +1110,4 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
       `should_not match_screenshot ${JSON.stringify name} does not measure a meaningful opposite; ` +
       "assert the visual state you do expect instead" }
   )
+  with_computed_report_subject expectation, selected ?? null
