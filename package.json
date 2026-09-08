@@ -95,7 +95,7 @@
     "test:failed": "node bin/civetan.mjs spec -f",
     "test:packed": "node --disable-warning=ExperimentalWarning scripts/packed.mjs",
     "test:watch": "node bin/civetan.mjs spec -w",
-    "typecheck": "node --disable-warning=ExperimentalWarning scripts/build.mjs && tsc --noEmit && civet --typecheck --max-errors 0 -c src/*.civet spec/*.spec.civet spec/examples/*.spec.civet spec/.fixtures/using/*.spec.civet -o /dev/null"
+    "typecheck": "node --disable-warning=ExperimentalWarning scripts/build.mjs && tsc --noEmit && tsc -p type-tests/tsconfig.browser-exact-optional.json && civet --typecheck --max-errors 0 -c src/*.civet spec/*.spec.civet spec/examples/*.spec.civet spec/.fixtures/using/*.spec.civet -o /dev/null"
   },
   "files": [
     "bin",

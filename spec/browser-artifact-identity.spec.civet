@@ -94,6 +94,68 @@ describe "logical case stability boundaries", ->
     it "rejects fields outside the canonical tuple instead of hashing them", (generate) ->
       generate should throw_error Error, /unknown field/
 
+  context "when every required field exists only on Object.prototype", ->
+    it := subject -> ->
+      keys := ["declaration_path", "structural_ordinals", "case_ordinal"]
+      previous := new Map keys.map (key) => [key, Object.getOwnPropertyDescriptor(Object.prototype, key)]
+      Object.defineProperties Object.prototype, {
+        declaration_path: { value: "spec/polluted.spec.civet", configurable: true }
+        structural_ordinals: { value: [0], configurable: true }
+        case_ordinal: { value: 0, configurable: true }
+      }
+      try
+        logical_case_identity {} as any
+      finally
+        for key of keys
+          descriptor := previous.get key
+          if descriptor
+            Object.defineProperty Object.prototype, key, descriptor
+          else
+            delete (Object.prototype as any)[key]
+
+    it "requires canonical input fields to be owned", (generate) ->
+      generate should throw_error Error, /requires own field declaration_path/
+
+  context "at every required identity-input boundary", ->
+    it := subject ->
+      logical := logical_case_identity {
+        declaration_path: "spec/a.spec.civet", structural_ordinals: [0], case_ordinal: 0
+      }
+      [
+        -> logical_case_identity { structural_ordinals: [0], case_ordinal: 0 } as any
+        -> logical_case_identity { declaration_path: "spec/a.spec.civet", case_ordinal: 0 } as any
+        -> logical_case_identity {
+          declaration_path: "spec/a.spec.civet", structural_ordinals: [0]
+        } as any
+        -> execution_attempt_identity { logical_case: logical, attempt_ordinal: 0 } as any
+        -> execution_attempt_identity { run_instance: "run-a", attempt_ordinal: 0 } as any
+        -> execution_attempt_identity { run_instance: "run-a", logical_case: logical } as any
+      ]
+
+    it "requires all three logical and all three execution fields as own data", (generators) ->
+      for generate of generators
+        generate should throw_error Error, /requires own field/
+
+  context "with observable canonical input fields", ->
+    it := subject ->
+      reads .= 0
+      input := {}
+      for [key, value] of [
+        ["declaration_path", "spec/checkout.spec.civet"]
+        ["structural_ordinals", [2, 0, 3]]
+        ["case_ordinal", 1]
+      ]
+        Object.defineProperty input, key as PropertyKey, {
+          enumerable: true
+          get: -> reads++; value
+        }
+      token := logical_case_identity input as any
+      { reads, token, expected: golden().logical.token }
+
+    it "hashes the exact snapshot values read during validation", (result) ->
+      result.reads should eq 3
+      result.token should eq result.expected
+
 describe "execution and artifact roles", ->
   it := subject ->
     fixture := golden()
@@ -125,6 +187,22 @@ describe "execution and artifact roles", ->
     new Set([ids.attempt_0, ids.retry_1, ids.rescheduled_2, ids.other_run]).size should eq 4
     ids.baseline should eq { logical_case: ids.logical }
     ids.produced should eq { logical_case: ids.logical, execution_attempt: ids.attempt_0 }
+
+  context "when an execution token was derived from a different logical case", ->
+    it := subject ->
+      logical := logical_case_identity {
+        declaration_path: "spec/a.spec.civet", structural_ordinals: [0], case_ordinal: 0
+      }
+      other := logical_case_identity {
+        declaration_path: "spec/b.spec.civet", structural_ordinals: [0], case_ordinal: 0
+      }
+      execution := execution_attempt_identity {
+        run_instance: "run-a", logical_case: other, attempt_ordinal: 0
+      }
+      -> produced_artifact_identity logical, execution
+
+    it "rejects the unrelated pair", (make) ->
+      make should throw_error Error, /execution_attempt does not belong to logical_case/
 
   context "with role confusion or invalid canonical inputs", ->
     it := subject ->

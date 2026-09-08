@@ -5,6 +5,10 @@
  * already-decided fields once their lifecycle owners exist; until then this validator and its
  * golden vector are the contract and cannot accidentally publish a partial schema-1 payload.
  */
+import {
+  parse_execution_attempt_identity, parse_logical_case_identity,
+  type ExecutionAttemptIdentity, type LogicalCaseIdentity,
+} from "./browser-artifact-identity.civet"
 
 export type BrowserReportStatusV1 = "passed" | "failed"
 export type BrowserStepKindV1 = "action" | "observation" | "expectation"
@@ -76,6 +80,18 @@ export type BrowserEventEvidenceV1 =
   | { readonly kind: "download", readonly filename: string }
   | { readonly kind: "popup" | "websocket", readonly url: string }
 
+export interface BrowserExpectationGroupV1
+  readonly id: string
+  readonly parent?: string
+  readonly description: string
+  readonly timeout_ms?: number
+  readonly source: {
+    readonly file: string
+    readonly line: number
+    readonly column?: number
+    readonly text: string
+  }
+
 export interface BrowserReportStepV1
   readonly id: string
   readonly kind: BrowserStepKindV1
@@ -83,6 +99,7 @@ export interface BrowserReportStepV1
   readonly status: "armed" | "passed" | "failed" | "skipped"
   readonly measurement: BrowserMeasurementV1
   readonly evidence?: readonly BrowserEventEvidenceV1[]
+  readonly group_path?: readonly BrowserExpectationGroupV1[]
 
 export interface BrowserReportAttachmentV1
   readonly kind: BrowserArtifactKindV1
@@ -101,12 +118,18 @@ export type BrowserCollectorOutcomeV1 =
     }
 
 export interface BrowserCaseResultV1
+  /** Opaque canonical tokens; never run label/URL/credential/path redaction over them. */
+  readonly identity: {
+    readonly logical_case: LogicalCaseIdentity
+    readonly execution_attempt: ExecutionAttemptIdentity
+  }
   readonly verdict: BrowserReportStatusV1
   readonly driver: {
     readonly name: "playwright"
     readonly browser: "chromium" | "firefox" | "webkit"
   }
   readonly configuration: {
+    /** Writer-owned versioned snapshot instance ID; deliberately not a content digest. */
     readonly identity: string
     readonly effective: {
       readonly project?: string
@@ -122,6 +145,57 @@ export interface BrowserCaseResultV1
 export interface BrowserReportEnvelopeV1
   readonly browser_schema: 1
   readonly result: BrowserCaseResultV1
+
+json_snapshot := (
+  value: unknown, label: string, seen = new WeakMap<object, unknown>, active = new WeakSet<object>
+): unknown =>
+  return value if value is null or typeof value is "string" or typeof value is "boolean"
+  if typeof value is "number"
+    throw new Error `${label} needs a finite JSON number` unless Number.isFinite value
+    return value
+  unless typeof value is "object"
+    throw new Error `${label} needs a JSON value`
+  object := value as object
+  if seen.has object
+    throw new Error `${label} cannot contain a cycle` if active.has object
+    return seen.get object
+  active.add object
+  if Array.isArray value
+    copy: unknown[] := []
+    seen.set object, copy
+    keys := Reflect.ownKeys value
+    for key of keys
+      throw new Error `${label} has an unsupported symbol key` if typeof key is "symbol"
+      continue if key is "length"
+      index := Number key
+      unless Number.isInteger(index) and index >= 0 and index < value.length and String(index) is key
+        throw new Error `${label} has non-JSON array field ${key}`
+    for index of value.keys()
+      throw new Error `${label}[${index}] cannot be an array hole` unless Object.hasOwn value, index
+      descriptor := Object.getOwnPropertyDescriptor(value, String(index))!
+      unless Object.hasOwn(descriptor, "value") and descriptor.enumerable
+        throw new Error `${label}[${index}] needs an enumerable data property`
+      throw new Error `${label}[${index}] cannot be undefined` if descriptor.value is undefined
+      copy.push json_snapshot descriptor.value, `${label}[${index}]`, seen, active
+    active.delete object
+    return Object.freeze copy
+  prototype := Object.getPrototypeOf value
+  unless prototype is Object.prototype or prototype is null
+    throw new Error `${label} needs a plain JSON object`
+  copy: Record<string, unknown> := Object.create null
+  seen.set object, copy
+  for key of Reflect.ownKeys value
+    throw new Error `${label} has an unsupported symbol key` if typeof key is "symbol"
+    descriptor := Object.getOwnPropertyDescriptor(value, key)!
+    unless Object.hasOwn(descriptor, "value") and descriptor.enumerable
+      throw new Error `${label}.${key} needs an enumerable data property`
+    throw new Error `${label}.${key} cannot be undefined` if descriptor.value is undefined
+    Object.defineProperty copy, key, {
+      value: json_snapshot(descriptor.value, `${label}.${key}`, seen, active)
+      enumerable: true, writable: false, configurable: false
+    }
+  active.delete object
+  Object.freeze copy
 
 record := (value: unknown, label: string, keys: readonly string[]): Record<string, unknown> =>
   unless value and typeof value is "object" and not Array.isArray value
@@ -228,8 +302,12 @@ validate_measurement := (value: unknown, label: string): void =>
       throw new Error `${label}.masks needs an array` unless Array.isArray held.masks
       validate_scope mask, `${label}.masks[${index}]` for [index, mask] of held.masks.entries()
     return
-  held := record value, label, ["kind", "action", "command", "owner", "capture", "trigger",
-    "pattern", "outcome"]
+  action := (value as any)?.action
+  action_keys := if action is "command" then ["kind", "action", "command", "owner"]
+  else if action is "capture" then ["kind", "action", "owner", "capture", "trigger"]
+  else if action is "route" then ["kind", "action", "pattern", "outcome"]
+  else ["kind", "action"]
+  held := record value, label, action_keys
   one_of required(held, "kind", label), ["action"], `${label}.kind`
   one_of required(held, "action", label), ["command", "capture", "route"], `${label}.action`
   if held.action is "command"
@@ -240,7 +318,10 @@ validate_measurement := (value: unknown, label: string): void =>
     capture := record required(held, "capture", label), `${label}.capture`, ["kind", "filter"]
     one_of required(capture, "kind", `${label}.capture`), ["response", "popup", "download"],
       `${label}.capture.kind`
-    validate_query required(capture, "filter", `${label}.capture`), `${label}.capture.filter`
+    filter := required capture, "filter", `${label}.capture`
+    validate_query filter, `${label}.capture.filter`
+    unless capture.kind is (filter as any).kind
+      throw new Error `${label}.capture kind does not match filter kind`
     bounded_string required(held, "trigger", label), `${label}.trigger`, 128
   else
     validate_pattern required(held, "pattern", label), `${label}.pattern`
@@ -277,8 +358,40 @@ validate_evidence := (value: unknown, label: string): void =>
     kind is "console" or kind is "page-error"
   bounded_string required(held, "filename", label), `${label}.filename`, 512 if kind is "download"
 
+validate_group_path := (value: unknown, label: string): void =>
+  throw new Error `${label} needs a non-empty array` unless Array.isArray(value) and value.length > 0
+  throw new Error `${label} exceeds 16 entries` if value.length > 16
+  seen := new Set<string>
+  previous: string | undefined .= undefined
+  for [index, entry] of value.entries()
+    group_label := `${label}[${index}]`
+    group := record entry, group_label, ["id", "parent", "description", "timeout_ms", "source"]
+    id := bounded_string required(group, "id", group_label), `${group_label}.id`, 128
+    throw new Error `${group_label}.id is repeated in its group path` if seen.has id
+    seen.add id
+    if index is 0
+      throw new Error `${group_label}.parent must be omitted for the root group` if
+        group.parent is not undefined
+    else
+      parent := bounded_string required(group, "parent", group_label), `${group_label}.parent`, 128
+      unless parent is previous
+        throw new Error `${group_label}.parent does not match the preceding group`
+    bounded_string required(group, "description", group_label), `${group_label}.description`
+    if group.timeout_ms is not undefined
+      unless typeof group.timeout_ms is "number" and Number.isFinite(group.timeout_ms) and group.timeout_ms > 0
+        throw new Error `${group_label}.timeout_ms needs a positive finite number`
+    source := record required(group, "source", group_label), `${group_label}.source`,
+      ["file", "line", "column", "text"]
+    bounded_string required(source, "file", `${group_label}.source`), `${group_label}.source.file`
+    finite_integer required(source, "line", `${group_label}.source`), `${group_label}.source.line`, 1
+    finite_integer source.column, `${group_label}.source.column` if source.column is not undefined
+    bounded_string required(source, "text", `${group_label}.source`), `${group_label}.source.text`
+    previous = id
+  return
+
 validate_step := (value: unknown, label: string): void =>
-  held := record value, label, ["id", "kind", "phase", "status", "measurement", "evidence"]
+  held := record value, label,
+    ["id", "kind", "phase", "status", "measurement", "evidence", "group_path"]
   bounded_string required(held, "id", label), `${label}.id`, 128
   one_of required(held, "kind", label), ["action", "observation", "expectation"], `${label}.kind`
   one_of required(held, "phase", label), ["prepare", "run", "settle"], `${label}.phase`
@@ -290,6 +403,10 @@ validate_step := (value: unknown, label: string): void =>
   aligned := measurement_kind is held.kind or
     (measurement_kind is "raw" and measurement_role is held.kind)
   throw new Error `${label} kind does not match its measurement` unless aligned
+  if held.group_path is not undefined
+    throw new Error `${label}.group_path belongs only to expectation or observation steps` if
+      held.kind is "action"
+    validate_group_path held.group_path, `${label}.group_path`
   if held.evidence is not undefined
     throw new Error `${label}.evidence needs an array` unless Array.isArray held.evidence
     throw new Error `${label}.evidence exceeds 20 entries` if held.evidence.length > 20
@@ -305,7 +422,7 @@ validate_attachment := (value: unknown, label: string): void =>
   bounded_string required(held, "path", label), `${label}.path`
   bounded_string held.mime, `${label}.mime`, 128 if held.mime is not undefined
 
-validate_collector := (value: unknown, label: string, attachment_count: number): void =>
+validate_collector := (value: unknown, label: string, attachments: readonly unknown[]): void =>
   outcome := (value as any)?.outcome
   keys := if outcome is "saved" then ["collector", "outcome", "attachment"]
   else if outcome is "absent" then ["collector", "outcome", "reason"]
@@ -318,7 +435,9 @@ validate_collector := (value: unknown, label: string, attachment_count: number):
     ["saved", "absent", "disabled", "failed", "timed-out"], `${label}.outcome`
   if outcome is "saved"
     attachment := finite_integer required(held, "attachment", label), `${label}.attachment`
-    throw new Error `${label}.attachment is outside attachments` if attachment >= attachment_count
+    throw new Error `${label}.attachment is outside attachments` if attachment >= attachments.length
+    unless held.collector is (attachments[attachment] as any).kind
+      throw new Error `${label}.collector does not match attachment kind`
   else if outcome is "absent"
     bounded_string required(held, "reason", label), `${label}.reason`
   else if outcome is "failed" or outcome is "timed-out"
@@ -327,12 +446,20 @@ validate_collector := (value: unknown, label: string, attachment_count: number):
 export validate_browser_report_envelope_v1 := (
   value: unknown
 ): BrowserReportEnvelopeV1 =>
-  envelope := record value, "browser envelope", ["browser_schema", "result"]
+  normalized := json_snapshot value, "browser envelope"
+  envelope := record normalized, "browser envelope", ["browser_schema", "result"]
   version := required envelope, "browser_schema", "browser envelope"
   unless version is 1
     throw new Error `unsupported browser schema ${JSON.stringify version}; expected 1`
   result := record required(envelope, "result", "browser envelope"), "browser result",
-    ["verdict", "driver", "configuration", "steps", "attachments", "collectors"]
+    ["identity", "verdict", "driver", "configuration", "steps", "attachments", "collectors"]
+  identity := record required(result, "identity", "browser result"), "browser result.identity",
+    ["logical_case", "execution_attempt"]
+  logical := parse_logical_case_identity required(identity, "logical_case", "browser result.identity")
+  execution := parse_execution_attempt_identity(
+    required(identity, "execution_attempt", "browser result.identity"))
+  unless execution.logical_case is logical
+    throw new Error "browser result.identity execution_attempt does not belong to logical_case"
   one_of required(result, "verdict", "browser result"), ["passed", "failed"],
     "browser result.verdict"
   driver := record required(result, "driver", "browser result"), "browser result.driver",
@@ -352,6 +479,8 @@ export validate_browser_report_envelope_v1 := (
   if effective.browser is not undefined
     one_of effective.browser, ["chromium", "firefox", "webkit"],
       "browser result.configuration.effective.browser"
+    unless effective.browser is driver.browser
+      throw new Error "browser result.configuration.effective browser does not match driver browser"
   unless effective.headless is undefined or typeof effective.headless is "boolean"
     throw new Error "browser result.configuration.effective.headless needs a boolean"
   safe_url effective.base_url as string, "browser result.configuration.effective.base_url" if
@@ -362,7 +491,7 @@ export validate_browser_report_envelope_v1 := (
     (result.steps as unknown[]).entries()
   validate_attachment attachment, `browser result.attachments[${index}]` for
     [index, attachment] of (result.attachments as unknown[]).entries()
-  attachment_count := (result.attachments as unknown[]).length
-  validate_collector collector, `browser result.collectors[${index}]`, attachment_count for
+  attachments := result.attachments as unknown[]
+  validate_collector collector, `browser result.collectors[${index}]`, attachments for
     [index, collector] of (result.collectors as unknown[]).entries()
-  value as BrowserReportEnvelopeV1
+  normalized as BrowserReportEnvelopeV1

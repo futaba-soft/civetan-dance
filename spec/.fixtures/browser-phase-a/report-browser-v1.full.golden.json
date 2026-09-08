@@ -7,6 +7,10 @@
       "browser": {
         "browser_schema": 1,
         "result": {
+          "identity": {
+            "logical_case": "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU",
+            "execution_attempt": "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
+          },
           "verdict": "passed",
           "driver": { "name": "playwright", "browser": "chromium" },
           "configuration": {
@@ -104,6 +108,10 @@
       "browser": {
         "browser_schema": 1,
         "result": {
+          "identity": {
+            "logical_case": "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU",
+            "execution_attempt": "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_eIYttNpTPT6mHo7KBrUN1QEde7oWTqT_7tG-KUCbRS0"
+          },
           "verdict": "failed",
           "driver": { "name": "playwright", "browser": "firefox" },
           "configuration": {
@@ -116,6 +124,28 @@
               "kind": "expectation",
               "phase": "settle",
               "status": "failed",
+              "group_path": [
+                {
+                  "id": "group-1",
+                  "description": "all of (checkout response, no page errors)",
+                  "source": {
+                    "file": "spec/checkout.spec.civet",
+                    "line": 42,
+                    "text": "all_of checkout_response, no_page_errors"
+                  }
+                },
+                {
+                  "id": "group-2",
+                  "parent": "group-1",
+                  "description": "within_time 250ms, all of (checkout response)",
+                  "timeout_ms": 250,
+                  "source": {
+                    "file": "spec/checkout.spec.civet",
+                    "line": 43,
+                    "text": "within_time 250, all_of checkout_response"
+                  }
+                }
+              ],
               "measurement": {
                 "kind": "raw",
                 "role": "expectation",

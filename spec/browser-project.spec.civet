@@ -288,7 +288,7 @@ describe "browser configuration snapshots", ->
       "context_options.baseURL is owned by civetan; use top-level base_url"
     ]
 
-  it "preserves symbol and __proto__ data while evaluating accessors once", ->
+  it "preserves symbol and __proto__ data in a null-prototype snapshot while evaluating accessors once", ->
     symbol := Symbol "option"
     reads .= 0
     source: any := {}
@@ -302,7 +302,7 @@ describe "browser configuration snapshots", ->
       held[symbol] should eq { stable: true }
       held["__proto__"] should eq { literal: true }
       held.computed should eq { value: 7 }
-      Object.getPrototypeOf(held) should be Object.prototype
+      Object.getPrototypeOf(held) should be null
     finally
       registration.cancel()
 

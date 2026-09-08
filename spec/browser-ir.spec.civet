@@ -900,3 +900,21 @@ describe "browser IR", ->
       out.combined.timeout should eq undefined
       out.combined.description should eq "all of (title is Saved, url is dashboard)"
       out.never should include "complete scenario window"
+
+    context "when the bounded compound is nested in another all_of", ->
+      it := subject ->
+        page := resource_ref<unknown, "page"> "page", "main"
+        title := expectation state_observation(page, { kind: "title" }, "title"),
+          predicate("is Saved", -> true)
+        url := expectation state_observation(page, { kind: "url" }, "url"),
+          predicate("is dashboard", -> true)
+        inner := within_time 25, all_of(title, url)
+        outer := all_of inner, title
+        { inner, outer }
+
+      it "keeps the timed group as an opaque recursive node", ({ inner, outer }: any) ->
+        outer.expectations should have_length 2
+        outer.expectations.0 should be inner
+        outer.expectations.0.family should eq "all-of"
+        outer.expectations.0.timeout should eq 25
+        outer.expectations.0.expectations should have_length 2

@@ -225,6 +225,9 @@ const assignedVisitor: Visitor = Object.assign({}, {
   family: captureVisitor.family, does: captureVisitor.does,
 });
 void literalVisitor; void spreadVisitor; void assignedVisitor;
+// TypeScript's standard Proxy signature preserves nominal T; runtime WeakMap provenance rejects it.
+const proxyVisitor: Visitor = new Proxy(captureVisitor, {});
+void proxyVisitor;
 const visitorContext: ContextRef = visitor_context(captureVisitor);
 void visitorContext;
 const capturedPage = page_ref('popup');
@@ -240,6 +243,10 @@ const assignedScenario: Scenario = Object.assign({}, {
   source: canonicalScenario.source,
 });
 void literalScenario; void spreadScenario; void assignedScenario;
+// Proxy/structuredClone are standard-library nominal exceptions; runtime provenance remains strict.
+const proxyScenario: Scenario = new Proxy(canonicalScenario, {});
+const clonedScenario: Scenario = structuredClone(canonicalScenario);
+void proxyScenario; void clonedScenario;
 capture_popup(capturedPage, { in: visitor_context(captureVisitor), from: click(button('Open')) });
 // @ts-expect-error the execution plan is not part of the public Visitor contract
 captureVisitor.plan;

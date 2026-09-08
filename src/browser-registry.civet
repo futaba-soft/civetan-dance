@@ -51,7 +51,7 @@ snapshot_value := (value: unknown, seen: WeakMap<object, unknown>): unknown =>
   for key of Reflect.ownKeys value
     descriptor := Object.getOwnPropertyDescriptor(value, key)!
     return value if Object.hasOwn(descriptor, "value") and typeof descriptor.value is "function"
-  copy: Record<string, unknown> := Object.create prototype
+  copy: Record<string, unknown> := Object.create null
   seen.set object, copy
   for key of Reflect.ownKeys value
     descriptor := Object.getOwnPropertyDescriptor(value, key)!
@@ -70,7 +70,7 @@ snapshot_configuration := (configuration: BrowserRunConfiguration): BrowserRunCo
 export normalize_browser_configuration := (
   base: BrowserRunConfiguration, override: Partial<BrowserRunConfiguration>
 ): BrowserRunConfiguration =>
-  draft: Record<PropertyKey, unknown> := Object.create Object.getPrototypeOf base
+  draft: Record<PropertyKey, unknown> := Object.create null
   for source of [base, override]
     for key of Reflect.ownKeys source
       descriptor := Object.getOwnPropertyDescriptor(source, key)!
@@ -97,7 +97,7 @@ effective_registrations := new WeakMap<BrowserDriverRegistration, {
 }>()
 
 export set_browser_overrides := (values: Partial<BrowserRunConfiguration>): void =>
-  exact_object values, "browser CLI overrides", {
+  values = exact_object values, "browser CLI overrides", {
     fields: {
       browser: optional one_of_values(["chromium", "firefox", "webkit"])
       headless: optional boolean_value
