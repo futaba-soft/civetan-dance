@@ -1,8 +1,15 @@
 export interface ContentBuildState {
-  readonly version: 1
+  readonly version: 2
   readonly inputs: string
-  readonly outputs: readonly { readonly path: string; readonly hash: string }[]
+  readonly outputs: readonly {
+    readonly path: string
+    readonly kind: "regular-file" | "non-regular"
+    readonly mode: number
+    readonly hash: string
+  }[]
 }
+
+export function build_input_files(): readonly string[]
 
 export function content_build_state(options: {
   root: string

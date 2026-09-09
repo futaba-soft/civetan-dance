@@ -18,12 +18,19 @@ import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { browser_global_names } from "../bin/browser-global-surface.mjs"
 import { installed_package_boundary } from "./installed-package-boundary.mjs"
+import {
+  packed_diagnostic_expectations, packed_diagnostic_matches,
+} from "./packed-diagnostic.mjs"
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 // `npm publish` puts its own settings in the environment, and a publish that is only
 // rehearsing sets dry-run among them. The pack below would inherit it, name a tarball, and
 // write nothing — and this whole check is about a tarball that exists.
-const NPM_ENV = { ...process.env, npm_config_dry_run: "" }
+const NPM_ENV = {
+  ...process.env,
+  npm_config_dry_run: "",
+  npm_config_cache: join(tmpdir(), "civetan-npm-cache"),
+}
 const run = (cmd, args, opts = {}) =>
   execFileSync(cmd, args,
     { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: NPM_ENV, ...opts })
@@ -215,10 +222,19 @@ try {
       + 'console.log(JSON.stringify({ runtime, declaration }))', browserImport))
     if (Object.values(resolved).some((path) => !path))
       return `installed entry did not resolve: ${JSON.stringify(resolved)}`
-    const boundary = installed_package_boundary({
+    const boundary_options = {
       consumer, installed, resolved, expected_package: expectedPackage,
-    })
-    return boundary.ok || boundary.reason
+    }
+    const boundary = installed_package_boundary(boundary_options)
+    if (!boundary.ok) return boundary.reason
+    const observed = boundary.observation
+    if (!observed)
+      return "[S2-F4-BOUNDARY-WIRING] installed boundary returned no observation receipt"
+    return observed.physical_installed === realpathSync(installed) &&
+      observed.physical_consumer === realpathSync(consumer) &&
+      observed.installed_entries > 0 && observed.installed_entries === observed.expected_entries &&
+      Object.keys(observed.resolved).sort().join() === Object.keys(resolved).sort().join()
+      || "[S2-F4-BOUNDARY-WIRING] installed boundary returned no matching observation receipt"
   })
   put("root-only.ts",
     'import { subject, should, eq, type Subject } from "civetan-dance"\n'
@@ -251,15 +267,18 @@ try {
     const fixture = realpathSync(join(consumer, "packed-browser-signatures.ts"))
     return listed.includes(fixture) || "packed browser signature fixture was not compiled"
   })
-  asked("each packed @ts-expect-error consumes its named diagnostic", () => {
+  asked("[S2-F3-DIAGNOSTIC-ORACLE] each packed @ts-expect-error consumes its named diagnostic", () => {
     const lines = packedBrowserSource.split("\n")
-    const directiveCount = lines.filter((line) => line.includes("@ts-expect-error")).length
-    const expected = lines.flatMap((line, index) => {
-      const match = line.match(/@ts-expect-error\s+(TS\d+):\s+(.+)$/)
-      return match ? [{ line: index + 2, code: Number(match[1].slice(2)), message: match[2] }] : []
-    })
-    if (expected.length !== directiveCount)
-      return `${directiveCount - expected.length} @ts-expect-error directives lack named diagnostic metadata`
+    const expected = packed_diagnostic_expectations(packedBrowserSource)
+    const known_bad = [{
+      line: 2, code: 2741,
+      message: "Property 'identity' is missing in type '{}' but required in type '{ identity: string; }'.",
+    }]
+    if (packed_diagnostic_matches({
+      directive: 1, line: 2, code: 2741,
+      reasons: ["Property 'identity' is missing", "required in type 'Visitor'"],
+    }, known_bad))
+      return "[S2-F3-DIAGNOSTIC-ORACLE] comparator accepted the same code, line, and fragment for another reason"
     put("packed-browser-diagnostic-controls.mjs",
       'import { readFileSync } from "node:fs"\n'
       + 'import { resolve } from "node:path"\n'
@@ -268,7 +287,7 @@ try {
       + 'const lines = readFileSync(file, "utf8").split("\\n")\n'
       + 'const expected = lines.flatMap((line, index) => {\n'
       + '  const match = line.match(/@ts-expect-error\\s+(TS\\d+):\\s+(.+)$/)\n'
-      + '  return match ? [{ directive: index + 1, line: index + 2, code: Number(match[1].slice(2)), message: match[2] }] : []\n'
+      + '  return match ? [{ directive: index + 1 }] : []\n'
       + '})\n'
       + 'const options = { strict: true, target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.Preserve, moduleResolution: ts.ModuleResolutionKind.Bundler, noEmit: true, skipLibCheck: false, lib: ["lib.es2023.d.ts", "lib.dom.d.ts"], types: ["node"] }\n'
       + 'const results = expected.map(want => {\n'
@@ -279,15 +298,18 @@ try {
       + '  host.readFile = path => resolve(path) === file ? changed.join("\\n") : read(path)\n'
       + '  const program = ts.createProgram([file], options, host)\n'
       + '  const actual = ts.getPreEmitDiagnostics(program).filter(d => d.file && resolve(d.file.fileName) === file).map(d => ({ line: d.file.getLineAndCharacterOfPosition(d.start).line + 1, code: d.code, message: ts.flattenDiagnosticMessageText(d.messageText, " ") }))\n'
-      + '  const matches = actual.length === 1 && actual[0].line === want.line && actual[0].code === want.code && actual[0].message.includes(want.message)\n'
-      + '  return { want, actual, matches }\n'
+      + '  return { directive: want.directive, actual }\n'
       + '})\n'
       + 'console.log(JSON.stringify(results))\n')
     const controls = JSON.parse(run(process.execPath,
       ["packed-browser-diagnostic-controls.mjs"], { cwd: consumer }))
-    const mismatches = controls.filter((control) => !control.matches)
+    if (controls.length !== expected.length)
+      return `[S2-F3-DIAGNOSTIC-ORACLE] dispatched ${controls.length} of ${expected.length} diagnostic controls`
+    const mismatches = controls.map((control, index) => ({
+      want: expected[index], actual: control.actual,
+    })).filter(({ want, actual }) => !packed_diagnostic_matches(want, actual))
     return mismatches.length === 0 || mismatches.map(({ want, actual }) =>
-      `directive line ${want.directive} expected exactly [line ${want.line} TS${want.code}: ${want.message}], actual ${JSON.stringify(actual)}`).join("; ")
+      `directive line ${want.directive} expected exactly [line ${want.line} TS${want.code}: ${want.reasons.join(" AND ")}], actual ${JSON.stringify(actual)}`).join("; ")
   })
   put("tsconfig.json", JSON.stringify({
     compilerOptions: {

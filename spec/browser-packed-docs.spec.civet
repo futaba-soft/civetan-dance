@@ -1,23 +1,30 @@
 import { describe, subject, should, eq } from "#civetan"
 import { readFileSync } from "node:fs"
 import {
-  BROWSER_PACKED_POLICY, render_browser_packed_policy,
+  BROWSER_PACKED_POLICY, browser_packed_metadata_entries, browser_packed_readme_block,
+  browser_packed_type_targets, render_browser_packed_policy,
 } from "../scripts/browser-packed-policy.mjs"
 
 describe "packed browser type boundary", ->
   it := subject ->
     readme := readFileSync new URL("../README.md", import.meta.url), "utf8"
     package_json := JSON.parse readFileSync(new URL("../package.json", import.meta.url), "utf8")
-    block := readme.match(
-      /<!-- browser-package-boundary:start -->\n([\s\S]*?)\n<!-- browser-package-boundary:end -->/
-    )?.1
-    values := Object.entries(package_json.exports).filter(
+    block := browser_packed_readme_block readme
+    runtime_values := Object.entries(package_json.exports).filter(
       ([, target]: [string, any]) -> typeof target.default is "string"
     ).map(([entry]) -> entry is "." ? package_json.name : `${package_json.name}${entry.slice(1)}`)
-    { block, supported: package_json.engines.node, values }
+    metadata_values := browser_packed_metadata_entries package_json
+    type_targets := browser_packed_type_targets package_json
+    { block, supported: package_json.engines.node, runtime_values, metadata_values, type_targets }
 
-  it "derives documented runtime entries from package exports", ({ values }) ->
-    values should eq BROWSER_PACKED_POLICY.documentedEntries
+  it "derives documented runtime entries from package exports", ({ runtime_values }) ->
+    runtime_values should eq BROWSER_PACKED_POLICY.documentedEntries
+
+  it "closes the package-owned entry set over exports, types, and typesVersions", ({ metadata_values }) ->
+    metadata_values should eq BROWSER_PACKED_POLICY.packageOwnedEntries
+
+  it "closes every package-owned type target including typesVersions values", ({ type_targets }) ->
+    type_targets should eq BROWSER_PACKED_POLICY.packageOwnedTypeTargets
 
   it "projects the complete node10 unsupported policy into README", ({ block, supported }) ->
     block should eq render_browser_packed_policy supported

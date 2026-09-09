@@ -81,12 +81,12 @@
   },
   "scripts": {
     "build": "node --disable-warning=ExperimentalWarning scripts/build.mjs",
-    "build:check": "node --disable-warning=ExperimentalWarning scripts/build.mjs check",
+    "build:check": "node --disable-warning=ExperimentalWarning scripts/build.mjs check && node --disable-warning=ExperimentalWarning scripts/phase-d-s2-acceptance.mjs --layer wiring",
     "demo:failure": "node bin/civetan.mjs spec/.demo",
     "predemo:failure": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
     "prepack": "node --disable-warning=ExperimentalWarning scripts/build.mjs",
     "prepublishOnly": "npm run typecheck && npm test && npm run build:check && npm run test:packed",
-    "pretest": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime && node scripts/browser-phase-c-contract-manifest.mjs",
+    "pretest": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime && node scripts/browser-phase-c-contract-manifest.mjs && node --disable-warning=ExperimentalWarning scripts/phase-d-s2-acceptance.mjs --layer normal",
     "pretest:failed": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
     "pretest:watch": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
     "test": "node bin/civetan.mjs spec",
@@ -94,6 +94,7 @@
     "test:browser": "node bin/civetan.mjs spec-browser studies/browser-canonical/application.spec.civet -j 1",
     "test:failed": "node bin/civetan.mjs spec -f",
     "test:packed": "node --disable-warning=ExperimentalWarning scripts/packed.mjs",
+    "test:phase-d-s2-challenge": "node --disable-warning=ExperimentalWarning scripts/phase-d-s2-acceptance.mjs --layer challenge",
     "test:watch": "node bin/civetan.mjs spec -w",
     "typecheck": "node --disable-warning=ExperimentalWarning scripts/build.mjs && tsc --noEmit && tsc -p type-tests/tsconfig.browser-exact-optional.json && civet --typecheck --max-errors 0 -c src/*.civet spec/*.spec.civet spec/examples/*.spec.civet spec/.fixtures/using/*.spec.civet -o /dev/null"
   },

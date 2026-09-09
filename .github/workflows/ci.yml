@@ -29,6 +29,7 @@ jobs:
           key: civetan-${{ runner.os }}-${{ matrix.node }}-${{ hashFiles('package-lock.json') }}-${{ github.sha }}
           restore-keys: civetan-${{ runner.os }}-${{ matrix.node }}-${{ hashFiles('package-lock.json') }}-
       - run: npm run typecheck
+      - run: npm run build:check
       - run: npm test
       # A spec that should fail. Exit code 1 is correct.
       # Actions' bash uses -e, so disable it explicitly and capture the exit code.
@@ -42,6 +43,20 @@ jobs:
       # Only here can we see what the working tree cannot answer: what files drops, what exports rejects,
       # and whether declarations stand after source disappears.
       - run: npm run test:packed
+
+  phase-d-s2-challenge:
+    # Mutation checks are intentionally a separate tier: they copy the repository and run
+    # the protected user-facing gates against forbidden counterimplementations. One supported
+    # Linux/Node combination is enough; the normal matrix above owns platform compatibility.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run test:phase-d-s2-challenge
 
   browser:
     # A separate job because it is the only one that needs a browser. `npm test` stays

@@ -18,7 +18,15 @@ const symlink_component = (root, target) => {
   }
 }
 
-const package_manifest = (root) => {
+// npm materializes packed regular files with the process umask's ordinary read/write bits;
+// executable archive entries receive the corresponding executable bits as well. Compare the
+// installed mode with that deterministic materialization, not with tar's pre-install mode.
+const installed_mode = (archive_mode) => {
+  const allowed = (archive_mode & 0o111) ? 0o777 : 0o666
+  return archive_mode | (allowed & ~process.umask())
+}
+
+const package_manifest = (root, materialized = false) => {
   const entries = []
   const visit = (directory) => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -26,10 +34,15 @@ const package_manifest = (root) => {
       const kind = lstatSync(path)
       if (kind.isSymbolicLink()) throw new Error(`symlink ${relative(root, path)}`)
       if (kind.isDirectory()) visit(path)
-      else if (kind.isFile()) entries.push({
-        path: relative(root, path),
-        hash: createHash("sha256").update(readFileSync(path)).digest("hex"),
-      })
+      else if (kind.isFile()) {
+        if (kind.nlink !== 1) throw new Error(`hardlinked file ${relative(root, path)}`)
+        entries.push({
+          path: relative(root, path),
+          kind: "regular-file",
+          mode: materialized ? installed_mode(kind.mode & 0o7777) : kind.mode & 0o7777,
+          hash: createHash("sha256").update(readFileSync(path)).digest("hex"),
+        })
+      }
       else throw new Error(`non-regular entry ${relative(root, path)}`)
     }
   }
@@ -62,18 +75,29 @@ export const installed_package_boundary = ({ consumer, installed, resolved, expe
     }
 
     const installed_manifest = package_manifest(installed)
+    let expected_manifest
     if (expected_package) {
-      const expected_manifest = package_manifest(expected_package)
+      expected_manifest = package_manifest(expected_package, true)
       if (JSON.stringify(installed_manifest) !== JSON.stringify(expected_manifest)) {
         const installed_paths = installed_manifest.map((entry) => entry.path)
         const expected_paths = expected_manifest.map((entry) => entry.path)
-        const changed = expected_manifest.filter((entry) =>
-          installed_manifest.find((actual) => actual.path === entry.path)?.hash !== entry.hash)
+        const changed = expected_manifest.filter((entry) => {
+          const actual = installed_manifest.find((held) => held.path === entry.path)
+          return actual?.hash !== entry.hash || actual?.kind !== entry.kind || actual?.mode !== entry.mode
+        })
           .map((entry) => entry.path)
         return rejected(`installed files differ from tarball: only installed [${installed_paths.filter((path) => !expected_paths.includes(path))}], only tarball [${expected_paths.filter((path) => !installed_paths.includes(path))}], changed [${changed}]`)
       }
     }
-    return { ok: true }
+    return { ok: true, observation: Object.freeze({
+      physical_consumer,
+      physical_installed,
+      resolved: Object.freeze(Object.fromEntries(Object.entries(resolved).map(
+        ([kind, path]) => [kind, realpathSync(path)]
+      ))),
+      installed_entries: installed_manifest.length,
+      expected_entries: expected_manifest?.length,
+    }) }
   } catch (error) {
     return rejected(error.message)
   }

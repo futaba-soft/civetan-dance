@@ -84,11 +84,11 @@ const expectationFactory = (): Expectation => show(button("Save"))
 all_of(expectationFactory)
 
 const visitorForCloning = browse()
-// @ts-expect-error TS2741: Property 'identity' is missing
+// @ts-expect-error TS2741: Property 'identity' is missing | required in type 'Visitor'
 const literalVisitor: Visitor = { family: "visitor", does: visitorForCloning.does }
-// @ts-expect-error TS2741: Property 'identity' is missing
+// @ts-expect-error TS2741: Property 'identity' is missing | required in type 'Visitor'
 const spreadVisitor: Visitor = { ...visitorForCloning }
-// @ts-expect-error TS2741: Property 'identity' is missing
+// @ts-expect-error TS2741: Property 'identity' is missing | required in type 'Visitor'
 const assignedVisitor: Visitor = Object.assign({}, {
   family: visitorForCloning.family,
   does: visitorForCloning.does,
@@ -97,9 +97,9 @@ void literalVisitor
 void spreadVisitor
 void assignedVisitor
 
-// @ts-expect-error TS2741: Property 'identity' is missing
+// @ts-expect-error TS2741: Property 'identity' is missing | required in type 'Scenario'
 const literalScenario: Scenario = { ...packedScenario, description: "forged scenario" }
-// @ts-expect-error TS2741: Property 'identity' is missing
+// @ts-expect-error TS2741: Property 'identity' is missing | required in type 'Scenario'
 const spreadScenario: Scenario = { ...packedScenario }
 // @ts-expect-error TS2739: missing the following properties from type 'Scenario'
 const assignedScenario: Scenario = Object.assign({}, {
