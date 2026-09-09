@@ -1,144 +1,74 @@
 import { describe, subject } from "#civetan"
 import {
-  register_browser_semantic_corpus, semantic_driver_assertion, type BrowserSemanticAdapter,
+  register_browser_semantic_corpus, type BrowserSemanticAdapter,
 } from "./browser-driver-semantic-corpus.civet"
 import {
-  contains_pattern, regex_pattern, runtime_mutation_action, target, text_pattern,
-  url_pattern, url_string_pattern, visitor_plan,
+  target, text_pattern, visitor_plan, within, within_frame,
 } from "../dist/browser-ir.js"
-import {
-  allocate_browser_attempt, BrowserArtifactCollectionTimeout, collect_browser_artifact_tasks,
-  type DriverAssertion,
-} from "../dist/browser-driver.js"
-import { create_fake_browser_driver, create_fake_popup_graph } from "../dist/browser-fake.js"
+import { allocate_browser_attempt } from "../dist/browser-driver.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution } from "../dist/execution.js"
 
-fake_assertion_actual := async (
-  assertion: DriverAssertion, actual: unknown, polarity: "positive" | "complement" = "positive"
-): Promise<unknown> ->
+fake_mask_verdict := async (
+  input: Readonly<Record<string, unknown>>
+): Promise<Readonly<{ pass: boolean, operand: unknown }>> ->
+  alice := visitor_plan "Alice"
+  bob := visitor_plan "Bob"
+  panel := target { kind: "css", selector: "#panel" }
+  ordinary_mask := target { kind: "css", selector: ".mask" }
+  first_frame := target { kind: "iframe", titled: text_pattern("First") }
+  second_frame := target { kind: "iframe", titled: text_pattern("Second") }
+  relationship := String input.relationship
+  subject_target := relationship is "sibling-frame"
+    ? within_frame(first_frame, panel)
+    : panel
+  mask_target := if relationship is "descendant-frame"
+    within_frame first_frame, ordinary_mask
+  else if relationship is "sibling-frame"
+    within_frame second_frame, ordinary_mask
+  else if relationship is "foreign-page"
+    within bob.page, ordinary_mask
+  else
+    ordinary_mask
   fake := create_fake_browser_driver {
-    assertions: { [assertion.kind]: [{ pass: true, actual }] }
+    screenshots: new Map [[subject_target, [[1, 2, 3]]]]
   }
   execution := create_case_execution 1_000
-  visitor := visitor_plan "semantic fake"
   run := await fake.start_run {}, execution.run, execution.deadline.budget()
   completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
-    allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
-    subject_ := if assertion.kind is "url" or assertion.kind is "title"
-      visitor.page
-    else
-      await allocation.driver.resolve(
-        target({ kind: "css", selector: "#semantic" }), scope.deadline.budget())
-    result := await allocation.driver.assert assertion, subject_, polarity, scope.deadline.budget()
-    allocation.settled "passed"
-    result.actual
+    allocation := await allocate_browser_attempt run, [alice, bob], alice.page, scope
+    subject_ := await allocation.driver.resolve subject_target, scope.deadline.budget()
+    mask := await allocation.driver.resolve mask_target, scope.deadline.budget()
+    snapshot_owner := (owner: any) ->
+      live := owner.live()
+      Object.freeze {
+        page_tree: owner.page_tree, frame: owner.frame, generation: owner.generation
+        live: -> live
+      }
+    operand := Object.freeze {
+      subject: snapshot_owner(subject_.owner), mask: snapshot_owner(mask.owner)
+    }
+    try
+      await allocation.driver.screenshot subject_, scope.deadline.budget(), { mask: [mask] }
+      allocation.settled "passed"
+      Object.freeze { pass: true, operand }
+    catch error
+      throw error unless (error as any)?.code is "browser-mask-owner-mismatch"
+      allocation.settled "failed"
+      Object.freeze { pass: false, operand }
   await execution.run.close()
   throw completion.outcome.reason if completion.outcome.status is "rejected"
-  completion.outcome.value
-
-fake_url_actual := async (input: Readonly<Record<string, unknown>>): Promise<unknown> ->
-  expected := input.pattern_kind is "regex"
-    ? new RegExp(String input.pattern_source)
-    : String input.pattern
-  fake_assertion_actual { kind: "url", expected: url_pattern(expected) }, input.actual
-
-fake_text_actual := async (input: Readonly<Record<string, unknown>>): Promise<unknown> ->
-  expected := if input.pattern_kind is "contains"
-    contains_pattern String(input.pattern)
-  else if input.pattern_kind is "regex"
-    regex_pattern new RegExp(String input.pattern_source)
-  else
-    text_pattern String(input.pattern)
-  fake_assertion_actual { kind: "text", expected }, input.actual
-
-fake_delegated_actual := async (input: Readonly<Record<string, unknown>>): Promise<unknown> ->
-  fake_assertion_actual(
-    semantic_driver_assertion(input), input.actual,
-    input.polarity as "positive" | "complement"
-  )
-
-fake_route_actual := async (input: Readonly<Record<string, unknown>>): Promise<unknown> ->
-  pattern := if input.pattern_kind is "exactly"
-    { kind: "exactly" as const, value: url_string_pattern(String input.pattern) }
-  else if input.pattern_kind is "matching-regex"
-    { kind: "matching-regex" as const, value: new RegExp(String input.pattern) }
-  else
-    { kind: "matching-glob" as const, value: String input.pattern }
-  outcome := if input.outcome_kind is "abort"
-    { kind: "abort" as const }
-  else if input.outcome_kind is "fulfill"
-    { kind: "fulfill" as const, options: Object.freeze { body: "semantic" } }
-  else
-    { kind: "continue" as const, options: Object.freeze {} }
-  action := runtime_mutation_action { kind: "route", pattern, outcome: outcome as any }
-  fake := create_fake_browser_driver()
-  execution := create_case_execution 1_000
-  visitor := visitor_plan "semantic fake"
-  run := await fake.start_run {}, execution.run, execution.deadline.budget()
-  completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
-    allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
-    await allocation.driver.mutate action, scope.deadline.budget()
-    allocation.settled "passed"
-    return
-  await execution.run.close()
-  throw completion.outcome.reason if completion.outcome.status is "rejected"
-  mutation := fake.transcript.find((entry: any) -> entry.op is "mutate") as any
-  [pattern_kind, outcome_kind] := String(mutation?.detail).split ":"
-  { pattern_kind, outcome_kind }
-
-fake_popup_actual := (input: Readonly<Record<string, unknown>>): unknown ->
-  graph := create_fake_popup_graph()
-  root := graph.root
-  context_ := root.context()
-  return { candidate: graph.open_page("https://example.test/ordinary"), owner: context_ } if
-    input.topology is "ordinary"
-  return { candidate: graph.open_popup(root, "https://example.test/direct"), owner: root } if
-    input.topology is "direct"
-  if input.topology is "nested"
-    parent := graph.open_popup root, "https://example.test/parent"
-    return { candidate: graph.open_popup(parent, "https://example.test/nested"), owner: context_ }
-  another := graph.open_page "https://example.test/another"
-  { candidate: graph.open_popup(another, "https://example.test/wrong"), owner: root }
-
-fake_mask_actual := (input: Readonly<Record<string, unknown>>): unknown ->
-  page_tree := {}
-  generation := {}
-  live := -> true
-  subject := { page_tree, generation, frame: {}, live }
-  mask := {
-    page_tree: input.relationship is "foreign-page" ? {} : page_tree
-    generation
-    frame: input.relationship is "same-page" ? subject.frame : {}
-    live
-  }
-  { subject, mask }
-
-fake_artifact_actual := async (input: Readonly<Record<string, unknown>>): Promise<unknown> ->
-  outcome := String input.outcome
-  collected := await collect_browser_artifact_tasks [{
-    collector: "screenshot", enabled: outcome is not "disabled", absent_reason: "semantic absence"
-    collect: async ->
-      return undefined if outcome is "absent"
-      throw new BrowserArtifactCollectionTimeout("screenshot", 1) if outcome is "timed-out"
-      throw new Error "semantic artifact failure" if outcome is "failed"
-      { kind: "screenshot", path: "/semantic.png", mime: "image/png" } as any
-  }], (-> { timeout_ms: 1, deadline_at: undefined, signal: new AbortController().signal })
-  collected.outcomes.0
+  completion.outcome.value as Readonly<{ pass: boolean, operand: unknown }>
 
 describe "browser driver semantic corpus through fake", ->
   it := subject -> return
   adapter: BrowserSemanticAdapter := {
     identity: Object.freeze { backend: "fake" }
     acquire: async (family, input) ->
-      return { native: await fake_url_actual(input) } if family is "url"
-      return { native: await fake_text_actual(input) } if family is "text-pattern"
-      return { native: await fake_delegated_actual(input) } if family is "delegated-assertion"
-      return { native: await fake_route_actual(input) } if family is "route"
-      return { native: fake_popup_actual(input) } if family is "popup-owner"
-      return { native: fake_mask_actual(input) } if family is "mask-owner"
-      return { native: await fake_artifact_actual(input) } if family is "artifact-outcome"
-      throw Object.assign new Error(
-        `fake semantic fixture is not implemented for ${family}:${input.pattern_kind ?? "unknown"}`
-      ), { code: "browser-semantic-fixture-missing" }
+      unless family is "mask-owner"
+        throw Object.assign new Error(
+          `fake semantic fixture is not implemented for ${family}`
+        ), { code: "browser-semantic-fixture-missing" }
+      { verdict: await fake_mask_verdict(input) }
   }
   register_browser_semantic_corpus ((name, body) -> it name, body), adapter

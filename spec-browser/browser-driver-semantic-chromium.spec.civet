@@ -1,192 +1,394 @@
 import { after_all, describe, subject } from "#civetan"
-import { chromium, firefox, webkit, type Browser, type BrowserContext } from "playwright"
+import { chromium, firefox, webkit, type Browser } from "playwright"
+import { expect } from "playwright/test"
+import { createServer } from "node:http"
+import { mkdtemp, rm } from "node:fs/promises"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
 import {
-  register_browser_semantic_corpus, semantic_engine_plan, type BrowserSemanticAdapter,
+  BROWSER_ARTIFACT_LIVE_VECTORS, BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS,
+  BROWSER_POPUP_LIVE_VECTORS, BROWSER_ROUTE_LIVE_VECTORS,
+  browser_semantic_verdict, register_browser_semantic_corpus, require_semantic_observation,
+  semantic_driver_assertion, semantic_engine_plan,
+  type BrowserSemanticAdapter, type BrowserSemanticVector,
 } from "../spec/browser-driver-semantic-corpus.civet"
 import {
-  BrowserArtifactCollectionTimeout, collect_browser_artifact_tasks,
+  atomic_action, capture_action, contains_pattern, regex_pattern, resource_ref,
+  runtime_mutation_action, target, text_pattern, url_pattern, url_string_pattern,
+  visitor_plan, within, within_frame,
+} from "../dist/browser-ir.js"
+import {
+  allocate_browser_attempt, BrowserArtifactCollectionTimeout, driver_assertion_matches,
 } from "../dist/browser-driver.js"
+import { create_playwright_run_driver } from "../dist/browser-playwright.js"
+import { create_case_execution } from "../dist/execution.js"
 
 type SemanticEngine = "chromium" | "firefox" | "webkit"
+type BrowserLiveAcquisition = Readonly<{
+  operand: unknown
+  backend_verdict?: Readonly<{
+    pass: boolean
+    actual: unknown
+    assertion: any
+    polarity: "positive" | "complement"
+    base_url?: string
+  }>
+}>
 engine_types := { chromium, firefox, webkit }
 selected_engines := [...new Set(
   semantic_engine_plan().map((entry) -> (entry.adapter as any).engine as SemanticEngine)
 )]
+
+route_hits := new Map<string, number>
+route_server := createServer (request, response) ->
+  path := request.url ?? "/"
+  route_hits.set path, (route_hits.get(path) ?? 0) + 1
+  response.writeHead 202, { "content-type": "text/plain" }
+  response.end "semantic-continued"
+await new Promise<void> (resolve, reject) ->
+  route_server.once "error", reject
+  route_server.listen 0, "127.0.0.1", resolve
+address := route_server.address()
+throw new Error "semantic route server has no TCP address" unless address and typeof address is "object"
+route_origin := `http://127.0.0.1:${address.port}`
+
 browsers := new Map<SemanticEngine, Browser>
+runs := new Map<SemanticEngine, ReturnType<typeof create_playwright_run_driver>>
+artifact_roots := new Map<SemanticEngine, string>
 for engine of selected_engines
-  browsers.set engine, await engine_types[engine].launch({ headless: true })
-contexts: BrowserContext[] := []
+  browser := await engine_types[engine].launch({ headless: true })
+  root := await mkdtemp join(tmpdir(), `civetan-semantic-${engine}-`)
+  browsers.set engine, browser
+  artifact_roots.set engine, root
+  runs.set engine, create_playwright_run_driver(browser, expect, {
+    trace: "off", aria_snapshot: "off", artifacts: root
+  }, async -> engine_types[engine].launch({ headless: true }))
 
-new_page := async (engine: SemanticEngine) ->
-  context_ := await browsers.get(engine)!.newContext()
-  contexts.push context_
-  context_.newPage()
+ordinal .= 0
+with_attempt := async <T>(
+  engine: SemanticEngine, visitors: readonly any[], primary: any,
+  body: (allocation: any, scope: any) => Promise<T>
+): Promise<T> ->
+  execution := create_case_execution 2_000
+  completion := await execution.run_attempt { ordinal: ordinal++, retry: 0 }, async (scope) ->
+    allocation := await allocate_browser_attempt(
+      runs.get(engine)!, visitors, primary, scope, [], undefined, [], scope.deadline.budget())
+    try
+      value := await body allocation, scope
+      allocation.settled "passed"
+      value
+    catch error
+      allocation.settled "failed"
+      throw error
+  await execution.run.close()
+  throw completion.outcome.reason if completion.outcome.status is "rejected"
+  completion.outcome.value as T
 
-chromium_url_actual := async (
-  engine: SemanticEngine, input: Readonly<Record<string, unknown>>
-): Promise<string> ->
-  page := await new_page engine
-  await page.route "https://example.test/**", (route) -> route.fulfill {
-    status: 200, contentType: "text/html", body: "<!doctype html><title>semantic</title>"
+snapshot_owner := (owner: any) ->
+  live := owner.live()
+  Object.freeze {
+    page_tree: owner.page_tree, frame: owner.frame, generation: owner.generation
+    live: -> live
   }
-  await page.goto String(input.actual)
-  page.url()
 
-chromium_text_actual := async (
+browser_mask_verdict := async (
   engine: SemanticEngine, input: Readonly<Record<string, unknown>>
-): Promise<string> ->
-  page := await new_page engine
-  if input.public_path is "console event"
-    messages: string[] := []
-    page.on "console", (message) -> messages.push message.text(); return
-    await page.evaluate (value) -> console.log(value), String(input.actual)
-    return messages.0
-  await page.setContent `<div id="semantic">${String input.actual}</div>`
-  await page.locator("#semantic").textContent() ?? ""
-
-chromium_delegated_actual := async (
-  engine: SemanticEngine, input: Readonly<Record<string, unknown>>
-): Promise<unknown> ->
-  page := await new_page engine
-  kind := String input.assertion_kind
-  actual := input.actual
-  if kind is "url"
-    await page.route "https://example.test/**", (route) -> route.fulfill {
-      status: 200, contentType: "text/html", body: "<!doctype html><title>semantic</title>"
-    }
-    await page.goto String(actual)
-    return page.url()
-  if kind is "title"
-    await page.setContent `<title>${String actual}</title>`
-    return await page.title()
-  if kind is "count"
-    items := Array.from({ length: Number(actual) }, -> "<div class='semantic'></div>").join ""
-    await page.setContent items
-    return await page.locator(".semantic").count()
-  if kind is "checked"
-    await page.setContent `<input id="semantic" type="checkbox" ${actual ? "checked" : ""}>`
-    return await page.locator("#semantic").isChecked()
-  if kind is "enabled"
-    await page.setContent `<input id="semantic" ${actual ? "" : "disabled"}>`
-    return await page.locator("#semantic").isEnabled()
-  if kind is "aria-snapshot"
-    label := String(actual).includes("Waiting") ? "Waiting" : "Ready"
-    await page.setContent `<button>${label}</button>`
-    return await page.locator("button").ariaSnapshot()
-  hidden := (kind is "visible" or kind is "hidden") and not actual
-  tag := kind is "value" ? "input" : "div"
-  value := kind is "value" ? `value="${String actual}"` : ""
-  await page.setContent `<${tag} id="semantic" ${value} style="${hidden ? "display:none" : ""}">${
-    kind is "text" ? String(actual) : "semantic"
-  }</${tag}>`
-  locator := page.locator "#semantic"
-  return await locator.isVisible() if kind is "visible" or kind is "hidden"
-  return await locator.inputValue() if kind is "value"
-  await locator.textContent() ?? ""
-
-chromium_route_actual := async (
-  engine: SemanticEngine, input: Readonly<Record<string, unknown>>
-): Promise<unknown> ->
-  page := await new_page engine
-  suffix := input.pattern_kind is "exactly" ? "exact" :
-    input.pattern_kind is "matching-glob" ? "glob" : "regex"
-  url := `https://example.test/semantic-route/${suffix}`
-  pattern: string | RegExp := if input.pattern_kind is "exactly"
-    url
-  else if input.pattern_kind is "matching-regex"
-    new RegExp String(input.pattern)
+): Promise<Readonly<{ pass: boolean, operand: unknown }>> ->
+  alice := visitor_plan "Alice"
+  bob := visitor_plan "Bob"
+  panel := target { kind: "css", selector: "#panel" }
+  ordinary_mask := target { kind: "css", selector: ".mask" }
+  first_frame := target { kind: "iframe", titled: text_pattern("First") }
+  second_frame := target { kind: "iframe", titled: text_pattern("Second") }
+  relationship := String input.relationship
+  subject_target := relationship is "sibling-frame"
+    ? within_frame(first_frame, panel)
+    : panel
+  mask_target := if relationship is "descendant-frame"
+    within_frame first_frame, ordinary_mask
+  else if relationship is "sibling-frame"
+    within_frame second_frame, ordinary_mask
+  else if relationship is "foreign-page"
+    within bob.page, ordinary_mask
   else
-    String input.pattern
-  hit .= false
-  observed .= ""
-  await page.route pattern, async (route) ->
-    hit = true
-    observed = String input.outcome_kind
-    if input.outcome_kind is "fulfill"
-      await route.fulfill { status: 200, body: "semantic route" }
-    else if input.outcome_kind is "continue"
-      await route.continue()
+    ordinary_mask
+  with_attempt engine, [alice, bob], alice.page, async (allocation, scope) ->
+    raw := allocation.driver.raw_runtime allocation.registry
+    frame_html := "<div id='panel'>panel</div><div class='mask'>mask</div>"
+    await raw.page.setContent `<style>#panel,.mask{width:20px;height:20px}</style>` +
+      `<div id='panel'>panel</div><div class='mask'>mask</div>` +
+      `<iframe title='First' srcdoc="${frame_html}"></iframe>` +
+      `<iframe title='Second' srcdoc="${frame_html}"></iframe>`
+    await raw.get(bob.page).setContent "<div class='mask'>foreign mask</div>"
+    subject_ := await allocation.driver.resolve subject_target, scope.deadline.budget()
+    mask := await allocation.driver.resolve mask_target, scope.deadline.budget()
+    operand := Object.freeze {
+      subject: snapshot_owner(subject_.owner), mask: snapshot_owner(mask.owner)
+    }
+    try
+      await allocation.driver.screenshot subject_, scope.deadline.budget(), { mask: [mask] }
+      Object.freeze { pass: true, operand }
+    catch error
+      throw error unless (error as any)?.code is "browser-mask-owner-mismatch"
+      Object.freeze { pass: false, operand }
+
+assertion_for := (vector: BrowserSemanticVector): any ->
+  input := vector.input
+  if vector.family is "url"
+    expected := input.pattern_kind is "regex"
+      ? new RegExp(String input.pattern_source)
+      : String input.pattern
+    return { kind: "url", expected: url_pattern(expected) }
+  if vector.family is "text-pattern"
+    expected := if input.pattern_kind is "contains"
+      contains_pattern String(input.pattern)
+    else if input.pattern_kind is "regex"
+      regex_pattern new RegExp(String input.pattern_source)
     else
-      await route.abort()
-    return
-  try await page.goto url
-  catch then undefined
-  {
-    pattern_kind: hit ? input.pattern_kind : "missed"
-    outcome_kind: observed
+      text_pattern String(input.pattern)
+    return { kind: "text", expected }
+  semantic_driver_assertion input
+
+browser_assertion_acquisition := async (
+  engine: SemanticEngine, vector: BrowserSemanticVector
+): Promise<BrowserLiveAcquisition> ->
+  input := vector.input
+  visitor := visitor_plan "semantic browser", {
+    base_url: typeof input.base_url is "string" ? input.base_url : undefined
   }
+  with_attempt engine, [visitor], visitor.page, async (allocation, scope) ->
+    raw := allocation.driver.raw_runtime allocation.registry
+    assertion .= assertion_for vector
+    subject_: any .= visitor.page
+    if assertion.kind is "url"
+      await raw.page.route "https://example.test/**", (route: any) -> route.fulfill {
+        status: 200, contentType: "text/html", body: "<!doctype html><title>semantic</title>"
+      }
+      await raw.page.goto String(input.actual)
+    else if assertion.kind is "title"
+      await raw.page.setContent `<title>${String input.actual}</title>`
+    else if vector.family is "text-pattern" and input.pattern_kind is "contains"
+      await raw.page.setContent "<div class='semantic'>All Ready Now</div>" +
+        "<div class='semantic'>Waiting</div>"
+      selected := target {
+        kind: "filter", base: { kind: "css", selector: ".semantic" },
+        has_text: contains_pattern(String input.pattern)
+      }
+      subject_ = await allocation.driver.resolve selected, scope.deadline.budget()
+      assertion = { kind: "visible" }
+    else
+      actual := input.actual
+      kind := assertion.kind
+      if kind is "count"
+        items := Array.from({ length: Number(actual) }, -> "<div class='semantic'></div>").join ""
+        await raw.page.setContent items
+        subject_ = await allocation.driver.resolve(
+          target({ kind: "css", selector: ".semantic" }, { cardinality: "many" }),
+          scope.deadline.budget())
+      else
+        hidden := (kind is "visible" or kind is "hidden") and not actual
+        tag := kind is "value" or kind is "checked" or kind is "enabled" ? "input" :
+          kind is "aria-snapshot" ? "button" : "div"
+        attributes := if kind is "value"
+          `value="${String actual}"`
+        else if kind is "checked"
+          actual ? "type='checkbox' checked" : "type='checkbox'"
+        else if kind is "enabled"
+          actual ? "" : "disabled"
+        else
+          ""
+        content := if kind is "text"
+          String actual
+        else if kind is "aria-snapshot"
+          String(actual).includes("Waiting") ? "Waiting" : "Ready"
+        else
+          "semantic"
+        await raw.page.setContent `<${tag} id='semantic' ${attributes} ` +
+          `style='${hidden ? "display:none" : ""}'>${content}</${tag}>`
+        subject_ = await allocation.driver.resolve(
+          target({ kind: "css", selector: "#semantic" }), scope.deadline.budget())
+    polarity := vector.family is "delegated-assertion"
+      ? input.polarity as "positive" | "complement"
+      : "positive"
+    result := await allocation.driver.assert(
+      assertion, subject_, polarity, scope.deadline.budget())
+    # The filter vector's production assertion measures selection visibility; retain that
+    # actual for external reinspection and separately observe the selected native text.
+    operand := if vector.family is "text-pattern" and input.pattern_kind is "contains"
+      await (subject_.native as any).textContent()
+    else
+      result.actual
+    Object.freeze {
+      operand
+      backend_verdict: Object.freeze {
+        pass: result.pass, actual: result.actual, assertion, polarity,
+        base_url: typeof input.base_url is "string" ? input.base_url : undefined
+      }
+    }
+
+route_pattern := (input: Readonly<Record<string, unknown>>): any ->
+  return { kind: "exactly", value: url_string_pattern(String input.pattern) } if
+    input.pattern_kind is "exactly"
+  return { kind: "matching-regex", value: new RegExp(String input.pattern) } if
+    input.pattern_kind is "matching-regex"
+  { kind: "matching-glob", value: String input.pattern }
+
+browser_route_acquisition := async (
+  engine: SemanticEngine, vector: BrowserSemanticVector
+): Promise<BrowserLiveAcquisition> ->
+  input := vector.input
+  visitor := visitor_plan "semantic route", { base_url: `${route_origin}/base/` }
+  with_attempt engine, [visitor], visitor.page, async (allocation, scope) ->
+    raw := allocation.driver.raw_runtime allocation.registry
+    outcome := if input.outcome_kind is "fulfill"
+      { kind: "fulfill", options: { status: 201, contentType: "text/plain",
+        body: "semantic-fulfilled" } }
+    else if input.outcome_kind is "continue"
+      { kind: "continue", options: {} }
+    else
+      { kind: "abort" }
+    await allocation.driver.mutate runtime_mutation_action({
+      kind: "route", pattern: route_pattern(input), outcome: outcome as any
+    }), scope.deadline.budget()
+    control_path := "/semantic-route-control"
+    control_before := route_hits.get(control_path) ?? 0
+    control_response := await raw.page.goto new URL(control_path, route_origin).href
+    control_status := control_response?.status()
+    control_body := await control_response?.text()
+    control_after := route_hits.get(control_path) ?? 0
+    control := Object.freeze {
+      status: control_status, body: control_body, server_hits: control_after - control_before
+    }
+    path .= String(input.pattern).replace(/^\*\*/, "").replace(/\\\/$/, "/")
+    path = "/semantic-route/regex" if input.pattern_kind is "matching-regex"
+    url := new URL(path, route_origin).href
+    before := route_hits.get(new URL(url).pathname) ?? 0
+    status: number | undefined .= undefined
+    body: string | undefined .= undefined
+    navigation_error: unknown .= undefined
+    try
+      response := await raw.page.goto url
+      status = response?.status()
+      body = await response?.text()
+    catch error
+      navigation_error = error
+    after := route_hits.get(new URL(url).pathname) ?? 0
+    navigation_failure := if navigation_error is undefined
+      undefined
+    else
+      message := String((navigation_error as any)?.message ?? navigation_error)
+      Object.freeze {
+        name: String((navigation_error as any)?.constructor?.name ?? "Error")
+        code: message.match(/net::ERR_[A-Z_]+/)?.0
+        message
+        requested_url_matches: message.includes(url)
+      }
+    operand := Object.freeze {
+      present: true, pattern: input.pattern, requested_url: url,
+      status, body, server_hits: after - before,
+      navigation_failed: navigation_error is not undefined, navigation_failure, control
+    }
+    Object.freeze { operand }
 
 open_popup := async (opener: any) ->
   opened := opener.waitForEvent "popup"
   await opener.evaluate -> window.open "about:blank"
   await opened
 
-chromium_popup_actual := async (
-  engine: SemanticEngine, input: Readonly<Record<string, unknown>>
-): Promise<unknown> ->
-  root := await new_page engine
-  context_ := root.context()
-  projected := async (candidate: any, owner: any) ->
-    native_opener := await candidate.opener()
-    opener := native_opener is owner ? owner :
-      native_opener and { context: -> native_opener.context() }
-    { candidate: { opener: -> opener }, owner }
-  if input.topology is "ordinary"
-    return await projected(await context_.newPage(), context_)
-  if input.topology is "direct"
-    return await projected(await open_popup(root), root)
-  if input.topology is "nested"
-    parent := await open_popup root
-    return await projected(await open_popup(parent), context_)
-  another := await context_.newPage()
-  await projected(await open_popup(another), root)
+browser_popup_acquisition := async (
+  engine: SemanticEngine, vector: BrowserSemanticVector
+): Promise<BrowserLiveAcquisition> ->
+  input := vector.input
+  visitor := visitor_plan "semantic popup"
+  with_attempt engine, [visitor], visitor.page, async (allocation, scope) ->
+    raw := allocation.driver.raw_runtime allocation.registry
+    parent: any .= undefined
+    another: any .= undefined
+    if input.topology is "nested"
+      parent = await open_popup raw.page
+    if input.topology is "wrong-opener"
+      another = await raw.context.newPage()
+    popup_ref := resource_ref "page", "semantic popup"
+    trigger := atomic_action { kind: "reload" }
+    owner := input.owner_scope is "context" ? visitor.context : visitor.page
+    armed := await allocation.driver.arm_capture(
+      capture_action("popup", popup_ref, trigger, { in: owner }), scope.deadline.budget())
+    if input.topology is "ordinary"
+      await raw.context.newPage()
+    else if input.topology is "direct"
+      await open_popup raw.page
+    else if input.topology is "nested"
+      await open_popup parent
+    else
+      await open_popup another
+    candidate: unknown .= undefined
+    matched .= false
+    try
+      candidate = await armed.wait scope.deadline.budget(40)
+      matched = true
+    catch error
+      throw error unless (error as any)?.code is "browser-capture-missing"
+    finally
+      await armed.dispose()
+    operand := Object.freeze {
+      present: true, topology: input.topology, matched,
+      candidate_observed: candidate is not undefined
+    }
+    Object.freeze { operand }
 
-chromium_mask_actual := async (
-  engine: SemanticEngine, input: Readonly<Record<string, unknown>>
-): Promise<unknown> ->
-  page := await new_page engine
-  await page.setContent "<iframe></iframe><iframe></iframe>"
-  frames := page.frames()
-  generation := {}
-  live := -> not page.isClosed()
-  subject := { page_tree: page, frame: page.mainFrame(), generation, live }
-  mask_page := input.relationship is "foreign-page" ? await new_page(engine) : page
-  mask_frame := if input.relationship is "descendant-frame"
-    frames.1
-  else if input.relationship is "sibling-frame"
-    frames.2
+browser_artifact_acquisition := async (
+  engine: SemanticEngine, vector: BrowserSemanticVector
+): Promise<BrowserLiveAcquisition> ->
+  requested := String vector.input.outcome
+  visitor := visitor_plan "semantic artifact"
+  execution := create_case_execution 3_000
+  started .= false
+  fault_observed .= true
+  completion := await execution.run_attempt { ordinal: ordinal++, retry: 0 }, async (scope) ->
+    allocation := await allocate_browser_attempt(
+      runs.get(engine)!, [visitor], visitor.page, scope, [], undefined, [],
+      scope.deadline.budget())
+    raw := allocation.driver.raw_runtime allocation.registry
+    await raw.page.setContent "<!doctype html><title>artifact</title><p>ready</p>"
+    fault_kind .= "none"
+    if requested is "failed"
+      await raw.page.close()
+      fault_kind = "closed-page"
+      fault_observed = raw.page.isClosed()
+    if requested is "timed-out"
+      ;(raw.page as any).screenshot = async ->
+        started = true
+        throw new BrowserArtifactCollectionTimeout "screenshot", 1
+      fault_kind = "delayed-screenshot"
+    allocation.settled requested is "absent" or requested is "disabled" ? "passed" : "failed"
+    { allocation, fault_kind }
+  await execution.run.close()
+  throw completion.outcome.reason if completion.outcome.status is "rejected"
+  value := completion.outcome.value as any
+  selected := if requested is "disabled"
+    value.allocation.collector_outcomes.find((entry: any) -> entry.collector is "trace")
   else
-    mask_page.mainFrame()
-  mask := { page_tree: mask_page, frame: mask_frame, generation, live: -> not mask_page.isClosed() }
-  { subject, mask }
+    value.allocation.collector_outcomes.find((entry: any) -> entry.collector is "screenshot")
+  operand := Object.freeze {
+    present: selected is not undefined, outcome: selected?.outcome,
+    fault: Object.freeze { kind: value.fault_kind,
+      observed: requested is "timed-out" ? started : fault_observed }
+  }
+  Object.freeze { operand }
 
-chromium_artifact_actual := async (
-  engine: SemanticEngine, input: Readonly<Record<string, unknown>>
-): Promise<unknown> ->
-  page := await new_page engine
-  await page.setContent "<!doctype html><title>artifact semantic</title><p>ready</p>"
-  outcome := String input.outcome
-  collected := await collect_browser_artifact_tasks [{
-    collector: "screenshot", enabled: outcome is not "disabled", absent_reason: "semantic absence"
-    collect: async ->
-      if outcome is "absent"
-        await page.title()
-        return undefined
-      if outcome is "failed"
-        await page.close()
-        await page.screenshot()
-      if outcome is "timed-out"
-        try await page.waitForSelector "#never", { timeout: 1 }
-        catch
-          throw new BrowserArtifactCollectionTimeout "screenshot", 1
-      bytes := await page.screenshot()
-      { kind: "screenshot", path: "/chromium-semantic.png", mime: "image/png", bytes } as any
-  }], (-> { timeout_ms: 10, deadline_at: undefined, signal: new AbortController().signal })
-  collected.outcomes.0
+browser_live_acquisition := async (
+  engine: SemanticEngine, vector: BrowserSemanticVector
+): Promise<BrowserLiveAcquisition> ->
+  return browser_route_acquisition(engine, vector) if vector.family is "route"
+  return browser_popup_acquisition(engine, vector) if vector.family is "popup-owner"
+  return browser_artifact_acquisition(engine, vector) if vector.family is "artifact-outcome"
+  browser_assertion_acquisition engine, vector
 
 after_all async ->
-  await Promise.all contexts.map((context) -> context.close())
-  await Promise.all [...browsers.values()].map((browser) -> browser.close())
+  await Promise.all [...runs.values()].map((run) -> run.close())
+  await new Promise<void> (resolve, reject) ->
+    route_server.close (error) -> error ? reject(error) : resolve()
+  await Promise.all [...artifact_roots.values()].map((root) -> rm(root, { recursive: true, force: true }))
   return
 
 for engine of selected_engines
@@ -195,34 +397,45 @@ for engine of selected_engines
     adapter: BrowserSemanticAdapter := {
       identity: Object.freeze { backend: "browser", engine }
       acquire: async (family, input) ->
-        context_start := contexts.length
-        try
-          native := if family is "url"
-            await chromium_url_actual engine, input
-          else if family is "text-pattern"
-            await chromium_text_actual engine, input
-          else if family is "delegated-assertion"
-            await chromium_delegated_actual engine, input
-          else if family is "route"
-            await chromium_route_actual engine, input
-          else if family is "popup-owner"
-            await chromium_popup_actual engine, input
-          else if family is "mask-owner"
-            await chromium_mask_actual engine, input
-          else if family is "artifact-outcome"
-            await chromium_artifact_actual engine, input
-          else
-            throw Object.assign new Error(
-              `${engine} semantic fixture is not implemented for ${family}`
-            ), { code: "browser-semantic-fixture-missing" }
-          owned := contexts.splice context_start
-          return {
-            native
-            release: async -> await Promise.all owned.map((context) -> context.close()); return
-          }
-        catch error
-          owned := contexts.splice context_start
-          await Promise.allSettled owned.map((context) -> context.close())
-          throw error
+        unless family is "mask-owner"
+          throw Object.assign new Error(
+            `${engine} parity fixture is not implemented for ${family}`
+          ), { code: "browser-semantic-fixture-missing" }
+        { verdict: await browser_mask_verdict(engine, input) }
     }
     register_browser_semantic_corpus ((name, body) -> it name, body), adapter
+
+    for vector of BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS
+      it `${vector.id} ${vector.expected.effect} through ${engine} live backend`, async ->
+        acquired := await browser_live_acquisition engine, vector
+        require_semantic_observation vector.family, acquired.operand
+        oracle := browser_semantic_verdict vector.family, vector.input, acquired.operand
+        assertion_family := ["url", "text-pattern", "delegated-assertion"].includes vector.family
+        if assertion_family and (not acquired.backend_verdict or
+            typeof acquired.backend_verdict.pass is not "boolean" or
+            not Object.hasOwn(acquired.backend_verdict, "actual"))
+          throw Object.assign new Error(
+            `${vector.id}: production assertion did not return a complete backend verdict`
+          ), { code: "browser-semantic-acquisition-invalid", vector_id: vector.id, acquired }
+        reinspected := if acquired.backend_verdict
+          driver_assertion_matches(
+            acquired.backend_verdict.assertion, acquired.backend_verdict.actual,
+            acquired.backend_verdict.polarity, acquired.backend_verdict.base_url)
+        else
+          undefined
+        backend_matches := not assertion_family or
+          (acquired.backend_verdict!.pass is vector.expected.pass and
+            reinspected is vector.expected.pass)
+        unless backend_matches and oracle.pass is vector.expected.pass
+          throw Object.assign new Error(
+            `${vector.id}: expected ${vector.expected.pass}, got backend ` +
+              `${String acquired.backend_verdict?.pass}, reinspection ${String reinspected}, ` +
+              `and oracle ${oracle.pass}; ` +
+              `operand ${JSON.stringify acquired.operand}`
+          ), { code: "browser-semantic-live-mismatch", vector_id: vector.id, acquired, oracle }
+
+# Keep the named exports live in this executable evidence file; classification tests validate
+# their exact browser-only coverage rather than letting a tracked but unrelated spec stand in.
+void BROWSER_ROUTE_LIVE_VECTORS
+void BROWSER_POPUP_LIVE_VECTORS
+void BROWSER_ARTIFACT_LIVE_VECTORS
