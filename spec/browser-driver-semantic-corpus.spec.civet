@@ -569,18 +569,36 @@ describe "browser driver semantic corpus", ->
 
   it "keeps every G10 claim in exactly one pre-review status with its scope", ->
     rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
+    g10 := rows.filter((row) -> row.claim_id.startsWith "G10-")
     allowed_statuses := new Set ["candidate", "accepted", "rejected", "deferred"]
     new Set(rows.map((row) -> row.claim_id)).size should eq rows.length
     rows.every((row) -> allowed_statuses.has(row.status)) should eq true
     rows.every((row) ->
       typeof row.measurement is "string" and row.measurement.length > 0 and
       Array.isArray(row.known_bad) and Array.isArray(row.known_bad_probes) and
-      Array.isArray(row.unverified_scope) and row.unverified_scope.some(
+      Array.isArray(row.unverified_scope)) should eq true
+    g10.every((row) -> row.unverified_scope.some(
         (scope: string) -> scope.includes("G10 remains open"))) should eq true
-    [...new Set(rows.flatMap((row) -> row.obligation_ids))].sort() should eq [
+    [...new Set(g10.flatMap((row) -> row.obligation_ids))].sort() should eq [
       "G10-1", "G10-2", "G10-3", "G10-4", "G10-5"
     ]
-    rows.every((row) -> row.status is "candidate") should eq true
+    g10.every((row) -> row.status is "candidate") should eq true
+
+  it "records every G11 claim as an unreviewed candidate with its scope", ->
+    rows: any[] := BROWSER_CONFORMANCE_CLASSIFICATION.filter(
+      (row) -> row.claim_id.startsWith "G11-")
+    rows.map((row) -> row.claim_id).sort() should eq [
+      "G11-1.packed-runtime-rejections"
+      "G11-1.packed-signature-gate"
+      "G11-2.node10-documented-boundary"
+    ]
+    rows.every((row) -> row.status is "candidate" and
+      typeof row.measurement is "string" and row.measurement.length > 0 and
+      Array.isArray(row.known_bad) and Array.isArray(row.unverified_scope) and
+      row.unverified_scope.length > 0) should eq true
+    node10 := rows.find((row) -> row.claim_id is "G11-2.node10-documented-boundary")
+    node10.unverified_scope.some((scope: string) ->
+      scope.includes("not sealed")) should eq true
 
   it "executes canonical and ledger probes through observed targets", async ->
     rows: any[] := BROWSER_CONFORMANCE_CLASSIFICATION.filter((row) -> [

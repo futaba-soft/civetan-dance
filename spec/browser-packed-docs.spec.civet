@@ -1,0 +1,13 @@
+import { describe, subject, should, include } from "#civetan"
+import { readFileSync } from "node:fs"
+
+describe "packed browser type boundary", ->
+  it := subject ->
+    readme := readFileSync new URL("../README.md", import.meta.url), "utf8"
+    package_json := JSON.parse readFileSync(new URL("../package.json", import.meta.url), "utf8")
+    { readme: readme.replace(/\s+/g, " "), supported: package_json.engines.node }
+
+  it "documents node10 type-only deep imports as unsupported even when resolvable", ({ readme, supported }) ->
+    readme should include `Supported Node.js versions are exactly \`${supported}\``
+    readme should include "The documented package entry points are `civetan-dance` and `civetan-dance/browser`"
+    readme should include "With `moduleResolution: node10`, a type-only deep import may resolve even though the package `exports` map does not expose it. Such deep imports remain unsupported."
