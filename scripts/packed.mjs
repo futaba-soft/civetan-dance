@@ -14,9 +14,10 @@ import {
   existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync, realpathSync,
 } from "node:fs"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { dirname, isAbsolute, join, relative } from "node:path"
+import { dirname, join } from "node:path"
 import { tmpdir } from "node:os"
 import { browser_global_names } from "../bin/browser-global-surface.mjs"
+import { installed_package_boundary } from "./installed-package-boundary.mjs"
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 // `npm publish` puts its own settings in the environment, and a publish that is only
@@ -51,6 +52,10 @@ try {
   const named = JSON.parse(run("npm",
     ["pack", "--ignore-scripts", "--json", "--pack-destination", work], { cwd: ROOT }))[0].filename
   const tarball = join(work, named)
+  const extracted = join(work, "tarball")
+  mkdirSync(extracted)
+  run("tar", ["xzf", tarball, "-C", extracted])
+  const expectedPackage = join(extracted, "package")
 
   const dryRun = JSON.parse(run("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"],
     { cwd: ROOT }))[0].files.map((entry) => `package/${entry.path}`).sort()
@@ -208,14 +213,12 @@ try {
       + 'const runtime = createRequire(pathToFileURL(fixture)).resolve(specifier)\n'
       + 'const declaration = ts.resolveModuleName(specifier, fixture, { moduleResolution: ts.ModuleResolutionKind.Bundler, module: ts.ModuleKind.ESNext }, ts.sys).resolvedModule?.resolvedFileName\n'
       + 'console.log(JSON.stringify({ runtime, declaration }))', browserImport))
-    const installedRoot = realpathSync(installed)
-    const outside = Object.entries(resolved).filter(([, path]) => {
-      if (!path) return true
-      const pathFromInstalled = relative(installedRoot, realpathSync(path))
-      return pathFromInstalled === ".." || pathFromInstalled.startsWith("../") || isAbsolute(pathFromInstalled)
+    if (Object.values(resolved).some((path) => !path))
+      return `installed entry did not resolve: ${JSON.stringify(resolved)}`
+    const boundary = installed_package_boundary({
+      consumer, installed, resolved, expected_package: expectedPackage,
     })
-    return outside.length === 0
-      || `resolved outside installed tarball: ${outside.map(([kind, path]) => `${kind}=${path}`).join(", ")}`
+    return boundary.ok || boundary.reason
   })
   put("root-only.ts",
     'import { subject, should, eq, type Subject } from "civetan-dance"\n'
@@ -257,16 +260,34 @@ try {
     })
     if (expected.length !== directiveCount)
       return `${directiveCount - expected.length} @ts-expect-error directives lack named diagnostic metadata`
-    put("packed-browser-negative-diagnostics.ts",
-      packedBrowserSource.replaceAll("@ts-expect-error", "ts-expect-error"))
-    const actual = JSON.parse(node(consumer,
-      'import ts from "typescript"\n'
-      + 'const file = process.cwd() + "/packed-browser-negative-diagnostics.ts"\n'
-      + 'const program = ts.createProgram([file], { strict: true, target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.Preserve, moduleResolution: ts.ModuleResolutionKind.Bundler, noEmit: true, skipLibCheck: false, lib: ["lib.es2023.d.ts", "lib.dom.d.ts"], types: ["node"] })\n'
-      + 'console.log(JSON.stringify(ts.getPreEmitDiagnostics(program).filter(d => d.file?.fileName === file).map(d => ({ line: d.file.getLineAndCharacterOfPosition(d.start).line + 1, code: d.code, message: ts.flattenDiagnosticMessageText(d.messageText, " ") }))))'))
-    const mismatches = expected.filter((want) => !actual.some((got) =>
-      got.line === want.line && got.code === want.code && got.message.includes(want.message)))
-    return mismatches.length === 0 || `named diagnostics not observed: ${JSON.stringify(mismatches)}`
+    put("packed-browser-diagnostic-controls.mjs",
+      'import { readFileSync } from "node:fs"\n'
+      + 'import { resolve } from "node:path"\n'
+      + 'import ts from "typescript"\n'
+      + 'const file = resolve("packed-browser-signatures.ts")\n'
+      + 'const lines = readFileSync(file, "utf8").split("\\n")\n'
+      + 'const expected = lines.flatMap((line, index) => {\n'
+      + '  const match = line.match(/@ts-expect-error\\s+(TS\\d+):\\s+(.+)$/)\n'
+      + '  return match ? [{ directive: index + 1, line: index + 2, code: Number(match[1].slice(2)), message: match[2] }] : []\n'
+      + '})\n'
+      + 'const options = { strict: true, target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.Preserve, moduleResolution: ts.ModuleResolutionKind.Bundler, noEmit: true, skipLibCheck: false, lib: ["lib.es2023.d.ts", "lib.dom.d.ts"], types: ["node"] }\n'
+      + 'const results = expected.map(want => {\n'
+      + '  const changed = [...lines]\n'
+      + '  changed[want.directive - 1] = changed[want.directive - 1].replace("@ts-expect-error", " ts-expect-error")\n'
+      + '  const host = ts.createCompilerHost(options)\n'
+      + '  const read = host.readFile\n'
+      + '  host.readFile = path => resolve(path) === file ? changed.join("\\n") : read(path)\n'
+      + '  const program = ts.createProgram([file], options, host)\n'
+      + '  const actual = ts.getPreEmitDiagnostics(program).filter(d => d.file && resolve(d.file.fileName) === file).map(d => ({ line: d.file.getLineAndCharacterOfPosition(d.start).line + 1, code: d.code, message: ts.flattenDiagnosticMessageText(d.messageText, " ") }))\n'
+      + '  const matches = actual.length === 1 && actual[0].line === want.line && actual[0].code === want.code && actual[0].message.includes(want.message)\n'
+      + '  return { want, actual, matches }\n'
+      + '})\n'
+      + 'console.log(JSON.stringify(results))\n')
+    const controls = JSON.parse(run(process.execPath,
+      ["packed-browser-diagnostic-controls.mjs"], { cwd: consumer }))
+    const mismatches = controls.filter((control) => !control.matches)
+    return mismatches.length === 0 || mismatches.map(({ want, actual }) =>
+      `directive line ${want.directive} expected exactly [line ${want.line} TS${want.code}: ${want.message}], actual ${JSON.stringify(actual)}`).join("; ")
   })
   put("tsconfig.json", JSON.stringify({
     compilerOptions: {

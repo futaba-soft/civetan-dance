@@ -9,10 +9,9 @@
 //                                   consumer's typecheck reads them instead of compiling Civet.
 //                                   dist/globals.d.ts is generated here too, from the names
 //                                   the built runtime actually exports.
-//   check    neither                rebuilds the runtime into a temporary directory and
-//                                   compares the bytes, so a stale dist cannot pass for a
-//                                   fresh one — the mtime test the build itself uses is only
-//                                   as good as the timestamps.
+//   check    neither                rebuilds runtime and declarations into a temporary
+//                                   directory and compares every byte, so stale dist content
+//                                   cannot pass for a fresh build.
 //
 // `node scripts/build.mjs runtime` does only the runtime (this is what the tests need).
 // With no argument it does the runtime and the types.
@@ -22,9 +21,10 @@
 // "is this our frame or the spec's" test no longer recognises them, and caller() would answer
 // with civetan's own declaration. Civet also writes the build machine's absolute path into a
 // map's `sources`, which has no business being in a published file.
-import { readFileSync, writeFileSync, rmSync, mkdirSync, mkdtempSync, readdirSync, statSync } from "node:fs"
+import { readFileSync, writeFileSync, rmSync, mkdirSync, mkdtempSync, readdirSync } from "node:fs"
 import { stripTypeScriptTypes } from "node:module"
 import { execFileSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { dirname, join, relative } from "node:path"
 import { tmpdir } from "node:os"
@@ -32,6 +32,7 @@ import { browser_global_names } from "../bin/browser-global-surface.mjs"
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const DIST = join(ROOT, "dist")
+const BUILD_STATE = join(ROOT, ".build")
 
 // Discovered, not listed: a new module must not be able to fall out of the build.
 const named = (dir, ending) =>
@@ -69,9 +70,10 @@ const copied = (from, to) => {
 }
 
 /**
- * Whether what is in dist already stands for what is in src. Asked before every test run, so
- * the answer has to be cheap: the oldest thing built against the newest thing it was built
- * from, the way make decides. `build:check` is the one that compares the bytes.
+ * Whether what is in dist already stands for the complete build input. Asked before every
+ * test run, so the answer has to be cheap, but timestamps are not evidence: a future-dated
+ * stale dist used to suppress both rebuilding and the tests that read it. The cache therefore
+ * binds sorted input bytes to the expected output paths and bytes.
  *
  * Asked of the two halves separately. `runtime` empties dist, so a stale runtime takes the
  * declarations with it and both are rebuilt; a current one leaves them, and the far more
@@ -86,6 +88,38 @@ const EXPECTED = {
   dts: () => CIVET.map((m) => `${m}.d.ts`)
     .concat("vendor/equals.d.ts", "globals.d.ts", "browser-globals.d.ts"),
 }
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex")
+export const content_build_state = ({ root, inputs, out, outputs, salt }) => {
+  const input = createHash("sha256")
+  input.update(`${salt}\0`)
+  for (const file of [...new Set(inputs)].sort()) {
+    input.update(`${relative(root, file)}\0`)
+    input.update(readFileSync(file))
+    input.update("\0")
+  }
+  return {
+    version: 1,
+    inputs: input.digest("hex"),
+    outputs: outputs.map((file) => ({
+      path: relative(out, file), hash: sha256(readFileSync(file)),
+    })).sort((a, b) => a.path.localeCompare(b.path)),
+  }
+}
+const BUILD_INPUTS = () => [
+  ...walk(join(ROOT, "src")),
+  join(ROOT, "civetconfig.json"),
+  fileURLToPath(import.meta.url),
+  join(ROOT, "package.json"),
+  join(ROOT, "package-lock.json"),
+  join(ROOT, "bin/browser-global-surface.mjs"),
+  own("@danielx/civet/package.json"),
+  own("typescript/package.json"),
+]
+const state_file = (want) => join(BUILD_STATE, want === dts ? "types.json" : "runtime.json")
+const build_state = (out, want, extra, built) => content_build_state({
+  root: ROOT, inputs: [...BUILD_INPUTS(), ...extra], out, outputs: built,
+  salt: `node\0${process.version}`,
+})
 const current = (out, want, extra = []) => {
   let built
   try { built = walk(out).filter(want) } catch { return false }
@@ -94,10 +128,16 @@ const current = (out, want, extra = []) => {
   const there = new Set(built.map((f) => relative(out, f)))
   const wanted = EXPECTED[want === dts ? "dts" : "js"]()
   if (there.size !== wanted.length || wanted.some((f) => !there.has(f))) return false
-  const from = [...walk(join(ROOT, "src")), join(ROOT, "civetconfig.json"),
-    fileURLToPath(import.meta.url), ...extra]
-  const when = (files) => files.map((f) => statSync(f).mtimeMs)
-  return Math.min(...when(built)) > Math.max(...when(from))
+  try {
+    const recorded = JSON.parse(readFileSync(state_file(want), "utf8"))
+    return JSON.stringify(recorded) === JSON.stringify(build_state(out, want, extra, built))
+  } catch { return false }
+}
+const remember = (out, want, extra = []) => {
+  if (out !== DIST) return
+  const built = walk(out).filter(want)
+  mkdirSync(BUILD_STATE, { recursive: true })
+  writeFileSync(state_file(want), JSON.stringify(build_state(out, want, extra, built), null, 2) + "\n")
 }
 
 /** Everything that runs, in one directory tree that stands on its own. */
@@ -129,7 +169,10 @@ const runtime = (out = DIST) => {
     if (code.includes("//# sourceMappingURL=")) throw new Error(`${relative(ROOT, file)}: a source map got in`)
     if (code.includes(ROOT)) throw new Error(`${relative(ROOT, file)}: the build machine's path got in`)
   }
-  if (out === DIST) step(`dist/**/*.js (${CIVET.length + PLAIN.length + ADAPTERS.length + 1} modules)`)
+  if (out === DIST) {
+    remember(out, js)
+    step(`dist/**/*.js (${CIVET.length + PLAIN.length + ADAPTERS.length + 1} modules)`)
+  }
 }
 
 const walk = (dir) =>
@@ -175,7 +218,10 @@ const types = async (out = DIST) => {
 
     run(TSC_CLI, ["-p", join(work, "tsconfig.json")])
     await globals(out)
-    if (out === DIST) step("dist/**/*.d.ts")
+    if (out === DIST) {
+      remember(out, dts, [join(ROOT, "package.json")])
+      step("dist/**/*.d.ts")
+    }
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
@@ -215,33 +261,38 @@ const globals = async (out) => {
   }
 }
 
+export const build_tree_drift = (fresh_root, shipped_root) => {
+  const listed = (dir) => walk(dir).map((f) => relative(dir, f)).sort()
+  const [fresh, shipped] = [listed(fresh_root), listed(shipped_root)]
+  if (fresh.join("\n") !== shipped.join("\n")) {
+    return `dist holds a different set of files from those produced by this source:\n` +
+      `  only in dist:   ${shipped.filter((f) => !fresh.includes(f)).join(", ") || "-"}\n` +
+      `  only in a build: ${fresh.filter((f) => !shipped.includes(f)).join(", ") || "-"}`
+  }
+  const differing = fresh.filter((f) =>
+    !readFileSync(join(fresh_root, f)).equals(readFileSync(join(shipped_root, f))))
+  return differing.length ? `dist is stale: ${differing.join(", ")}` : undefined
+}
+
 /** Whether dist is what this source would produce. A stale dist is a wrong test result. */
-const check = () => {
+const check = async () => {
   const work = mkdtempSync(join(tmpdir(), "civetan-check-"))
   try {
     runtime(work)
-    // Runtime only. The declarations answer to the typecheck run, and dist is legitimately
-    // holding a runtime-only build whenever the last thing asked for was a test.
-    const listed = (dir) =>
-      walk(dir).map((f) => relative(dir, f)).filter((f) => !f.endsWith(".d.ts")).sort()
-    const [fresh, shipped] = [listed(work), listed(DIST)]
-    if (fresh.join("\n") !== shipped.join("\n")) {
-      throw new Error(`dist holds a different set of files from those produced by this source:\n` +
-        `  only in dist:   ${shipped.filter((f) => !fresh.includes(f)).join(", ") || "-"}\n` +
-        `  only in a build: ${fresh.filter((f) => !shipped.includes(f)).join(", ") || "-"}`)
-    }
-    const differing = fresh.filter((f) =>
-      !readFileSync(join(work, f)).equals(readFileSync(join(DIST, f))))
-    if (differing.length) throw new Error(`dist is stale: ${differing.join(", ")}`)
-    step(`dist matches src (${fresh.length} files)`)
+    await types(work)
+    const drift = build_tree_drift(work, DIST)
+    if (drift) throw new Error(drift)
+    step(`dist matches src (${walk(work).length} files)`)
   } finally {
     rmSync(work, { recursive: true, force: true })
   }
 }
 
-const only = process.argv[2]
-if (only === "check") check()
-else {
-  runtime()
-  if (only !== "runtime") await types()
+if (pathToFileURL(process.argv[1]).href === import.meta.url) {
+  const only = process.argv[2]
+  if (only === "check") await check()
+  else {
+    runtime()
+    if (only !== "runtime") await types()
+  }
 }

@@ -591,12 +591,15 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     measurement: "installed artifact boundary: a repository-external clean consumer resolves the browser runtime and declaration inside its installed tarball and compiles representative positive and negative public signatures"
     known_bad: []
     known_bad_probes: []
-    unverified_scope: ["the packed fixture intentionally samples high-impact signatures instead of duplicating type-tests/browser-public.ts", "candidate evidence has not passed review"]
-    known_bad_evidence: []
+    unverified_scope: ["the packed fixture intentionally samples high-impact signatures instead of duplicating type-tests/browser-public.ts", "cross-cutting freshness scope at known-bad 8620f6d: build:check freshly compared runtime but omitted declarations; typecheck could read stale dist declarations; npm test could run stale runtime; CI omitted build:check; the content-addressed/full-output candidate fix has not passed review", "candidate evidence has not passed review"]
+    known_bad_evidence: [{
+      revision: "8620f6d"
+      reason: "known bad: mtime freshness admitted stale declarations, @ts-expect-error could consume another diagnostic, and a repository package symlink passed the installed boundary"
+    }]
     rejection_probe_ids: []
     acceptance_evidence: []
     classification: "structural-or-existence"
-    evidence_paths: ["scripts/packed.mjs", "scripts/.fixtures/packed-browser-signatures.ts"]
+    evidence_paths: ["scripts/build.mjs", "scripts/packed.mjs", "scripts/installed-package-boundary.mjs", "scripts/.fixtures/packed-browser-signatures.ts", "spec/build-freshness.spec.civet", "spec/installed-package-boundary.spec.civet"]
   }
   classification_row {
     claim_id: "G11-1.packed-runtime-rejections"
@@ -606,12 +609,15 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     measurement: "installed artifact boundary: a plain JavaScript consumer observes the exact intended runtime rejection for an unknown configuration key, an invalid owned value, and an arbitrary structural backend"
     known_bad: []
     known_bad_probes: []
-    unverified_scope: ["runtime rejection samples only the three public boundary classes required by G11", "candidate evidence has not passed review"]
-    known_bad_evidence: []
+    unverified_scope: ["runtime rejection samples only the three public boundary classes required by G11", "cross-cutting freshness scope at known-bad 8620f6d: npm test and test:packed could run stale runtime after the mtime fast path skipped; build:check still caught runtime drift in prepublish but was absent from CI; the candidate fix has not passed review", "candidate evidence has not passed review"]
+    known_bad_evidence: [{
+      revision: "8620f6d"
+      reason: "known bad: mtime freshness could preserve stale runtime for this probe, and a repository package symlink passed the installed boundary"
+    }]
     rejection_probe_ids: []
     acceptance_evidence: []
     classification: "structural-or-existence"
-    evidence_paths: ["scripts/packed.mjs"]
+    evidence_paths: ["scripts/build.mjs", "scripts/packed.mjs", "scripts/installed-package-boundary.mjs", "spec/build-freshness.spec.civet", "spec/installed-package-boundary.spec.civet"]
   }
   classification_row {
     claim_id: "G11-2.node10-documented-boundary"
@@ -622,11 +628,14 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     known_bad: []
     known_bad_probes: []
     unverified_scope: ["open obligation: node10 type-only deep imports are deliberately not sealed with exports or typesVersions changes", "candidate evidence has not passed review"]
-    known_bad_evidence: []
+    known_bad_evidence: [{
+      revision: "8620f6d"
+      reason: "known bad: README assertions checked literal presence and did not reject a semantic polarity reversal"
+    }]
     rejection_probe_ids: []
     acceptance_evidence: []
     classification: "structural-or-existence"
-    evidence_paths: ["README.md", "spec/browser-packed-docs.spec.civet"]
+    evidence_paths: ["README.md", "scripts/browser-packed-policy.mjs", "spec/browser-packed-docs.spec.civet"]
   }
 ]
 

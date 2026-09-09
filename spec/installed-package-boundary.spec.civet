@@ -1,0 +1,31 @@
+import { describe, subject, should, eq } from "#civetan"
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { installed_package_boundary } from "../scripts/installed-package-boundary.mjs"
+
+describe "installed package boundary", ->
+  it := subject ->
+    root := mkdtempSync join(tmpdir(), "civetan-installed-boundary-")
+    try
+      consumer := join root, "consumer"
+      repository := join root, "repository"
+      installed := join consumer, "node_modules/civetan-dance"
+      mkdirSync join(consumer, "node_modules"), { recursive: true }
+      mkdirSync join(repository, "dist"), { recursive: true }
+      writeFileSync join(repository, "dist/browser-public.js"), "export {}\n"
+      writeFileSync join(repository, "dist/browser-public.d.ts"), "export {}\n"
+      symlinkSync repository, installed, "dir"
+      installed_package_boundary {
+        consumer, installed,
+        resolved: {
+          runtime: join(repository, "dist/browser-public.js")
+          declaration: join(repository, "dist/browser-public.d.ts")
+        }
+      }
+    finally
+      rmSync root, { recursive: true, force: true }
+
+  it "rejects a consumer package symlink to the repository", (result) ->
+    result.ok should eq false
+    String((result as any).reason) should eq "installed boundary violation: package root is a symlink"
