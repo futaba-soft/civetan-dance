@@ -1,0 +1,80 @@
+import { context, describe, subject, should, eq } from "#civetan"
+import { have_title, have_url } from "../dist/browser-vocabulary.js"
+import { browse } from "../dist/browser-vocabulary.js"
+import { execute_browser_matcher } from "../dist/browser-executor.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { create_case_execution, run_with_execution } from "../dist/execution.js"
+
+run_delegated := async (
+  expected: any, kind: "url" | "title", actual: string,
+  polarity: "positive" | "complement", backend_pass = true
+) ->
+  fake := create_fake_browser_driver {
+    assertions: { [kind]: [{ pass: backend_pass, actual }] }
+  }
+  execution := create_case_execution 1_000
+  completion := await run_with_execution execution, ->
+    execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+      execute_browser_matcher((-> browse("").does()), expected, fake, attempt, polarity)
+  await execution.run.close()
+  { completion, transcript: fake.transcript }
+
+describe "delegated URL and title predicate sentinels", ->
+  it := subject async ->
+    expected := have_url "https://example.test/ready"
+    try
+      await (expected as any).predicate.test "https://example.test/ready"
+      undefined
+    catch error
+      error as any
+
+  it "throws if the have_url delegated-only predicate is invoked", (error: any) ->
+    error?.code should eq "browser-delegated-predicate-invoked"
+    error?.message should eq "browser delegated predicate invoked for have_url"
+
+  context "have_title", ->
+    it := subject async ->
+      expected := have_title "Ready"
+      try
+        await (expected as any).predicate.test "Ready"
+        undefined
+      catch error
+        error as any
+
+    it "throws if the have_title delegated-only predicate is invoked", (error: any) ->
+      error?.code should eq "browser-delegated-predicate-invoked"
+      error?.message should eq "browser delegated predicate invoked for have_title"
+
+  context "executor delegation", ->
+    it := subject async -> Promise.all [
+      run_delegated have_url("https://example.test/ready"), "url",
+        "https://example.test/ready", "positive"
+      run_delegated have_title("Ready"), "title", "Ready", "positive"
+    ]
+
+    it "never invokes the URL/title sentinel on positive delegated assertions", (runs: any[]) ->
+      runs.map((run) -> run.completion.outcome.value.pass) should eq [true, true]
+      runs.map((run) -> run.transcript.filter((entry: any) -> entry.op is "assert").length) should eq [1, 1]
+
+    context "with complement polarity", ->
+      it := subject async -> Promise.all [
+        run_delegated have_url("https://example.test/ready"), "url",
+          "https://example.test/waiting", "complement"
+        run_delegated have_title("Ready"), "title", "Waiting", "complement"
+      ]
+
+      it "never invokes the URL/title sentinel on complement delegated assertions", (runs: any[]) ->
+        runs.map((run) -> run.completion.outcome.value.pass) should eq [true, true]
+        runs.map((run) -> run.transcript.filter((entry: any) -> entry.op is "assert").length) should eq [1, 1]
+
+    context "when backend pass contradicts the returned operand", ->
+      it := subject async -> Promise.all [
+        run_delegated have_url("https://example.test/ready"), "url",
+          "https://example.test/waiting", "positive", true
+        run_delegated have_title("Ready"), "title", "Waiting", "positive", true
+      ]
+
+      it "rejects a backend pass contradicted by its returned URL/title operand", (runs: any[]) ->
+        runs.map((run) -> run.completion.outcome.value.pass) should eq [false, false]
+        runs.map((run) -> run.completion.outcome.value.detail.includes("backend pass contradicted")) should eq [true, true]
+        runs.map((run) -> run.transcript.filter((entry: any) -> entry.op is "assert").length) should eq [1, 1]

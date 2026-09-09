@@ -657,6 +657,13 @@ export remain_hidden := (
 export interface OnPage
   readonly "in"?: ResourceRef<any, "page">
 
+delegated_assertion_only_predicate := (word: "have_url" | "have_title") =>
+  predicate<string>("delegated assertion only", ->
+    throw Object.assign new Error(`browser delegated predicate invoked for ${word}`), {
+      code: "browser-delegated-predicate-invoked"
+    }
+  )
+
 page_state := (
   page: ResourceRef<any, "page">, kind: "url" | "title", expected: string | RegExp
 ): Expectation =>
@@ -668,8 +675,7 @@ page_state := (
     : { kind: "title" as const, expected }
   expectation(
     observation
-    predicate<string>(`is ${shown}`, (value) =>
-      expected instanceof RegExp ? expected.test(value) : value is expected)
+    delegated_assertion_only_predicate(kind is "url" ? "have_url" : "have_title")
     description: `have_${kind} ${shown}`
     driver_assertion: assertion
   )
