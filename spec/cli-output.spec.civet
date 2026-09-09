@@ -19,10 +19,10 @@ describe "browser payload through reporters and workers", ->
     event.type is "case" and event.path.includes "fails"
   passed := (run: any) -> run.lines.find (event: any) =>
     event.type is "case" and event.path.includes "passes"
-  stable := (run: any) -> failed(run).failure.browser.steps.map (step: any) ->
+  stable := (run: any) -> failed(run).browser.result.steps.map (step: any) ->
     {
-      id: step.id, kind: step.kind, text: step.text, status: step.status
-      source: step.source, target: step.target, detail: step.detail
+      id: step.id, kind: step.kind, description: step.description, status: step.status
+      intent: step.intent, diagnostic: step.diagnostic
     }
 
   it := subject -> reports()
@@ -39,11 +39,17 @@ describe "browser payload through reporters and workers", ->
 
   it "carries the same browser payload through the worker validator", ({ serial, parallel }) ->
     stable(parallel) should eq stable(serial)
-    failed(parallel).failure.browser.attachments should eq failed(serial).failure.browser.attachments
+    serial_path := failed(serial).browser.result.attachments.0.path
+    parallel_path := failed(parallel).browser.result.attachments.0.path
+    serial_path.endsWith("/0-0-0-0-0-1-failure.png") should eq true
+    parallel_path.endsWith("/0-0-0-0-0-1-failure.png") should eq true
+    (parallel_path is serial_path) should eq false
 
-  it "does not put a failure or browser payload on a passing case", ({ serial, parallel }) ->
+  it "puts no failure but does put the same complete browser envelope on passing cases", ({ serial, parallel }) ->
     passed(serial).failure should eq undefined
     passed(parallel).failure should eq undefined
+    passed(serial).browser.browser_schema should eq 1
+    passed(parallel).browser.result.verdict should eq "passed"
 
 # ── given interception keeps story output consistent across forms. ──────
 told := once ->

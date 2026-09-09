@@ -1,0 +1,149 @@
+import { context, describe, subject, should, eq, throw_error } from "#civetan"
+import {
+  bound_browser_text, sample_browser_event_evidence,
+  validate_browser_report_envelope_v1,
+} from "../dist/browser-report-contract.js"
+import { project_browser_event_evidence } from "../dist/browser-driver.js"
+import { describe_browser_intent } from "../dist/browser-report-projection.js"
+import { readFileSync } from "node:fs"
+
+describe "Phase C browser report evidence boundary", ->
+  context "for bounded text", ->
+    it := subject ->
+      short := bound_browser_text "Error"
+      exact := bound_browser_text "a".repeat 4096
+      # 4094 ASCII bytes plus a three-byte scalar cannot fit as a whole.
+      unicode := bound_browser_text "a".repeat(4094) + "€" + "tail"
+      { short, exact, unicode }
+
+    it "always publishes bounded-text markers and truncates at a Unicode scalar", (out) ->
+      out.short should eq { text: "Error", truncated: false, original_utf8_bytes: 5 }
+      out.exact should eq {
+        text: "a".repeat(4096), truncated: false, original_utf8_bytes: 4096
+      }
+      out.unicode should eq {
+        text: "a".repeat(4094), truncated: true, original_utf8_bytes: 4101
+      }
+
+  context "for event samples", ->
+    it := subject ->
+      projected := Array.from { length: 21 }, (_, index) ->
+        project_browser_event_evidence { kind: "request" }, {
+          method: -> "GET"
+          url: -> `https://alice:pw@example.test/api?token=${index}#row-${index}`
+        }
+      full := sample_browser_event_evidence projected
+      exact := sample_browser_event_evidence projected.slice 0, 20
+      { full, exact }
+
+    it "counts all matches, samples the first 20, and removes only URL userinfo", ({ full, exact }) ->
+      full.matched_count should eq 21
+      full.samples.length should eq 20
+      full.samples_truncated should eq true
+      full.samples[0] should eq {
+        kind: "request"
+        method: "GET"
+        url: "https://example.test/api?token=0#row-0"
+      }
+      (full.samples[19] as any).url should eq "https://example.test/api?token=19#row-19"
+      exact.matched_count should eq 20
+      exact.samples_truncated should eq false
+
+  context "at the validator", ->
+    it := subject ->
+      full := sample_browser_event_evidence Array.from { length: 21 }, (_, index) ->
+        project_browser_event_evidence { kind: "request" }, {
+          method: -> "GET", url: -> `https://example.test/api?token=${index}`
+        }
+      base: any := {
+        browser_schema: 1
+        result: {
+          identity: {
+            logical_case: "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU"
+            execution_attempt: "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
+          }
+          verdict: "failed"
+          lifecycle: { provisional_verdict: "failed", poisoned: false }
+          driver: { name: "playwright", browser: "chromium" }
+          configuration: { identity: "cfg", effective: { browser: "chromium" } }
+          steps: [{
+            id: "expectation-1", kind: "expectation", phase: "settle", status: "failed"
+            description: "never request /api?token=abc: failed; 21 matched; showing first 20"
+            intent: {
+              kind: "observation", scope: { kind: "scenario-primary" }, window: { kind: "scenario" }
+              quantifier: "none"
+              polarity: "positive"
+              query: { kind: "request", url: { kind: "exact", value: "/api?token=abc" } }
+            }
+            observed: full
+          }]
+          attachments: []
+          collectors: []
+        }
+      }
+      missing_marker := structuredClone base
+      delete missing_marker.result.steps[0].observed.samples_truncated
+      wrong_marker := structuredClone base
+      wrong_marker.result.steps[0].observed.samples_truncated = false
+      missing_text_marker := structuredClone base
+      missing_text_marker.result.steps[0].observed.samples[0] = {
+        kind: "page-error", message: { text: "Error", original_utf8_bytes: 5 }
+      }
+      [
+        -> validate_browser_report_envelope_v1 base
+        -> validate_browser_report_envelope_v1 missing_marker
+        -> validate_browser_report_envelope_v1 wrong_marker
+        -> validate_browser_report_envelope_v1 missing_text_marker
+      ]
+
+    it "requires and verifies every bounded marker at the closed validator", (attempts) ->
+      attempts[0]()
+      attempts[1] should throw_error Error, /missing samples_truncated/
+      attempts[2] should throw_error Error, /samples_truncated/
+      attempts[3] should throw_error Error, /missing truncated/
+
+  context "for the complete decision matrix", ->
+    it := subject ->
+      fixture := JSON.parse readFileSync(
+        new URL(".fixtures/browser-phase-a/report-browser-v1.full.golden.json", import.meta.url),
+        "utf8"
+      )
+      passed := structuredClone fixture.examples[0].browser
+      primary := structuredClone fixture.examples[1].browser
+      multiple := structuredClone primary
+      multiple.result.steps.push { ...structuredClone(multiple.result.steps[0]), id: "step_06" }
+      negated := structuredClone primary
+      negated.result.steps[0].intent.polarity = "complement"
+      never := structuredClone passed
+      never.result.verdict = "failed"
+      never.result.lifecycle.provisional_verdict = "failed"
+      never.result.steps = [structuredClone(passed.result.steps[1])]
+      never.result.steps[0].kind = "expectation"
+      never.result.steps[0].phase = "settle"
+      never.result.steps[0].status = "failed"
+      never.result.steps[0].intent.quantifier = "none"
+      never.result.steps[0].observed = sample_browser_event_evidence Array.from(
+        { length: 21 }, (_, index) -> ({
+          kind: "request", method: "POST", url: `https://example.test/orders?row=${index}`
+        }) as any)
+      cleanup_only := structuredClone passed
+      cleanup_only.result.verdict = "failed"
+      cleanup_only.result.lifecycle.provisional_verdict = "passed"
+      artifact_failure := structuredClone primary
+      artifact_failure.result.collectors = [{
+        collector: "screenshot", outcome: "failed", message: "capture failed"
+      }]
+      poisoned := structuredClone cleanup_only
+      poisoned.result.lifecycle.poisoned = true
+      reports := [passed, primary, multiple, negated, never, cleanup_only, artifact_failure, poisoned]
+      {
+        validated: reports.map validate_browser_report_envelope_v1
+        descriptions: reports.flatMap((report: any) -> report.result.steps.map((step: any) ->
+          describe_browser_intent step.intent))
+      }
+
+    it "validates success, primary/multiple/negated, cleanup-only, artifact, and poison results", (out) ->
+      out.validated.map((report: any) -> report.result.verdict) should eq [
+        "passed", "failed", "failed", "failed", "failed", "failed", "failed", "failed"
+      ]
+      out.descriptions.every((description: string) -> description.length > 0) should eq true

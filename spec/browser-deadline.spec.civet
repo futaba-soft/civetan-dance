@@ -40,8 +40,8 @@ describe "a case that runs out of time", ->
       first.status should eq "failed"
       first.failure.kind should eq "assertion"
       # The whole answer is kept beside the step that produced it; the summary keeps to a line.
-      judged := first.failure.browser.steps.filter (step: any) => step.kind is "expectation"
-      judged.0.detail should include 'Received string: "Draft"'
+      judged := first.browser.result.steps.filter (step: any) => step.kind is "expectation"
+      judged.0.diagnostic.text should include 'Received string: "Draft"'
 
     it "leaves the rest of its file running", (run: any) ->
       from(run, "cases.spec.civet").map((event: any) -> event.status) should eq [
@@ -52,7 +52,7 @@ describe "a case that runs out of time", ->
     # timer outlives the case and takes the rest of the file with it.
     it "counts a wait the case could not afford", (run: any) ->
       waited := from(run, "cases.spec.civet").2
-      waited.failure.browser.steps.0.detail should include "ran out of time"
+      waited.browser.result.steps.0.diagnostic.text should include "ran out of time"
 
   # The allowance is for stopping, not for finishing. Work that ignores the abort would
   # otherwise be handed a second budget, and -t would stop meaning anything.

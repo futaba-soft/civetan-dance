@@ -20,8 +20,10 @@ describe "a JSON body that is not what the spec expected", ->
 
   it "shows which field, and both sides of it", (event: any) ->
     event.status should eq "failed"
-    judged := event.failure.browser.steps.find (step: any) => step.id is "expectation-1"
+    judged := event.browser.result.steps.find (step: any) => step.id is "expectation-1"
     judged.kind should eq "expectation"
+    judged.comparison.actual.truncated should eq false
+    judged.comparison.expected.truncated should eq false
     lines := event.failure.diff.map (line: any) -> `${line.op} ${line.text.trim()}`
     lines should include "delete id: 8"
     lines should include "insert id: 7"

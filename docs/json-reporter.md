@@ -42,44 +42,50 @@ path with spaces for display and `-g`, so different structures can produce the s
 When no project is selected, `project` is absent and the identity string and saved memo have
 exactly the same shape as schema 8.
 
-A failed browser case may add `failure.browser`. Schema-9 consumers may ignore it.
+A browser case adds `browser` at the case level on both success and failure. The value is a
+complete, independently validated browser-schema-1 envelope; `failure.browser` is no longer
+written. Retry entries carry the envelope for their own attempt as `attempts[].browser`.
 
 ```ts
-interface BrowserFailurePayload {
-  readonly steps: readonly BrowserStepRecord[]
-  readonly attachments: readonly BrowserAttachment[]
+interface BrowserReportEnvelopeV1 {
+  readonly browser_schema: 1
+  readonly result: BrowserCaseResultV1
 }
 
-interface BrowserStepRecord {
+interface BrowserReportStepV1 {
   readonly id: string
-  readonly kind: "action" | "observation" | "expectation" | "raw"
-  readonly text: string
+  readonly kind: "action" | "observation" | "expectation"
+  readonly phase: "prepare" | "run" | "settle"
   readonly status: "armed" | "passed" | "failed" | "skipped"
-  readonly duration?: number
-  readonly source: { readonly file: string; readonly line: number;
-                     readonly column?: number; readonly text: string }
-  readonly target?: string
-  readonly detail?: string
+  readonly description: string
+  readonly intent: BrowserMeasurementV1
+  readonly observed?: {
+    readonly matched_count: number
+    readonly samples: readonly BrowserEventEvidenceV1[]
+    readonly samples_truncated: boolean
+  }
+  readonly comparison?: BrowserComparisonV1
+  readonly diagnostic?: BrowserBoundedTextV1
 }
 
-interface BrowserAttachment {
-  readonly kind: "screenshot" | "trace" | "video" | "download" | "log" | "aria-snapshot"
-  readonly role?: "expected" | "actual" | "diff" | "failure"
-  readonly name?: string
-  readonly path: string
-  readonly mime?: string
+interface BrowserBoundedTextV1 {
+  readonly text: string
+  readonly truncated: boolean
+  readonly original_utf8_bytes: number
 }
 ```
 
-Step records preserve source order and describe actions, armed observations, and judged or
-skipped expectations. `kind: "raw"` means the spec author explicitly selected
-`raw_playwright_action` or `raw_playwright_expectation` and crossed the canonical trust boundary,
-including a raw action used as the trigger inside a reported capture or dialog-handler step.
-Canonical observations and civetan-owned computation—including `have_status`, `have_json`,
-`have_filename`, and `match_screenshot`—use `kind: "expectation"`. A raw step is an action or an
-expectation according to its `id` prefix (`action-` or `expectation-`). Attachment paths are
-relative to the working directory. `name`, when present, identifies the matcher or logical
-artifact set. `role` describes what the attachment proves:
+Step records preserve source order. Their `kind` and `phase`, rather than an ID prefix, distinguish
+actions, armed observations, and judged or skipped expectations. `intent` is the closed source of
+truth for query, owner/scope, subject/masks, polarity, capture, route, and raw-boundary semantics;
+`description` is generated from it and is not parsed back. Comparison operands and diagnostics use
+the bounded-text wrapper. Event free text is limited to 4096 UTF-8 bytes at projection time, and
+event observations retain the total count plus the first 20 safe samples. Both truncation markers
+are mandatory even when false. Event URLs remove only URL userinfo and retain query values and
+fragments.
+
+Attachment paths are relative to the working directory. `name`, when present, identifies the
+matcher or logical artifact set. `role` describes what the attachment proves:
 
 - `expected` is the version-controlled baseline itself; it is referenced in place and is not
   copied into the artifact directory.
@@ -103,10 +109,10 @@ names, screenshot matcher names, and `source.text` are emitted exactly as writte
 `--grep`, and snapshot keys depend on that boundary. Trace content and query tokens are also not
 redacted.
 
-The internal evidence sink enforces role placement before an attachment reaches this payload:
+The internal evidence sink enforces role placement before an attachment reaches this envelope:
 `expected` references its baseline outside the artifact root, while bytes for `actual`, `diff`, and
 `failure` are written below that root. This hardening does not increment schema 9 because the
-serialized `BrowserAttachment` shape and meaning are unchanged.
+serialized attachment meaning is unchanged.
 
 Adding `role` and `name` did not increment the event schema: they are optional fields inside the
 already additive `failure.browser` payload, which schema-9 consumers are explicitly allowed to ignore.

@@ -12,6 +12,7 @@
             "execution_attempt": "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
           },
           "verdict": "passed",
+          "lifecycle": { "provisional_verdict": "passed", "poisoned": false },
           "driver": { "name": "playwright", "browser": "chromium" },
           "configuration": {
             "identity": "cfg1_checkout_chromium",
@@ -23,7 +24,8 @@
               "kind": "action",
               "phase": "run",
               "status": "passed",
-              "measurement": {
+              "description": "capture response while click",
+              "intent": {
                 "kind": "action",
                 "action": "capture",
                 "owner": { "kind": "scenario-primary" },
@@ -44,29 +46,38 @@
               "kind": "observation",
               "phase": "prepare",
               "status": "passed",
-              "measurement": {
+              "description": "observe all matching requests during the scenario",
+              "intent": {
                 "kind": "observation",
                 "scope": { "kind": "scenario-primary" },
-                "window": "scenario",
+                "window": { "kind": "scenario" },
+                "quantifier": "all",
+                "polarity": "positive",
                 "query": {
                   "kind": "request",
                   "method": "POST",
                   "url": { "kind": "exact", "value": "https://example.test/orders" }
                 }
               },
-              "evidence": [
-                { "kind": "request", "method": "POST", "url": "https://example.test/orders" }
-              ]
+              "observed": {
+                "matched_count": 1,
+                "samples": [
+                  { "kind": "request", "method": "POST", "url": "https://example.test/orders" }
+                ],
+                "samples_truncated": false
+              }
             },
             {
               "id": "step_03",
               "kind": "expectation",
               "phase": "settle",
               "status": "passed",
-              "measurement": {
+              "description": "compare screenshot of the scenario page with receipt masked",
+              "intent": {
                 "kind": "expectation",
                 "expectation": "screenshot",
                 "subject": { "kind": "scenario-primary" },
+                "polarity": "positive",
                 "masks": [
                   { "kind": "resource", "resource_kind": "page", "label": "receipt" }
                 ]
@@ -77,7 +88,8 @@
               "kind": "action",
               "phase": "run",
               "status": "passed",
-              "measurement": {
+              "description": "route /\\/api\\/orders/i and continue with POST",
+              "intent": {
                 "kind": "action",
                 "action": "route",
                 "pattern": { "kind": "regex", "source": "\\/api\\/orders", "flags": "i" },
@@ -113,6 +125,7 @@
             "execution_attempt": "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_eIYttNpTPT6mHo7KBrUN1QEde7oWTqT_7tG-KUCbRS0"
           },
           "verdict": "failed",
+          "lifecycle": { "provisional_verdict": "failed", "poisoned": false },
           "driver": { "name": "playwright", "browser": "firefox" },
           "configuration": {
             "identity": "cfg1_checkout_firefox",
@@ -124,6 +137,7 @@
               "kind": "expectation",
               "phase": "settle",
               "status": "failed",
+              "description": "run a raw Playwright expectation",
               "group_path": [
                 {
                   "id": "group-1",
@@ -146,16 +160,20 @@
                   }
                 }
               ],
-              "measurement": {
+              "intent": {
                 "kind": "raw",
                 "role": "expectation",
-                "boundary": "playwright"
+                "boundary": "playwright",
+                "polarity": "positive"
               },
-              "evidence": [
-                { "kind": "response", "method": "GET", "status": 500, "url": "https://example.test/orders" },
-                { "kind": "console", "level": "error", "message": "checkout failed" },
-                { "kind": "page-error", "message": "render failed" }
-              ]
+              "comparison": {
+                "actual": { "text": "500", "truncated": false, "original_utf8_bytes": 3 },
+                "expected": { "text": "201", "truncated": false, "original_utf8_bytes": 3 },
+                "diff": [
+                  { "op": "delete", "text": { "text": "500", "truncated": false, "original_utf8_bytes": 3 } },
+                  { "op": "insert", "text": { "text": "201", "truncated": false, "original_utf8_bytes": 3 } }
+                ]
+              }
             }
           ],
           "attachments": [],
@@ -166,5 +184,5 @@
       }
     }
   ],
-  "production_writer": "deferred-to-g6-phase-c"
+  "production_writer": "schema-1-only"
 }

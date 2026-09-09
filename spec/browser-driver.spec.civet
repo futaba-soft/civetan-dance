@@ -1,5 +1,5 @@
 import { describe, context, subject, should, should_not, eq, be, include } from "#civetan"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -181,7 +181,12 @@ describe "Playwright resource ownership without launching a browser", ->
         }
         context := {
           closed: 0
-          tracing: { start: async -> return, stop: async -> return }
+          tracing: {
+            start: async -> return
+            stop: async (options?: { path?: string }) ->
+              writeFileSync options.path, Uint8Array.from([1]) if options?.path
+              return
+          }
           newPage: async -> page
           route: -> new Promise<void> -> return
           unroute: async -> return
@@ -1022,7 +1027,7 @@ describe "browser driver lifecycle", ->
           await new Promise<void> (resolve) -> setTimeout resolve, 10
           {
             close: async -> closed++; return
-            collect_artifacts: async -> { attachments: [] }
+            collect_artifacts: async -> { attachments: [], outcomes: [] }
           }
         invalidate: async -> return
         close: async -> return

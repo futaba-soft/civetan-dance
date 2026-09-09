@@ -3,6 +3,7 @@
 import { describe, context, param, subject, should, 
          eq, be, include } from "#civetan"
 import { inspect, blank, case_id, SCHEMA, type Event } from "../dist/reporter.js"
+import { readFileSync } from "node:fs"
 
 start := { type: "run-start", schema: SCHEMA } as Event
 finish := (over: Partial<Record<string, unknown>> = {}): Event =>
@@ -148,41 +149,31 @@ describe "worker transcripts", ->
     it "accepts the complete schema-9 shape", (error) -> error should eq ""
 
   context "with a browser failure payload", ->
-    browser :=
-      steps: [{
-        id: "action-1", kind: "action", role: "action", text: 'visit "/dashboard"', status: "passed"
-        source: { file: "a.spec.civet", line: 4, column: 3, text: 'visit "/dashboard"' }
-        target: "page", duration: 1
-      }, {
-        id: "expectation-1", kind: "expectation", role: "expectation", text: "show Saved", status: "failed"
-        source: { file: "a.spec.civet", line: 5, text: "show Saved" }
-        detail: "not visible"
-      }]
-      attachments: [
-        { kind: "screenshot", role: "failure", name: "page after action failure",
-          path: ".civetan/artifacts/failure.png", mime: "image/png" }
-        { kind: "aria-snapshot", path: ".civetan/artifacts/failure-aria.txt", mime: "text/plain" }
-      ]
+    browser := JSON.parse(readFileSync(
+      new URL(".fixtures/browser-phase-a/report-browser-v1.full.golden.json", import.meta.url),
+      "utf8"
+    )).examples[1].browser
     failed := {
       type: "case", name: "c", full: "c", file: "a.spec.civet", path: ["c"]
       depth: 0, status: "failed", duration: 1
-      failure: { kind: "assertion", message: "boom", extras: [], browser }
+      failure: { kind: "assertion", message: "boom", extras: [] }
+      browser
     }
     done := finish failures: [{ file: "a.spec.civet", path: ["c"] }],
       totals: { ...blank(), failed: 1 }
 
     it := subject -> [
       why(start, failed, done)
-      why(start, { ...failed, failure: { ...failed.failure,
-        browser: { ...browser, steps: [{ ...browser.steps.0, status: "waiting" }] } } }, done)
-      why(start, { ...failed, failure: { ...failed.failure,
-        browser: { ...browser, attachments: [{ kind: "screenshot", path: 42 }] } } }, done)
-      why(start, { ...failed, failure: { ...failed.failure,
-        browser: { ...browser, attachments: [{
+      why(start, { ...failed, browser: { ...browser, result: { ...browser.result,
+        steps: [{ ...browser.result.steps.0, status: "waiting" }] } } }, done)
+      why(start, { ...failed, browser: { ...browser, result: { ...browser.result,
+        attachments: [{ kind: "screenshot", path: 42 }] } } }, done)
+      why(start, { ...failed, browser: { ...browser, result: { ...browser.result,
+        attachments: [{
           kind: "screenshot", role: "comparison", path: "failure.png"
         }] } } }, done)
-      why(start, { ...failed, failure: { ...failed.failure,
-        browser: { ...browser, attachments: [{
+      why(start, { ...failed, browser: { ...browser, result: { ...browser.result,
+        attachments: [{
           kind: "screenshot", name: 42, path: "failure.png"
         }] } } }, done)
     ]
@@ -195,14 +186,14 @@ describe "worker transcripts", ->
       all.4 should include "cannot render"
 
     it "continues to reject an unknown attachment kind", ->
-      error := why(start, { ...failed, failure: { ...failed.failure,
-        browser: { ...browser, attachments: [{ kind: "har", path: "failure.har" }] } } }, done)
+      error := why(start, { ...failed, browser: { ...browser, result: { ...browser.result,
+        attachments: [{ kind: "har", path: "failure.har" }] } } }, done)
       error should include "cannot render"
 
     it "validates opaque step id uniqueness separately from role", ->
-      duplicate := { ...browser.steps.1, id: browser.steps.0.id }
-      error := why(start, { ...failed, failure: { ...failed.failure,
-        browser: { ...browser, steps: [browser.steps.0, duplicate] } } }, done)
+      duplicate := { ...browser.result.steps.0, id: browser.result.steps.0.id }
+      error := why(start, { ...failed, browser: { ...browser, result: { ...browser.result,
+        steps: [browser.result.steps.0, duplicate] } } }, done)
       error should include "cannot render"
 
     it "uses public schema 9", -> SCHEMA should eq 9

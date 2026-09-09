@@ -15,8 +15,6 @@ import {
 } from "../dist/browser-executor.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_playwright_driver_token } from "../dist/browser-playwright-token.js"
-import { project_browser_failure } from "../dist/browser-composition.js"
-import { validate_browser_failure_payload } from "../dist/reporter.js"
 import {
   AllocationTimeoutError, create_case_execution, run_with_execution,
 } from "../dist/execution.js"
@@ -679,9 +677,10 @@ describe "browser executor", ->
         paths.1 should include "0-110-0-actual-page.png"
         out.matcher_attachments.map((attachment: any) -> attachment.name) should eq ["first", "second"]
         out.contents should eq [[1], [2]]
-        out.result.attachments.-1 should eq {
-          kind: "screenshot", role: "failure", path: "failure.png"
-        }
+        backend := out.result.attachments.-1
+        backend.kind should eq "screenshot"
+        backend.role should eq "failure"
+        backend.path should include "/0-110-2-failure-failure.png"
 
   context "a canonical screenshot step", ->
     it := subject async ->
@@ -735,24 +734,17 @@ describe "browser executor", ->
             )
         await execution.run.close()
         result := (completion.outcome as any).value
-        projected := project_browser_failure result
-        payload := (projected as any).browser
-        changed := structuredClone payload
-        changed.steps.-1.unknown = true
         {
-          result, payload, valid: validate_browser_failure_payload(payload)
-          unknown_valid: validate_browser_failure_payload(changed)
+          result
           screenshot_calls: fake.transcript.filter((entry: any) -> entry.op is "screenshot")
         }
 
-      it "projects the typed reason through the real producer and closed validator", (out: any) ->
-        step := out.payload.steps.-1
+      it "records the typed reason at the real producer boundary", (out: any) ->
+        step := out.result.steps.-1
         step.status should eq "failed"
         step.failure_reason should eq "mask_owner_mismatch"
         step.target should eq "Alice page"
         out.screenshot_calls should eq []
-        out.valid should eq true
-        out.unknown_valid should eq false
 
     context "with stable capture options and a mask", ->
       it := subject async ->
@@ -1322,7 +1314,7 @@ describe "browser executor", ->
     it := subject async ->
       run := async (values: readonly unknown[]) ->
         visitor := visitor_plan "Alice", base_url: "https://example.test"
-        expected := never_event send_request(method: "POST", url: "/analytics")
+        expected := never_event send_request(method: "POST")
         fake := create_fake_browser_driver {
           observers: new Map([[expected.observation, { values, fire: "freeze" }]]) as any
         }
@@ -1340,13 +1332,22 @@ describe "browser executor", ->
       [
         await run []
         await run [{ method: "POST", url: "https://example.test/analytics" }]
+        await run Array.from { length: 21 }, (_, index) -> ({
+          method: "POST"
+          url: `https://alice:pw@example.test/analytics?token=${index}#row-${index}`
+        })
       ]
 
-    it "passes only zero matches and names the full window when an event occurred", ([empty, hit]: any[]) ->
+    it "passes only zero matches and keeps a bounded safe sample for never failures", ([empty, hit, many]: any[]) ->
       empty.result.pass should eq true
       hit.result.pass should eq false
       hit.result.failures.0.error.code should eq "browser-expectation-failed"
       hit.result.failures.0.error.message should include "1 matching event occurred during scenario window"
+      observed := many.result.steps.-1.observed
+      observed.matched_count should eq 21
+      observed.samples.length should eq 20
+      observed.samples_truncated should eq true
+      observed.samples.0.url should eq "https://example.test/analytics?token=0#row-0"
       (empty.operations.indexOf("arm") < empty.operations.indexOf("act")) should eq true
       (empty.operations.indexOf("act") < empty.operations.indexOf("freeze")) should eq true
 

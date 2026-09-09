@@ -5,7 +5,9 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } 
 import { tmpdir } from "node:os"
 import { isAbsolute, join, relative, resolve } from "node:path"
 import type { Page } from "playwright"
-import { allocate_browser_attempt } from "../dist/browser-driver.js"
+import {
+  allocate_browser_attempt, finalize_browser_attempt_state,
+} from "../dist/browser-driver.js"
 import { create_playwright_driver } from "civetan-dance/browser"
 import { playwright_driver_for } from "../dist/browser-playwright-token.js"
 import { visitor_plan } from "../dist/browser-ir.js"
@@ -52,6 +54,9 @@ run_attempt := async (name: string, failed: boolean, multiple_visitors: boolean)
   await execution.run.close()
   throw completion.outcome.reason if completion.outcome.status is "rejected"
   value := completion.outcome.value
+  final_state := finalize_browser_attempt_state(
+    failed ? "failed" : "passed", completion.cleanup_results)
+  await value.allocation.finalize_artifacts final_state.final_verdict
   files .= 0
   files = readdirSync(artifact_root, recursive: true).length if existsSync artifact_root
   { attachments: value.allocation.attachments, action_failed: value.action_failed,

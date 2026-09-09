@@ -1,6 +1,9 @@
 import { describe, context, subject, should, should_not, eq, include, throw_error } from "#civetan"
 import { browser_artifact_path, create_browser_artifact_sink } from "../dist/browser-driver.js"
 import { documentation, json, type CaseEvent } from "../dist/reporter.js"
+import {
+  bound_browser_text, finalize_browser_report_v1,
+} from "../dist/browser-report-contract.js"
 
 lines_for := (event: CaseEvent): string[] ->
   lines: string[] := []
@@ -10,6 +13,36 @@ lines_for := (event: CaseEvent): string[] ->
   }, { color: false, detail: "all" }
   reporter.on event
   lines
+
+# Renderer fixtures deliberately accept the retired schema-9 shape only here. Production has
+# no fallback: this helper constructs and validates the complete schema-1 envelope first.
+fixture_browser := (legacy: any): any => finalize_browser_report_v1({ result: {
+  identity: {
+    logical_case: "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU"
+    execution_attempt: "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
+  }
+  verdict: "failed"
+  lifecycle: { provisional_verdict: "failed", poisoned: false }
+  driver: { name: "playwright", browser: "chromium" }
+  configuration: { identity: "cfg-renderer", effective: { browser: "chromium", headless: true } }
+  steps: legacy.steps.map (step: any) ->
+    kind := step.kind is "raw" ? (step.role is "action" ? "action" : "expectation") : step.kind
+    intent := if kind is "observation"
+      {
+        kind: "observation", scope: { kind: "scenario-primary" }, window: { kind: "scenario" }
+        quantifier: "all", polarity: "positive", query: { kind: "page-error" }
+      }
+    else
+      { kind: "raw", role: kind is "action" ? "action" : "expectation",
+        boundary: "playwright", ...(kind is "action" ? {} : { polarity: "positive" }) }
+    {
+      id: step.id, kind, phase: kind is "action" ? "run" : kind is "observation" ? "prepare" : "settle"
+      status: step.status, description: step.text, intent,
+      ...(step.status is "failed" and step.detail ? { diagnostic: bound_browser_text(step.detail) } : {})
+    }
+  attachments: legacy.attachments
+  collectors: []
+} } as any)
 
 failed := {
   type: "case" as const
@@ -21,7 +54,8 @@ failed := {
     kind: "assertion" as const
     message: "expected to show Saved  (strict target matched 2 elements)"
     extras: [{ phase: "after", message: "context close failed" }]
-    browser: {
+  }
+  browser: fixture_browser {
       steps: [{
         id: "action-1", kind: "action" as const, role: "action" as const, text: 'visit "/dashboard"'
         status: "passed" as const
@@ -47,7 +81,6 @@ failed := {
         { kind: "trace" as const, path: ".civetan/artifacts/save-trace.zip" }
         { kind: "aria-snapshot" as const, path: ".civetan/artifacts/save-aria.txt" }
       ]
-    }
   }
 } satisfies CaseEvent
 
@@ -60,7 +93,8 @@ plain_failure := (detail: string, text = "click button \"Save\"") => ({
     kind: "assertion" as const
     message: "expected to show Saved"
     extras: []
-    browser: {
+  }
+  browser: fixture_browser {
       steps: [{
         id: "action-1", kind: "action" as const, role: "action" as const, text
         status: "failed" as const
@@ -68,7 +102,6 @@ plain_failure := (detail: string, text = "click button \"Save\"") => ({
         detail
       }]
       attachments: []
-    }
   }
 }) satisfies CaseEvent
 
@@ -98,14 +131,13 @@ describe "browser failure documentation", ->
       text should_not include "Artifacts"
 
   context "a browser failure without attachments", ->
-    bare := { ...failed, failure: { ...failed.failure,
-      browser: { ...failed.failure.browser, attachments: [] } } } satisfies CaseEvent
+    bare := { ...failed, browser: { ...failed.browser,
+      result: { ...failed.browser.result, attachments: [], collectors: [] } } } satisfies CaseEvent
     it := subject -> lines_for(bare).join "\n"
     it "omits the entire Artifacts section", (text) -> text should_not include "Artifacts"
 
   context "a raw Playwright expectation", ->
-    raw := { ...failed, failure: { ...failed.failure, browser: {
-      ...failed.failure.browser
+    raw := { ...failed, browser: fixture_browser {
       steps: [{
         id: "expectation-1", kind: "raw" as const, role: "expectation" as const, text: "inspect raw page"
         status: "failed" as const
@@ -113,7 +145,7 @@ describe "browser failure documentation", ->
         detail: "raw verdict"
       }]
       attachments: []
-    } } } satisfies CaseEvent
+    } } satisfies CaseEvent
     it := subject -> lines_for(raw).join "\n"
 
     it "keeps a raw expectation in Then rather than presenting it as an action", (text) ->
@@ -121,8 +153,7 @@ describe "browser failure documentation", ->
       text should_not include "When\n    ✗ inspect raw page"
 
   context "a raw step whose opaque id resembles the other role", ->
-    misleading := { ...failed, failure: { ...failed.failure, browser: {
-      ...failed.failure.browser
+    misleading := { ...failed, browser: fixture_browser {
       steps: [{
         id: "action-misleading", kind: "raw" as const, role: "expectation" as const
         text: "inspect raw page", status: "failed" as const
@@ -130,7 +161,7 @@ describe "browser failure documentation", ->
         detail: "raw verdict"
       }]
       attachments: []
-    } } } as any as CaseEvent
+    } } as any as CaseEvent
     it := subject -> lines_for(misleading).join "\n"
 
     it "dispatches from the closed role rather than parsing the id", (text) ->
@@ -138,8 +169,7 @@ describe "browser failure documentation", ->
       text should_not include "When\n    ✗ inspect raw page"
 
   context "a failed expectation with comparison evidence", ->
-    compared := { ...failed, failure: { ...failed.failure, browser: {
-      ...failed.failure.browser
+    compared := { ...failed, browser: fixture_browser {
       steps: [{
         id: "expectation-1", kind: "expectation" as const, role: "expectation" as const, text: "match_screenshot checkout"
         status: "failed" as const
@@ -154,7 +184,7 @@ describe "browser failure documentation", ->
         { kind: "screenshot" as const, role: "diff" as const, name: "checkout",
           path: ".civetan/artifacts/checkout-diff.png" }
       ]
-    } } } satisfies CaseEvent
+    } } satisfies CaseEvent
     it := subject -> lines_for(compared).join "\n"
 
     it "labels each image by semantic role and matcher name", (text) ->
@@ -169,14 +199,13 @@ describe "browser failure documentation", ->
         write: (_text: string) ->
       }, { color: false, detail: "all" }
       reporter.on compared
-      attachments := JSON.parse(lines.0).failure.browser.attachments
+      attachments := JSON.parse(lines.0).browser.result.attachments
       attachments.map((attachment: any) -> [attachment.role, attachment.name]) should eq [
         ["expected", "checkout"], ["actual", "checkout"], ["diff", "checkout"]
       ]
 
   context "a failed scenario-window absence", ->
-    absent := { ...failed, failure: { ...failed.failure, browser: {
-      ...failed.failure.browser
+    absent := { ...failed, browser: fixture_browser {
       steps: [{
         id: "expectation-1", kind: "expectation" as const, role: "expectation" as const
         text: "never send_request POST /analytics during scenario window"
@@ -186,7 +215,7 @@ describe "browser failure documentation", ->
         detail: "1 matching event occurred during scenario window"
       }]
       attachments: []
-    } } } satisfies CaseEvent
+    } } satisfies CaseEvent
     it := subject -> lines_for(absent).join "\n"
 
     it "keeps the measured window in both the claim and its evidence", (text) ->

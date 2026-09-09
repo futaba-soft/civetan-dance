@@ -1,6 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import type { Awaitable } from "./matcher.civet"
 import type { Src } from "./source.civet"
+import type { ExecutionAttemptIdentity, LogicalCaseIdentity } from "./browser-artifact-identity.civet"
+import {
+  validate_browser_report_envelope_v1, type BrowserReportEnvelopeV1,
+} from "./browser-report-contract.civet"
 
 export type Cleanup = () => Awaitable<void>
 
@@ -617,6 +621,8 @@ export interface AttemptIdentity
   readonly ordinal: number
   readonly project?: string
   readonly retry: number
+  readonly logical_case?: LogicalCaseIdentity
+  readonly execution_attempt?: ExecutionAttemptIdentity
 
 export interface AttemptScope extends CleanupScope
   readonly kind: "attempt"
@@ -649,6 +655,8 @@ export interface CaseExecution
   with_stage<T>(stage: ExecutionStage, body: () => Awaitable<T>): Promise<T>
   require_stage(operation: string, allowed: readonly ExecutionStage[], source?: Src): void
   exclusive<T>(label: string, body: () => Awaitable<T>): Promise<T>
+  record_browser_result(result: BrowserReportEnvelopeV1): void
+  readonly browser_results: readonly BrowserReportEnvelopeV1[]
   run_attempt<T>(identity: AttemptIdentity,
                  body: (attempt: AttemptScope) => Awaitable<T>): Promise<AttemptCompletion<T>>
 
@@ -1114,6 +1122,7 @@ export create_case_execution := (
   attempts_left_running .= 0
   stage: ExecutionStage .= "case"
   exclusive_tail: Promise<void> .= Promise.resolve()
+  browser_results: BrowserReportEnvelopeV1[] := []
 
   with_stage := async <T>(next: ExecutionStage, body: () => Awaitable<T>): Promise<T> =>
     previous := stage
@@ -1131,13 +1140,13 @@ export create_case_execution := (
     result := exclusive_tail.then => body()
     exclusive_tail = result.then (=> undefined), (=> undefined)
     result
+  record_browser_result := (result: BrowserReportEnvelopeV1): void =>
+    browser_results.push validate_browser_report_envelope_v1 result
+    return
   run_attempt := async <T>(identity: AttemptIdentity,
                             body: (attempt: AttemptScope) => Awaitable<T>): Promise<AttemptCompletion<T>> =>
     effective := if attempt_identity
-      merged := { ...identity, retry: attempt_identity.retry }
-      attempt_identity.project is undefined
-        ? merged
-        : { ...merged, project: attempt_identity.project }
+      { ...identity, ...attempt_identity }
     else
       identity
     attempt := create_attempt_scope effective, deadline, run, cleanup_limit_ms
@@ -1171,10 +1180,15 @@ export create_case_execution := (
       failures.push ...await attempt.close()
     failures
   project := attempt_identity?.project
-  execution := project is undefined
-    ? { run, deadline, with_stage, require_stage, exclusive, run_attempt, abort, close_attempts }
-    : { run, deadline, project, with_stage, require_stage, exclusive, run_attempt, abort, close_attempts }
+  base_execution := {
+    run, deadline, with_stage, require_stage, exclusive, record_browser_result, run_attempt, abort,
+    close_attempts
+  }
+  execution := project is undefined ? base_execution : { ...base_execution, project }
   Object.defineProperty execution, "stage", { enumerable: true, get: => stage }
+  Object.defineProperty execution, "browser_results", {
+    enumerable: true, get: => Object.freeze [...browser_results]
+  }
   Object.defineProperty execution, "left_work_behind",
     { enumerable: true, get: => attempts_left_running > 0 }
   Object.defineProperty execution, "manages_attempts",
