@@ -583,6 +583,51 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
       release_blocking: false
     }
   }
+  classification_row {
+    claim_id: "G11-1.packed-signature-gate"
+    evidence_id: "installed-tarball-browser-signatures"
+    obligation_ids: ["G11-1"]
+    status: "candidate"
+    measurement: "installed artifact boundary: a repository-external clean consumer resolves the browser runtime and declaration inside its installed tarball and compiles representative positive and negative public signatures"
+    known_bad: []
+    known_bad_probes: []
+    unverified_scope: ["the packed fixture intentionally samples high-impact signatures instead of duplicating type-tests/browser-public.ts", "candidate evidence has not passed review"]
+    known_bad_evidence: []
+    rejection_probe_ids: []
+    acceptance_evidence: []
+    classification: "structural-or-existence"
+    evidence_paths: ["scripts/packed.mjs", "scripts/.fixtures/packed-browser-signatures.ts"]
+  }
+  classification_row {
+    claim_id: "G11-1.packed-runtime-rejections"
+    evidence_id: "installed-tarball-browser-runtime-rejections"
+    obligation_ids: ["G11-1"]
+    status: "candidate"
+    measurement: "installed artifact boundary: a plain JavaScript consumer observes the exact intended runtime rejection for an unknown configuration key, an invalid owned value, and an arbitrary structural backend"
+    known_bad: []
+    known_bad_probes: []
+    unverified_scope: ["runtime rejection samples only the three public boundary classes required by G11", "candidate evidence has not passed review"]
+    known_bad_evidence: []
+    rejection_probe_ids: []
+    acceptance_evidence: []
+    classification: "structural-or-existence"
+    evidence_paths: ["scripts/packed.mjs"]
+  }
+  classification_row {
+    claim_id: "G11-2.node10-documented-boundary"
+    evidence_id: "node10-type-only-deep-import-limitation"
+    obligation_ids: ["G11-2"]
+    status: "candidate"
+    measurement: "tracked documentation contract: the README states the supported Node range, documented package entries, and that node10-resolvable type-only deep imports remain unsupported"
+    known_bad: []
+    known_bad_probes: []
+    unverified_scope: ["open obligation: node10 type-only deep imports are deliberately not sealed with exports or typesVersions changes", "candidate evidence has not passed review"]
+    known_bad_evidence: []
+    rejection_probe_ids: []
+    acceptance_evidence: []
+    classification: "structural-or-existence"
+    evidence_paths: ["README.md", "spec/browser-packed-docs.spec.civet"]
+  }
 ]
 
 # Evidence is intentionally limited to the index. Add a new evidence file with `git add -N`

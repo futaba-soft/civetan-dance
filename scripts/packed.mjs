@@ -10,9 +10,11 @@
 // and a build that rewrote dist underneath a running test would be its own kind of wrong.
 // CI runs it separately, and so can you: `npm run test:packed`.
 import { execFileSync } from "node:child_process"
-import { existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs"
+import {
+  existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync, realpathSync,
+} from "node:fs"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { dirname, join } from "node:path"
+import { dirname, isAbsolute, join, relative } from "node:path"
 import { tmpdir } from "node:os"
 import { browser_global_names } from "../bin/browser-global-surface.mjs"
 
@@ -159,7 +161,24 @@ try {
       'const { register_browser_driver } = await import("civetan-dance/browser")\n'
       + 'try { register_browser_driver({ contract_version: 5 }) }\n'
       + 'catch (error) { console.log(error.message) }')
-    return message.includes("factory-created Playwright driver") || message
+    return message.trim() === "register_browser_driver needs a factory-created Playwright driver"
+      || `unexpected rejection: ${message.trim() || "registration did not reject"}`
+  })
+  asked("packed registration rejects an unknown top-level configuration key", () => {
+    const message = node(consumer,
+      'const { create_playwright_driver, register_browser_driver } = await import("civetan-dance/browser")\n'
+      + 'try { register_browser_driver(create_playwright_driver(), { brower: "chromium" }) }\n'
+      + 'catch (error) { console.log(error.message) }').trim()
+    return message === "Playwright configuration has unknown key brower"
+      || `unexpected rejection: ${message || "registration did not reject"}`
+  })
+  asked("packed registration rejects an invalid owned configuration value", () => {
+    const message = node(consumer,
+      'const { create_playwright_driver, register_browser_driver } = await import("civetan-dance/browser")\n'
+      + 'try { register_browser_driver(create_playwright_driver(), { headless: "yes" }) }\n'
+      + 'catch (error) { console.log(error.message) }').trim()
+    return message === "Playwright configuration headless needs a boolean"
+      || `unexpected rejection: ${message || "registration did not reject"}`
   })
 
   console.log("\n  types")
@@ -169,6 +188,35 @@ try {
   run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock", "-D",
     `typescript@${devDependencies.typescript}`, `@types/node@${devDependencies["@types/node"]}`],
     { cwd: consumer })
+  const packedBrowserFixture = join(ROOT, "scripts/.fixtures/packed-browser-signatures.ts")
+  const packedBrowserSource = existsSync(packedBrowserFixture)
+    ? readFileSync(packedBrowserFixture, "utf8") : ""
+  asked("the packed browser signature fixture resolves only the installed browser entry", () => {
+    if (!packedBrowserSource) return "packed browser signature fixture is missing"
+    const imports = [...packedBrowserSource.matchAll(/from\s+["']([^"']+)["']/g)]
+      .map((match) => match[1])
+    const browserImport = imports.find((specifier) =>
+      specifier === "civetan-dance/browser" || specifier.includes("browser-public"))
+    if (!browserImport) return "fixture has no browser entry import to resolve"
+    put("packed-browser-signatures.ts", packedBrowserSource)
+    const resolved = JSON.parse(node(consumer,
+      'import { createRequire } from "node:module"\n'
+      + 'import { pathToFileURL } from "node:url"\n'
+      + 'import ts from "typescript"\n'
+      + 'const fixture = process.cwd() + "/packed-browser-signatures.ts"\n'
+      + 'const specifier = process.argv[1]\n'
+      + 'const runtime = createRequire(pathToFileURL(fixture)).resolve(specifier)\n'
+      + 'const declaration = ts.resolveModuleName(specifier, fixture, { moduleResolution: ts.ModuleResolutionKind.Bundler, module: ts.ModuleKind.ESNext }, ts.sys).resolvedModule?.resolvedFileName\n'
+      + 'console.log(JSON.stringify({ runtime, declaration }))', browserImport))
+    const installedRoot = realpathSync(installed)
+    const outside = Object.entries(resolved).filter(([, path]) => {
+      if (!path) return true
+      const pathFromInstalled = relative(installedRoot, realpathSync(path))
+      return pathFromInstalled === ".." || pathFromInstalled.startsWith("../") || isAbsolute(pathFromInstalled)
+    })
+    return outside.length === 0
+      || `resolved outside installed tarball: ${outside.map(([kind, path]) => `${kind}=${path}`).join(", ")}`
+  })
   put("root-only.ts",
     'import { subject, should, eq, type Subject } from "civetan-dance"\n'
     + 'const value: Subject<number> = subject(() => 2)\nshould(value, eq(2))\n')
@@ -186,6 +234,40 @@ try {
   })
   run("npm", ["install", "--no-audit", "--no-fund", "--no-package-lock", "-D",
     `playwright@${devDependencies.playwright}`], { cwd: consumer })
+  put("tsconfig.packed-browser-signatures.json", JSON.stringify({
+    compilerOptions: {
+      strict: true, target: "ES2023", module: "preserve", moduleResolution: "bundler",
+      noEmit: true, skipLibCheck: false, lib: ["ES2023", "DOM"], types: ["node"],
+    },
+    files: ["packed-browser-signatures.ts"],
+  }, null, 2) + "\n")
+  asked("the packed browser signature fixture typechecks", () => {
+    const listed = run(join(consumer, "node_modules/.bin/tsc"),
+      ["-p", "tsconfig.packed-browser-signatures.json", "--listFiles"], { cwd: consumer })
+      .split("\n").filter(Boolean).map((path) => realpathSync(path))
+    const fixture = realpathSync(join(consumer, "packed-browser-signatures.ts"))
+    return listed.includes(fixture) || "packed browser signature fixture was not compiled"
+  })
+  asked("each packed @ts-expect-error consumes its named diagnostic", () => {
+    const lines = packedBrowserSource.split("\n")
+    const directiveCount = lines.filter((line) => line.includes("@ts-expect-error")).length
+    const expected = lines.flatMap((line, index) => {
+      const match = line.match(/@ts-expect-error\s+(TS\d+):\s+(.+)$/)
+      return match ? [{ line: index + 2, code: Number(match[1].slice(2)), message: match[2] }] : []
+    })
+    if (expected.length !== directiveCount)
+      return `${directiveCount - expected.length} @ts-expect-error directives lack named diagnostic metadata`
+    put("packed-browser-negative-diagnostics.ts",
+      packedBrowserSource.replaceAll("@ts-expect-error", "ts-expect-error"))
+    const actual = JSON.parse(node(consumer,
+      'import ts from "typescript"\n'
+      + 'const file = process.cwd() + "/packed-browser-negative-diagnostics.ts"\n'
+      + 'const program = ts.createProgram([file], { strict: true, target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.Preserve, moduleResolution: ts.ModuleResolutionKind.Bundler, noEmit: true, skipLibCheck: false, lib: ["lib.es2023.d.ts", "lib.dom.d.ts"], types: ["node"] })\n'
+      + 'console.log(JSON.stringify(ts.getPreEmitDiagnostics(program).filter(d => d.file?.fileName === file).map(d => ({ line: d.file.getLineAndCharacterOfPosition(d.start).line + 1, code: d.code, message: ts.flattenDiagnosticMessageText(d.messageText, " ") }))))'))
+    const mismatches = expected.filter((want) => !actual.some((got) =>
+      got.line === want.line && got.code === want.code && got.message.includes(want.message)))
+    return mismatches.length === 0 || `named diagnostics not observed: ${JSON.stringify(mismatches)}`
+  })
   put("tsconfig.json", JSON.stringify({
     compilerOptions: {
       strict: true, target: "ES2023", module: "preserve", moduleResolution: "bundler",
@@ -327,8 +409,8 @@ function walk(dir) {
     e.isDirectory() ? walk(join(dir, e.name))
     : /\.(js|d\.ts|json|mjs)$/.test(e.name) ? [join(dir, e.name)] : [])
 }
-function node(cwd, source) {
-  return run(process.execPath, ["--input-type=module", "-e", source], { cwd })
+function node(cwd, source, ...args) {
+  return run(process.execPath, ["--input-type=module", "-e", source, ...args], { cwd })
 }
 
 console.log(failures ? `\n  ${failures} failed\n` : "\n  all good\n")
