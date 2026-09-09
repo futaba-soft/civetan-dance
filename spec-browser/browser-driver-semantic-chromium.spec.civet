@@ -7,10 +7,13 @@ import { join } from "node:path"
 import { tmpdir } from "node:os"
 import {
   BROWSER_ARTIFACT_LIVE_VECTORS, BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS,
+  BROWSER_CONFORMANCE_CLASSIFICATION,
   BROWSER_POPUP_LIVE_VECTORS, BROWSER_ROUTE_LIVE_VECTORS,
   browser_semantic_verdict, create_browser_semantic_harness,
+  execute_browser_acquisition_rejection_probes, observe_browser_rejection_probe,
   register_browser_semantic_corpus, require_semantic_observation,
   semantic_driver_assertion, semantic_engine_plan,
+  validate_browser_conformance_probe_links,
   type BrowserSemanticAdapter, type BrowserSemanticPrivateInvoke, type BrowserSemanticVector,
 } from "../spec/browser-driver-semantic-corpus.civet"
 import {
@@ -190,6 +193,8 @@ assertion_fixture_actual := (vector: BrowserSemanticVector): unknown ->
       ? "https://example.test/ready"
       : "https://example.test/ready-boundary-miss"
   if vector.family is "text-pattern"
+    return " Alice   Smith " if vector.id is "text-exact-docs-whitespace-match"
+    return "Ready\u200B \u00AD  Now" if vector.id is "text-contains-docs-invisible-match"
     return if vector.expected.pass
       input.pattern_kind is "contains" ? "All Ready Now" :
         input.pattern_kind is "regex" ? "Ready Now" : "Ready"
@@ -282,17 +287,16 @@ route_pattern := (input: Readonly<Record<string, unknown>>): any ->
   { kind: "matching-glob", value: String input.pattern }
 
 browser_route_acquisition := async (
-  engine: SemanticEngine, vector: BrowserSemanticVector, invoke: BrowserSemanticPrivateInvoke
+  engine: SemanticEngine, vector: BrowserSemanticVector, invoke: BrowserSemanticPrivateInvoke,
+  mutation: string | undefined = process.env.CIVETAN_BROWSER_SEMANTIC_MUTATION,
+  mutation_applied?: () => void
 ): Promise<BrowserLiveAcquisition> ->
   input := vector.input
   visitor := visitor_plan "semantic route", { base_url: `${route_origin}/base/` }
   with_attempt engine, [visitor], visitor.page, async (allocation, scope) ->
     raw := allocation.driver.raw_runtime allocation.registry
     requested_outcome := String input.outcome_kind
-    mutation := process.env.CIVETAN_BROWSER_SEMANTIC_MUTATION
-    invert_live := mutation is "route-effect-inversion" and
-      vector.id is "route-exactly-fulfill-match"
-    applied_fixture := if vector.expected.pass and not invert_live
+    applied_fixture := if vector.expected.pass
       requested_outcome
     else if requested_outcome is "fulfill"
       "continue"
@@ -320,6 +324,18 @@ browser_route_acquisition := async (
             name := String property
             if ["abort", "continue", "fulfill"].includes name
               return (...args: any[]) ->
+                invert := mutation is "route-effect-inversion" and
+                  vector.id is "route-exactly-fulfill-match" and name is "fulfill"
+                unrelated := mutation is "unrelated-navigation-error" and
+                  vector.id is "route-exactly-abort-match" and name is "abort"
+                deleted := mutation is "operation-deletion" and
+                  vector.id is "route-exactly-fulfill-match" and name is "fulfill"
+                if invert or unrelated or deleted
+                  mutation_applied?()
+                  unless deleted
+                    operation_calls++
+                    applied_outcome = invert ? "continue" : "abort"
+                  return held.continue()
                 operation_calls++
                 applied_outcome = name
                 held[property](...args)
@@ -357,6 +373,10 @@ browser_route_acquisition := async (
       body = await response?.text()
     catch error
       navigation_error = error
+    if mutation is "unrelated-navigation-error" and vector.id is "route-exactly-abort-match"
+      navigation_error = new Error `unrelated net::ERR_FAILED for ${url}`
+      status = undefined
+      body = undefined
     after := route_hits.get(new URL(url).pathname) ?? 0
     navigation_failure := if navigation_error is undefined
       undefined
@@ -368,15 +388,11 @@ browser_route_acquisition := async (
         message
         requested_url_matches: message.includes(url)
       }
-    unrelated_live := mutation is "unrelated-navigation-error" and
-      vector.id is "route-exactly-abort-match"
     operand := Object.freeze {
       present: true, pattern: input.pattern, requested_url: url,
       status, body, server_hits: after - before,
       navigation_failed: navigation_error is not undefined, navigation_failure,
-      handler_calls: unrelated_live ? 0 : handler_calls,
-      operation_calls: unrelated_live ? 0 : operation_calls,
-      applied_outcome: unrelated_live ? "none" : applied_outcome, control
+      handler_calls, operation_calls, applied_outcome, control
     }
     observed := await invoke "native-route-effect", [url], -> operand
     Object.freeze { operand: observed }
@@ -387,12 +403,15 @@ open_popup := async (opener: any) ->
   await opened
 
 browser_popup_acquisition := async (
-  engine: SemanticEngine, vector: BrowserSemanticVector, invoke: BrowserSemanticPrivateInvoke
+  engine: SemanticEngine, vector: BrowserSemanticVector, invoke: BrowserSemanticPrivateInvoke,
+  mutation: string | undefined = process.env.CIVETAN_BROWSER_SEMANTIC_MUTATION,
+  mutation_applied?: () => void
 ): Promise<BrowserLiveAcquisition> ->
   input := vector.input
   topology := vector.id.replace "popup-owner-", ""
   visitor := visitor_plan "semantic popup"
-  with_attempt engine, [visitor], visitor.page, async (allocation, scope) ->
+  other_visitor := visitor_plan "wrong target"
+  with_attempt engine, [visitor, other_visitor], visitor.page, async (allocation, scope) ->
     raw := allocation.driver.raw_runtime allocation.registry
     parent: any .= undefined
     another: any .= undefined
@@ -400,9 +419,14 @@ browser_popup_acquisition := async (
       parent = await open_popup raw.page
     if topology is "wrong-opener"
       another = await raw.context.newPage()
+    wrong_target := mutation is "wrong-target" and vector.id is "popup-owner-direct"
+    if wrong_target
+      mutation_applied?()
     popup_ref := resource_ref "page", "semantic popup"
     trigger := atomic_action { kind: "reload" }
-    owner := input.owner_scope is "context" ? visitor.context : visitor.page
+    owner := wrong_target
+      ? other_visitor.page
+      : input.owner_scope is "context" ? visitor.context : visitor.page
     capture := capture_action("popup", popup_ref, trigger, { in: owner })
     armed := await invoke "arm_capture", [capture, owner], -> allocation.driver.arm_capture(
       capture, scope.deadline.budget())
@@ -486,7 +510,11 @@ browser_artifact_acquisition := async (
   observed := await invoke "collector-outcome", [requested], -> operand
   Object.freeze { operand: observed }
 
-browser_live_harness := (engine: SemanticEngine, vector: BrowserSemanticVector) ->
+browser_live_harness := (
+  engine: SemanticEngine, vector: BrowserSemanticVector,
+  mutation: string | undefined = process.env.CIVETAN_BROWSER_SEMANTIC_MUTATION,
+  mutation_applied?: () => void
+) ->
   assertion_family := ["url", "text-pattern", "delegated-assertion"].includes vector.family
   required := if assertion_family
     ["assert", "native-observation"]
@@ -498,9 +526,9 @@ browser_live_harness := (engine: SemanticEngine, vector: BrowserSemanticVector) 
     ["allocate_browser_attempt", "settled", "collector-outcome"]
   exercise := async (invoke: BrowserSemanticPrivateInvoke) ->
     acquired := if vector.family is "route"
-      await browser_route_acquisition engine, vector, invoke
+      await browser_route_acquisition engine, vector, invoke, mutation, mutation_applied
     else if vector.family is "popup-owner"
-      await browser_popup_acquisition engine, vector, invoke
+      await browser_popup_acquisition engine, vector, invoke, mutation, mutation_applied
     else if vector.family is "artifact-outcome"
       await browser_artifact_acquisition engine, vector, invoke
     else
@@ -536,6 +564,27 @@ browser_live_harness := (engine: SemanticEngine, vector: BrowserSemanticVector) 
         observed is verdict.operand
   create_browser_semantic_harness required, exercise, binds
 
+execute_live_case := async (
+  engine: SemanticEngine, vector: BrowserSemanticVector, mutation?: string,
+  mutation_applied?: () => void
+): Promise<void> ->
+  harness := browser_live_harness engine, vector, mutation, mutation_applied
+  acquired := await harness.driver.acquire()
+  try
+    verdict := harness.verify acquired
+    require_semantic_observation vector.family, verdict.operand
+    oracle := browser_semantic_verdict vector.family, vector.input, verdict.operand
+    unless verdict.pass is vector.expected.pass and oracle.pass is vector.expected.pass
+      throw Object.assign new Error(
+        `browser-semantic-live-mismatch: ${vector.id}: expected ` +
+          `${vector.expected.pass}, got backend ` +
+          `${verdict.pass} and canonical oracle ${oracle.pass}`
+      ), { code: "browser-semantic-live-mismatch", vector_id: vector.id, verdict, oracle }
+  finally
+    await acquired?.release?()
+    await harness.release()
+  return
+
 after_all async ->
   await Promise.all [...runs.values()].map((run) -> run.close())
   await new Promise<void> (resolve, reject) ->
@@ -560,26 +609,44 @@ for engine of selected_engines
     else if mutation is "unrelated-navigation-error"
       BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.filter(
         (vector) -> vector.id is "route-exactly-abort-match")
+    else if mutation is "wrong-target"
+      BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.filter(
+        (vector) -> vector.id is "popup-owner-direct")
+    else if mutation is "operation-deletion"
+      BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.filter(
+        (vector) -> vector.id is "route-exactly-fulfill-match")
     else
       BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS
+
+    if engine is "chromium" and not mutation
+      it "observes Chromium acquisition and native-effect mutant rejection", async ->
+        acquisition_results := await execute_browser_acquisition_rejection_probes "chromium",
+          (vector) -> browser_mask_harness engine, vector
+        native_cases := [
+          { id: "route-effect-inversion", vector_id: "route-exactly-fulfill-match" }
+          { id: "unrelated-navigation-error", vector_id: "route-exactly-abort-match" }
+          { id: "wrong-target", vector_id: "popup-owner-direct" }
+          { id: "operation-deletion", vector_id: "route-exactly-fulfill-match" }
+        ]
+        native_results: any[] := []
+        for entry of native_cases
+          vector := BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.find(
+            (candidate) -> candidate.id is entry.vector_id)!
+          native_results.push await observe_browser_rejection_probe entry.id, vector.id,
+            (-> execute_live_case engine, vector, "baseline"),
+            ((mark) -> execute_live_case engine, vector, entry.id, mark)
+        rows := BROWSER_CONFORMANCE_CLASSIFICATION.filter((row) -> [
+          "G10-1.acquire.chromium", "G10-2.native-effect.chromium"
+        ].includes(row.claim_id))
+        results := [...acquisition_results, ...native_results]
+        validate_browser_conformance_probe_links rows, results
+        unless results.every((result) -> result.baseline_passed and result.mutation_applied and
+            result.mutation_hits > 0 and result.rejected)
+          throw new Error "Chromium rejection probe was not observed"
+
     for vector of live_vectors
       it `${vector.id} ${vector.expected.effect} through ${engine} supplied capability`, async ->
-        harness := browser_live_harness engine, vector
-        acquired := await adapter.acquire vector.family, vector.input, harness.driver
-        try
-          verdict := harness.verify acquired
-          require_semantic_observation vector.family, verdict.operand
-          oracle := browser_semantic_verdict vector.family, vector.input, verdict.operand
-          unless verdict.pass is vector.expected.pass and oracle.pass is vector.expected.pass
-            throw Object.assign new Error(
-              `browser-semantic-live-mismatch: ${vector.id}: expected ` +
-                `${vector.expected.pass}, got backend ` +
-                `${verdict.pass} and canonical oracle ${oracle.pass}`
-            ), { code: "browser-semantic-live-mismatch", vector_id: vector.id,
-              verdict, oracle }
-        finally
-          await acquired?.release?()
-          await harness.release()
+        await execute_live_case engine, vector
 
 # Keep the named exports live in this executable evidence file; classification tests validate
 # their exact browser-only coverage rather than letting a tracked but unrelated spec stand in.

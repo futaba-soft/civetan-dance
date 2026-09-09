@@ -1,12 +1,12 @@
 import { context, describe, subject, should, eq } from "#civetan"
-import { have_title, have_url } from "../dist/browser-vocabulary.js"
+import { by_css, have_text, have_title, have_url } from "../dist/browser-vocabulary.js"
 import { browse } from "../dist/browser-vocabulary.js"
 import { execute_browser_matcher } from "../dist/browser-executor.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
 
 run_delegated := async (
-  expected: any, kind: "url" | "title", actual: string,
+  expected: any, kind: "text" | "url" | "title", actual: string,
   polarity: "positive" | "complement", backend_pass = true
 ) ->
   fake := create_fake_browser_driver {
@@ -78,3 +78,15 @@ describe "delegated URL and title predicate sentinels", ->
         runs.map((run) -> run.completion.outcome.value.pass) should eq [false, false]
         runs.map((run) -> run.completion.outcome.value.detail.includes("backend pass contradicted")) should eq [true, true]
         runs.map((run) -> run.transcript.filter((entry: any) -> entry.op is "assert").length) should eq [1, 1]
+
+describe "fake browser text normalization", ->
+  it := subject async -> await run_delegated(
+    have_text("Alice Smith", { "in": by_css("#name") }), "text",
+    " Alice   Smith ", "positive"
+  )
+
+  it "accepts the docs whitespace example through have_text and canonical reinspection", (run: any) ->
+    run.completion.outcome.value.pass should eq true
+    call := run.transcript.find((entry: any) -> entry.op is "assert")
+    call.assertion should eq 'text "Alice Smith"'
+    call.polarity should eq "positive"

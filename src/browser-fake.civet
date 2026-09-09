@@ -16,6 +16,7 @@ import {
   BrowserDriverDiagnostic, browser_capture_matches, browser_popup_candidate_matches,
   assert_screenshot_mask_owner, browser_query_matches, ensure_strict_one_cardinality,
   identify_browser_resource,
+  normalize_browser_text_v1,
   resource_read_key,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type BrowserArtifactSink,
   type BrowserAttachment, type BrowserAttemptDriver, type BrowserCollectorOutcome, type BrowserDriver,
@@ -307,7 +308,11 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
     if assertion.kind is "text"
       expected := assertion.expected
       if expected.kind is "exact" or expected.kind is "contains"
-        return matched ? expected.value : `${expected.value}__different__`
+        # The fake's synthesized operand uses the same public string contract as canonical
+        # reinspection and Playwright. Explicit scripted `actual` values remain raw evidence and
+        # are normalized by driver_assertion_matches at the executor boundary.
+        normalized := normalize_browser_text_v1 expected.value
+        return matched ? normalized : `${normalized}__different__`
       return matched ? expected.value.source.replace(/^\^|\$$/g, "") : "__civetan_non_match__"
     if assertion.kind is "url"
       expected := assertion.expected
