@@ -396,8 +396,9 @@ export documentation := (out: Out, style: Style): Reporter =>
       actions := browser.steps.filter (step) => step.kind is "action"
       observations := browser.steps.filter (step) => step.kind is not "action"
       symbol := (step: BrowserReportStepV1): string =>
-        step.status is "passed" ? "✓" : step.status is "failed" ? "✗" :
-          step.status is "armed" ? "○" : "-"
+        step.kind is "observation" and step.phase is "prepare" and step.status is "passed" ? "○" :
+          step.status is "passed" ? "✓" : step.status is "failed" ? "✗" :
+          "-"
       # A step names one thing the reader wrote. A URL or a selector long enough to wrap
       # stops being that, so the line is cut here and the whole of it stays in the record.
       STEP_ROOM := 120
@@ -410,9 +411,9 @@ export documentation := (out: Out, style: Style): Reporter =>
           # Named rather than counted: several skipped expectations printed the same
           # sentence several times, and which ones went unjudged was the part that mattered.
           text := if step.kind is not "action" and step.status is "skipped"
-            `${step.description}  (not judged)`
+            `${step.label}  (not judged)`
           else
-            step.description
+            step.label
           out.line `${p}    ${symbol step} ${cut text, STEP_ROOM}`
           if step.status is "failed" and step.diagnostic
             said := step.diagnostic.text.split("\n").map((line) => line.trim()).filter (line) => !!line

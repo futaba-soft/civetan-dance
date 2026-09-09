@@ -1,0 +1,2 @@
+/** Shared construction/report limit: producer and validator must reject the same shape. */
+export MAX_BROWSER_EXPECTATION_GROUP_DEPTH := 16

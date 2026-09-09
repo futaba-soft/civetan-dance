@@ -2,8 +2,9 @@ import { describe, context, subject, should, should_not, eq, include, throw_erro
 import { browser_artifact_path, create_browser_artifact_sink } from "../dist/browser-driver.js"
 import { documentation, json, type CaseEvent } from "../dist/reporter.js"
 import {
-  bound_browser_text, finalize_browser_report_v1,
+  bound_browser_text, describe_browser_measurement_v1, finalize_browser_report_v1,
 } from "../dist/browser-report-contract.js"
+import { mkdirSync, rmSync, writeFileSync } from "node:fs"
 
 lines_for := (event: CaseEvent): string[] ->
   lines: string[] := []
@@ -22,7 +23,7 @@ fixture_browser := (legacy: any): any => finalize_browser_report_v1({ result: {
     execution_attempt: "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
   }
   verdict: "failed"
-  lifecycle: { provisional_verdict: "failed", poisoned: false }
+  lifecycle: { provisional_verdict: "failed", poisoned: false, quiescent: true, cleanup: [] }
   driver: { name: "playwright", browser: "chromium" }
   configuration: { identity: "cfg-renderer", effective: { browser: "chromium", headless: true } }
   steps: legacy.steps.map (step: any) ->
@@ -37,7 +38,9 @@ fixture_browser := (legacy: any): any => finalize_browser_report_v1({ result: {
         boundary: "playwright", ...(kind is "action" ? {} : { polarity: "positive" }) }
     {
       id: step.id, kind, phase: kind is "action" ? "run" : kind is "observation" ? "prepare" : "settle"
-      status: step.status, description: step.text, intent,
+      status: step.status is "armed" ? "passed" : step.status,
+      label: step.text, description: describe_browser_measurement_v1(intent as any),
+      source: step.source, intent,
       ...(step.status is "failed" and step.detail ? { diagnostic: bound_browser_text(step.detail) } : {})
     }
   attachments: legacy.attachments
@@ -301,11 +304,13 @@ describe "browser artifact paths", ->
     })
 
     it "references a baseline in place and rejects one presented from the artifact root", ->
+      mkdirSync "/tmp/civetan-baselines", recursive: true
+      writeFileSync "/tmp/civetan-baselines/checkout.png", Uint8Array.from([1])
       expected := sink.reference {
         kind: "screenshot", role: "expected", name: "checkout"
         baseline: "/tmp/civetan-baselines/checkout.png", mime: "image/png"
       }
-      expected should eq {
+      (expected as any) should eq {
         kind: "screenshot", role: "expected", name: "checkout"
         path: "/tmp/civetan-baselines/checkout.png", mime: "image/png"
       }
@@ -313,6 +318,7 @@ describe "browser artifact paths", ->
         kind: "screenshot", role: "expected", name: "checkout"
         baseline: "/tmp/civetan-artifact-placement/copied-baseline.png", mime: "image/png"
       }) should throw_error Error, /outside the artifact root/
+      rmSync "/tmp/civetan-baselines/checkout.png", force: true
 
   context "userinfo written into a case name", ->
     private_identity := {

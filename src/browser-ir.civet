@@ -9,6 +9,7 @@ import {
 import type { ComputedBrowserRuntime, DriverAssertion, RawBrowserRuntime } from "./browser-driver.civet"
 import { match_registered_browser_expectation } from "./browser-composition.civet"
 import { exact_object, finite_number_value, optional, pass_value } from "./browser-options.civet"
+import { MAX_BROWSER_EXPECTATION_GROUP_DEPTH } from "./browser-limits.civet"
 
 defined_object := <T extends object>(value: T): T =>
   copy := Object.create null
@@ -110,6 +111,17 @@ export interface TargetOptions<C extends Cardinality = "strict-one">
   readonly cardinality?: C
   readonly description?: string
   readonly source?: SourceSpan
+
+target_report_ids := new WeakMap<Target, string>
+next_target_report_id .= 0
+
+/** Definition-time opaque identity; prose is never used as target identity. */
+export target_report_id := (selected: Target): string =>
+  known := target_report_ids.get selected
+  return known if known
+  id := `target_${++next_target_report_id}`
+  target_report_ids.set selected, id
+  id
 
 SELF := fileURLToPath import.meta.url
 HOME := SELF.slice 0, SELF.lastIndexOf("/") + 1
@@ -402,7 +414,9 @@ export target := <C extends Cardinality = "strict-one">(
   source := options.source
   base := { family: "target" as const, recipe: copied_recipe, scope, cardinality,
     descriptor, description }
-  with_source base, source ?? site
+  selected := with_source(base, source ?? site) as Target<C>
+  target_report_id selected
+  selected
 
 recipe_equal := (left: TargetRecipe, right: TargetRecipe): boolean =>
   return false unless left.kind is right.kind
@@ -1531,6 +1545,21 @@ export interface ErasedObservedExpectation extends Expectation
 /** @internal Executable leaf after its value/provenance type has been erased. */
 export type BrowserLeafExpectation = ErasedObservedExpectation | ComputedExpectation | RawExpectation
 
+/** One canonical selection used by backend execution and report criterion projection. */
+export effective_driver_assertion := (
+  expected: ErasedObservedExpectation, polarity: "positive" | "complement"
+): Readonly<{
+  assertion: DriverAssertion | undefined
+  polarity: "positive" | "complement"
+}> =>
+  assertion .= expected.driver_assertion
+  effective_polarity .= polarity
+  if polarity is "complement" and expected.negation.kind is "complement" and
+      expected.negation.driver_assertion
+    assertion = expected.negation.driver_assertion
+    effective_polarity = "positive"
+  Object.freeze { assertion, polarity: effective_polarity }
+
 export interface ExpectationOptions
   readonly timeout?: number
   readonly description?: string
@@ -1792,6 +1821,12 @@ export all_of := (...members: Expectation[]): Expectation =>
     unless (member as any)?.family is "expectation"
       throw new Error "all_of accepts only a browser Expectation"
     expectations.push member as BrowserLeafExpectation
+  group_depth := (expected: BrowserExpectation): number =>
+    return 0 unless expected.family is "all-of"
+    1 + Math.max(0, ...expected.expectations.map group_depth)
+  depth := 1 + Math.max(0, ...expectations.map group_depth)
+  if depth > MAX_BROWSER_EXPECTATION_GROUP_DEPTH
+    throw new Error `all_of maximum nesting depth is ${MAX_BROWSER_EXPECTATION_GROUP_DEPTH}`
   stable := Object.freeze [...expectations]
   description := `all of (${stable.map((expected) => expected.description).join ", "})`
   result := (): MatchResult => ({ pass: false, detail: NO_EXECUTOR })

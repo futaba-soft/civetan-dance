@@ -1,6 +1,7 @@
 import { context, describe, subject, should, eq, include, throw_error } from "#civetan"
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+  existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync,
+  writeFileSync,
 } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
@@ -19,6 +20,30 @@ identity := {
 }
 
 describe "Phase C browser artifact sink containment", ->
+  context "at the attempt-local one-shot receipt boundary", ->
+    it := subject async ->
+      sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-receipt-capability-")
+      first := create_browser_artifact_sink join(sandbox, "artifacts"), identity
+      second := create_browser_artifact_sink join(sandbox, "artifacts"), {
+        ...identity, attempt: identity.attempt + 1
+      }
+      receipt := await first.write {
+        kind: "screenshot", role: "failure", file: "failure.png"
+        bytes: Uint8Array.from([1])
+      }
+      consume_first := (first as any).consume
+      consume_second := (second as any).consume
+      result := {
+        foreign: consume_second receipt
+        issued: consume_first receipt
+        reused: consume_first receipt
+      }
+      rmSync sandbox, recursive: true, force: true
+      result
+
+    it "rejects a genuine foreign receipt and consumes a local receipt exactly once", (result) ->
+      result should eq { foreign: false, issued: true, reused: false }
+
   context "with canonical role placement", ->
     it := subject async ->
       sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-roles-")
@@ -185,6 +210,28 @@ describe "Phase C browser artifact sink containment", ->
         { vector: "final", rejected: true }
       ]
 
+  context "at the expected-reference inode boundary", ->
+    it := subject ->
+      sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-expected-inode-")
+      root := join sandbox, "artifacts"
+      baseline := join sandbox, "expected.png"
+      alias := join sandbox, "expected-alias.png"
+      directory := join sandbox, "expected-directory"
+      writeFileSync baseline, Uint8Array.from([1])
+      linkSync baseline, alias
+      mkdirSync directory
+      sink := create_browser_artifact_sink root, identity
+      attempts := [baseline, alias, directory, join(sandbox, "missing.png")].map (candidate) ->
+        error: unknown .= undefined
+        try sink.reference { kind: "screenshot", role: "expected", baseline: candidate }
+        catch caught then error = caught
+        error instanceof Error
+      rmSync sandbox, recursive: true, force: true
+      attempts
+
+    it "rejects hard-linked, non-regular, and nonexistent expected references", (results) ->
+      results should eq [true, true, true, true]
+
   context "when two allocators select the same logical destination", ->
     it := subject async ->
       sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-reservation-")
@@ -275,6 +322,32 @@ describe "Phase C browser artifact sink containment", ->
         saved_issued: true
         forged_issued: false
       }
+
+  context "at the documented same-user parent replacement boundary", ->
+    it := subject ->
+      sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-parent-race-")
+      sink := create_browser_artifact_sink join(sandbox, "artifacts"), identity
+      reservation := sink.reserve { kind: "trace", file: "trace.zip" }
+      parent := dirname resolve reservation.path
+      parked := join sandbox, "parked-parent"
+      outside := join sandbox, "outside"
+      renameSync parent, parked
+      mkdirSync outside
+      symlinkSync outside, parent, "dir"
+      writeFileSync reservation.path, Uint8Array.from([7])
+      rejected .= false
+      try sink.publish reservation
+      catch then rejected = true
+      result := {
+        outside_bytes_remain: existsSync join(outside, basename(reservation.path))
+        rejected
+        issued: sink.issued reservation
+      }
+      rmSync sandbox, recursive: true, force: true
+      result
+
+    it "rejects publication without claiming that a path API recovered outside bytes", (result) ->
+      result should eq { outside_bytes_remain: true, rejected: true, issued: false }
 
   context "when a backend returns a forged completed attachment", ->
     it := subject async ->

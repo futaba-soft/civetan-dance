@@ -645,6 +645,19 @@ export interface AttemptCompletion<T>
   readonly cleanup_failures: readonly CleanupFailure[]
   readonly cleanup_results: readonly CleanupResult[]
   readonly quiescent: boolean
+  /** Seal lifecycle once, after an optional owned post-cleanup stage. */
+  seal_safety(
+    provisional_verdict: "passed" | "failed",
+    finalizer?: (verdict: "passed" | "failed") => OwnedCall<void>
+  ): Promise<FinalAttemptSafety>
+
+export interface FinalAttemptSafety
+  readonly provisional_verdict: "passed" | "failed"
+  readonly final_verdict: "passed" | "failed"
+  readonly quiescent: boolean
+  readonly run: RunSafety
+  readonly poisoned: boolean
+  readonly cleanup_results: readonly CleanupResult[]
 
 export interface CaseExecution
   readonly run: RunScope
@@ -1159,18 +1172,52 @@ export create_case_execution := (
       catch reason
         return { status: "rejected", reason }
     outcome := await settle_body()
-    cleanup_failures := await attempt.close()
+    cleanup_failures := [...await attempt.close()]
+    cleanup_results := [...attempt.cleanup_results]
     completed_cleanup_failures.push ...cleanup_failures
     at := active.indexOf attempt
     active.splice at, 1 if at >= 0
     attempt.report_left_running() if attempt.left_running
-    cleanup_safe := attempt.cleanup_results.every (result) =>
+    cleanup_safe := cleanup_results.every (result) =>
       classify_cleanup_result(result) is not "owned_stop_unconfirmed"
-    quiescent := attempt.quiescent and not attempt.left_running and cleanup_safe
+    quiescent .= attempt.quiescent and not attempt.left_running and cleanup_safe
     attempts_run++
     attempts_at_rest++ if quiescent
     attempts_left_running++ if attempt.left_running
-    { outcome, cleanup_failures, cleanup_results: attempt.cleanup_results, quiescent }
+    sealed .= false
+    seal_safety := async (provisional_verdict: "passed" | "failed",
+      finalizer?: (verdict: "passed" | "failed") => OwnedCall<void>) =>
+      throw new Error "attempt safety was already sealed" if sealed
+      sealed = true
+      cleanup_failed := cleanup_results.some (result) => result.completion.kind is "failed"
+      pre_verdict: "passed" | "failed" .= "passed"
+      pre_verdict = "failed" if provisional_verdict is "failed" or cleanup_failed or
+        run.safety.kind is "poisoned" or not quiescent
+      if finalizer
+        post := create_cleanup_scope cleanup_limit_ms, run.observe_cleanup_result
+        post.defer_owned (=> finalizer pre_verdict), {
+          label: "finalize browser artifacts"
+          resource_id: `browser-attempt-${effective.ordinal}-artifact-finalizer`
+        }
+        cleanup_failures.push ...await post.close()
+        post_results := post.cleanup_results
+        cleanup_results.push ...post_results
+        post_safe := post_results.every (result) =>
+          classify_cleanup_result(result) is not "owned_stop_unconfirmed"
+        quiescent = quiescent and post_safe
+      run_safety := run.safety
+      if not quiescent and run_safety.kind is "healthy"
+        throw new Error "attempt safety invariant: a non-quiescent attempt cannot be healthy"
+      poisoned := run_safety.kind is "poisoned"
+      final_cleanup_failed := cleanup_results.some (result) => result.completion.kind is "failed"
+      final_verdict: "passed" | "failed" .= "passed"
+      final_verdict = "failed" if provisional_verdict is "failed" or
+        final_cleanup_failed or poisoned
+      return Object.freeze {
+        provisional_verdict, final_verdict, quiescent, run: run_safety, poisoned,
+        cleanup_results: Object.freeze([...cleanup_results])
+      } as FinalAttemptSafety
+    return { outcome, cleanup_failures, cleanup_results, quiescent, seal_safety }
   abort := (): void =>
     controller.abort() unless controller.signal.aborted
     return

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs"
 import {
   finalize_browser_report_v1, validate_browser_report_envelope_v1,
 } from "../dist/browser-report-contract.js"
+import { merge_browser_reports } from "../dist/browser-report-projection.js"
 
 # Phase A / A7 TDD list:
 # [x] one golden vector fixes global schema 9, browser schema 1, step id/kind/phase
@@ -65,6 +66,40 @@ describe "browser report v1 golden contract", ->
       validate_browser_report_envelope_v1 out.sealed
       out.missing should throw_error Error, /missing|needs an array/
       out.unknown should throw_error Error, /unknown field/
+
+  context "when sequential matcher reports are merged", ->
+    it := subject ->
+      first := structuredClone golden().examples[0].browser
+      first.result.lifecycle.cleanup = [{
+        cleanup_id: "cleanup-1", completion: "completed", owns_live_resource: false
+      }]
+      second := structuredClone golden().examples[0].browser
+      second.result.verdict = "failed"
+      second.result.lifecycle.poisoned = true
+      second.result.lifecycle.quiescent = false
+      second.result.lifecycle.cleanup = [{
+        cleanup_id: "cleanup-1", completion: "failed", owns_live_resource: true,
+        stop: "underlying_work_pending"
+      }]
+      second.result.attempt_failure = {
+        stage: "allocate", message: {
+          text: "context allocation failed", truncated: false, original_utf8_bytes: 25
+        }
+      }
+      merge_browser_reports [first, second] as any
+
+    it "merges authoritative lifecycle snapshots without rebuilding safety", (merged: any) ->
+      merged.result.verdict should eq "failed"
+      merged.result.lifecycle.poisoned should eq true
+      merged.result.lifecycle.quiescent should eq false
+      merged.result.lifecycle.cleanup.map((entry: any) -> entry.cleanup_id) should eq [
+        "matcher-1/cleanup-1", "matcher-2/cleanup-1"
+      ]
+      merged.result.collectors.filter((entry: any) -> entry.outcome is "saved")
+        .map((entry: any) -> entry.attachment) should eq [0, 1]
+      merged.result.collectors.map((entry: any) -> entry.collector_id)
+        .every((id: string) -> id.startsWith "matcher-") should eq true
+      merged.result.attempt_failure.stage should eq "allocate"
 
   it "requires one corresponding logical/execution identity pair on pass and fail", (fixture) ->
     fixture.examples.map((example: any) -> example.browser.result.identity.logical_case) should eq [
@@ -164,6 +199,42 @@ describe "browser report v1 golden contract", ->
       for attempt of attempts
         attempt should throw_error Error,
           /unknown field|capture kind does not match filter kind|collector does not match attachment kind|effective browser does not match driver browser|execution_attempt does not belong to logical_case/
+
+  context "when duplicated report fields contradict their canonical authority", ->
+    it := subject ->
+      failed := (): any => structuredClone golden().examples[1].browser
+      [
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          copy.result.steps[0].phase = "settle"
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          copy.result.steps[0].description = "writer supplied prose"
+        ->
+          copy := failed()
+          copy.result.steps[0].comparison.diff[0].text.text = "501"
+          validate_browser_report_envelope_v1 copy
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          copy.result.steps[0].comparison = failed().result.steps[0].comparison
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          duplicate := structuredClone copy.result.collectors[0]
+          duplicate.collector_id = "screenshot-duplicate"
+          copy.result.collectors.push duplicate
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          copy.result.collectors.push structuredClone copy.result.collectors[1]
+        ->
+          copy := failed()
+          duplicate := structuredClone copy.result.steps[0]
+          duplicate.id = "step_06"
+          duplicate.group_path[0].description = "same id, different group"
+          copy.result.steps.push duplicate
+          validate_browser_report_envelope_v1 copy
+        -> validate_browser_report_envelope_v1 changed (copy) ->
+          copy.result.steps[1].status = "armed"
+      ]
+
+    it "rejects phase, prose, diff, action-comparison, collector, group, and armed contradictions", (attempts) ->
+      for attempt of attempts
+        attempt should throw_error Error,
+          /phase does not match|description does not match|diff.*does not match|comparison belongs only|claimed by more than one collector|collector ids must be unique|group id.*disagrees|unfinished armed/
 
   context "with a broken compound group path", ->
     it := subject -> [

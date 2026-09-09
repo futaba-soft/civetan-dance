@@ -4,17 +4,96 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   BrowserArtifactCollectionTimeout, allocate_browser_attempt, collect_browser_artifact_tasks,
-  browser_trace_retention, create_browser_artifact_sink, finalize_browser_attempt_state,
+  browser_trace_retention, create_browser_artifact_sink,
 } from "../dist/browser-driver.js"
 import { create_playwright_run_driver } from "../dist/browser-playwright.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { visitor_plan } from "../dist/browser-ir.js"
-import { create_case_execution } from "../dist/execution.js"
+import { create_case_execution, start_owned_call, start_owned_child_call } from "../dist/execution.js"
+import { workspace } from "./support.civet"
 
 identity := {
   file: "spec/finalization.spec.civet", path: ["collector outcomes"], retry: 0, attempt: 0
 }
 
 describe "Phase C browser artifact finalization", ->
+  context "when a raw expectation is rejected before a fake driver starts", ->
+    it := subject async ->
+      w := workspace "browser-phase-c-preflight"
+      try
+        run := await w.run "-j", "1"
+        failed := run.lines.find((line) => line.type is "case")
+        {
+          reported: failed?.failure?.message
+          reason: failed?.browser?.result?.attempt_failure?.message?.text
+        }
+      finally
+        w.dispose()
+
+    it "reports the product rejection instead of replacing it with the safety invariant", (failure) ->
+      failure.reason should eq "raw_playwright_expectation requires the package Playwright driver"
+      failure.reported.includes("attempt safety invariant") should eq false
+
+  context "when the post-cleanup finalizer answer settles before its child stops", ->
+    it := subject async ->
+      release: (() => void) | undefined .= undefined
+      gate := new Promise<void> (resolve) -> release = resolve
+      execution := create_case_execution 1_000, undefined, 10
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        attempt.confirm_quiescent()
+      safety := await completion.seal_safety "passed", -> start_owned_call ->
+        start_owned_child_call(-> gate).catch -> return
+        return
+      before_stop := execution.run.safety
+      release!()
+      await gate
+      await new Promise<void> (resolve) -> setTimeout resolve, 0
+      { safety, before_stop, after_stop: execution.run.safety, results: completion.cleanup_results }
+
+    it "classifies the finalizer leaf directly and keeps poison latched after stop", (result) ->
+      result.results.some((entry: any) -> entry.ownership.owns_live_resource and
+        entry.ownership.stop?.kind is "underlying_work_pending") should eq true
+      result.safety.poisoned should eq true
+      result.safety.quiescent should eq false
+      (result.before_stop as any).liveness should eq "owned_work_pending"
+      (result.after_stop as any).liveness should eq "all_owned_work_stopped_after_poison"
+
+  context "when a collector answer settles but its native child does not stop", ->
+    it := subject async ->
+      fake := create_fake_browser_driver { assertions: {} }
+      execution := create_case_execution 1_000, undefined, 10
+      backing := await fake.start_run {}, execution.run, execution.deadline.budget()
+      run := {
+        ...backing
+        start_attempt: async (...args: any[]) ->
+          driver := await (backing.start_attempt as any)(...args)
+          {
+            ...driver
+            collect_artifacts: async ->
+              start_owned_child_call(-> new Promise<void> -> return).catch -> return
+              {
+                attachments: []
+                outcomes: [{ collector: "trace", outcome: "timed-out", message: "budget" }]
+              }
+          }
+      }
+      visitor := visitor_plan "Alice"
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        allocation := await allocate_browser_attempt run as any, [visitor], visitor.page, attempt
+        allocation.settled "passed"
+      result := {
+        ownership: completion.cleanup_results.map((entry: any) -> entry.ownership)
+        safety: execution.run.safety
+        quiescent: completion.quiescent
+      }
+      result
+
+    it "propagates the pending leaf as owned cleanup and poisons the run", (result) ->
+      result.ownership.some((entry: any) -> entry.owns_live_resource and
+        entry.stop.kind is "underlying_work_pending") should eq true
+      result.safety.kind should eq "poisoned"
+      result.quiescent should eq false
+
   context "collector outcome closure and isolation", ->
     it := subject async ->
       sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-collectors-")
@@ -60,27 +139,27 @@ describe "Phase C browser artifact finalization", ->
       }
 
   context "final verdict and cleanup authority", ->
-    it := subject ->
-      completed_failure := {
-        cleanup_id: "cleanup-1"
-        completion: { kind: "failed", error: new Error("context close failed") }
-        ownership: { owns_live_resource: false }
-      }
-      pending_owner := {
-        cleanup_id: "cleanup-2"
-        completion: { kind: "failed", error: new Error("collector still running") }
-        ownership: {
-          owns_live_resource: true
-          stop: {
-            kind: "underlying_work_pending", observed_until: 10
-            stop_request: { kind: "requested", requested_at: 9 }
-          }
-        }
-      }
+    it := subject async ->
+      cleanup_execution := create_case_execution 1_000
+      cleanup_completion := await cleanup_execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        attempt.defer (-> throw new Error("context close failed")), label: "context close"
+        attempt.confirm_quiescent()
+      cleanup_safety := await cleanup_completion.seal_safety "passed"
+      primary_execution := create_case_execution 1_000
+      primary_completion := await primary_execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        attempt.confirm_quiescent()
+      primary_safety := await primary_completion.seal_safety "failed"
       {
-        cleanup_only: finalize_browser_attempt_state "passed", [completed_failure] as any
-        poisoned: finalize_browser_attempt_state "passed", [pending_owner] as any
-        primary: finalize_browser_attempt_state "failed", []
+        cleanup_only: {
+          provisional_verdict: cleanup_safety.provisional_verdict
+          final_verdict: cleanup_safety.final_verdict
+          poisoned: cleanup_safety.poisoned
+        }
+        primary: {
+          provisional_verdict: primary_safety.provisional_verdict
+          final_verdict: primary_safety.final_verdict
+          poisoned: primary_safety.poisoned
+        }
         retention: [
           browser_trace_retention("on", "passed")
           browser_trace_retention("on-failure", "passed")
@@ -92,9 +171,6 @@ describe "Phase C browser artifact finalization", ->
     it "uses only cleanup ownership/completion and retains cleanup-only failure traces", (result) ->
       result.cleanup_only should eq {
         provisional_verdict: "passed", final_verdict: "failed", poisoned: false
-      }
-      result.poisoned should eq {
-        provisional_verdict: "passed", final_verdict: "failed", poisoned: true
       }
       result.primary should eq {
         provisional_verdict: "failed", final_verdict: "failed", poisoned: false
@@ -135,10 +211,10 @@ describe "Phase C browser artifact finalization", ->
         allocation = await allocate_browser_attempt run, [visitor], visitor.page, attempt
         attempt.defer (-> throw new Error("cleanup diagnostic")), label: "cleanup diagnostic"
         allocation.settled "passed"
-      state := finalize_browser_attempt_state "passed", completion.cleanup_results
-      await allocation.finalize_artifacts state.final_verdict
+        attempt.confirm_quiescent()
+      state := await completion.seal_safety "passed", (verdict) => allocation.finalize_artifacts verdict
       second_error: unknown .= undefined
-      try await allocation.finalize_artifacts state.final_verdict
+      try await (allocation.finalize_artifacts state.final_verdict).answer
       catch caught then second_error = caught
       result := {
         state
@@ -153,9 +229,9 @@ describe "Phase C browser artifact finalization", ->
       result
 
     it "keeps truthful pre-close outcomes and retains trace exactly once after final verdict", (result) ->
-      result.state should eq {
-        provisional_verdict: "passed", final_verdict: "failed", poisoned: false
-      }
+      result.state.provisional_verdict should eq "passed"
+      result.state.final_verdict should eq "failed"
+      result.state.poisoned should eq false
       result.outcomes should eq [
         ["screenshot", "absent"], ["aria-snapshot", "disabled"], ["trace", "saved"]
       ]
