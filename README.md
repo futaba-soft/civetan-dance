@@ -26,6 +26,7 @@ that:
 
 `classic` resolves no package that describes itself with `exports`, this one included.
 
+<!-- browser-package-boundary:start -->
 Supported Node.js versions are exactly `^22.18.0 || >=24.0.0 <26.0.0`, as declared by
 `package.json#engines`. The documented package entry points are `civetan-dance` and
 `civetan-dance/browser`; use their documented global type entries only when enabling the
@@ -34,6 +35,7 @@ corresponding global API. Other package paths are unsupported implementation det
 With `moduleResolution: node10`, a type-only deep import may resolve even though the package
 `exports` map does not expose it. Such deep imports remain unsupported. This is a known
 limitation of that resolver mode, not an additional public entry point.
+<!-- browser-package-boundary:end -->
 
 ## Start here
 

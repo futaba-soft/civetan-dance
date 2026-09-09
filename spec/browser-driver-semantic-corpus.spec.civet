@@ -1,4 +1,4 @@
-import { describe, subject, should, eq } from "#civetan"
+import { describe, subject, should, eq, include } from "#civetan"
 import {
   BROWSER_ARTIFACT_LIVE_VECTORS, BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS,
   BROWSER_CANONICAL_ORACLE_CASES,
@@ -584,7 +584,7 @@ describe "browser driver semantic corpus", ->
     ]
     g10.every((row) -> row.status is "candidate") should eq true
 
-  it "records every G11 claim as an unreviewed candidate with its scope", ->
+  it "records every G11 claim as an unreviewed candidate with known-bad 8620f6d scope", ->
     rows: any[] := BROWSER_CONFORMANCE_CLASSIFICATION.filter(
       (row) -> row.claim_id.startsWith "G11-")
     rows.map((row) -> row.claim_id).sort() should eq [
@@ -596,6 +596,19 @@ describe "browser driver semantic corpus", ->
       typeof row.measurement is "string" and row.measurement.length > 0 and
       Array.isArray(row.known_bad) and Array.isArray(row.unverified_scope) and
       row.unverified_scope.length > 0) should eq true
+    rows.every((row) -> row.acceptance_evidence.length is 0 and
+      row.known_bad_evidence.some((entry: any) -> entry.revision is "8620f6d")) should eq true
+    rows.flatMap((row) -> row.known_bad_evidence.map((entry: any) -> entry.reason)).join(" ") should include
+      "mtime freshness"
+    rows.flatMap((row) -> row.known_bad_evidence.map((entry: any) -> entry.reason)).join(" ") should include
+      "@ts-expect-error"
+    rows.flatMap((row) -> row.known_bad_evidence.map((entry: any) -> entry.reason)).join(" ") should include
+      "repository package symlink"
+    rows.flatMap((row) -> row.known_bad_evidence.map((entry: any) -> entry.reason)).join(" ") should include
+      "semantic polarity reversal"
+    rows.filter((row) -> row.claim_id.startsWith("G11-1")).every((row) ->
+      row.unverified_scope.some((scope: string) -> scope.includes("cross-cutting freshness scope") and
+        scope.includes("build:check") and scope.includes("CI"))) should eq true
     node10 := rows.find((row) -> row.claim_id is "G11-2.node10-documented-boundary")
     node10.unverified_scope.some((scope: string) ->
       scope.includes("not sealed")) should eq true

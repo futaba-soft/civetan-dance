@@ -1,13 +1,23 @@
-import { describe, subject, should, include } from "#civetan"
+import { describe, subject, should, eq } from "#civetan"
 import { readFileSync } from "node:fs"
+import {
+  BROWSER_PACKED_POLICY, render_browser_packed_policy,
+} from "../scripts/browser-packed-policy.mjs"
 
 describe "packed browser type boundary", ->
   it := subject ->
     readme := readFileSync new URL("../README.md", import.meta.url), "utf8"
     package_json := JSON.parse readFileSync(new URL("../package.json", import.meta.url), "utf8")
-    { readme: readme.replace(/\s+/g, " "), supported: package_json.engines.node }
+    block := readme.match(
+      /<!-- browser-package-boundary:start -->\n([\s\S]*?)\n<!-- browser-package-boundary:end -->/
+    )?.1
+    values := Object.entries(package_json.exports).filter(
+      ([, target]: [string, any]) -> typeof target.default is "string"
+    ).map(([entry]) -> entry is "." ? package_json.name : `${package_json.name}${entry.slice(1)}`)
+    { block, supported: package_json.engines.node, values }
 
-  it "documents node10 type-only deep imports as unsupported even when resolvable", ({ readme, supported }) ->
-    readme should include `Supported Node.js versions are exactly \`${supported}\``
-    readme should include "The documented package entry points are `civetan-dance` and `civetan-dance/browser`"
-    readme should include "With `moduleResolution: node10`, a type-only deep import may resolve even though the package `exports` map does not expose it. Such deep imports remain unsupported."
+  it "derives documented runtime entries from package exports", ({ values }) ->
+    values should eq BROWSER_PACKED_POLICY.documentedEntries
+
+  it "projects the complete node10 unsupported policy into README", ({ block, supported }) ->
+    block should eq render_browser_packed_policy supported

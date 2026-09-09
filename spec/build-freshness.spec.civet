@@ -1,0 +1,41 @@
+import { describe, subject, should, eq, include } from "#civetan"
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { build_tree_drift, content_build_state } from "../scripts/build.mjs"
+
+describe "build freshness", ->
+  it := subject ->
+    copy := mkdtempSync join(tmpdir(), "civetan-build-freshness-")
+    try
+      source := join copy, "src/browser-public.civet"
+      shipped_root := join copy, "dist"
+      shipped := join shipped_root, "browser-public.d.ts"
+      fresh_root := join copy, "fresh"
+      fresh := join fresh_root, "browser-public.d.ts"
+      mkdirSync join(copy, "src"), { recursive: true }
+      mkdirSync shipped_root, { recursive: true }
+      mkdirSync fresh_root, { recursive: true }
+      writeFileSync source, "export type { BrowserName } from './browser-playwright.civet'\n"
+      writeFileSync shipped, "export type { BrowserName } from './browser-playwright.js';\n"
+      writeFileSync fresh,
+        "export type { BrowserName, CivetanLaunchOptions } from './browser-playwright.js';\n"
+      state := -> content_build_state {
+        root: copy, inputs: [source], out: shipped_root, outputs: [shipped],
+        salt: "test toolchain"
+      }
+      recorded := state()
+      future := new Date "2038-01-01T00:00:00Z"
+      utimesSync shipped, future, future
+      writeFileSync source,
+        "export type { BrowserName, CivetanLaunchOptions } from './browser-playwright.civet'\n"
+      { current: JSON.stringify(state()) is JSON.stringify(recorded),
+        drift: build_tree_drift(fresh_root, shipped_root) }
+    finally
+      rmSync copy, { recursive: true, force: true }
+
+  it "rejects stale dist content even when every dist mtime is newer", (result) ->
+    result.current should eq false
+
+  it "includes declarations in the fresh-build byte comparison", (result) ->
+    String(result.drift) should include "dist is stale: browser-public.d.ts"
