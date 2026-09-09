@@ -203,10 +203,27 @@ export project_browser_event_evidence := (
     return Object.freeze { kind: "websocket-frame", payload: bound_browser_text String(value) }
   throw new Error `unsupported browser event evidence kind ${(query as { kind: string }).kind}`
 
+/**
+ * The browser text contract published in docs/browser-testing.md.
+ *
+ * Keep this backend-neutral: both adapters and the canonical reinspection use this exact
+ * relation. ECMAScript `\s` supplies the ordinary whitespace class; U+200B and U+00AD are
+ * removed explicitly because neither is whitespace and the public contract names both.
+ */
+export normalize_browser_text_v1 := (raw: string): string =>
+  raw.replace(/[\u200B\u00AD]/g, "").trim().replace(/\s+/g, " ")
+
 matches_text_pattern := (pattern: TextPattern | undefined, actual: string): boolean =>
   return true unless pattern
-  return actual is pattern.value if pattern.kind is "exact"
-  return actual.includes(pattern.value) if pattern.kind is "contains"
+  if pattern.kind is "exact" or pattern.kind is "contains"
+    # Normalize both operands. Playwright's string matchers do so, and "every string matches
+    # exactly" means spelling the expectation with equivalent whitespace cannot create a
+    # backend-specific criterion. RegExp is intentionally raw: the docs specify no RegExp
+    # normalization contract, so changing its input would silently invent one.
+    normalized_actual := normalize_browser_text_v1 actual
+    normalized_expected := normalize_browser_text_v1 pattern.value
+    return normalized_actual is normalized_expected if pattern.kind is "exact"
+    return normalized_actual.includes normalized_expected
   new RegExp(pattern.value.source, pattern.value.flags).test actual
 
 /** A backend returns only values already satisfying this closed query. */

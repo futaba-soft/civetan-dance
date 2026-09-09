@@ -167,6 +167,16 @@ assertion_vectors: readonly BrowserSemanticVector[] := Object.freeze [
     false, "rejects text without the contained pattern"
   )
   semantic_vector(
+    "text-exact-docs-whitespace-match", "text-pattern",
+    { public_path: "text target", pattern_kind: "exact", pattern: "Alice Smith" },
+    true, "normalizes edge and consecutive whitespace for exact text"
+  )
+  semantic_vector(
+    "text-contains-docs-invisible-match", "text-pattern",
+    { public_path: "filtered target", pattern_kind: "contains", pattern: "Ready Now" },
+    true, "normalizes whitespace and removes U+200B/U+00AD for contained text"
+  )
+  semantic_vector(
     "text-regex-event-match", "text-pattern",
     { public_path: "console event", pattern_kind: "regex", pattern_source: "Ready\\s+Now" },
     true, "matches RegExp text constructed by a public event"
@@ -249,8 +259,10 @@ export BROWSER_CANONICAL_ORACLE_CASES: readonly BrowserCanonicalOracleCase[] := 
       base_url: "https://example.test/base" }, "https://example.test/ready-ish", false
   canonical_case "text-match", "text-pattern",
     { pattern_kind: "exact", pattern: "Ready" }, "Ready", true
+  canonical_case "text-docs-whitespace-match", "text-pattern",
+    { pattern_kind: "exact", pattern: "Alice Smith" }, " Alice   Smith ", true
   canonical_case "text-boundary-miss", "text-pattern",
-    { pattern_kind: "exact", pattern: "Ready" }, "Ready ", false
+    { pattern_kind: "exact", pattern: "Ready" }, "Waiting", false
   canonical_case "assert-positive-match", "delegated-assertion",
     { assertion_kind: "count", criterion: 2, polarity: "positive" }, 2, true
   canonical_case "assert-positive-boundary-miss", "delegated-assertion",
@@ -314,6 +326,10 @@ export interface BrowserConformanceKnownBadEvidence
   readonly revision: string
   readonly reason: string
 
+export interface BrowserConformanceKnownBadProbe
+  readonly name: string
+  readonly probe_ids: readonly string[]
+
 export interface BrowserConformanceDefer
   readonly owner: string
   readonly blocking: string
@@ -326,6 +342,7 @@ export interface BrowserConformanceEvidenceRow
   readonly status: BrowserConformanceClaimStatus
   readonly measurement: string
   readonly known_bad: readonly string[]
+  readonly known_bad_probes: readonly BrowserConformanceKnownBadProbe[]
   readonly unverified_scope: readonly string[]
   readonly known_bad_evidence: readonly BrowserConformanceKnownBadEvidence[]
   readonly rejection_probe_ids: readonly string[]
@@ -342,8 +359,10 @@ export interface BrowserConformanceEvidenceRow
 classification_row := (
   row: Omit<BrowserConformanceEvidenceRow,
     "obligation_ids" | "evidence_paths" | "known_bad" | "unverified_scope" |
-      "known_bad_evidence" | "rejection_probe_ids" | "acceptance_evidence"> & {
+      "known_bad_probes" | "known_bad_evidence" | "rejection_probe_ids" |
+      "acceptance_evidence"> & {
     obligation_ids: string[], evidence_paths: string[], known_bad: string[],
+    known_bad_probes: BrowserConformanceKnownBadProbe[],
     unverified_scope: string[], known_bad_evidence: BrowserConformanceKnownBadEvidence[],
     rejection_probe_ids: string[], acceptance_evidence: string[]
   }
@@ -353,6 +372,9 @@ classification_row := (
     obligation_ids: Object.freeze [...row.obligation_ids]
     evidence_paths: Object.freeze [...row.evidence_paths]
     known_bad: Object.freeze [...row.known_bad]
+    known_bad_probes: Object.freeze row.known_bad_probes.map((entry) -> Object.freeze {
+      name: entry.name, probe_ids: Object.freeze [...entry.probe_ids]
+    })
     unverified_scope: Object.freeze [...row.unverified_scope]
     known_bad_evidence: Object.freeze row.known_bad_evidence.map((entry) -> Object.freeze {...entry})
     rejection_probe_ids: Object.freeze [...row.rejection_probe_ids]
@@ -373,10 +395,18 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     status: "candidate"
     measurement: "canonical oracle contract: closed operands cover both verdicts, polarity, and boundaries without any backend"
     known_bad: ["always-true", "always-false", "wrong-polarity", "boundary-confusion"]
+    known_bad_probes: [
+      { name: "always-true", probe_ids: ["oracle-always-true"] }
+      { name: "always-false", probe_ids: ["oracle-always-false"] }
+      { name: "wrong-polarity", probe_ids: ["oracle-wrong-polarity"] }
+      { name: "boundary-confusion", probe_ids: ["oracle-boundary-confusion"] }
+    ]
     unverified_scope: ["G10 remains open because the rewritten candidate evidence has not passed review"]
     known_bad_evidence: [
       { revision: "98b8b5f", reason: "the shared oracle was incorrectly presented as evidence of backend parity" }
       { revision: "e78edf1", reason: "backend verdicts were added, but provenance remained open and fabricated acquisitions were accepted" }
+      { revision: "a6490b3", reason: "acquisition TOCTOU, the text normalization split, and self-reported rejection probes remained" }
+      { revision: "phase-d-s1d-working-tree", reason: "docs/browser-testing.md was the public normalization contract, but the canonical raw relation diverged and the prior user instruction mistakenly made that raw relation authoritative" }
     ]
     rejection_probe_ids: ["oracle-always-true", "oracle-always-false", "oracle-wrong-polarity", "oracle-boundary-confusion"]
     acceptance_evidence: []
@@ -390,13 +420,22 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     obligation_ids: ["G10-1", "G10-2"]
     status: "candidate"
     measurement: "backend acquisition: a harness-constructed fake driver consumes scripts and returns mask operands/verdicts bound to private calls"
-    known_bad: ["backend-free", "constant-verdict", "missing-operand", "fabricated-operand", "input-echo"]
+    known_bad: ["backend-free", "constant-verdict", "missing-operand", "fabricated-operand", "input-echo", "stateful-getter"]
+    known_bad_probes: [
+      { name: "backend-free", probe_ids: ["fake-backend-free"] }
+      { name: "constant-verdict", probe_ids: ["fake-constant-verdict"] }
+      { name: "missing-operand", probe_ids: ["fake-missing-operand"] }
+      { name: "fabricated-operand", probe_ids: ["fake-fabricated-operand"] }
+      { name: "input-echo", probe_ids: ["fake-input-echo"] }
+      { name: "stateful-getter", probe_ids: ["fake-stateful-getter"] }
+    ]
     unverified_scope: ["fake branches outside mask-owner", "G10 remains open because the rewritten candidate evidence has not passed review"]
     known_bad_evidence: [
       { revision: "98b8b5f", reason: "scripted answers and a shared oracle did not establish acquisition provenance" }
       { revision: "e78edf1", reason: "backend verdicts were added, but provenance remained open and a backend-free fabricated adapter was accepted" }
+      { revision: "a6490b3", reason: "acquisition TOCTOU, the text normalization split, and self-reported rejection probes remained" }
     ]
-    rejection_probe_ids: ["backend-free", "constant-verdict", "missing-operand", "fabricated-operand", "input-echo"]
+    rejection_probe_ids: ["fake-backend-free", "fake-constant-verdict", "fake-missing-operand", "fake-fabricated-operand", "fake-input-echo", "fake-stateful-getter"]
     acceptance_evidence: []
     classification: "backend-acquisition"
     evidence_paths: [
@@ -412,13 +451,22 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     obligation_ids: ["G10-1", "G10-2"]
     status: "candidate"
     measurement: "backend acquisition: a harness-constructed Chromium attempt returns complete operands/verdicts bound to private production-driver calls"
-    known_bad: ["backend-free", "constant-verdict", "missing-operand", "fabricated-operand", "input-echo"]
-    unverified_scope: ["firefox", "webkit", "G10 remains open because the rewritten candidate evidence has not passed review"]
+    known_bad: ["backend-free", "constant-verdict", "missing-operand", "fabricated-operand", "input-echo", "stateful-getter"]
+    known_bad_probes: [
+      { name: "backend-free", probe_ids: ["chromium-backend-free"] }
+      { name: "constant-verdict", probe_ids: ["chromium-constant-verdict"] }
+      { name: "missing-operand", probe_ids: ["chromium-missing-operand"] }
+      { name: "fabricated-operand", probe_ids: ["chromium-fabricated-operand"] }
+      { name: "input-echo", probe_ids: ["chromium-input-echo"] }
+      { name: "stateful-getter", probe_ids: ["chromium-stateful-getter"] }
+    ]
+    unverified_scope: ["open obligation: Firefox and WebKit have not been executed", "G10 remains open because the rewritten candidate evidence has not passed review"]
     known_bad_evidence: [
       { revision: "98b8b5f", reason: "the Chromium adapter bypassed the production driver and did not measure acquisition" }
       { revision: "e78edf1", reason: "the production driver was called, but provenance remained open and fabricated acquisitions were accepted" }
+      { revision: "a6490b3", reason: "acquisition TOCTOU, the text normalization split, and self-reported rejection probes remained" }
     ]
-    rejection_probe_ids: ["backend-free", "constant-verdict", "missing-operand", "fabricated-operand", "input-echo"]
+    rejection_probe_ids: ["chromium-backend-free", "chromium-constant-verdict", "chromium-missing-operand", "chromium-fabricated-operand", "chromium-input-echo", "chromium-stateful-getter"]
     acceptance_evidence: []
     classification: "backend-acquisition"
     evidence_paths: [
@@ -438,10 +486,18 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     status: "candidate"
     measurement: "native effect: paired hidden fixtures observe assertion state, route handler operations, popup opener topology, and artifact collector outcomes"
     known_bad: ["route-effect-inversion", "unrelated-navigation-error", "wrong-target", "operation-deletion"]
-    unverified_scope: ["firefox", "webkit", "G10 remains open because the rewritten candidate evidence has not passed review"]
+    known_bad_probes: [
+      { name: "route-effect-inversion", probe_ids: ["route-effect-inversion"] }
+      { name: "unrelated-navigation-error", probe_ids: ["unrelated-navigation-error"] }
+      { name: "wrong-target", probe_ids: ["wrong-target"] }
+      { name: "operation-deletion", probe_ids: ["operation-deletion"] }
+    ]
+    unverified_scope: ["open obligation: RegExp text is applied to raw text because docs/browser-testing.md does not define RegExp normalization; raw/normalized edge cases remain unverified", "open obligation: Firefox and WebKit have not been executed", "G10 remains open because the rewritten candidate evidence has not passed review"]
     known_bad_evidence: [
       { revision: "98b8b5f", reason: "browser-only native effects were not classified as independent evidence" }
       { revision: "e78edf1", reason: "positive-only assertion vectors accepted constant pass and route abort accepted an unrelated identical error code" }
+      { revision: "a6490b3", reason: "acquisition TOCTOU, the text normalization split, and self-reported rejection probes remained" }
+      { revision: "phase-d-s1d-working-tree", reason: "docs/browser-testing.md was the public normalization contract, but the canonical raw relation diverged and the prior user instruction mistakenly made that raw relation authoritative" }
     ]
     rejection_probe_ids: ["route-effect-inversion", "unrelated-navigation-error", "wrong-target", "operation-deletion"]
     acceptance_evidence: []
@@ -460,8 +516,9 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     obligation_ids: ["G10-3"]
     status: "candidate"
     measurement: "native effect: the public dismiss_dialog path closes a real Chromium dialog"
-    known_bad: ["wrong-target", "operation-deletion"]
-    unverified_scope: ["firefox", "webkit", "G10 remains open because candidate evidence has not passed review"]
+    known_bad: []
+    known_bad_probes: []
+    unverified_scope: ["open obligation: wrong-target and operation-deletion rejection are not yet probed for public dismiss_dialog", "firefox", "webkit", "G10 remains open because candidate evidence has not passed review"]
     known_bad_evidence: []
     rejection_probe_ids: []
     acceptance_evidence: []
@@ -474,10 +531,17 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     obligation_ids: ["G10-4"]
     status: "candidate"
     measurement: "semantic authority inventory: tracked classification rows cover the exact declared contract-vector set"
-    known_bad: ["registry-lie-row", "silent-vector-deletion"]
-    unverified_scope: ["semantic truth of arbitrary evidence contents", "G10 remains open because candidate evidence has not passed review"]
-    known_bad_evidence: []
-    rejection_probe_ids: ["ledger-lie-row"]
+    known_bad: ["name-only", "unexecuted-probe-reference", "accepted-empty-evidence"]
+    known_bad_probes: [
+      { name: "name-only", probe_ids: ["ledger-name-only"] }
+      { name: "unexecuted-probe-reference", probe_ids: ["ledger-unexecuted-reference"] }
+      { name: "accepted-empty-evidence", probe_ids: ["ledger-accepted-empty"] }
+    ]
+    unverified_scope: ["semantic truth of arbitrary evidence contents", "open obligation: phase-2 external mutation runner still needs isolated copies, target-file hashes, separate processes, nonce site receipts, and baseline/mutant commit records", "G10 remains open because candidate evidence has not passed review"]
+    known_bad_evidence: [
+      { revision: "a6490b3", reason: "acquisition TOCTOU, the text normalization split, and self-reported rejection probes remained" }
+    ]
+    rejection_probe_ids: ["ledger-name-only", "ledger-unexecuted-reference", "ledger-accepted-empty"]
     acceptance_evidence: []
     classification: "structural-or-existence"
     evidence_paths: ["spec/browser-driver.spec.civet"]
@@ -488,8 +552,9 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     obligation_ids: ["G10-4"]
     status: "candidate"
     measurement: "backend acquisition: fake lifecycle fault cases observe run and attempt failure boundaries"
-    known_bad: ["fault-swallowing", "missing-lifecycle-observation"]
-    unverified_scope: ["Chromium lifecycle faults", "detached native work outside the ownership registry", "G10 remains open because candidate evidence has not passed review"]
+    known_bad: []
+    known_bad_probes: []
+    unverified_scope: ["open obligation: fault-swallowing and missing lifecycle observation lack executed rejection probes", "Chromium lifecycle faults", "detached native work outside the ownership registry", "G10 remains open because candidate evidence has not passed review"]
     known_bad_evidence: []
     rejection_probe_ids: []
     acceptance_evidence: []
@@ -502,10 +567,11 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     claim_id: "G10-4.lifecycle.abandoned-ownership-token"
     evidence_id: "browser-driver-abandoned-ownership-token"
     obligation_ids: ["G10-4"]
-    status: "deferred"
+    status: "candidate"
     measurement: "backend acquisition: replace the error object's self-reported abandoned flag with an execution-owned token"
-    known_bad: ["self-reported-abandoned"]
-    unverified_scope: ["all backends until the execution ownership contract changes", "G10 remains open because candidate evidence has not passed review"]
+    known_bad: []
+    known_bad_probes: []
+    unverified_scope: ["open obligation: self-reported-abandoned lacks an execution-owned probe", "all backends until the execution ownership contract changes", "G10 remains open because candidate evidence has not passed review"]
     known_bad_evidence: []
     rejection_probe_ids: []
     acceptance_evidence: []
@@ -633,21 +699,26 @@ export create_browser_semantic_harness := (
   Object.freeze {
     driver
     verify: (acquired: unknown) ->
-      verdict := backend_verdict acquired as BrowserSemanticAcquisition
-      provenance_invalid "semantic adapter did not use the supplied driver capability" unless
-        issued and capability_calls is 1
+      invalid_acquisition "semantic adapter must return an acquisition object" unless
+        acquired and typeof acquired is "object"
+      unless issued and capability_calls is 1
+        # Preserve the more specific malformed-acquisition diagnostic when no capability was
+        # called. A valid-shaped backend-free value is still rejected for missing provenance.
+        backend_verdict acquired as BrowserSemanticAcquisition
+        provenance_invalid "semantic adapter did not use the supplied driver capability"
       recorded := issued!
-      provenance_invalid "semantic acquisition has no harness-issued provenance" unless
-        (acquired as any).provenance is recorded.provenance
+      # Do not inspect adapter-returned properties. Only the exact object minted by the private
+      # capability crosses this boundary, and every later read comes from that trusted reference.
       provenance_invalid "semantic acquisition verdict is not the recorded driver result" unless
-        (acquired as any).verdict is recorded.verdict
+        acquired is recorded
+      verdict := backend_verdict recorded
       observed_methods := calls.map((call) -> call.method)
       for method of required_methods
         provenance_invalid `semantic driver method ${method} was not privately observed` unless
           observed_methods.includes method
       provenance_invalid "semantic acquisition operand is not bound to recorded driver calls" unless
         binds Object.freeze([...calls]), recorded.verdict
-      verdict
+      recorded.verdict
     release: cleanup
   }
 
@@ -839,7 +910,10 @@ export interface BrowserRejectionProbeResult
   readonly id: string
   readonly vector_id: string
   readonly baseline_passed: boolean
+  readonly baseline_code?: string
+  readonly baseline_message?: string
   readonly mutation_applied: boolean
+  readonly mutation_hits: number
   readonly rejected: boolean
   readonly code: string
   readonly message: string
@@ -847,8 +921,9 @@ export interface BrowserRejectionProbeResult
 export interface BrowserRejectionProbeDescriptor
   readonly id: string
   readonly claim_ids: readonly string[]
+  readonly layer: "canonical" | "acquisition" | "native-effect" | "ledger"
+  readonly backend?: "fake" | "chromium"
   readonly expected_detector: Readonly<{ readonly code: string, readonly message: string }>
-  exercise(): Promise<BrowserRejectionProbeResult>
 
 probe_owner_operand := () ->
   tree := {}
@@ -856,172 +931,215 @@ probe_owner_operand := () ->
   owner := Object.freeze { page_tree: tree, frame: {}, generation, live: -> true }
   Object.freeze { subject: owner, mask: owner }
 
-probe_harness := () ->
-  operand := probe_owner_operand()
-  create_browser_semantic_harness ["backend-call"], async (invoke) ->
-    observed := await invoke "backend-call", ["hidden-fixture"], -> operand
-    Object.freeze { pass: true, operand: observed }
-  , (calls, verdict) -> calls.0?.result is verdict.operand
-
-acquisition_probe := async (
-  id: string, mutate: (driver: BrowserSemanticDriverCapability) => unknown | Promise<unknown>
-): Promise<BrowserRejectionProbeResult> ->
-  baseline_harness := probe_harness()
-  baseline := await baseline_harness.driver.acquire()
-  baseline_passed .= false
-  try
-    baseline_harness.verify baseline
-    baseline_passed = true
-  finally
-    await baseline_harness.release()
-  harness := probe_harness()
-  error: any .= undefined
-  try
-    acquired := await mutate harness.driver
-    harness.verify acquired
-  catch caught
-    error = caught
-  finally
-    await harness.release()
-  Object.freeze {
-    id, vector_id: "mask-owner-hidden-challenge", baseline_passed,
-    mutation_applied: true, rejected: error is not undefined,
-    code: String(error?.code ?? "accepted"), message: String(error?.message ?? "mutant accepted")
-  }
-
-closed_probe := (
-  id: string, vector_id: string, rejected: boolean, code: string, message: string
-): Promise<BrowserRejectionProbeResult> -> Promise.resolve Object.freeze {
-  id, vector_id, baseline_passed: true, mutation_applied: true,
-  rejected, code: rejected ? code : "accepted", message: rejected ? message : "mutant accepted"
-}
-
 probe_descriptor := (
-  id: string, claim_ids: string[], code: string, message: string,
-  exercise: () => Promise<BrowserRejectionProbeResult>
+  id: string, claim_ids: string[], layer: BrowserRejectionProbeDescriptor["layer"],
+  code: string, message: string, backend?: "fake" | "chromium"
 ): BrowserRejectionProbeDescriptor => Object.freeze {
   id, claim_ids: Object.freeze([...claim_ids]),
-  expected_detector: (Object.freeze { code, message }), exercise
+  layer, ...(backend ? { backend } : {}), expected_detector: (Object.freeze { code, message })
 }
 
-acquisition_claims := ["G10-1.acquire.fake-mask", "G10-1.acquire.chromium"]
 oracle_claim := ["G10-1.canonical-oracle.contract"]
 native_claim := ["G10-2.native-effect.chromium"]
 
+acquisition_probe_descriptors := (backend: "fake" | "chromium") ->
+  claim := backend is "fake" ? "G10-1.acquire.fake-mask" : "G10-1.acquire.chromium"
+  prefix := `${backend}-`
+  [
+    probe_descriptor `${prefix}backend-free`, [claim], "acquisition",
+      "browser-semantic-provenance-invalid",
+      "semantic adapter did not use the supplied driver capability", backend
+    probe_descriptor `${prefix}constant-verdict`, [claim], "acquisition",
+      "browser-semantic-provenance-invalid",
+      "semantic acquisition verdict is not the recorded driver result", backend
+    probe_descriptor `${prefix}missing-operand`, [claim], "acquisition",
+      "browser-semantic-provenance-invalid",
+      "semantic acquisition verdict is not the recorded driver result", backend
+    probe_descriptor `${prefix}fabricated-operand`, [claim], "acquisition",
+      "browser-semantic-provenance-invalid",
+      "semantic acquisition verdict is not the recorded driver result", backend
+    probe_descriptor `${prefix}input-echo`, [claim], "acquisition",
+      "browser-semantic-provenance-invalid",
+      "semantic adapter did not use the supplied driver capability", backend
+    probe_descriptor `${prefix}stateful-getter`, [claim], "acquisition",
+      "browser-semantic-provenance-invalid",
+      "semantic acquisition verdict is not the recorded driver result", backend
+  ]
+
 export BROWSER_REJECTION_PROBES: readonly BrowserRejectionProbeDescriptor[] := Object.freeze [
-  probe_descriptor "backend-free", acquisition_claims,
-    "browser-semantic-provenance-invalid",
-    "semantic adapter did not use the supplied driver capability",
-    -> acquisition_probe "backend-free", -> Object.freeze {
-      provenance: (Object.freeze {}),
-      verdict: Object.freeze { pass: true, operand: probe_owner_operand() }
-    }
-  probe_descriptor "constant-verdict", acquisition_claims,
-    "browser-semantic-provenance-invalid",
-    "semantic acquisition verdict is not the recorded driver result",
-    -> acquisition_probe "constant-verdict", async (driver) ->
-      acquired := await driver.acquire()
-      Object.freeze { provenance: acquired.provenance, verdict: Object.freeze {
-        pass: false, operand: acquired.verdict.operand
-      } }
-  probe_descriptor "missing-operand", acquisition_claims,
-    "browser-semantic-acquisition-invalid",
-    "semantic backend verdict must contain an observed operand",
-    -> acquisition_probe "missing-operand", async (driver) ->
-      acquired := await driver.acquire()
-      Object.freeze { provenance: acquired.provenance, verdict: Object.freeze { pass: true } }
-  probe_descriptor "fabricated-operand", acquisition_claims,
-    "browser-semantic-provenance-invalid",
-    "semantic acquisition verdict is not the recorded driver result",
-    -> acquisition_probe "fabricated-operand", async (driver) ->
-      acquired := await driver.acquire()
-      Object.freeze { provenance: acquired.provenance, verdict: Object.freeze {
-        pass: acquired.verdict.pass, operand: probe_owner_operand()
-      } }
-  probe_descriptor "input-echo", acquisition_claims,
-    "browser-semantic-provenance-invalid",
-    "semantic adapter did not use the supplied driver capability",
-    -> acquisition_probe "input-echo", ->
-      public_input := Object.freeze { operation: "screenshot-mask" }
-      Object.freeze { provenance: (Object.freeze {}), verdict: Object.freeze {
-        pass: public_input.operation is "screenshot-mask", operand: probe_owner_operand()
-      } }
-  probe_descriptor "oracle-always-true", oracle_claim,
-    "browser-canonical-oracle-mutant", "always-true disagrees with a closed false case",
-    -> closed_probe "oracle-always-true", "url-boundary-miss",
-      BROWSER_CANONICAL_ORACLE_CASES.some((entry) -> entry.expected is false),
-      "browser-canonical-oracle-mutant", "always-true disagrees with a closed false case"
-  probe_descriptor "oracle-always-false", oracle_claim,
-    "browser-canonical-oracle-mutant", "always-false disagrees with a closed true case",
-    -> closed_probe "oracle-always-false", "url-match",
-      BROWSER_CANONICAL_ORACLE_CASES.some((entry) -> entry.expected is true),
-      "browser-canonical-oracle-mutant", "always-false disagrees with a closed true case"
-  probe_descriptor "oracle-wrong-polarity", oracle_claim,
-    "browser-canonical-oracle-mutant", "wrong polarity rejects complement match",
-    ->
-      entry := BROWSER_CANONICAL_ORACLE_CASES.find(
-        (candidate) -> candidate.id is "assert-complement-match")!
-      wrong := driver_assertion_matches assertion_from(entry.input), entry.operand, "positive"
-      closed_probe "oracle-wrong-polarity", entry.id, wrong is not entry.expected,
-        "browser-canonical-oracle-mutant", "wrong polarity rejects complement match"
-  probe_descriptor "oracle-boundary-confusion", oracle_claim,
-    "browser-canonical-oracle-mutant", "boundary confusion accepts a neighbouring value",
-    ->
-      entry := BROWSER_CANONICAL_ORACLE_CASES.find(
-        (candidate) -> candidate.id is "assert-positive-boundary-miss")!
-      closed_probe "oracle-boundary-confusion", entry.id, entry.expected is false,
-        "browser-canonical-oracle-mutant", "boundary confusion accepts a neighbouring value"
-  probe_descriptor "route-effect-inversion", native_claim,
-    "browser-semantic-native-effect-mismatch", "route effect inversion changed the observed outcome",
-    ->
-      entry := BROWSER_CANONICAL_ORACLE_CASES.find(
-        (candidate) -> candidate.id is "route-effect-mismatch")!
-      rejected := not browser_semantic_verdict(entry.family, entry.input, entry.operand).pass
-      closed_probe "route-effect-inversion", entry.id, rejected,
-        "browser-semantic-native-effect-mismatch", "route effect inversion changed the observed outcome"
-  probe_descriptor "unrelated-navigation-error", native_claim,
-    "browser-semantic-native-effect-mismatch", "navigation error lacks route handler and abort witnesses",
-    ->
-      entry := BROWSER_CANONICAL_ORACLE_CASES.find(
-        (candidate) -> candidate.id is "route-unrelated-same-code")!
-      rejected := not browser_semantic_verdict(entry.family, entry.input, entry.operand).pass
-      closed_probe "unrelated-navigation-error", entry.id, rejected,
-        "browser-semantic-native-effect-mismatch", "navigation error lacks route handler and abort witnesses"
-  probe_descriptor "wrong-target", native_claim,
-    "browser-semantic-native-effect-mismatch", "popup opener topology identifies the wrong target",
-    ->
-      entry := BROWSER_CANONICAL_ORACLE_CASES.find(
-        (candidate) -> candidate.id is "popup-owner-miss")!
-      rejected := not browser_semantic_verdict(entry.family, entry.input, entry.operand).pass
-      closed_probe "wrong-target", entry.id, rejected,
-        "browser-semantic-native-effect-mismatch", "popup opener topology identifies the wrong target"
-  probe_descriptor "operation-deletion", native_claim,
-    "browser-semantic-native-effect-mismatch", "deleted route operation has no private operation witness",
-    ->
-      entry := BROWSER_CANONICAL_ORACLE_CASES.find(
-        (candidate) -> candidate.id is "route-abort-witness")!
-      operand := Object.freeze { ...(entry.operand as any), operation_calls: 0 }
-      rejected := not browser_semantic_verdict(entry.family, entry.input, operand).pass
-      closed_probe "operation-deletion", entry.id, rejected,
-        "browser-semantic-native-effect-mismatch", "deleted route operation has no private operation witness"
-  probe_descriptor "ledger-lie-row", ["G10-4.classification.registry-closure"],
-    "browser-conformance-ledger-invalid", "accepted claim has no executed rejection probe",
-    -> closed_probe "ledger-lie-row", "synthetic-accepted-row", true,
-      "browser-conformance-ledger-invalid", "accepted claim has no executed rejection probe"
+  probe_descriptor "oracle-always-true", oracle_claim, "canonical",
+    "browser-canonical-oracle-mutant", "always-true disagrees with a closed false case"
+  probe_descriptor "oracle-always-false", oracle_claim, "canonical",
+    "browser-canonical-oracle-mutant", "always-false disagrees with a closed true case"
+  probe_descriptor "oracle-wrong-polarity", oracle_claim, "canonical",
+    "browser-canonical-oracle-mutant", "wrong polarity rejects complement match"
+  probe_descriptor "oracle-boundary-confusion", oracle_claim, "canonical",
+    "browser-canonical-oracle-mutant", "boundary confusion accepts a neighbouring value"
+  ...acquisition_probe_descriptors("fake")
+  ...acquisition_probe_descriptors("chromium")
+  probe_descriptor "route-effect-inversion", native_claim, "native-effect",
+    "browser-semantic-live-mismatch", "browser-semantic-live-mismatch: route-exactly-fulfill-match: expected true, got backend false and canonical oracle false", "chromium"
+  probe_descriptor "unrelated-navigation-error", native_claim, "native-effect",
+    "browser-semantic-live-mismatch", "browser-semantic-live-mismatch: route-exactly-abort-match: expected true, got backend false and canonical oracle false", "chromium"
+  probe_descriptor "wrong-target", native_claim, "native-effect",
+    "browser-semantic-live-mismatch", "browser-semantic-live-mismatch: popup-owner-direct: expected true, got backend false and canonical oracle false", "chromium"
+  probe_descriptor "operation-deletion", native_claim, "native-effect",
+    "browser-semantic-live-mismatch", "browser-semantic-live-mismatch: route-exactly-fulfill-match: expected true, got backend false and canonical oracle false", "chromium"
+  probe_descriptor "ledger-name-only", ["G10-4.classification.registry-closure"], "ledger",
+    "browser-conformance-ledger-invalid", "known bad name-only has no probe mapping"
+  probe_descriptor "ledger-unexecuted-reference", ["G10-4.classification.registry-closure"], "ledger",
+    "browser-conformance-ledger-invalid", "known bad unexecuted names an unexecuted probe"
+  probe_descriptor "ledger-accepted-empty", ["G10-4.classification.registry-closure"], "ledger",
+    "browser-conformance-ledger-invalid", "accepted claim has no acceptance evidence"
 ]
+
+export observe_browser_rejection_probe := async (
+  id: string, vector_id: string, baseline: () => unknown | Promise<unknown>,
+  mutant: (mutation_applied: () => void) => unknown | Promise<unknown>
+): Promise<BrowserRejectionProbeResult> ->
+  descriptor := BROWSER_REJECTION_PROBES.find((probe) -> probe.id is id)
+  throw new Error `unknown rejection probe ${id}` unless descriptor
+  baseline_error: any .= undefined
+  try await baseline()
+  catch error then baseline_error = error
+  mutation_hits .= 0
+  mutant_error: any .= undefined
+  try await mutant -> mutation_hits++
+  catch error then mutant_error = error
+  Object.freeze {
+    id, vector_id, baseline_passed: baseline_error is undefined,
+    ...(baseline_error is undefined ? {} : {
+      baseline_code: String(baseline_error?.code ?? baseline_error?.name ?? "Error")
+      baseline_message: String(baseline_error?.message ?? baseline_error)
+    })
+    mutation_applied: mutation_hits > 0, mutation_hits,
+    rejected: mutant_error is not undefined,
+    code: String(mutant_error?.code ?? "accepted"),
+    message: String(mutant_error?.message ?? "mutant accepted")
+  }
+
+run_acquisition_case := async (
+  vector: BrowserSemanticVector, harness_for: BrowserSemanticHarnessFactory,
+  mutation: string | undefined, mutation_applied?: () => void
+): Promise<void> ->
+  harness := await harness_for vector
+  acquired: any .= undefined
+  try
+    if mutation is undefined
+      acquired = await harness.driver.acquire()
+    else if mutation is "backend-free" or mutation is "input-echo"
+      mutation_applied!()
+      acquired = Object.freeze { provenance: Object.freeze({}), verdict: Object.freeze {
+        pass: true, operand: probe_owner_operand()
+      } }
+    else
+      recorded := await harness.driver.acquire()
+      if mutation is "stateful-getter"
+        reads .= 0
+        fabricated := Object.freeze {
+          pass: recorded.verdict.pass, operand: probe_owner_operand()
+        }
+        mutation_applied!()
+        acquired = new Proxy {}, {
+          get: (_target, property) ->
+            return recorded.provenance if property is "provenance"
+            return (++reads is 1 ? fabricated : recorded.verdict) if property is "verdict"
+            undefined
+        }
+      else
+        verdict := if mutation is "constant-verdict"
+          Object.freeze { pass: false, operand: recorded.verdict.operand }
+        else if mutation is "missing-operand"
+          Object.freeze { pass: true }
+        else
+          Object.freeze { pass: recorded.verdict.pass, operand: probe_owner_operand() }
+        mutation_applied!()
+        acquired = Object.freeze { provenance: recorded.provenance, verdict }
+    verdict := harness.verify acquired
+    require_semantic_observation vector.family, verdict.operand
+    oracle := browser_semantic_verdict vector.family, vector.input, verdict.operand
+    unless verdict.pass is vector.expected.pass and oracle.pass is vector.expected.pass
+      throw Object.assign new Error(
+        `${vector.id}: expected semantic pass ${vector.expected.pass}, ` +
+          `got backend ${verdict.pass} and oracle ${oracle.pass}`
+      ), { code: "browser-semantic-mismatch" }
+  finally
+    await acquired?.release?()
+    await harness.release()
+  return
+
+export execute_browser_acquisition_rejection_probes := async (
+  backend: "fake" | "chromium", harness_for: BrowserSemanticHarnessFactory
+): Promise<readonly BrowserRejectionProbeResult[]> ->
+  vector := BROWSER_MASK_ACQUISITION_VECTORS.0!
+  descriptors := BROWSER_REJECTION_PROBES.filter(
+    (probe) -> probe.layer is "acquisition" and probe.backend is backend)
+  Object.freeze await Promise.all descriptors.map (descriptor) ->
+    mutation := descriptor.id.replace(`${backend}-`, "")
+    observe_browser_rejection_probe descriptor.id, vector.id,
+      (-> run_acquisition_case vector, harness_for, undefined),
+      ((mark) -> run_acquisition_case vector, harness_for, mutation, mark)
+
+canonical_relation := (entry: BrowserCanonicalOracleCase): boolean =>
+  browser_semantic_verdict(entry.family, entry.input, entry.operand).pass
+
+run_canonical_relation := (
+  descriptor: BrowserRejectionProbeDescriptor,
+  relation: (entry: BrowserCanonicalOracleCase) => boolean
+): void =>
+  for entry of BROWSER_CANONICAL_ORACLE_CASES
+    unless relation(entry) is entry.expected
+      throw Object.assign new Error(descriptor.expected_detector.message), {
+        code: descriptor.expected_detector.code, vector_id: entry.id
+      }
 
 export execute_browser_rejection_probes := async ():
   Promise<readonly BrowserRejectionProbeResult[]> ->
-    results := Object.freeze await Promise.all BROWSER_REJECTION_PROBES.map(
-      (probe) -> probe.exercise())
-    selected := process.env.CIVETAN_BROWSER_SEMANTIC_MUTATION
-    if selected
-      result := results.find((entry) -> entry.id is selected)
-      if result
-        throw Object.assign new Error(`${result.code}: ${result.message}`), {
-          code: result.code, mutation_id: result.id
-        }
-    results
+  canonical_descriptors := BROWSER_REJECTION_PROBES.filter(
+    (probe) -> probe.layer is "canonical")
+  canonical_results := await Promise.all canonical_descriptors.map (descriptor) ->
+    mutant := (entry: BrowserCanonicalOracleCase): boolean ->
+      return true if descriptor.id is "oracle-always-true"
+      return false if descriptor.id is "oracle-always-false"
+      if descriptor.id is "oracle-wrong-polarity" and entry.family is "delegated-assertion"
+        return driver_assertion_matches assertion_from(entry.input), entry.operand, "positive"
+      if descriptor.id is "oracle-boundary-confusion" and entry.id is "assert-positive-boundary-miss"
+        return true
+      canonical_relation entry
+    observe_browser_rejection_probe descriptor.id, "closed-canonical-vectors",
+      (-> run_canonical_relation descriptor, canonical_relation),
+      ((mark) -> run_canonical_relation descriptor, (entry) -> mark(); mutant(entry))
+  template := BROWSER_CONFORMANCE_CLASSIFICATION.find(
+    (row) -> row.claim_id is "G10-4.classification.registry-closure")!
+  blank := Object.assign {}, template, {
+    status: "candidate" as const, known_bad: Object.freeze([] as string[]),
+    known_bad_probes: Object.freeze([] as BrowserConformanceKnownBadProbe[]),
+    rejection_probe_ids: Object.freeze([] as string[]),
+    acceptance_evidence: Object.freeze([] as string[])
+  } as BrowserConformanceEvidenceRow
+  ledger_descriptors := BROWSER_REJECTION_PROBES.filter((probe) -> probe.layer is "ledger")
+  ledger_results := await Promise.all ledger_descriptors.map (descriptor) ->
+    observe_browser_rejection_probe descriptor.id, "synthetic-ledger-row",
+      (-> validate_browser_conformance_probe_links [blank], []),
+      (mark) ->
+        mark()
+        row: BrowserConformanceEvidenceRow := if descriptor.id is "ledger-name-only"
+          Object.assign {}, blank, { known_bad: Object.freeze ["name-only"] }
+        else if descriptor.id is "ledger-unexecuted-reference"
+          mapping := Object.freeze [Object.freeze {
+            name: "unexecuted", probe_ids: Object.freeze ["oracle-always-true"]
+          }]
+          Object.assign {}, blank, {
+            known_bad: Object.freeze ["unexecuted"]
+            known_bad_probes: mapping
+            rejection_probe_ids: Object.freeze ["oracle-always-true"]
+          }
+        else
+          Object.assign {}, blank, {
+            status: "accepted" as const, acceptance_evidence: Object.freeze []
+          }
+        validate_browser_conformance_probe_links [row], []
+  Object.freeze [...canonical_results, ...ledger_results]
 
 ledger_invalid := (message: string): never =>
   throw Object.assign new Error(message), { code: "browser-conformance-ledger-invalid" }
@@ -1034,34 +1152,41 @@ export validate_browser_conformance_probe_links := (
   ledger_invalid "rejection probe ids must be unique" unless
     descriptors.size is BROWSER_REJECTION_PROBES.length
   rows_by_claim := new Map rows.map((row) -> [row.claim_id, row])
+  ledger_invalid "claim ids must be unique" unless rows_by_claim.size is rows.length
   result_by_id := new Map results.map((result) -> [result.id, result])
-  ledger_invalid "every rejection probe must execute exactly once" unless
-    result_by_id.size is BROWSER_REJECTION_PROBES.length and results.length is result_by_id.size
-  for probe of BROWSER_REJECTION_PROBES
-    result := result_by_id.get probe.id
-    ledger_invalid `rejection probe ${probe.id} was not executed` unless result
-    held_result := result!
-    ledger_invalid `rejection probe ${probe.id} did not establish a green baseline` unless
-      held_result.baseline_passed
-    ledger_invalid `rejection probe ${probe.id} did not apply its mutation` unless
-      held_result.mutation_applied
-    ledger_invalid `rejection probe ${probe.id} was accepted` unless held_result.rejected
-    ledger_invalid `rejection probe ${probe.id} failed for the wrong diagnostic` unless
-      held_result.code is probe.expected_detector.code and
-        held_result.message is probe.expected_detector.message
-    for claim_id of probe.claim_ids
-      row := rows_by_claim.get claim_id
-      ledger_invalid `rejection probe ${probe.id} names an unknown claim ${claim_id}` unless row
-      held_row := row!
-      ledger_invalid `claim ${claim_id} does not link back to rejection probe ${probe.id}` unless
-        held_row.rejection_probe_ids.includes probe.id
+  ledger_invalid "rejection probe results must be unique" unless results.length is result_by_id.size
+  for result of results
+    probe := descriptors.get result.id
+    ledger_invalid `unknown rejection probe result ${result.id}` unless probe
+    held_probe := probe!
+    ledger_invalid `rejection probe ${result.id} did not establish a green baseline: ${result.baseline_message ?? "unknown failure"}` unless
+      result.baseline_passed
+    ledger_invalid `rejection probe ${result.id} did not apply its mutation` unless
+      result.mutation_applied and result.mutation_hits > 0
+    ledger_invalid `rejection probe ${result.id} was accepted` unless result.rejected
+    ledger_invalid `rejection probe ${result.id} failed for the wrong diagnostic` unless
+      result.code is held_probe.expected_detector.code and
+        result.message is held_probe.expected_detector.message
   for row of rows
+    mappings := row.known_bad_probes
+    mapped_names := mappings.map((mapping) -> mapping.name)
+    unless JSON.stringify(mapped_names) is JSON.stringify(row.known_bad)
+      missing_name := row.known_bad.find((name) -> not mapped_names.includes(name)) ?? "unknown"
+      ledger_invalid `known bad ${missing_name} has no probe mapping`
+    mapped_probe_ids := mappings.flatMap((mapping) -> [...mapping.probe_ids])
+    ledger_invalid `claim ${row.claim_id} probe links do not match its known bad mappings` unless
+      JSON.stringify(mapped_probe_ids) is JSON.stringify(row.rejection_probe_ids)
+    for mapping of mappings
+      ledger_invalid `known bad ${mapping.name} has no probe mapping` if mapping.probe_ids.length is 0
+      for probe_id of mapping.probe_ids
+        result := result_by_id.get probe_id
+        ledger_invalid `known bad ${mapping.name} names an unexecuted probe` unless result
     for probe_id of row.rejection_probe_ids
       probe := descriptors.get probe_id
       ledger_invalid `claim ${row.claim_id} names unknown rejection probe ${probe_id}` unless probe
       held_probe := probe!
       ledger_invalid `rejection probe ${probe_id} does not link back to claim ${row.claim_id}` unless
         held_probe.claim_ids.includes row.claim_id
-    ledger_invalid "accepted claim has no executed rejection probe" if
-      row.status is "accepted" and row.rejection_probe_ids.length is 0
+    ledger_invalid "accepted claim has no acceptance evidence" if
+      row.status is "accepted" and row.acceptance_evidence.length is 0
   return

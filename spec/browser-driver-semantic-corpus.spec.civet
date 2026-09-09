@@ -220,16 +220,13 @@ describe "browser driver semantic corpus", ->
 
   it "rejects a backend verdict with no operand", async ->
     cases := new Map<string, () => unknown | Promise<unknown>>
-    # Omitting operand is also a compile-time contract error; keep the cast local to this
-    # runtime-boundary regression test.
     missing := ({
       identity: Object.freeze { backend: "fake" }
       acquire: async (_family: string, _input: Readonly<Record<string, unknown>>, driver: any) ->
-        acquired := await driver.acquire()
-        { provenance: acquired.provenance, verdict: { pass: true } }
+        driver.acquire()
     } as unknown) as BrowserSemanticAdapter
     register_browser_semantic_corpus ((name, body) -> cases.set(name, body); return), missing,
-      unit_mask_harness
+      -> create_browser_semantic_harness [], -> ({ pass: true } as any)
     error := try
       await [...cases.values()].0!()
       undefined
@@ -259,6 +256,52 @@ describe "browser driver semantic corpus", ->
       caught as any
     error?.code should eq "browser-semantic-provenance-invalid"
     error?.message should eq "semantic acquisition verdict is not the recorded driver result"
+
+  it "rejects a stateful acquisition getter before it can substitute the corpus verdict", async ->
+    bodies: Array<() => unknown | Promise<unknown>> := []
+    stateful := ({
+      identity: Object.freeze { backend: "fake" }
+      acquire: async (_family: string, _input: Readonly<Record<string, unknown>>, driver: any) ->
+        recorded := await driver.acquire()
+        tree := {}
+        generation := {}
+        subject := Object.freeze { page_tree: tree, frame: {}, generation, live: -> true }
+        mask := Object.freeze {
+          page_tree: recorded.verdict.pass ? tree : {}, frame: {}, generation, live: -> true
+        }
+        fabricated := Object.freeze {
+          pass: recorded.verdict.pass, operand: Object.freeze { subject, mask }
+        }
+        reads .= 0
+        new Proxy {}, {
+          get: (_target, property) ->
+            return recorded.provenance if property is "provenance"
+            return (++reads is 1 ? fabricated : recorded.verdict) if property is "verdict"
+            undefined
+        }
+    } as unknown) as BrowserSemanticAdapter
+    register_browser_semantic_corpus ((_, body) -> bodies.push body; return), stateful,
+      unit_mask_harness
+    errors := await Promise.all bodies.map async (body) ->
+      try
+        await body()
+        undefined
+      catch error
+        error as any
+    errors.length should eq BROWSER_MASK_ACQUISITION_VECTORS.length
+    errors.every((error) ->
+      error?.code is "browser-semantic-provenance-invalid" and
+        error?.message is "semantic acquisition verdict is not the recorded driver result") should eq true
+
+  it "returns the exact private verdict reference that passed harness validation", async ->
+    vector := BROWSER_MASK_ACQUISITION_VECTORS.0!
+    harness := unit_mask_harness vector
+    acquired := await harness.driver.acquire()
+    try
+      verified := harness.verify acquired
+      Object.is(verified, acquired.verdict) should eq true
+    finally
+      await harness.release()
 
   it "rejects missing popup and artifact observations instead of treating them as negative", ->
     errors := ["popup-owner", "artifact-outcome"].map (family) ->
@@ -381,10 +424,11 @@ describe "browser driver semantic corpus", ->
       { public_path: "filtered target", kind: "contains" }
       { public_path: "console event", kind: "regex" }
     ]
-    corpus.filter((_entry, index) -> index % 2 is 0) should eq constructed
+    [...new Map(corpus.map((entry) -> [`${entry.public_path}:${entry.kind}`, entry])).values()]
+      should eq constructed
     constructed.every((entry) ->
       corpus.filter((actual) -> actual.public_path is entry.public_path and
-        actual.kind is entry.kind).length is 2) should eq true
+        actual.kind is entry.kind).length >= 2) should eq true
 
   it "pairs every delegated assertion kind with positive and complement vectors", ->
     assertion_kinds := [
@@ -459,7 +503,7 @@ describe "browser driver semantic corpus", ->
     ]
     BROWSER_SEMANTIC_EXCLUSIONS.every((entry) -> entry.reason.length > 0) should eq true
     BROWSER_MASK_ACQUISITION_VECTORS.length +
-      BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.length should eq 88
+      BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.length should eq 90
 
   it "defaults the semantic engine plan to chromium only", ->
     plan := semantic_engine_plan undefined
@@ -530,40 +574,60 @@ describe "browser driver semantic corpus", ->
     rows.every((row) -> allowed_statuses.has(row.status)) should eq true
     rows.every((row) ->
       typeof row.measurement is "string" and row.measurement.length > 0 and
-      Array.isArray(row.known_bad) and row.known_bad.length > 0 and
+      Array.isArray(row.known_bad) and Array.isArray(row.known_bad_probes) and
       Array.isArray(row.unverified_scope) and row.unverified_scope.some(
         (scope: string) -> scope.includes("G10 remains open"))) should eq true
     [...new Set(rows.flatMap((row) -> row.obligation_ids))].sort() should eq [
       "G10-1", "G10-2", "G10-3", "G10-4", "G10-5"
     ]
-    rows.every((row) -> row.status is not "accepted") should eq true
+    rows.every((row) -> row.status is "candidate") should eq true
 
-  it "executes every rejection probe and validates bidirectional ledger links", async ->
-    rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
+  it "executes canonical and ledger probes through observed targets", async ->
+    rows: any[] := BROWSER_CONFORMANCE_CLASSIFICATION.filter((row) -> [
+      "G10-1.canonical-oracle.contract", "G10-4.classification.registry-closure"
+    ].includes(row.claim_id))
     results := await execute_browser_rejection_probes()
-    results.map((result) -> result.id) should eq BROWSER_REJECTION_PROBES.map((probe) -> probe.id)
+    results.map((result) -> result.id) should eq BROWSER_REJECTION_PROBES.filter(
+      (probe) -> probe.layer is "canonical" or probe.layer is "ledger").map((probe) -> probe.id)
     results.every((result) -> result.baseline_passed and result.mutation_applied and
-      result.rejected and result.code is not "TypeError") should eq true
+      result.mutation_hits > 0 and result.rejected and result.code is not "TypeError") should eq true
     validate_browser_conformance_probe_links rows, results
 
-  it "rejects an accepted ledger row that only names a known bad", async ->
+  it "rejects name-only, unexecuted-probe, and accepted-without-evidence ledger rows", async ->
     rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
     results := await execute_browser_rejection_probes()
-    lying := {
+    blank := {
       ...rows.0
       claim_id: "G10.synthetic.name-only-lie"
       evidence_id: "synthetic-name-only-lie"
-      status: "accepted"
-      known_bad: ["backend-free"]
+      status: "candidate"
+      known_bad: []
+      known_bad_probes: []
       rejection_probe_ids: []
+      acceptance_evidence: []
     }
-    error := try
-      validate_browser_conformance_probe_links [...rows, lying], results
-      undefined
-    catch caught
-      caught as any
-    error?.code should eq "browser-conformance-ledger-invalid"
-    error?.message should eq "accepted claim has no executed rejection probe"
+    lying := [
+      { ...blank, known_bad: ["name-only"] }
+      { ...blank, known_bad: ["unexecuted"], known_bad_probes: [{
+        name: "unexecuted", probe_ids: ["chromium-backend-free"]
+      }], rejection_probe_ids: ["chromium-backend-free"] }
+      { ...blank, status: "accepted" }
+    ]
+    errors := lying.map (row) ->
+      try
+        validate_browser_conformance_probe_links [row], results
+        undefined
+      catch caught
+        caught as any
+    errors.map((error) -> error?.code) should eq [
+      "browser-conformance-ledger-invalid", "browser-conformance-ledger-invalid",
+      "browser-conformance-ledger-invalid"
+    ]
+    errors.map((error) -> error?.message) should eq [
+      "known bad name-only has no probe mapping"
+      "known bad unexecuted names an unexecuted probe"
+      "accepted claim has no acceptance evidence"
+    ]
 
   it "keeps both failed revisions as history and never as acceptance evidence", ->
     rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
@@ -572,16 +636,19 @@ describe "browser driver semantic corpus", ->
     ].includes(row.classification) and row.claim_id is not "G10-3.dismiss-dialog.public-live")
     rewritten.every((row) ->
       revisions := row.known_bad_evidence.map((entry: any) -> entry.revision)
-      revisions.includes("98b8b5f") and revisions.includes("e78edf1")) should eq true
+      revisions.includes("98b8b5f") and revisions.includes("e78edf1") and
+        revisions.includes("a6490b3")) should eq true
     known_bad_revisions := rows.flatMap((row) ->
       row.known_bad_evidence.map((entry: any) -> entry.revision))
     known_bad_revisions.includes("98b8b5f") should eq true
     known_bad_revisions.includes("e78edf1") should eq true
+    known_bad_revisions.includes("a6490b3") should eq true
     rows.every((row) -> not row.acceptance_evidence.includes("98b8b5f") and
-      not row.acceptance_evidence.includes("e78edf1")) should eq true
-    deferred := rows.find((row) -> row.claim_id is "G10-4.lifecycle.abandoned-ownership-token")
-    deferred.status should eq "deferred"
-    deferred.defer should eq {
+      not row.acceptance_evidence.includes("e78edf1") and
+      not row.acceptance_evidence.includes("a6490b3")) should eq true
+    ownership := rows.find((row) -> row.claim_id is "G10-4.lifecycle.abandoned-ownership-token")
+    ownership.status should eq "candidate"
+    ownership.defer should eq {
       owner: "post-Phase-D execution-contract work"
       blocking: "requires a production contract change in src/execution.civet"
       release_blocking: false

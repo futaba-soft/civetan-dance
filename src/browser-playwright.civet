@@ -30,7 +30,7 @@ import {
   assert_screenshot_mask_owner, browser_capture_matches,
   browser_query_matches,
   ensure_strict_one_cardinality,
-  identify_browser_resource, resource_read_key,
+  identify_browser_resource, normalize_browser_text_v1, resource_read_key,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type AttemptArtifacts,
   type BrowserArtifactSink,
   type BrowserAttachment, type BrowserArtifactReceipt, type BrowserAttemptDriver,
@@ -172,8 +172,12 @@ launched := async (
 
 /** A text pattern as Playwright takes it, with exactness said rather than defaulted. */
 pattern_of := (pattern: TextPattern): { value: string | RegExp, exact: boolean } =>
-  return { value: pattern.value, exact: true } if pattern.kind is "exact"
-  return { value: pattern.value, exact: false } if pattern.kind is "contains"
+  # String expectations pass through the shared contract before Playwright applies its own
+  # normalization to both operands. Closed unit and Chromium vectors pin those relations as
+  # equivalent rather than assuming Playwright's policy. RegExp remains raw because the public
+  # docs do not define normalization for it.
+  return { value: normalize_browser_text_v1(pattern.value), exact: true } if pattern.kind is "exact"
+  return { value: normalize_browser_text_v1(pattern.value), exact: false } if pattern.kind is "contains"
   { value: new RegExp(pattern.value.source, pattern.value.flags), exact: false }
 
 regex_escape := (value: string): string => value.replace /[.*+?^${}()|[\]\\]/g, "\\$&"
@@ -182,7 +186,7 @@ exact_filter_regex := (value: string): RegExp =>
   # Playwright normalizes string text by dropping zero-width spaces and soft hyphens before
   # trimming and collapsing whitespace. `Locator.filter({ hasText: RegExp })` does not apply
   # that normalization to a RegExp, so encode the same equivalence class explicitly.
-  normalized := value.replace(/[\u200B\u00AD]/g, "").trim().replace(/\s+/g, " ")
+  normalized := normalize_browser_text_v1 value
   removable := "[\\u200B\\u00AD]*"
   edge := "[\\s\\u200B\\u00AD]*"
   gap := `${removable}\\s[\\s\\u200B\\u00AD]*`
@@ -192,7 +196,7 @@ exact_filter_regex := (value: string): RegExp =>
 
 filter_text_of := (pattern: TextPattern): string | RegExp =>
   return exact_filter_regex pattern.value if pattern.kind is "exact"
-  return pattern.value if pattern.kind is "contains"
+  return normalize_browser_text_v1 pattern.value if pattern.kind is "contains"
   new RegExp pattern.value.source, pattern.value.flags
 
 method_value := (value: any, method: string): any =>
@@ -774,7 +778,8 @@ attempt_driver := (
       else if assertion.kind is "url"
         base_for_page primary
       else undefined
-      await assert_with expect, assertion, native, polarity, delegated_timeout(budget), assertion_base
+      await assert_with expect, assertion, native, polarity,
+        delegated_timeout(budget), assertion_base
       actual := await measure_assertion_actual assertion, native
       { pass: true, actual }
     catch error

@@ -1,6 +1,8 @@
 import { describe, subject } from "#civetan"
 import {
-  create_browser_semantic_harness, register_browser_semantic_corpus,
+  BROWSER_CONFORMANCE_CLASSIFICATION, create_browser_semantic_harness,
+  execute_browser_acquisition_rejection_probes, register_browser_semantic_corpus,
+  validate_browser_conformance_probe_links,
   type BrowserSemanticAdapter, type BrowserSemanticVector,
 } from "./browser-driver-semantic-corpus.civet"
 import {
@@ -94,3 +96,12 @@ describe "fake browser backend acquisition", ->
   }
   register_browser_semantic_corpus ((name, body) -> it name, body), adapter,
     fake_mask_harness
+
+  it "rejects hostile acquisitions through the actual fake harness", async ->
+    results := await execute_browser_acquisition_rejection_probes "fake", fake_mask_harness
+    row := BROWSER_CONFORMANCE_CLASSIFICATION.find(
+      (entry) -> entry.claim_id is "G10-1.acquire.fake-mask")!
+    validate_browser_conformance_probe_links [row], results
+    unless results.every((result) -> result.baseline_passed and result.mutation_applied and
+        result.mutation_hits > 0 and result.rejected)
+      throw new Error "fake acquisition rejection probe was not observed"

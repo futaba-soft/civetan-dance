@@ -14,9 +14,9 @@ import {
 import { visitor_plan } from "../dist/browser-ir.js"
 import {
   BrowserDriverDiagnostic, acquire_browser_run, allocate_browser_attempt, browser_resource_kind,
-  browser_popup_candidate_matches,
+  browser_popup_candidate_matches, driver_assertion_matches,
   create_resource_registry,
-  identify_browser_resource, resource_read_key,
+  identify_browser_resource, normalize_browser_text_v1, resource_read_key,
 } from "../dist/browser-driver.js"
 import { create_fake_browser_driver, create_fake_popup_graph } from "../dist/browser-fake.js"
 import { create_playwright_run_driver } from "../dist/browser-playwright.js"
@@ -25,6 +25,28 @@ import {
 } from "./browser-driver-conformance.civet"
 import { successful_node_script } from "./support.civet"
 import { set_case } from "../dist/snapshot.js"
+
+describe "browser text normalization v1", ->
+  it := subject -> [
+    [" Alice   Smith ", normalize_browser_text_v1(" Alice   Smith ")]
+    ["Alice\u200BSmith", normalize_browser_text_v1("Alice\u200BSmith")]
+    ["soft\u00ADhyphen", normalize_browser_text_v1("soft\u00ADhyphen")]
+    [" Alice\t\n\u3000Smith ", normalize_browser_text_v1(" Alice\t\n\u3000Smith ")]
+  ]
+
+  it "implements the closed docs/browser-testing.md vectors, including its literal example", (rows: any[]) ->
+    rows should eq [
+      [" Alice   Smith ", "Alice Smith"]
+      ["Alice\u200BSmith", "AliceSmith"]
+      ["soft\u00ADhyphen", "softhyphen"]
+      [" Alice\t\n\u3000Smith ", "Alice Smith"]
+    ]
+
+  it '"Alice Smith" matches " Alice   Smith "', ->
+    driver_assertion_matches(
+      { kind: "text", expected: text_pattern("Alice Smith") },
+      " Alice   Smith ", "positive"
+    ) should eq true
 
 describe "popup topology classification", ->
   it := subject ->
@@ -2236,8 +2258,14 @@ describe "what the Playwright boundary hands over", ->
         ]
         outcomes.map((out) -> out.calls) should eq [[], [], []]
 
-  judged := async (limit_ms: number, thrown?: Error, expected = text_pattern("Saved")) ->
+  judged := async (
+    limit_ms: number, thrown?: Error, expected = text_pattern("Saved"),
+    sample = "Saved", polarity: "positive" | "complement" = "positive"
+  ) ->
     recording := recorder thrown
+    locator := {
+      textContent: async -> sample
+    }
     run := create_playwright_run_driver minimal_browser(), recording.expect, { trace: "off" }
     execution := create_case_execution limit_ms
     visitor := visitor_plan "Alice"
@@ -2245,7 +2273,7 @@ describe "what the Playwright boundary hands over", ->
       allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
       result := await allocation.driver.assert(
         { kind: "text", expected }
-        { native: {} } as any, "positive", scope.deadline.budget()
+        { native: locator } as any, polarity, scope.deadline.budget()
       )
       allocation.settled "passed"
       result
@@ -2266,10 +2294,33 @@ describe "what the Playwright boundary hands over", ->
       (out.calls.0.timeout > 0 and out.calls.0.timeout <= 1_000) should be true
 
   context "a containing text assertion", ->
-    it := subject async -> await judged 1_000, undefined, contains_pattern("Saved")
-    it "uses Playwright containment rather than exact text equality", (out: any) ->
+    it := subject async -> await judged 1_000, undefined, contains_pattern(" Ready   Now "),
+      "All Ready Now"
+    it "delegates one normalized containment matcher with Playwright auto-retry", (out: any) ->
+      out.calls.length should eq 1
       out.calls.0.matcher should eq "contains"
-      out.calls.0.value should eq "Saved"
+      out.calls.0.value should eq "Ready Now"
+      out.result.pass should eq true
+      out.result.actual should eq "All Ready Now"
+
+  context "an exact text assertion using the docs whitespace example", ->
+    it := subject async -> await judged 1_000, undefined, text_pattern(" Alice   Smith "),
+      " Alice   Smith "
+    it "delegates the shared normalized expectation to Playwright", (out: any) ->
+      out.calls.0.matcher should eq "exact"
+      out.calls.0.negated should eq false
+      out.calls.0.value should eq "Alice Smith"
+      out.result should eq { pass: true, actual: " Alice   Smith " }
+
+  context "a RegExp text assertion", ->
+    expected := /Ready\s+Now/
+    it := subject async -> await judged 1_000, undefined,
+      { kind: "regex", value: expected } as any, "Ready   Now"
+    it "passes the cloned RegExp through without string normalization", (out: any) ->
+      out.calls.0.matcher should eq "exact"
+      out.calls.0.value.source should eq expected.source
+      out.calls.0.value.flags should eq expected.flags
+      out.calls.0.value should_not be expected
 
   context "when the assertion fails", ->
     message := 'expect(locator).toHaveText(expected) failed\n\n'
