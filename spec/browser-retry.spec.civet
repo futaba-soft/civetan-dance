@@ -14,10 +14,13 @@ retried := once ->
   finally
     w.dispose()
 
+# The first allocation waits for the deadline signal rather than a clock, so the case times out
+# at whatever -t says. That leaves -t naming one thing only: how long the second attempt has to
+# finish. Measured under load a second attempt takes 11-35ms, so 300 is budget, not tolerance.
 allocation_retried := once ->
   w := workspace "browser-allocation-retry"
   try
-    await w.there "-j", "1", "-t", "10", "--retries", "1", "--setup", "setup.mjs"
+    await w.there "-j", "1", "-t", "300", "--retries", "1", "--setup", "setup.mjs"
   finally
     w.dispose()
 

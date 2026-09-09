@@ -845,11 +845,17 @@ describe "browser IR", ->
           "accepted"
         catch error
           (error as Error).message
+      deepest: any .= one
+      for depth of Array.from({ length: 16 }, (_, index) => index + 1)
+        deepest = within_time depth, all_of deepest
+      too_deep := ->
+        all_of deepest
       {
         combined
         refusal: refuses_negation combined
         empty: diagnose -> all_of()
         nested: all_of combined
+        too_deep
         invalid: [
           diagnose -> all_of(123 as any)
           diagnose -> all_of(selected as any)
@@ -867,6 +873,7 @@ describe "browser IR", ->
       result.nested.family should eq "all-of"
       result.nested.expectations should have_length 1
       result.nested.expectations.0 should be result.combined.expectations.0
+      result.too_deep should throw_error Error, /maximum nesting depth/
       result.invalid.every((message: string) => message.includes "browser Expectation") should eq true
 
   context "within_time around all_of", ->

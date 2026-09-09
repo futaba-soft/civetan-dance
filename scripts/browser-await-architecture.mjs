@@ -20,7 +20,7 @@ export const CANONICAL_AWAITABLE_METHODS = Object.freeze({
   ArmedDialog: new Set(["wait", "respond", "verify_single", "dispose"]),
   ComputedBrowserRuntime: new Set(["read_resource", "screenshot", "attach"]),
   RawBrowserRuntime: new Set(["resolve", "screenshot"]),
-  BrowserArtifactSink: new Set(["write"]),
+  BrowserArtifactSink: new Set(["write", "discard"]),
 })
 export const CANONICAL_INTERFACES = new Set(Object.keys(CANONICAL_AWAITABLE_METHODS))
 const DRIVER_BOUNDARIES = new Set([

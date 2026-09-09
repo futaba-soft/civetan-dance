@@ -5,7 +5,7 @@ import {
   type Expectation, type ObservedExpectation,
   type ResourceRef, type Scenario, type ScopeRecipe,
   browser_base_url, computed_report_subject, resolve_url_pattern, scenario_default_page, scope_description,
-  scenario_execution, type SourceSpan, type Target,
+  effective_driver_assertion, scenario_execution, type SourceSpan, type Target,
 } from "./browser-ir.civet"
 import {
   acquire_browser_run, allocate_browser_attempt, DEFAULT_BROWSER_RUN_CONFIGURATION,
@@ -13,7 +13,7 @@ import {
   type BrowserArtifactSink, type BrowserAttachment, type BrowserCollectorOutcome, type BrowserDriver,
   type BrowserRunConfiguration, type ExpectedResourceBinding,
   type ComputedBrowserRuntime, type DriverAssertion, type DriverAssertionResult,
-  is_browser_preflight_failure,
+  driver_assertion_matches, is_browser_preflight_failure,
   type RawBrowserRuntime, type ResolvedTarget,
   type ResourceRead, type ResourceReadResult, type ResourceRegistry,
 } from "./browser-driver.civet"
@@ -22,11 +22,12 @@ import {
   managed_allocation_timeout,
   start_owned_call, start_owned_child_call,
   type AttemptScope, type Deadline, type DeadlineClock, type OperationBudget, type OwnedAwaitResult,
+  type OwnedCall,
 } from "./execution.civet"
 import { is_playwright_driver } from "./browser-playwright-token.civet"
 import {
   browser_action_intent, browser_expectation_intent, describe_browser_intent,
-  project_browser_comparison,
+  project_browser_comparison, project_browser_criterion_actual,
 } from "./browser-report-projection.civet"
 import {
   sample_browser_event_evidence, type BrowserComparisonV1, type BrowserMeasurementV1,
@@ -49,6 +50,7 @@ export interface BrowserStepRecord
   readonly text: string
   readonly status: "armed" | "passed" | "failed" | "skipped"
   readonly duration?: number
+  readonly timeout?: number
   readonly source: SourceSpan
   readonly target?: string
   readonly detail?: string
@@ -57,9 +59,12 @@ export interface BrowserStepRecord
   readonly intent: BrowserMeasurementV1
   readonly observed?: BrowserObservedEventsV1
   readonly comparison?: BrowserComparisonV1
+  readonly actual?: string | number | boolean | null
+  readonly attachments?: readonly BrowserAttachment[]
 
 export interface PreparedRun
   readonly scenario: Scenario
+  readonly configuration: BrowserRunConfiguration
   readonly attempt: BrowserAttemptDriver
   readonly artifacts: BrowserArtifactSink
   readonly registry: ResourceRegistry
@@ -74,7 +79,7 @@ export interface PreparedRun
   readonly steps: readonly BrowserStepRecord[]
   readonly attachments: readonly BrowserAttachment[]
   readonly collector_outcomes: readonly BrowserCollectorOutcome[]
-  finalize_artifacts(verdict: "passed" | "failed"): Promise<void>
+  finalize_artifacts(verdict: "passed" | "failed"): OwnedCall<void>
   readonly failure?: { readonly step: BrowserStepRecord, readonly error: unknown }
   settled(outcome: "passed" | "failed"): void
 
@@ -403,6 +408,27 @@ export interface BrowserExpectationFailure
   readonly step: BrowserStepRecord
   readonly group_path: readonly BrowserExpectationGroupRecord[]
 
+interface BrowserAttemptStageCause
+  readonly code?: unknown
+  readonly abandoned?: unknown
+  readonly ownership?: OwnedAwaitResult<unknown>["ownership"]
+
+export class BrowserAttemptStageError extends Error
+  readonly stage: "plan" | "allocate"
+  readonly code?: string
+  readonly abandoned?: boolean
+  readonly ownership?: OwnedAwaitResult<unknown>["ownership"]
+  readonly managed_allocation: boolean
+  @(stage: BrowserAttemptStageError["stage"], cause: unknown)
+    super (plain_text cause), { cause }
+    @name = "BrowserAttemptStageError"
+    @stage = stage
+    carried := cause as BrowserAttemptStageCause
+    @code = carried?.code if typeof carried?.code is "string"
+    @abandoned = carried?.abandoned if typeof carried?.abandoned is "boolean"
+    @ownership = carried?.ownership
+    @managed_allocation = stage is "allocate" and is_owned_allocation_timeout cause
+
 export interface BrowserSettleResult
   readonly pass: boolean
   readonly detail?: string
@@ -413,7 +439,7 @@ export interface BrowserSettleResult
   /** Populated during attempt cleanup, before run_attempt resolves. */
   readonly attachments: readonly BrowserAttachment[]
   readonly collector_outcomes: readonly BrowserCollectorOutcome[]
-  finalize_artifacts(verdict: "passed" | "failed"): Promise<void>
+  finalize_artifacts(verdict: "passed" | "failed"): OwnedCall<void>
 
 browser_step_source := (source: SourceSpan, scenario: Scenario): SourceSpan =>
   source.line > 0 and source.file is not "unknown" ? source : scenario.source
@@ -566,7 +592,7 @@ time_left := (deadline: Deadline, what: string): OperationBudget =>
 poll_state := async (
   prepared: PreparedRun, expected: ObservedExpectation<unknown>, polarity: "positive" | "complement",
   deadline: Deadline
-): Promise<void> =>
+): Promise<unknown> =>
   observation := expected.observation
   unless observation.temporal is "state"
     throw new Error "poll_state needs a state observation"
@@ -588,7 +614,7 @@ poll_state := async (
         throw new BrowserExecutorDiagnostic "browser-expectation-failed",
           `state stopped satisfying ${expected.description} during its ${window.for_ms}ms window`
       remaining_window := finishes_at - performance.now()
-      return if remaining_window <= 0
+      return value if remaining_window <= 0
       await pause_before_retry deadline, Math.min(5, remaining_window)
   while true
     value := await await_owned(
@@ -599,7 +625,7 @@ poll_state := async (
       expected.description
     time_left deadline, expected.description
     accepted = not accepted if polarity is "complement"
-    return if accepted
+    return value if accepted
     await pause_before_retry deadline
 
 export prepare_browser_run := async (
@@ -612,8 +638,12 @@ export prepare_browser_run := async (
 ): Promise<PreparedRun> =>
   expectations := expectation_tops as unknown as readonly BrowserLeafExpectation[]
   execution := current_execution "prepare a browser run"
-  planned := await execution.with_stage "plan", =>
-    await_owned subject, expectation_parent, "browser scenario plan", "browser-plan-timeout"
+  planned: Scenario .= undefined as unknown as Scenario
+  try
+    planned = await execution.with_stage "plan", =>
+      await_owned subject, expectation_parent, "browser scenario plan", "browser-plan-timeout"
+  catch error
+    throw new BrowserAttemptStageError "plan", error
   unless planned?.family is "scenario"
     throw new Error "browser subject must return a Scenario"
   parents := expectation_parents ?? expectations.map => expectation_parent
@@ -646,20 +676,24 @@ export prepare_browser_run := async (
   # URL validity is pure plan work. A missing/unsafe base must fail before a browser process,
   # context, page, listener, or action is allocated.
   validate_scenario_urls planned, expectations, configuration
-  allocation := await execution.with_stage "allocate", async =>
-    # Allocate is one ownership boundary. Reading the deadline again between its run and
-    # attempt halves could turn the same expiry into an unrelated "deadline expired" error.
-    let budget: OperationBudget
-    try
-      budget = attempt.deadline.budget()
-    catch error
-      # Expiry before allocation starts is still an Allocate-stage timeout. No backend work
-      # was started, so the managed timeout also carries the honest quiescence boundary.
-      throw managed_allocation_timeout "browser allocation" if error instanceof ExecutionDeadlineReached
-      throw error
-    run := await acquire_browser_run driver, configuration, execution.run, attempt, budget
-    allocate_browser_attempt run, plan.visitors, plan.primary, attempt, expected_bindings,
-      undefined, [{ ref: scenario_default_page, to: plan.primary }], budget, true
+  allocation: Awaited<ReturnType<typeof allocate_browser_attempt>> .= undefined as any
+  try
+    allocation = await execution.with_stage "allocate", async =>
+      # Allocate is one ownership boundary. Reading the deadline again between its run and
+      # attempt halves could turn the same expiry into an unrelated "deadline expired" error.
+      let budget: OperationBudget
+      try
+        budget = attempt.deadline.budget()
+      catch error
+        # Expiry before allocation starts is still an Allocate-stage timeout. No backend work
+        # was started, so the managed timeout also carries the honest quiescence boundary.
+        throw managed_allocation_timeout "browser allocation" if error instanceof ExecutionDeadlineReached
+        throw error
+      run := await acquire_browser_run driver, configuration, execution.run, attempt, budget
+      allocate_browser_attempt run, plan.visitors, plan.primary, attempt, expected_bindings,
+        undefined, [{ ref: scenario_default_page, to: plan.primary }], budget, true
+  catch error
+    throw new BrowserAttemptStageError "allocate", error
   steps: BrowserStepRecord[] := []
   failure: PreparedRun["failure"] .= undefined
   observers := new Map<Observation<unknown>, ArmedObserver<unknown>>
@@ -738,13 +772,13 @@ export prepare_browser_run := async (
         detail := `armed ${armed!.arm.mode}`
         steps.push {
           id, kind: "observation", role: "expectation", text, status: "armed", source, target, detail,
-          group_path: group_paths[expected_index], intent
+          timeout: expected.timeout, group_path: group_paths[expected_index], intent
         }
       catch error
         detail := plain_text error
         step: BrowserStepRecord := {
           id, kind: "observation", role: "expectation", text, status: "failed", source, target, detail,
-          group_path: group_paths[expected_index], intent
+          timeout: expected.timeout, group_path: group_paths[expected_index], intent
         }
         steps.push step
         failure = { step, error }
@@ -868,7 +902,10 @@ export prepare_browser_run := async (
         text := action.description
         source := browser_step_source action.source, planned
         target := action_target action, planned
-        steps.push { id, kind, role: "action", text, status: "skipped", source, target, intent }
+        steps.push {
+          id, kind, role: "action", text, status: "skipped", source, target,
+          timeout: action.timeout_ms, intent
+        }
         index++
         continue
       started := performance.now()
@@ -881,7 +918,10 @@ export prepare_browser_run := async (
       try
         await perform_action action
         duration = performance.now() - started
-        steps.push { id, kind, role: "action", text, status: "passed", duration, source, target, intent }
+        steps.push {
+          id, kind, role: "action", text, status: "passed", duration, source, target,
+          timeout: action.timeout_ms, intent
+        }
       catch cause
         duration = performance.now() - started
         composite := cause as Partial<CompositeActionFailure>
@@ -891,7 +931,8 @@ export prepare_browser_run := async (
           : []
         detail := plain_text primary
         step: BrowserStepRecord := {
-          id, kind, role: "action", text, status: "failed", duration, source, target, detail, intent
+          id, kind, role: "action", text, status: "failed", duration, source, target, detail,
+          timeout: action.timeout_ms, intent
         }
         error := new BrowserActionFailure `browser action failed: ${text}`, { cause: primary },
           cleanup_failures
@@ -941,7 +982,7 @@ export prepare_browser_run := async (
     allocation.settled outcome
     return
   {
-    scenario: planned, attempt: allocation.driver, artifacts: allocation.artifacts,
+    scenario: planned, configuration, attempt: allocation.driver, artifacts: allocation.artifacts,
     registry: allocation.registry, observers, frozen, unbound,
     scenario_completed_at, steps, attachments: allocation.attachments,
     collector_outcomes: allocation.collector_outcomes,
@@ -995,6 +1036,7 @@ export settle_browser_run := async (
         text: expected.description
         status: "skipped"
         source: browser_step_source(expected.source, prepared.scenario)
+        timeout: expected.timeout
         target
         detail: `not judged: ${reason}`
         group_path: prepared.group_paths[index]
@@ -1046,20 +1088,12 @@ export settle_browser_run := async (
       expectation_deadline := prepared.deadlines[index] ?? bounded_deadline(expectation_parent, expected.timeout)
       intent := browser_expectation_intent expected, polarity
       observed: BrowserObservedEventsV1 | undefined .= undefined
-      assertion: DriverAssertion | undefined .= expected.expectation_kind is "observation"
-        ? expected.driver_assertion
-        : undefined
-      # A backend negates by being told to. Where the complement is a different assertion
-      # rather than the same one denied — `show` complemented is `hidden`, not "not visible"
-      # — the policy names it, and that assertion is then asserted positively. Substituting it
-      # and still asking for the complement would negate the same thing twice, which reads as
-      # the original assertion and waits out the whole deadline for it.
-      assert_polarity: "positive" | "complement" .= polarity
-      if polarity is "complement" and expected.negation.kind is "complement"
-        named := expected.negation.driver_assertion
-        if named
-          assertion = named
-          assert_polarity = "positive"
+      effective := expected.expectation_kind is "observation"
+        ? effective_driver_assertion(expected, polarity)
+        : Object.freeze { assertion: undefined, polarity }
+      assertion: DriverAssertion | undefined .= effective.assertion
+      assert_polarity := effective.polarity
+      criterion_actual: string | number | boolean | null | undefined .= undefined
       try
         if expected.expectation_kind is "raw"
           primary_visitor := plan.visitors.find (visitor) => visitor.page.id is plan.primary.id
@@ -1083,7 +1117,9 @@ export settle_browser_run := async (
               undefined, false, compared
             )
           step: BrowserStepRecord := { id, kind: "raw", role: "expectation", text: expected.description,
-            status: "passed", source, target, group_path: prepared.group_paths[index], intent }
+            status: "passed", source, target, timeout: expected.timeout,
+            group_path: prepared.group_paths[index], intent,
+            attachments: Object.freeze([...registered_attachments]) }
           return { step, registered_attachments }
         if expected.expectation_kind is "computed"
           available_resources := new Set expected.resources.map (ref) => ref.id
@@ -1139,7 +1175,9 @@ export settle_browser_run := async (
               undefined, false, compared
             )
           step: BrowserStepRecord := { id, kind: "expectation", role: "expectation", text: expected.description,
-            status: "passed", source, target, group_path: prepared.group_paths[index], intent }
+            status: "passed", source, target, timeout: expected.timeout,
+            group_path: prepared.group_paths[index], intent,
+            attachments: Object.freeze([...registered_attachments]) }
           return { step, registered_attachments }
         observation := expected.observation
         throw prepared.unbound.get(observation) if prepared.unbound.has observation
@@ -1165,20 +1203,33 @@ export settle_browser_run := async (
                 assertion, subject, assert_polarity,
                 time_left(expectation_deadline, expected.description))),
               expectation_deadline, expected.description)
+            unless Object.hasOwn result, "actual"
+              throw new BrowserExecutorDiagnostic "browser-assertion-protocol",
+                `browser assertion ${assertion.kind} did not return its actual operand`
+            criterion_actual = project_browser_criterion_actual assertion, result.actual
+            base_url := (prepared.configuration as { readonly base_url?: unknown }).base_url
+            reinspected := driver_assertion_matches assertion, criterion_actual, assert_polarity,
+              typeof base_url is "string" ? base_url : undefined
             # What the backend said comes first. A delegated assertion waits out the budget it
             # was given, so the clock is spent exactly when it answers; reading the clock first
             # would replace "expected face 3, received face 2" with "ran out of time", which is
             # the one sentence that tells a reader nothing.
-            unless result.pass
-              compared := "actual" in result
-                ? { actual: result.actual, expected: assertion_expected_value(assertion) }
+            unless result.pass and reinspected
+              report_criterion := (intent as any).criterion
+              compared := {
+                actual: criterion_actual
+                expected: report_criterion?.expected ?? assertion_expected_value(assertion)
+              }
+              mismatch := result.pass and not reinspected
+                ? `browser backend pass contradicted its ${assertion.kind} operands`
                 : undefined
               throw new BrowserExecutorDiagnostic "browser-expectation-failed",
-                result.detail ?? `browser assertion did not satisfy ${expected.description}`,
+                mismatch ?? result.detail ?? `browser assertion did not satisfy ${expected.description}`,
                 undefined, false, compared
             time_left(expectation_deadline, expected.description)
           else
-            await poll_state prepared, expected, polarity, expectation_deadline
+            polled := await poll_state prepared, expected, polarity, expectation_deadline
+            criterion_actual = project_browser_criterion_actual(assertion, polled) if assertion
         else if observation.temporal is "event"
           observer := prepared.observers.get observation
           throw new BrowserExecutorDiagnostic("browser-observer-missing",
@@ -1234,7 +1285,9 @@ export settle_browser_run := async (
             throw new BrowserExecutorDiagnostic "browser-expectation-failed",
               `observed stream did not satisfy ${expected.description}`
         step: BrowserStepRecord := { id, kind: "expectation", role: "expectation", text: expected.description,
-          status: "passed", source, target, group_path: prepared.group_paths[index], intent, observed }
+          status: "passed", source, target, timeout: expected.timeout,
+          group_path: prepared.group_paths[index], intent, observed,
+          ...(criterion_actual is undefined ? {} : { actual: criterion_actual }) }
         return { step, registered_attachments }
       catch error
         detail := plain_text error
@@ -1244,7 +1297,9 @@ export settle_browser_run := async (
         comparison := compared ? project_browser_comparison(compared.actual, compared.expected) : undefined
         step: BrowserStepRecord := { id, kind, role: "expectation", text: expected.description,
           status: "failed", source, target, detail, failure_reason,
-          group_path: prepared.group_paths[index], intent, observed, comparison }
+          timeout: expected.timeout, group_path: prepared.group_paths[index], intent, observed, comparison,
+          ...(criterion_actual is undefined ? {} : { actual: criterion_actual })
+          attachments: Object.freeze([...registered_attachments]) }
         failure: BrowserExpectationFailure := {
           expectation: expected, error, step, group_path: prepared.group_paths[index]
         }
@@ -1255,6 +1310,9 @@ export settle_browser_run := async (
     for outcome of outcomes
       steps.push outcome.step
       failures.push outcome.failure if outcome.failure
+      for attachment of outcome.registered_attachments
+        unless prepared.artifacts.consume attachment
+          throw new Error "browser expectation returned an attachment without a sink-issued receipt"
       (prepared.attachments as BrowserAttachment[]).push ...outcome.registered_attachments
     return
   prepared.settled failures.length ? "failed" : "passed"
@@ -1300,7 +1358,6 @@ gave_up := (error: unknown, depth = 0): boolean =>
   return false if depth > 4 or not error or (typeof error is not "object")
   ownership := (error as { ownership?: OwnedAwaitResult<unknown>["ownership"] }).ownership
   return true if ownership?.kind is "underlying_work_pending"
-  return true if (error as { abandoned?: unknown }).abandoned is true
   nested := (error as { cleanup_failures?: unknown }).cleanup_failures
   if Array.isArray nested
     for entry of nested
@@ -1349,30 +1406,35 @@ export execute_browser_matcher := async (
       for member of expected.expectations
         collect member, group_parent, next_path, id
       return
-    collect executable, attempt.deadline, []
-    if expectations.some((expected) => expected.expectation_kind is "raw") and
-        not is_playwright_driver driver
-      throw new BrowserExecutorDiagnostic "browser-playwright-driver-required",
-        "raw_playwright_expectation requires the package Playwright driver"
-    if executable.family is "all-of" and polarity is "complement"
-      throw new BrowserExecutorDiagnostic "browser-negation-refused",
-        "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
     try
-      prepared: PreparedRun .= undefined as unknown as PreparedRun
-      try
-        prepared = await prepare_browser_run subject, expectations, driver, attempt, configuration,
-          attempt.deadline, expectation_parents, expectation_group_paths, polarity
-      catch error
-        # Planning has no effects. During allocation every external operation is ownership-managed,
-        # so cleanup can turn this claim into quiescence only after all recovery has settled.
-        attempt.confirm_quiescent() if is_owned_allocation_timeout error
-        throw error
+      collect executable, attempt.deadline, []
+      if expectations.some((expected) => expected.expectation_kind is "raw") and
+          not is_playwright_driver driver
+        throw new BrowserExecutorDiagnostic "browser-playwright-driver-required",
+          "raw_playwright_expectation requires the package Playwright driver"
+      if executable.family is "all-of" and polarity is "complement"
+        throw new BrowserExecutorDiagnostic "browser-negation-refused",
+          "should_not all_of is ambiguous; write separate positive expectations for the intended complements"
+      prepared := await prepare_browser_run subject, expectations, driver, attempt, configuration,
+        attempt.deadline, expectation_parents, expectation_group_paths, polarity
       settled := await settle_browser_run prepared, expectations, polarity, attempt.deadline
       if left_running prepared, settled
         attempt.report_left_running()
       else
         attempt.confirm_quiescent()
       settled
+    catch error
+      # Every exit says which of the three facts it knows. A managed allocation timeout has a
+      # registered recovery which attempt cleanup observes before accepting the claim. A lost
+      # owned-call race names live work. All other failures either preceded external work or
+      # arrived only after every started operation answered and was registered for cleanup.
+      if error instanceof BrowserAttemptStageError and error.managed_allocation
+        attempt.confirm_quiescent()
+      else if attempt.left_running or gave_up error
+        attempt.report_left_running()
+      else
+        attempt.confirm_quiescent()
+      throw error
     finally
       for group_deadline of group_deadlines
         close_bounded_deadline group_deadline

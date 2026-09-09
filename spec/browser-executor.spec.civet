@@ -183,9 +183,11 @@ describe "browser run coordinator", ->
       active_schedules.0.callback()
       release_start!()
       completion := await pending
+      safety := await completion.seal_safety "failed"
+      retry := execution.run.decision.retry
       await execution.run.close()
       {
-        completion
+        completion, safety, retry
         schedules: active_schedules.length
         deadline_reason: execution.deadline.signal.reason?.code
         settled: execution.settled_cleanly
@@ -197,6 +199,8 @@ describe "browser run coordinator", ->
       result.deadline_reason should eq "execution-deadline-reached"
       result.completion.outcome.reason.code should eq "allocation-timeout"
       result.completion.quiescent should eq true
+      result.safety.poisoned should eq false
+      result.retry should eq true
       result.settled should eq true
       result.left should eq false
 
@@ -216,8 +220,9 @@ describe "browser run coordinator", ->
           execute_browser_matcher(
             (-> scenario [visitor], visitor.page, []), expected, driver, attempt
           )
+      safety := await completion.seal_safety "failed"
       await execution.run.close()
-      { completion, settled: execution.settled_cleanly, left: execution.left_work_behind }
+      { completion, safety, settled: execution.settled_cleanly, left: execution.left_work_behind }
 
     it := subject async ->
       managed := await run create_fake_browser_driver {
@@ -231,15 +236,60 @@ describe "browser run coordinator", ->
 
     it "claims a retry boundary after a managed allocation is recovered", ({ managed: result }: any) ->
       result.completion.outcome.reason.code should eq "allocation-timeout"
+      result.completion.outcome.reason.managed_allocation should eq true
       result.completion.quiescent should eq true
       result.settled should eq true
       result.left should eq false
 
-    it "does not trust a backend error that only looks like the managed timeout", ({ untrusted: result }: any) ->
+    # fb218fa marked allocator-issued timeouts so that a backend look-alike could not claim the
+    # managed recovery with them. It predates Phase C's rule that an attempt must end by saying
+    # what it left running, so the look-alike now answers from our own accounting instead of from
+    # the error's word: everything started has answered. The classification stays denied.
+    it "does not treat a backend error as managed, but closes its answered allocation", ({ untrusted: result }: any) ->
       result.completion.outcome.reason.code should eq "allocation-timeout"
-      result.completion.quiescent should eq false
-      result.settled should eq false
+      result.completion.outcome.reason.managed_allocation should eq false
+      result.completion.quiescent should eq true
+      result.safety.poisoned should eq false
+      result.settled should eq true
       result.left should eq false
+
+  context "body failures before and during browser work", ->
+    finish := async (scenario_thunk: any, expected: any, driver: any, ordinal: number) ->
+      execution := create_case_execution 1_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal, retry: 0 }, (attempt) ->
+          execute_browser_matcher scenario_thunk, expected, driver, attempt
+      safety := await completion.seal_safety "failed"
+      await execution.run.close()
+      { completion, safety }
+
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      expected := expectation(
+        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      plan := await finish(
+        (-> throw new Error "plan rejected the scenario"), expected,
+        create_fake_browser_driver(), 120
+      )
+      bad_source := {}
+      Object.defineProperty bad_source, "line", get: -> throw new Error "settle failed before judging"
+      settle_expected := { ...expected, source: bad_source } as any
+      settle_driver := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
+      settle := await finish(
+        (-> scenario [visitor], visitor.page, []), settle_expected,
+        settle_driver, 121
+      )
+      { plan, settle }
+
+    it "preserves both errors after explicitly closing with no work left", (out: any) ->
+      out.plan.completion.outcome.reason.message should eq "plan rejected the scenario"
+      out.settle.completion.outcome.reason.message should eq "settle failed before judging"
+      for result of [out.plan, out.settle]
+        result.completion.quiescent should eq true
+        result.safety.poisoned should eq false
 
   context "the Allocate stage's case budget", ->
     it := subject async ->
@@ -1163,7 +1213,7 @@ describe "browser executor", ->
       expected := expectation visible, predicate<boolean>("visible", -> true),
         driver_assertion: { kind: "visible" }
       fake := create_fake_browser_driver {
-        assertions: { visible: [{ pass: true, actual: "visible" }] }
+        assertions: { visible: [{ pass: true, actual: true }] }
       }
       execution := create_case_execution 1_000
       completion := await run_with_execution execution, ->
@@ -1193,7 +1243,7 @@ describe "browser executor", ->
           driver_assertion: { kind: "visible" }
           negation: { kind: "complement", driver_assertion: { kind: "hidden" } }
         fake := create_fake_browser_driver {
-          assertions: { hidden: [{ pass: true, actual: "hidden" }] }
+          assertions: { hidden: [{ pass: true, actual: false }] }
         }
         execution := create_case_execution 1_000
         completion := await run_with_execution execution, ->

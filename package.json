@@ -86,7 +86,7 @@
     "predemo:failure": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
     "prepack": "node --disable-warning=ExperimentalWarning scripts/build.mjs",
     "prepublishOnly": "npm run typecheck && npm test && npm run build:check && npm run test:packed",
-    "pretest": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
+    "pretest": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime && node scripts/browser-phase-c-contract-manifest.mjs",
     "pretest:failed": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
     "pretest:watch": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
     "test": "node bin/civetan.mjs spec",

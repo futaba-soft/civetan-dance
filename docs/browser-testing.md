@@ -602,6 +602,14 @@ attempt in expectation source order, before backend-collected attempt artifacts.
 inspect Playwright and return a verdict, but it cannot make an author-selected callback look like
 canonical evidence with civetan-owned provenance.
 
+An expected baseline must already be a regular file outside the artifact root and have one hard
+link. Produced destinations reject symbolic-link components when reserved and again before they
+are published. This portable path API is not a strong same-user sandbox: a process with permission
+to replace a reserved destination's parent can redirect a backend that writes to the completed
+path. Publication is then rejected, but civetan does not claim to find or remove bytes written
+outside the root. Removing that boundary requires a dirfd/openat-style native helper or a backend
+contract that returns bytes or a sink-owned handle instead of accepting a completed path.
+
 Generated readable baseline components and complete artifact path components, including generated
 trace filenames, follow the same secrecy rule as generated URL descriptions: URL username and
 password are removed, while query text is retained. Both the readable artifact component and its

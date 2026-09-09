@@ -1,20 +1,146 @@
-import { context, describe, subject, should, eq, throw_error } from "#civetan"
+import { context, describe, subject, should, should_not, eq, throw_error } from "#civetan"
 import {
   bound_browser_text, sample_browser_event_evidence,
   validate_browser_report_envelope_v1,
 } from "../dist/browser-report-contract.js"
 import { project_browser_event_evidence } from "../dist/browser-driver.js"
-import { describe_browser_intent } from "../dist/browser-report-projection.js"
+import {
+  browser_action_intent, describe_browser_intent, project_browser_report,
+} from "../dist/browser-report-projection.js"
+import {
+  atomic_action, handler_action, raw_action, resource_ref, runtime_mutation_action, target,
+  wait_action,
+} from "../dist/browser-ir.js"
 import { readFileSync } from "node:fs"
 
 describe "Phase C browser report evidence boundary", ->
+  context "for action operands already present in the IR", ->
+    it := subject ->
+      field := target { kind: "css", selector: "#source" }, description: "same prose"
+      destination := target { kind: "css", selector: "#destination" }, description: "same prose"
+      output := resource_ref<unknown, "download"> "download", "receipt"
+      click := atomic_action { kind: "click", target: field, mouse_button: "right" }
+      intents := [
+        browser_action_intent click
+        browser_action_intent atomic_action { kind: "fill", target: field, value: "written" }
+        browser_action_intent atomic_action { kind: "select", target: field, values: ["A", "B"] }
+        browser_action_intent atomic_action { kind: "press", target: field, key: "Enter" }
+        browser_action_intent atomic_action { kind: "upload", target: field, files: ["a.txt"] }
+        browser_action_intent atomic_action { kind: "drag", from: field, to: destination }
+        browser_action_intent wait_action 25
+        browser_action_intent handler_action "answer-dialog", click, answer: "yes"
+        browser_action_intent runtime_mutation_action {
+          kind: "permissions", permissions: ["clipboard-read"], origin: "https://example.test/path"
+        }
+        browser_action_intent runtime_mutation_action { kind: "connectivity", offline: true }
+        browser_action_intent runtime_mutation_action {
+          kind: "clock", operation: "advance", milliseconds: 50
+        }
+        browser_action_intent runtime_mutation_action {
+          kind: "route", pattern: { kind: "matching-glob", value: "**/api/**" }
+          outcome: { kind: "fulfill", options: { body: "private", headers: { x: "private" } } }
+        }
+        browser_action_intent raw_action "opaque output", (-> return), outputs: [output]
+      ] as any[]
+      loaded := JSON.parse readFileSync(
+        new URL(".fixtures/browser-phase-a/report-browser-v1.full.golden.json", import.meta.url), "utf8"
+      )
+      fixture := loaded.examples[0].browser
+      validated := intents.map (intent, index) ->
+        report := structuredClone fixture
+        report.result.steps = [{
+          id: `action-${index}`, kind: "action", phase: "run", status: "passed",
+          label: `action ${index}`, description: describe_browser_intent(intent),
+          source: { file: "spec/action.spec.civet", line: index + 1, text: `action ${index}` },
+          intent
+        }]
+        report.result.attachments = []
+        report.result.collectors = []
+        validate_browser_report_envelope_v1 report
+      {
+        intents, validated,
+        field: (intents[0] as any).subject, destination: (intents[5] as any).details.destination
+      }
+
+    it "retains closed operands, omission markers, opaque outputs, and target identity", (out: any) ->
+      out.intents.map((intent: any) -> intent.details?.kind) should eq [
+        "click", "fill", "select", "press", "upload", "drag", "wait", "dialog",
+        "permissions", "connectivity", "clock", undefined, undefined
+      ]
+      out.intents[0].details.mouse_button should eq "right"
+      out.intents[1].details.value should eq "written"
+      out.intents[2].details.values should eq ["A", "B"]
+      out.intents[5].details.destination.target_id should_not eq out.field.target_id
+      out.intents[7].details should eq {
+        kind: "dialog", response: "answer", answer: "yes",
+        trigger: out.intents[7].details.trigger
+      }
+      out.intents[8].details.origin should eq "https://example.test"
+      out.intents[11].outcome should eq { kind: "fulfill", body: "omitted", headers: "omitted" }
+      out.intents[12].opaque should eq true
+      out.intents[12].outputs should eq [{ kind: "resource", resource_kind: "download", label: "receipt" }]
+      out.validated.length should eq out.intents.length
+
+  context "when evidence is linked across the production writer", ->
+    it := subject ->
+      collected: any := { kind: "trace", path: ".civetan/artifacts/trace.zip" }
+      measured: any := {
+        kind: "screenshot", role: "actual", path: ".civetan/artifacts/actual.png"
+      }
+      action := raw_action "measure screenshot", (-> return)
+      report := project_browser_report {
+        attempt_identity: {
+          ordinal: 0, retry: 0
+          logical_case: "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU"
+          execution_attempt: "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
+        } as any
+        safety: {
+          provisional_verdict: "passed", final_verdict: "passed", poisoned: false,
+          quiescent: true, run: { kind: "healthy" }, cleanup_results: []
+        } as any
+        driver: { name: "fake" } as any
+        configuration: {} as any
+        steps: [{
+          id: "action-1", kind: "raw", role: "action", text: "measure screenshot",
+          status: "passed", source: action.source, intent: browser_action_intent(action),
+          attachments: [measured]
+        }]
+        attachments: [collected, measured]
+        collectors: [{
+          collector: "trace", collector_id: "trace-primary", owner: "Alice",
+          policy: "on-failure", outcome: "saved", attachment: collected
+        }]
+      } as any
+      report.result
+
+    it "keeps producing-step indices and collector authority on the same attachment table", (result: any) ->
+      result.steps[0].attachments should eq [1]
+      result.collectors[0] should eq {
+        collector: "trace", collector_id: "trace-primary", owner: "Alice",
+        policy: "on-failure", outcome: "saved", attachment: 0
+      }
+
   context "for bounded text", ->
     it := subject ->
       short := bound_browser_text "Error"
       exact := bound_browser_text "a".repeat 4096
       # 4094 ASCII bytes plus a three-byte scalar cannot fit as a whole.
       unicode := bound_browser_text "a".repeat(4094) + "€" + "tail"
-      { short, exact, unicode }
+      bom_exact := bound_browser_text "\ufeff" + "a".repeat(4093)
+      bom_truncated := bound_browser_text "\ufeff" + "a".repeat(4094)
+      middle_bom := bound_browser_text "left\ufeffright"
+      cuts := ["z", "¢", "€", "😀"].map (scalar) ->
+        bytes := Buffer.byteLength scalar, "utf8"
+        exact_scalar := bound_browser_text "a".repeat(4096 - bytes) + scalar
+        cut_scalar := bound_browser_text "a".repeat(4095) + scalar + "tail"
+        {
+          bytes
+          exact_preserved: exact_scalar.text.endsWith(scalar) and not exact_scalar.truncated
+          cut_bytes: Buffer.byteLength(cut_scalar.text, "utf8")
+          cut_kept_scalar: cut_scalar.text.endsWith scalar
+          cut_truncated: cut_scalar.truncated
+        }
+      { short, exact, unicode, bom_exact, bom_truncated, middle_bom, cuts }
 
     it "always publishes bounded-text markers and truncates at a Unicode scalar", (out) ->
       out.short should eq { text: "Error", truncated: false, original_utf8_bytes: 5 }
@@ -24,6 +150,21 @@ describe "Phase C browser report evidence boundary", ->
       out.unicode should eq {
         text: "a".repeat(4094), truncated: true, original_utf8_bytes: 4101
       }
+      out.bom_exact should eq {
+        text: "\ufeff" + "a".repeat(4093), truncated: false, original_utf8_bytes: 4096
+      }
+      out.bom_truncated should eq {
+        text: "\ufeff" + "a".repeat(4093), truncated: true, original_utf8_bytes: 4097
+      }
+      out.middle_bom should eq {
+        text: "left\ufeffright", truncated: false, original_utf8_bytes: 12
+      }
+      out.cuts should eq [
+        { bytes: 1, exact_preserved: true, cut_bytes: 4096, cut_kept_scalar: true, cut_truncated: true }
+        { bytes: 2, exact_preserved: true, cut_bytes: 4095, cut_kept_scalar: false, cut_truncated: true }
+        { bytes: 3, exact_preserved: true, cut_bytes: 4095, cut_kept_scalar: false, cut_truncated: true }
+        { bytes: 4, exact_preserved: true, cut_bytes: 4095, cut_kept_scalar: false, cut_truncated: true }
+      ]
 
   context "for event samples", ->
     it := subject ->
@@ -63,12 +204,16 @@ describe "Phase C browser report evidence boundary", ->
             execution_attempt: "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
           }
           verdict: "failed"
-          lifecycle: { provisional_verdict: "failed", poisoned: false }
+          lifecycle: {
+            provisional_verdict: "failed", poisoned: false, quiescent: true, cleanup: []
+          }
           driver: { name: "playwright", browser: "chromium" }
           configuration: { identity: "cfg", effective: { browser: "chromium" } }
           steps: [{
             id: "expectation-1", kind: "expectation", phase: "settle", status: "failed"
-            description: "never request /api?token=abc: failed; 21 matched; showing first 20"
+            label: "never request /api?token=abc"
+            description: "positive none request in scenario window"
+            source: { file: "spec/example.spec.civet", line: 1, text: "never request" }
             intent: {
               kind: "observation", scope: { kind: "scenario-primary" }, window: { kind: "scenario" }
               quantifier: "none"
@@ -122,6 +267,7 @@ describe "Phase C browser report evidence boundary", ->
       never.result.steps[0].phase = "settle"
       never.result.steps[0].status = "failed"
       never.result.steps[0].intent.quantifier = "none"
+      never.result.steps[0].description = describe_browser_intent never.result.steps[0].intent
       never.result.steps[0].observed = sample_browser_event_evidence Array.from(
         { length: 21 }, (_, index) -> ({
           kind: "request", method: "POST", url: `https://example.test/orders?row=${index}`
@@ -131,10 +277,12 @@ describe "Phase C browser report evidence boundary", ->
       cleanup_only.result.lifecycle.provisional_verdict = "passed"
       artifact_failure := structuredClone primary
       artifact_failure.result.collectors = [{
-        collector: "screenshot", outcome: "failed", message: "capture failed"
+        collector: "screenshot", collector_id: "screenshot-primary", owner: "page",
+        policy: "on-failure", outcome: "failed", message: "capture failed"
       }]
       poisoned := structuredClone cleanup_only
       poisoned.result.lifecycle.poisoned = true
+      poisoned.result.lifecycle.quiescent = false
       reports := [passed, primary, multiple, negated, never, cleanup_only, artifact_failure, poisoned]
       {
         validated: reports.map validate_browser_report_envelope_v1

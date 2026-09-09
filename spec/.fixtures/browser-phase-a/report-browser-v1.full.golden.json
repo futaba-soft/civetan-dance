@@ -12,7 +12,7 @@
             "execution_attempt": "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
           },
           "verdict": "passed",
-          "lifecycle": { "provisional_verdict": "passed", "poisoned": false },
+          "lifecycle": { "provisional_verdict": "passed", "poisoned": false, "quiescent": true, "cleanup": [] },
           "driver": { "name": "playwright", "browser": "chromium" },
           "configuration": {
             "identity": "cfg1_checkout_chromium",
@@ -24,7 +24,9 @@
               "kind": "action",
               "phase": "run",
               "status": "passed",
+              "label": "capture checkout response",
               "description": "capture response while click",
+              "source": { "file": "spec/checkout.spec.civet", "line": 20, "text": "capture response while click" },
               "intent": {
                 "kind": "action",
                 "action": "capture",
@@ -38,7 +40,7 @@
                     "url": { "kind": "exact", "value": "https://example.test/orders" }
                   }
                 },
-                "trigger": "click"
+                "trigger": { "command": "click" }
               }
             },
             {
@@ -46,7 +48,9 @@
               "kind": "observation",
               "phase": "prepare",
               "status": "passed",
-              "description": "observe all matching requests during the scenario",
+              "label": "observe checkout requests",
+              "description": "positive all request in scenario window",
+              "source": { "file": "spec/checkout.spec.civet", "line": 24, "text": "observe checkout requests" },
               "intent": {
                 "kind": "observation",
                 "scope": { "kind": "scenario-primary" },
@@ -72,7 +76,9 @@
               "kind": "expectation",
               "phase": "settle",
               "status": "passed",
-              "description": "compare screenshot of the scenario page with receipt masked",
+              "label": "match checkout screenshot",
+              "description": "positive screenshot expectation",
+              "source": { "file": "spec/checkout.spec.civet", "line": 30, "text": "match checkout screenshot" },
               "intent": {
                 "kind": "expectation",
                 "expectation": "screenshot",
@@ -88,7 +94,9 @@
               "kind": "action",
               "phase": "run",
               "status": "passed",
-              "description": "route /\\/api\\/orders/i and continue with POST",
+              "label": "route orders",
+              "description": "route regex and continue",
+              "source": { "file": "spec/checkout.spec.civet", "line": 35, "text": "route orders" },
               "intent": {
                 "kind": "action",
                 "action": "route",
@@ -107,10 +115,10 @@
             }
           ],
           "collectors": [
-            { "collector": "screenshot", "outcome": "saved", "attachment": 0 },
-            { "collector": "trace", "outcome": "disabled" },
-            { "collector": "video", "outcome": "absent", "reason": "no video was produced" },
-            { "collector": "download", "outcome": "failed", "message": "download was unavailable" }
+            { "collector": "screenshot", "collector_id": "screenshot-primary", "owner": "page", "policy": "on-failure", "outcome": "saved", "attachment": 0 },
+            { "collector": "trace", "collector_id": "trace-policy", "owner": "attempt", "policy": "off", "outcome": "disabled" },
+            { "collector": "video", "collector_id": "video-primary", "owner": "page", "policy": "enabled", "outcome": "absent", "reason": "no video was produced" },
+            { "collector": "download", "collector_id": "download-primary", "owner": "page", "policy": "enabled", "outcome": "failed", "message": "download was unavailable" }
           ]
         }
       }
@@ -125,7 +133,7 @@
             "execution_attempt": "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_eIYttNpTPT6mHo7KBrUN1QEde7oWTqT_7tG-KUCbRS0"
           },
           "verdict": "failed",
-          "lifecycle": { "provisional_verdict": "failed", "poisoned": false },
+          "lifecycle": { "provisional_verdict": "failed", "poisoned": false, "quiescent": true, "cleanup": [] },
           "driver": { "name": "playwright", "browser": "firefox" },
           "configuration": {
             "identity": "cfg1_checkout_firefox",
@@ -137,7 +145,9 @@
               "kind": "expectation",
               "phase": "settle",
               "status": "failed",
+              "label": "checkout response",
               "description": "run a raw Playwright expectation",
+              "source": { "file": "spec/checkout.spec.civet", "line": 44, "text": "checkout response" },
               "group_path": [
                 {
                   "id": "group-1",
@@ -178,7 +188,7 @@
           ],
           "attachments": [],
           "collectors": [
-            { "collector": "trace", "outcome": "timed-out", "message": "trace stop exceeded its budget" }
+            { "collector": "trace", "collector_id": "trace-1", "owner": "Alice", "policy": "on-failure", "outcome": "timed-out", "message": "trace stop exceeded its budget" }
           ]
         }
       }

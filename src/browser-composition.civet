@@ -2,13 +2,15 @@ import type { AttemptIdentity, CaseExecution, CleanupFailure } from "./execution
 import type { ActionMatchContext, Awaitable, MatchResult } from "./matcher.civet"
 import type { BrowserReportEnvelopeV1 } from "./browser-report-contract.civet"
 import {
-  execute_browser_matcher, type BrowserExpectationMatcher, type BrowserSettleResult,
+  BrowserAttemptStageError, execute_browser_matcher,
+  type BrowserExpectationMatcher, type BrowserSettleResult,
   type ScenarioThunk,
 } from "./browser-executor.civet"
 import {
-  DEFAULT_BROWSER_RUN_CONFIGURATION, finalize_browser_attempt_state,
+  DEFAULT_BROWSER_RUN_CONFIGURATION,
   type BrowserDriver, type BrowserRunConfiguration,
 } from "./browser-driver.civet"
+import { start_owned_call } from "./execution.civet"
 import {
   browser_registration, register_browser_driver as register_driver,
   type BrowserDriverRegistrationHandle,
@@ -80,20 +82,12 @@ export match_registered_browser_expectation := async (
       )
     if completion.outcome.status is "fulfilled"
       value := completion.outcome.value
+      final_state := await completion.seal_safety value.pass ? "passed" : "failed",
+        (final_verdict) => value.finalize_artifacts final_verdict
       cleanup_failures := [...completion.cleanup_failures]
-      final_state := finalize_browser_attempt_state(
-        value.pass ? "passed" : "failed", completion.cleanup_results)
-      final_verdict .= final_state.final_verdict
-      try
-        await value.finalize_artifacts final_verdict
-      catch error
-        cleanup_failures.push { label: "finalize browser artifacts", error }
-        final_verdict = "failed"
       browser := project_browser_report {
         attempt_identity: attempt_identity!
-        provisional_verdict: value.pass ? "passed" : "failed"
-        final_verdict
-        poisoned: final_state.poisoned
+        safety: final_state
         driver: registration.driver
         configuration: registration.configuration
         steps: value.steps
@@ -102,5 +96,20 @@ export match_registered_browser_expectation := async (
       }
       result := project_browser_failure value, browser
       return with_cleanup_failures result, cleanup_failures
-    result: MatchResult := { pass: false, detail: describe_error completion.outcome.reason }
+    reason := completion.outcome.reason
+    final_state := await completion.seal_safety "failed"
+    browser := project_browser_report {
+      attempt_identity: attempt_identity!
+      safety: final_state
+      driver: registration.driver
+      configuration: registration.configuration
+      steps: []
+      attachments: []
+      collectors: []
+      attempt_failure: {
+        stage: reason instanceof BrowserAttemptStageError ? reason.stage : "attempt"
+        message: describe_error reason
+      }
+    }
+    result: MatchResult := { pass: false, detail: describe_error(reason), browser }
     with_cleanup_failures result, completion.cleanup_failures

@@ -1,6 +1,9 @@
-import { after, before, context, describe, include, subject, should, eq, MATCH_WITH_CONTEXT } from "#civetan"
 import {
-  expectation, predicate, raw_action, scenario, state_observation, visitor_plan,
+  after, before, context, describe, include, subject, should, should_not, eq, MATCH_WITH_CONTEXT,
+} from "#civetan"
+import {
+  expectation, predicate, raw_action, scenario, state_observation, target, text_pattern,
+  url_pattern, visitor_plan,
 } from "../dist/browser-ir.js"
 import { register_browser_driver as register_internal_browser_driver } from "../dist/browser-registry.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
@@ -18,6 +21,184 @@ case_execution := () =>
   create_case_execution 1_000, undefined, undefined, { retry: 0, logical_case, execution_attempt }
 
 describe "browser matcher composition root", ->
+  context "when an attempt poisons an otherwise clean run", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      expected := expectation(
+        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
+      poisoning := {
+        ...fake
+        start_run: async (...run_args: any[]) ->
+          backing := await (fake.start_run as any)(...run_args)
+          {
+            ...backing
+            start_attempt: async (...attempt_args: any[]) ->
+              attempt_args[2].report_left_running()
+              (backing.start_attempt as any)(...attempt_args)
+          }
+      }
+      registration := register_browser_driver poisoning as any
+      execution := case_execution()
+      result := await run_with_execution execution, ->
+        expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
+          polarity: "positive", execution
+        })
+      registration.cancel()
+      safety := execution.run.safety
+      await execution.run.close()
+      { result, safety }
+
+    it "projects the latched run poison into the lifecycle report", ({ result, safety }: any) ->
+      safety.kind should eq "poisoned"
+      result.browser.result.lifecycle.poisoned should eq true
+      result.browser.result.verdict should eq "failed"
+
+  context "when a backend claims a passed assertion with contradictory operands", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      rows := target { kind: "role", role: "row", name: text_pattern("cart item") }
+      expected := expectation(
+        state_observation<number>(rows, { kind: "count" }, "cart rows")
+        predicate<number>("equal 3", (value) -> value is 3)
+        driver_assertion: { kind: "count", expected: 3 }
+      )
+      fake := create_fake_browser_driver {
+        assertions: { count: [{ pass: true, actual: 2 }] }
+      }
+      registration := register_browser_driver fake
+      execution := case_execution()
+      result := await run_with_execution execution, ->
+        expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
+          polarity: "positive", execution
+        })
+      registration.cancel()
+      await execution.run.close()
+      result
+
+    it "rechecks passed actual against the canonical criterion and reports both", (result: any) ->
+      result.pass should eq false
+      step := result.browser.result.steps[0]
+      step.intent.criterion should eq {
+        kind: "count", expected: 3, polarity: "positive"
+      }
+      step.actual should eq 2
+
+  context "for executable pass, fail, complement, and URL criteria", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      rows := target { kind: "role", role: "row", name: text_pattern("cart item") }
+      count := (wanted: number) -> expectation(
+        state_observation<number>(rows, { kind: "count" }, "cart rows")
+        predicate<number>(`equal ${wanted}`, (value) -> value is wanted)
+        driver_assertion: { kind: "count", expected: wanted }
+      )
+      url := expectation(
+        state_observation<string>(visitor.page, { kind: "url" }, "checkout URL")
+        predicate<string>("checkout", -> true)
+        driver_assertion: {
+          kind: "url", expected: url_pattern("https://example.test/pay?token=abc#row-2")
+        }
+      )
+      fake := create_fake_browser_driver {
+        assertions: {
+          count: [
+            { pass: true, actual: 3 }
+            { pass: false, actual: 3, detail: "not four" }
+            { pass: true, actual: 3 }
+          ]
+          url: [{
+            pass: true
+            actual: "https://alice:pw@example.test/pay?token=abc#row-2"
+          }]
+        }
+      }
+      registration := register_browser_driver fake
+      execution := case_execution()
+      invoke := (matcher: any, polarity: "positive" | "complement") ->
+        run_with_execution execution, -> matcher[MATCH_WITH_CONTEXT](
+          (-> scenario [visitor], visitor.page, []), { polarity, execution })
+      results := [
+        await invoke count(3), "positive"
+        await invoke count(4), "positive"
+        await invoke count(4), "complement"
+        await invoke url, "positive"
+      ]
+      registration.cancel()
+      await execution.run.close()
+      results
+
+    it "makes producer verdicts re-computable and strips URL userinfo only", (results: any[]) ->
+      results.map((result) -> result.pass) should eq [true, false, true, true]
+      steps := results.map((result) -> result.browser.result.steps[0])
+      steps.map((step) -> [step.intent.criterion.expected, step.intent.criterion.polarity,
+        step.actual]) should eq [
+        [3, "positive", 3]
+        [4, "positive", 3]
+        [4, "complement", 3]
+        [{ kind: "exact", value: "https://example.test/pay?token=abc#row-2" },
+          "positive", "https://example.test/pay?token=abc#row-2"]
+      ]
+      JSON.stringify(steps) should_not include "alice:pw"
+
+  context "for measured action metadata", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      action := raw_action "author action label", (async -> return), timeout_ms: 200
+      expected := expectation(
+        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
+      registration := register_browser_driver fake
+      execution := case_execution()
+      result := await run_with_execution execution, ->
+        expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, [action]), {
+          polarity: "positive", execution
+        })
+      registration.cancel()
+      await execution.run.close()
+      (result.browser as any).result.steps[0]
+
+    it "keeps author source/label, leaf timeout, and measured action duration", (step: any) ->
+      step.label should eq "author action label"
+      step.source.file should include "browser-composition.spec.civet"
+      step.timeout_ms should eq 200
+      (typeof step.duration_ms is "number" and step.duration_ms >= 0) should eq true
+
+  context "when allocation rejects before a settle result exists", ->
+    it := subject async ->
+      visitor := visitor_plan "Alice"
+      expected := expectation(
+        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      fake := create_fake_browser_driver {
+        assertions: { visible: [{ pass: true }] }
+        fail_start_attempt: { attempt: 0, after: "context", error: new Error("context allocation failed") }
+      }
+      registration := register_browser_driver fake
+      execution := case_execution()
+      result := await run_with_execution execution, ->
+        expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
+          polarity: "positive", execution
+        })
+      registration.cancel()
+      await execution.run.close()
+      result
+
+    it "still emits a schema-1 failed attempt with its structured stage", (result: any) ->
+      result.pass should eq false
+      result.browser.browser_schema should eq 1
+      result.browser.result.attempt_failure.stage should eq "allocate"
+      result.browser.result.attempt_failure.message.text should include "context allocation failed"
+      result.browser.result.steps should eq []
+
   context "without a registered driver", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
@@ -98,9 +279,11 @@ describe "browser matcher composition root", ->
       result.detail should include "cleanup failed"
       result.cleanup_failures.length should eq 1
       result.browser.result.verdict should eq "failed"
-      result.browser.result.lifecycle should eq {
-        provisional_verdict: "passed", poisoned: false
-      }
+      result.browser.result.lifecycle.provisional_verdict should eq "passed"
+      result.browser.result.lifecycle.poisoned should eq false
+      result.browser.result.lifecycle.quiescent should eq true
+      result.browser.result.lifecycle.cleanup.some((entry: any) ->
+        entry.completion is "failed") should eq true
 
   context "two contextual browser matches", ->
     it := subject async ->

@@ -33,7 +33,8 @@ import {
   identify_browser_resource, resource_read_key,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type AttemptArtifacts,
   type BrowserArtifactSink,
-  type BrowserAttachment, type BrowserAttemptDriver, type BrowserCollectorOutcome, type BrowserDriver,
+  type BrowserAttachment, type BrowserArtifactReceipt, type BrowserAttemptDriver,
+  type BrowserCollectorOutcome, type BrowserDriver,
   type BrowserScreenshotOptions,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
   type DriverAssertionResult, type RawBrowserRuntime, type RawRuntimeOptions,
@@ -343,6 +344,22 @@ assert_with := async (
   check := positive ? expect(locator) : expect(locator).not
   await check.toMatchAriaSnapshot assertion.expected, wait
 
+measure_assertion_actual := async (
+  assertion: DriverAssertion, subject: Locator | Page
+): Promise<string | number | boolean | null> =>
+  locator := subject as Locator
+  page := subject as Page
+  return await own_native_call(=> locator.isVisible()) if
+    assertion.kind is "visible" or assertion.kind is "hidden"
+  return await own_native_call(=> locator.textContent()) if assertion.kind is "text"
+  return await own_native_call(=> locator.inputValue()) if assertion.kind is "value"
+  return await own_native_call(=> locator.count()) if assertion.kind is "count"
+  return page.url() if assertion.kind is "url"
+  return await own_native_call(=> page.title()) if assertion.kind is "title"
+  return await own_native_call(=> locator.isChecked()) if assertion.kind is "checked"
+  return await own_native_call(=> locator.isEnabled()) if assertion.kind is "enabled"
+  await own_native_call => locator.ariaSnapshot()
+
 # ═══ The driver ══════════════════════════════════════════════════════════
 
 create_unmarked_playwright_driver := (): BrowserDriver<PlaywrightConfiguration> =>
@@ -526,7 +543,7 @@ run_driver := (
         ), cleanup_error], "Playwright attempt allocation and cleanup failed"
       throw new BrowserDriverDiagnostic "browser-primary-page-missing",
         "the scenario's primary page belongs to no visitor in this attempt"
-    driver := attempt_driver session, expect, settings, attempt, registry, primary_page!, contexts,
+    driver := attempt_driver session, expect, settings, attempt, registry, primary_page!, primary.label, contexts,
       pages, context_bases, traced_contexts,
       artifacts ?? create_attempt_artifact_sink(settings.artifacts ?? DEFAULT_BROWSER_ARTIFACT_ROOT, attempt)
     attempt.defer (=> register_transferred_owner(=> driver.close())),
@@ -584,7 +601,8 @@ export create_playwright_run_driver := (
 
 attempt_driver := (
   browser: Browser, expect: Expect, settings: PlaywrightConfiguration, attempt: AttemptScope,
-  registry: ResourceRegistry, primary: Page, contexts: Map<symbol, BrowserContext>,
+  registry: ResourceRegistry, primary: Page, primary_owner: string,
+  contexts: Map<symbol, BrowserContext>,
   pages: Map<symbol, Page>, context_bases: Map<BrowserContext, string | undefined>,
   traced_contexts: { context: BrowserContext, visitor: string, active: boolean }[],
   artifact_sink: BrowserArtifactSink
@@ -756,13 +774,17 @@ attempt_driver := (
         base_for_page primary
       else undefined
       await assert_with expect, assertion, native, polarity, delegated_timeout(budget), assertion_base
-      { pass: true }
+      actual := await measure_assertion_actual assertion, native
+      { pass: true, actual }
     catch error
       # Playwright's own rendering names the locator, what was expected and what it found, and
       # the wait it gave up after. Only the first line of that says which assertion failed, so
       # keeping just that line throws away the answer to the reader's actual question.
       detail := plain_text(error).trim()
-      { pass: false, detail: detail or "the browser assertion failed" }
+      actual: string | number | boolean | null .= null
+      try actual = await measure_assertion_actual assertion, native
+      catch then undefined
+      { pass: false, actual, detail: detail or "the browser assertion failed" }
   read := async <T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T> =>
     open "read browser state"
     scope := observation.scope
@@ -1240,14 +1262,16 @@ attempt_driver := (
       return {
         attachments
         outcomes: [{
-          collector: "screenshot", outcome: "failed"
+          collector: "screenshot", collector_id: "screenshot-primary", owner: primary_owner,
+          policy: "on-failure", outcome: "failed"
           message: "browser attempt was already closed before artifact collection"
         }]
       }
     failed := reason is not "passed"
     preclose := await collect_browser_artifact_tasks [
       {
-        collector: "screenshot", enabled: true
+        collector: "screenshot", collector_id: "screenshot-primary", owner: primary_owner,
+        policy: "on-failure", enabled: true
         absent_reason: "not selected by the provisional artifact policy"
         collect: async (budget) ->
           return undefined unless failed
@@ -1260,7 +1284,8 @@ attempt_driver := (
           }
       }
       {
-        collector: "aria-snapshot"
+        collector: "aria-snapshot", collector_id: "aria-primary", owner: primary_owner,
+        policy: settings.aria_snapshot ?? "on-failure"
         enabled: (settings.aria_snapshot ?? "on-failure") is not "off"
         absent_reason: "not selected by the provisional artifact policy"
         collect: async (budget) ->
@@ -1277,14 +1302,17 @@ attempt_driver := (
     ], budget_for
     attachments.push ...preclose.attachments
     outcomes: BrowserCollectorOutcome[] := [...preclose.outcomes]
-    pending_traces: BrowserAttachment[] := []
+    pending_traces: BrowserArtifactReceipt[] := []
     trace_policy := settings.trace ?? "on-failure"
     if trace_policy is "off"
-      outcomes.push Object.freeze { collector: "trace", outcome: "disabled" as const }
+      outcomes.push Object.freeze {
+        collector: "trace", collector_id: "trace-policy", owner: "attempt",
+        policy: "off", outcome: "disabled" as const
+      }
     for [index, traced] of traced_contexts.entries()
       continue unless traced.active
       traced.active = false
-      reservation: BrowserAttachment | undefined .= undefined
+      reservation: BrowserArtifactReceipt | undefined .= undefined
       try
         budget := budget_for "trace"
         visitor := url_for_description(traced.visitor)
@@ -1301,14 +1329,18 @@ attempt_driver := (
           attachment := artifact_sink.publish reserved
           attachments.push attachment
           outcomes.push Object.freeze {
-            collector: "trace", outcome: "saved" as const, attachment
+            collector: "trace", collector_id: `trace-${index + 1}`, owner: traced.visitor,
+            policy: trace_policy, outcome: "saved" as const, attachment
           }
         else
           pending_traces.push reserved
       catch error
-        artifact_sink.abandon reservation if reservation and not artifact_sink.issued reservation
+        failed_reservation := reservation
+        if failed_reservation and not artifact_sink.issued failed_reservation
+          await start_owned_child_call => artifact_sink.discard failed_reservation
         outcomes.push Object.freeze {
-          collector: "trace"
+          collector: "trace", collector_id: `trace-${index + 1}`, owner: traced.visitor,
+          policy: trace_policy
           outcome: error instanceof BrowserArtifactCollectionTimeout
             ? "timed-out" as const
             : "failed" as const
@@ -1316,36 +1348,20 @@ attempt_driver := (
         }
     if trace_policy is not "off" and not traced_contexts.length
       outcomes.push Object.freeze {
-        collector: "trace", outcome: "absent" as const, reason: "no trace context was produced"
+        collector: "trace", collector_id: "trace-policy", owner: "attempt", policy: trace_policy,
+        outcome: "absent" as const, reason: "no trace context was produced"
       }
-    finalized .= false
-    finalize := async (verdict: "passed" | "failed"): Promise<void> =>
-      throw new Error "Playwright artifacts were already finalized" if finalized
-      finalized = true
-      retain := browser_trace_retention(trace_policy, verdict) is "retain"
-      for reservation of pending_traces
-        if retain
-          try
-            attachment := artifact_sink.publish reservation
-            attachments.push attachment
-            outcomes.push Object.freeze {
-              collector: "trace", outcome: "saved" as const, attachment
-            }
-          catch error
-            artifact_sink.abandon reservation unless artifact_sink.issued reservation
-            outcomes.push Object.freeze {
-              collector: "trace", outcome: "failed" as const
-              message: error instanceof Error ? error.message : String error
-            }
-        else
-          await rm reservation.path, force: true
-          artifact_sink.abandon reservation
-          outcomes.push Object.freeze {
-            collector: "trace", outcome: "absent" as const
-            reason: "discarded after the final passed verdict"
-          }
-      return
-    { attachments, outcomes, finalize }
+    retention := trace_policy is "on"
+      ? "always" as const
+      : trace_policy is "on-failure"
+        ? "on-failure" as const
+        : "never" as const
+    pending := pending_traces.map (reservation) => Object.freeze {
+      collector: "trace" as const, collector_id: `trace-pending-${reservation.path}`,
+      owner: "attempt", policy: trace_policy, reservation, retention
+      discarded_reason: "discarded after the final passed verdict"
+    }
+    { attachments, outcomes, pending: Object.freeze(pending) }
   close := (): Promise<void> =>
     closing ??= Promise.resolve().then =>
       return if closed

@@ -146,6 +146,10 @@ export type FakeIdentityScript<I extends object, V> =
   /** @deprecated Compatibility only. Prefer a ReadonlyMap keyed by the descriptor object. */
   | Readonly<Record<string, V>>
 
+export type FakeDriverAssertionResult = Omit<DriverAssertionResult, "actual"> & {
+  readonly actual?: unknown
+}
+
 export interface FakeBrowserScript
   readonly artifacts?: readonly BrowserAttachment[]
   readonly fail_start_run?: unknown
@@ -158,7 +162,7 @@ export interface FakeBrowserScript
     ReadonlyMap<Target | ScopeRecipe, number>
   /** `false` scripts a strict-one element that exists but is not an iframe. */
   readonly frame_elements?: Readonly<Record<string, boolean>> | ReadonlyMap<ScopeRecipe, boolean>
-  readonly assertions?: FakeIdentityScript<DriverAssertion, readonly DriverAssertionResult[]>
+  readonly assertions?: FakeIdentityScript<DriverAssertion, readonly FakeDriverAssertionResult[]>
   /**
    * Answer only once the budget is spent, the way a delegated assertion does.
    *
@@ -293,6 +297,30 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
     if assertion.kind is "count" or assertion.kind is "checked" or assertion.kind is "enabled"
       return `${assertion.kind} ${String assertion.expected}`
     `aria-snapshot ${JSON.stringify assertion.expected}`
+  fake_assertion_actual := (assertion: DriverAssertion, matched: boolean): unknown =>
+    if assertion.kind is "visible" then return matched
+    if assertion.kind is "hidden" then return not matched
+    if assertion.kind is "count"
+      return matched ? assertion.expected : assertion.expected + 1
+    if assertion.kind is "checked" or assertion.kind is "enabled"
+      return matched ? assertion.expected : not assertion.expected
+    if assertion.kind is "text"
+      expected := assertion.expected
+      if expected.kind is "exact" or expected.kind is "contains"
+        return matched ? expected.value : `${expected.value}__different__`
+      return matched ? expected.value.source.replace(/^\^|\$$/g, "") : "__civetan_non_match__"
+    if assertion.kind is "url"
+      expected := assertion.expected
+      if expected.kind is "absolute" or expected.kind is "origin-relative"
+        return matched ? expected.value : "https://example.invalid/__different__"
+      return matched ? expected.value.source.replace(/^\^|\$$/g, "") : "https://example.invalid/"
+    if assertion.kind is "value" or assertion.kind is "title"
+      expected := assertion.expected
+      if expected instanceof RegExp
+        return matched ? expected.source.replace(/^\^|\$$/g, "") : "__civetan_non_match__"
+      return matched ? expected : `${expected}__different__`
+    expected := assertion.expected
+    matched ? expected : `${expected}__different__`
   start_run := async (
     configuration: BrowserRunConfiguration, scope: RunScope, budget: OperationBudget
   ): Promise<BrowserRunDriver> =>
@@ -519,7 +547,16 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               await new Promise<void> (resolve) =>
                 setTimeout (=> resolve()), budget.timeout_ms! + 1
                 return
-            answer
+            return answer as DriverAssertionResult if Object.hasOwn answer as object, "actual"
+            matched := answer.pass is (polarity is "positive")
+            normalized := { ...answer }
+            # Legacy shorthand remains terse when inspected directly, while the executor still
+            # receives an own operand capability and therefore cannot skip reinspection.
+            Object.defineProperty normalized, "actual", {
+              value: fake_assertion_actual(assertion, matched)
+              enumerable: false, configurable: false, writable: false
+            }
+            Object.freeze(normalized) as DriverAssertionResult
           read: async <T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T> =>
             ensure_attempt_open "read state"
             remember_budget "read", budget
@@ -841,7 +878,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               }
               attachments.push issued
               outcomes.push Object.freeze {
-                collector: issued.kind, outcome: "saved" as const, attachment: issued
+                collector: issued.kind, collector_id: `fake-${issued.kind}-${outcomes.length + 1}`,
+                owner: "fake-attempt", policy: "scripted", outcome: "saved" as const,
+                attachment: issued
               }
               # Scripted fake evidence has no native payload. Remove its zero-byte stand-in after
               # the sink has proved placement and issued the receipt, so repeated test runs do not

@@ -2,7 +2,8 @@ import type { Awaitable } from "./matcher.civet"
 import type { Browser, BrowserContext, Page } from "playwright"
 import { createHash, randomUUID } from "node:crypto"
 import {
-  closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync, rmdirSync, unlinkSync,
+  closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync, rmdirSync, statSync,
+  unlinkSync,
 } from "node:fs"
 import { link, rm, writeFile } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
@@ -17,11 +18,11 @@ import {
 } from "./browser-artifact-identity.civet"
 import type {
   AttemptScope, Cleanup, CleanupMetadata, CleanupRegistration, CleanupScope, Deadline,
-  CleanupResult, OperationBudget, RunScope as ExecutionRunScope, SharedAllocation,
+  CleanupResult, OperationBudget, OwnedCall, RunScope as ExecutionRunScope, SharedAllocation,
 } from "./execution.civet"
 import {
   await_owned_allocation, classify_cleanup_result, create_shared_allocation, register_transferred_owner,
-  start_owned_resource_cleanup,
+  start_owned_call, start_owned_child_call, start_owned_resource_cleanup,
 } from "./execution.civet"
 import { recording_for } from "./snapshot.civet"
 import {
@@ -126,6 +127,31 @@ export type DriverAssertion =
   | { readonly kind: "checked", readonly expected: boolean }
   | { readonly kind: "enabled", readonly expected: boolean }
   | { readonly kind: "aria-snapshot", readonly expected: string }
+
+/** Reinspect a backend verdict from the canonical criterion and its projected actual. */
+export driver_assertion_matches := (
+  assertion: DriverAssertion, actual: unknown, polarity: "positive" | "complement",
+  base_url?: string
+): boolean =>
+  matched := if assertion.kind is "visible"
+    actual is true
+  else if assertion.kind is "hidden"
+    actual is false
+  else if assertion.kind is "text"
+    typeof actual is "string" and matches_text_pattern(assertion.expected, actual)
+  else if assertion.kind is "value" or assertion.kind is "title"
+    typeof actual is "string" and (assertion.expected instanceof RegExp
+      ? new RegExp(assertion.expected.source, assertion.expected.flags).test(actual)
+      : actual is assertion.expected)
+  else if assertion.kind is "count"
+    actual is assertion.expected
+  else if assertion.kind is "url"
+    typeof actual is "string" and matches_url(assertion.expected, actual, base_url, "URL assertion")
+  else if assertion.kind is "checked" or assertion.kind is "enabled"
+    actual is assertion.expected
+  else
+    actual is assertion.expected
+  polarity is "positive" ? matched : not matched
 
 driver_member := (value: any, method: string): any =>
   member := value?.[method]
@@ -267,7 +293,7 @@ export assert_screenshot_mask_owner := (
 
 export interface DriverAssertionResult
   readonly pass: boolean
-  readonly actual?: unknown
+  readonly actual: unknown
   readonly detail?: string
 
 export interface ArmRecord
@@ -358,6 +384,12 @@ export interface BrowserAttachment
   readonly path: string
   readonly mime?: string
 
+declare const browser_artifact_receipt_brand: unique symbol
+
+/** Attempt-local capability. Public reports receive only its `BrowserAttachment` projection. */
+export interface BrowserArtifactReceipt extends BrowserAttachment
+  readonly [browser_artifact_receipt_brand]: true
+
 export interface BrowserArtifactIdentity
   /** Owning spec, relative to cwd. */
   readonly file: string
@@ -410,17 +442,21 @@ export interface BrowserArtifactReservation
 
 export interface BrowserArtifactSink
   /** Allocate and atomically write bytes below the configured artifact root. */
-  write(evidence: BrowserArtifactWrite): Promise<BrowserAttachment>
+  write(evidence: BrowserArtifactWrite): Promise<BrowserArtifactReceipt>
   /** Allocate a path for an API, such as Playwright tracing, that must write it itself. */
-  reserve(evidence: BrowserArtifactReservation): BrowserAttachment
+  reserve(evidence: BrowserArtifactReservation): BrowserArtifactReceipt
   /** Seal a completed reservation as the only attachment receipt accepted downstream. */
-  publish(reservation: BrowserAttachment): BrowserAttachment
+  publish(reservation: BrowserArtifactReceipt): BrowserArtifactReceipt
   /** Release an unsuccessful reservation without issuing an attachment receipt. */
-  abandon(reservation: BrowserAttachment): void
-  /** Runtime provenance check used where backend collection crosses into the executor. */
+  abandon(reservation: BrowserArtifactReceipt): void
+  /** Remove any partial bytes and terminally release a reservation. */
+  discard(reservation: BrowserArtifactReceipt): Promise<void>
+  /** Read-only diagnostic; executor boundaries must use the one-shot `consume`. */
   issued(attachment: BrowserAttachment): boolean
+  /** Consume a receipt iff it was issued by this exact attempt sink and has not been consumed. */
+  consume(attachment: BrowserAttachment): attachment is BrowserArtifactReceipt
   /** Register the baseline itself, refusing an `expected` path below the artifact root. */
-  reference(evidence: Extract<BrowserComputedEvidence, { readonly role: "expected" }>): BrowserAttachment
+  reference(evidence: Extract<BrowserComputedEvidence, { readonly role: "expected" }>): BrowserArtifactReceipt
 
 export DEFAULT_BROWSER_ARTIFACT_ROOT := "node_modules/.cache/civetan/browser"
 
@@ -581,8 +617,6 @@ interface ArtifactReservationState
   readonly lock: string
   status: "reserved" | "published" | "abandoned"
 
-issued_artifact_receipts := new WeakSet<object>
-
 prune_empty_artifact_parents := (root: string, destination: string): void =>
   root_path := resolve root
   current .= dirname resolve destination
@@ -606,12 +640,13 @@ export create_browser_artifact_sink := (
     throw new Error "browser artifact root must not be empty"
   next_ordinal .= 0
   reservations := new WeakMap<object, ArtifactReservationState>
+  receipts := new WeakMap<object, "issued" | "consumed">()
   release_lock := (state: ArtifactReservationState): void =>
     try unlinkSync state.lock
     catch error
       throw error unless (error as NodeJS.ErrnoException).code is "ENOENT"
     return
-  reserve := (evidence: BrowserArtifactReservation): BrowserAttachment =>
+  reserve := (evidence: BrowserArtifactReservation): BrowserArtifactReceipt =>
     assert_artifact_input evidence, "browser artifact reservation",
       ["kind", "role", "name", "file", "mime"], ["kind", "file"]
     if (evidence as { readonly role?: BrowserAttachment["role"] }).role is "expected"
@@ -637,11 +672,11 @@ export create_browser_artifact_sink := (
       ...(evidence.name is undefined ? {} : { name: evidence.name })
       path
       ...(evidence.mime is undefined ? {} : { mime: evidence.mime })
-    } as BrowserAttachment
+    } as BrowserArtifactReceipt
     reservations.set attachment, { destination, lock, status: "reserved" }
     next_ordinal++
     attachment
-  publish := (reservation: BrowserAttachment): BrowserAttachment =>
+  publish := (reservation: BrowserArtifactReceipt): BrowserArtifactReceipt =>
     state := reservations.get reservation
     unless state and state.status is "reserved"
       throw new Error "browser artifact publish needs a live reservation from this sink"
@@ -651,9 +686,9 @@ export create_browser_artifact_sink := (
       throw new Error "browser artifact publish needs a regular final file"
     state.status = "published"
     release_lock state
-    issued_artifact_receipts.add reservation
+    receipts.set reservation, "issued"
     reservation
-  abandon := (reservation: BrowserAttachment): void =>
+  abandon := (reservation: BrowserArtifactReceipt): void =>
     state := reservations.get reservation
     unless state and state.status is "reserved"
       throw new Error "browser artifact abandon needs a live reservation from this sink"
@@ -661,9 +696,23 @@ export create_browser_artifact_sink := (
     release_lock state
     prune_empty_artifact_parents root, state.destination
     return
+  discard := async (reservation: BrowserArtifactReceipt): Promise<void> =>
+    state := reservations.get reservation
+    unless state and state.status is "reserved"
+      throw new Error "browser artifact discard needs a live reservation from this sink"
+    failure: unknown .= undefined
+    try await rm state.destination, force: true
+    catch error then failure = error
+    abandon reservation
+    throw failure if failure is not undefined
+    return
   issued := (attachment: BrowserAttachment): boolean =>
-    issued_artifact_receipts.has attachment
-  write := async (evidence: BrowserArtifactWrite): Promise<BrowserAttachment> =>
+    receipts.get(attachment) is "issued"
+  consume := (attachment: BrowserAttachment): attachment is BrowserArtifactReceipt =>
+    return false unless receipts.get(attachment) is "issued"
+    receipts.set attachment, "consumed"
+    true
+  write := async (evidence: BrowserArtifactWrite): Promise<BrowserArtifactReceipt> =>
     assert_artifact_input evidence, "browser artifact write",
       ["kind", "role", "name", "file", "bytes", "mime"], ["kind", "file", "bytes"]
     unless evidence.bytes instanceof Uint8Array
@@ -697,7 +746,7 @@ export create_browser_artifact_sink := (
     attachment
   reference := (
     evidence: Extract<BrowserComputedEvidence, { readonly role: "expected" }>
-  ): BrowserAttachment =>
+  ): BrowserArtifactReceipt =>
     assert_artifact_input evidence, "browser artifact reference",
       ["kind", "role", "name", "baseline", "mime"], ["kind", "role", "baseline"]
     unless evidence.baseline
@@ -705,14 +754,19 @@ export create_browser_artifact_sink := (
     if "bytes" in evidence or "file" in evidence or "path" in evidence
       throw new Error "expected browser evidence must reference its baseline, not copied bytes"
     assert_physical_placement root, evidence.baseline, "outside"
+    status := statSync evidence.baseline
+    unless status.isFile()
+      throw new Error "expected browser evidence needs an existing regular file"
+    unless status.nlink is 1
+      throw new Error "expected browser evidence must not be a hard-link alias"
     attachment := Object.freeze {
       kind: evidence.kind, role: "expected", path: evidence.baseline
       ...(evidence.name is undefined ? {} : { name: evidence.name })
       ...(evidence.mime is undefined ? {} : { mime: evidence.mime })
-    } as BrowserAttachment
-    issued_artifact_receipts.add attachment
+    } as BrowserArtifactReceipt
+    receipts.set attachment, "issued"
     attachment
-  { write, reserve, publish, abandon, issued, reference }
+  { write, reserve, publish, abandon, discard, issued, consume, reference }
 
 export create_attempt_artifact_sink := (
   root: string, attempt: AttemptScope
@@ -728,39 +782,29 @@ export create_attempt_artifact_sink := (
     })
   }
 
-export type BrowserCollectorOutcome =
+export interface BrowserCollectorAuthority
+  readonly collector_id: string
+  readonly owner: string
+  readonly policy: string
+
+export type BrowserCollectorOutcome = BrowserCollectorAuthority & (
   | Readonly<{ collector: BrowserAttachment["kind"], outcome: "saved",
       attachment: BrowserAttachment }>
   | Readonly<{ collector: BrowserAttachment["kind"], outcome: "absent", reason: string }>
   | Readonly<{ collector: BrowserAttachment["kind"], outcome: "disabled" }>
   | Readonly<{ collector: BrowserAttachment["kind"], outcome: "failed" | "timed-out",
-      message: string }>
+      message: string }>)
 
 export browser_trace_retention := (
   policy: "off" | "on" | "on-failure", verdict: "passed" | "failed"
 ): "retain" | "discard" =>
   policy is "on" or (policy is "on-failure" and verdict is "failed") ? "retain" : "discard"
 
-export finalize_browser_attempt_state := (
-  provisional_verdict: "passed" | "failed", cleanup_results: readonly CleanupResult[]
-): Readonly<{
-  provisional_verdict: "passed" | "failed"
-  final_verdict: "passed" | "failed"
-  poisoned: boolean
-}> =>
-  poisoned := cleanup_results.some (result) =>
-    classify_cleanup_result(result) is "owned_stop_unconfirmed"
-  cleanup_failed := cleanup_results.some (result) => result.completion.kind is "failed"
-  Object.freeze {
-    provisional_verdict
-    final_verdict: provisional_verdict is "failed" or cleanup_failed or poisoned
-      ? "failed" as const
-      : "passed" as const
-    poisoned
-  }
-
 export interface BrowserArtifactCollectorTask
   readonly collector: BrowserAttachment["kind"]
+  readonly collector_id?: string
+  readonly owner?: string
+  readonly policy?: string
   readonly enabled: boolean
   readonly absent_reason: string
   collect(budget: OperationBudget): Promise<BrowserAttachment | undefined>
@@ -778,19 +822,24 @@ export collect_browser_artifact_tasks := async (
   tasks: readonly BrowserArtifactCollectorTask[],
   budget_for: (collector: BrowserAttachment["kind"]) => OperationBudget
 ): Promise<AttemptArtifacts> =>
-  outcomes := await Promise.all tasks.map async (task): Promise<BrowserCollectorOutcome> =>
-    return Object.freeze { collector: task.collector, outcome: "disabled" as const } unless
+  outcomes := await Promise.all tasks.map async (task, index): Promise<BrowserCollectorOutcome> =>
+    authority := Object.freeze {
+      collector_id: task.collector_id ?? `${task.collector}-${index + 1}`
+      owner: task.owner ?? "attempt"
+      policy: task.policy ?? (task.enabled ? "enabled" : "disabled")
+    }
+    return Object.freeze { ...authority, collector: task.collector, outcome: "disabled" as const } unless
       task.enabled
     budget := budget_for task.collector
     try
       attachment := await task.collect budget
       return Object.freeze {
-        collector: task.collector, outcome: "absent" as const, reason: task.absent_reason
+        ...authority, collector: task.collector, outcome: "absent" as const, reason: task.absent_reason
       } unless attachment
-      Object.freeze { collector: task.collector, outcome: "saved" as const, attachment }
+      Object.freeze { ...authority, collector: task.collector, outcome: "saved" as const, attachment }
     catch error
       Object.freeze {
-        collector: task.collector
+        ...authority, collector: task.collector
         outcome: error instanceof BrowserArtifactCollectionTimeout
           ? "timed-out" as const
           : "failed" as const
@@ -806,8 +855,16 @@ export collect_browser_artifact_tasks := async (
 export interface AttemptArtifacts
   readonly attachments: readonly BrowserAttachment[]
   readonly outcomes: readonly BrowserCollectorOutcome[]
-  /** Complete retention/publish only after cleanup determines the final verdict. */
-  finalize?(verdict: "passed" | "failed"): Promise<void>
+  /** Declarative reservations; the attempt sink owns every terminal transition. */
+  readonly pending?: readonly Readonly<{
+    collector: BrowserAttachment["kind"]
+    collector_id: string
+    owner: string
+    policy: string
+    reservation: BrowserArtifactReceipt
+    retention: "always" | "on-failure" | "never"
+    discarded_reason: string
+  }>[]
 
 export interface BrowserAttemptDriver
   /** Resolve within the complete ScopeRecipe, including bound page/frame and iframe boundaries. */
@@ -871,7 +928,7 @@ export BROWSER_DRIVER_AWAITABLE_METHODS := Object.freeze {
   ArmedDialog: Object.freeze { wait: true, respond: true, verify_single: true, dispose: true }
   ComputedBrowserRuntime: Object.freeze { read_resource: true, screenshot: true, attach: true }
   RawBrowserRuntime: Object.freeze { resolve: true, screenshot: true }
-  BrowserArtifactSink: Object.freeze { write: true }
+  BrowserArtifactSink: Object.freeze { write: true, discard: true }
 } as const satisfies {
   readonly BrowserDriver: ExactAwaitableDriverMethodTable<BrowserDriver<any>>
   readonly BrowserRunDriver: ExactAwaitableDriverMethodTable<BrowserRunDriver>
@@ -923,7 +980,7 @@ export interface BrowserAttemptAllocation
   /** Filled by attempt cleanup before run_attempt resolves. */
   readonly attachments: readonly BrowserAttachment[]
   readonly collector_outcomes: readonly BrowserCollectorOutcome[]
-  finalize_artifacts(verdict: "passed" | "failed"): Promise<void>
+  finalize_artifacts(verdict: "passed" | "failed"): OwnedCall<void>
   settled(outcome: "passed" | "failed"): void
 
 REGISTRY_DISPOSE: unique symbol := Symbol "civetan.browser-registry-dispose"
@@ -1111,10 +1168,10 @@ export allocate_browser_attempt := async (
     throw error
   attachments: BrowserAttachment[] := []
   collector_outcomes: BrowserCollectorOutcome[] := []
-  collected_artifacts: AttemptArtifacts | undefined .= undefined
+  pending_artifacts: NonNullable<AttemptArtifacts["pending"]>[number][] := []
   attempt.defer (=> registry[REGISTRY_DISPOSE]()), label: "release browser resource bindings"
   outcome: "passed" | "failed" .= "failed"
-  attempt.defer (async =>
+  attempt.defer_owned (=> start_owned_call async =>
     reason := attempt.deadline.signal.aborted ? "timed-out" as const : outcome
     budget_for := (_collector: BrowserAttachment["kind"]): OperationBudget =>
       timeout_ms := 1_000
@@ -1125,30 +1182,61 @@ export allocate_browser_attempt := async (
         deadline_is_signaled: false
         now: -> performance.now()
       }
-    collected := await register_transferred_owner(
-      => driver.collect_artifacts reason, budget_for)
+    collected := await start_owned_child_call => driver.collect_artifacts reason, budget_for
     for attachment of collected.attachments
-      unless artifacts.issued attachment
+      unless artifacts.consume attachment
         throw new Error "browser backend returned an attachment without a sink-issued receipt"
-    collected_artifacts = collected
     attachments.push ...collected.attachments
     collector_outcomes.push ...collected.outcomes
+    pending_artifacts.push ...(collected.pending ?? [])
     return
-  ), label: "collect browser attempt artifacts"
+  ), {
+    label: "collect browser attempt artifacts"
+    resource_id: `browser-attempt-${attempt.identity.ordinal}-artifact-collectors`
+  }
   finalized .= false
-  finalize_artifacts := async (verdict: "passed" | "failed"): Promise<void> =>
+  finalize_artifacts := (verdict: "passed" | "failed"): OwnedCall<void> => start_owned_call async =>
     throw new Error "browser artifacts were already finalized" if finalized
     finalized = true
-    collected := collected_artifacts
-    return unless collected
-    attachment_count := collected.attachments.length
-    outcome_count := collected.outcomes.length
-    await collected.finalize? verdict
-    for attachment of collected.attachments.slice attachment_count
-      unless artifacts.issued attachment
-        throw new Error "browser backend returned an attachment without a sink-issued receipt"
-    attachments.push ...collected.attachments.slice attachment_count
-    collector_outcomes.push ...collected.outcomes.slice outcome_count
+    for pending of pending_artifacts
+      retain := pending.retention is "always" or
+        (pending.retention is "on-failure" and verdict is "failed")
+      if retain
+        try
+          attachment := artifacts.publish pending.reservation
+          unless artifacts.consume attachment
+            throw new Error "browser artifact finalizer produced an invalid receipt transition"
+          attachments.push attachment
+          collector_outcomes.push Object.freeze {
+            collector: pending.collector, collector_id: pending.collector_id,
+            owner: pending.owner, policy: pending.policy,
+            outcome: "saved" as const, attachment
+          }
+        catch error
+          discard_error: unknown .= undefined
+          unless artifacts.issued pending.reservation
+            try await start_owned_child_call => artifacts.discard pending.reservation
+            catch caught then discard_error = caught
+          collector_outcomes.push Object.freeze {
+            collector: pending.collector, collector_id: pending.collector_id,
+            owner: pending.owner, policy: pending.policy, outcome: "failed" as const
+            message: [error, discard_error].filter((item) => item is not undefined)
+              .map((item) => item instanceof Error ? item.message : String item).join "; "
+          }
+      else
+        try
+          await start_owned_child_call => artifacts.discard pending.reservation
+          collector_outcomes.push Object.freeze {
+            collector: pending.collector, collector_id: pending.collector_id,
+            owner: pending.owner, policy: pending.policy, outcome: "absent" as const
+            reason: pending.discarded_reason
+          }
+        catch error
+          collector_outcomes.push Object.freeze {
+            collector: pending.collector, collector_id: pending.collector_id,
+            owner: pending.owner, policy: pending.policy, outcome: "failed" as const
+            message: error instanceof Error ? error.message : String error
+          }
     return
   settled := (final_outcome: "passed" | "failed"): void =>
     outcome = final_outcome
