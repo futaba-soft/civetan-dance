@@ -1,0 +1,367 @@
+import {
+  contains_pattern, matches_url, regex_pattern, text_pattern, url_pattern,
+} from "../dist/browser-ir.js"
+import {
+  assert_screenshot_mask_owner, browser_popup_candidate_matches, driver_assertion_matches,
+  type DriverAssertion,
+} from "../dist/browser-driver.js"
+
+export interface BrowserSemanticVector
+  readonly id: string
+  readonly family: string
+  readonly input: Readonly<Record<string, unknown>>
+  readonly expected: Readonly<{ readonly pass: boolean, readonly effect: string }>
+
+export type BrowserSemanticAdapterIdentity =
+  | { readonly backend: "fake" }
+  | { readonly backend: "browser", readonly engine: "chromium" | "firefox" | "webkit" }
+
+semantic_vector := (
+  id: string, family: string, input: Record<string, unknown>, pass: boolean, effect: string
+): BrowserSemanticVector => Object.freeze {
+  id, family, input: Object.freeze(input),
+  expected: Object.freeze({ pass, effect })
+}
+
+delegated_cases := Object.freeze [
+  { kind: "visible", criterion: true, positive_actual: true, complement_actual: false }
+  { kind: "hidden", criterion: false, positive_actual: false, complement_actual: true }
+  { kind: "text", criterion: "Ready", positive_actual: "Ready", complement_actual: "Waiting" }
+  { kind: "value", criterion: "Ready", positive_actual: "Ready", complement_actual: "Waiting" }
+  { kind: "count", criterion: 2, positive_actual: 2, complement_actual: 1 }
+  { kind: "url", criterion: "https://example.test/ready",
+    positive_actual: "https://example.test/ready", complement_actual: "https://example.test/waiting" }
+  { kind: "title", criterion: "Ready", positive_actual: "Ready", complement_actual: "Waiting" }
+  { kind: "checked", criterion: true, positive_actual: true, complement_actual: false }
+  { kind: "enabled", criterion: true, positive_actual: true, complement_actual: false }
+  { kind: "aria-snapshot", criterion: '- button "Ready"',
+    positive_actual: '- button "Ready"', complement_actual: '- button "Waiting"' }
+]
+
+delegated_vectors := delegated_cases.flatMap (entry) ->
+  ["positive", "complement"].map (polarity) ->
+    actual := polarity is "positive" ? entry.positive_actual : entry.complement_actual
+    semantic_vector(
+      `delegated-${entry.kind}-${polarity}`, "delegated-assertion",
+      { assertion_kind: entry.kind, polarity, criterion: entry.criterion, actual },
+      true, `${polarity} ${entry.kind} assertion accepts its canonical operand`
+    )
+
+route_patterns := Object.freeze [
+  { kind: "exactly", pattern: "/semantic-route/exact" }
+  { kind: "matching-glob", pattern: "**/semantic-route/glob" }
+  { kind: "matching-regex", pattern: "semantic-route\\/regex$" }
+]
+
+route_outcomes := Object.freeze [
+  { kind: "fulfill", observed: "fulfilled" }
+  { kind: "continue", observed: "continued" }
+  { kind: "abort", observed: "aborted" }
+]
+
+route_vectors := route_patterns.flatMap (pattern) -> route_outcomes.map (outcome) ->
+  semantic_vector(
+    `route-${pattern.kind}-${outcome.kind}`, "route",
+    { pattern_kind: pattern.kind, pattern: pattern.pattern, outcome_kind: outcome.kind,
+      observed: outcome.observed },
+    true, `${pattern.kind} route produces the ${outcome.kind} effect`
+  )
+
+popup_vectors := [
+  semantic_vector(
+    "popup-owner-ordinary", "popup-owner",
+    { topology: "ordinary", owner_scope: "context" }, false,
+    "rejects an ordinary page without an opener"
+  )
+  semantic_vector(
+    "popup-owner-direct", "popup-owner",
+    { topology: "direct", owner_scope: "page" }, true,
+    "accepts a popup opened directly by the owner page"
+  )
+  semantic_vector(
+    "popup-owner-nested", "popup-owner",
+    { topology: "nested", owner_scope: "context" }, true,
+    "accepts a nested popup in the owner context"
+  )
+  semantic_vector(
+    "popup-owner-wrong-opener", "popup-owner",
+    { topology: "wrong-opener", owner_scope: "page" }, false,
+    "rejects a popup opened by another page"
+  )
+]
+
+mask_vectors := [
+  semantic_vector(
+    "mask-owner-same-page", "mask-owner", { relationship: "same-page" }, true,
+    "accepts a mask on the subject page"
+  )
+  semantic_vector(
+    "mask-owner-descendant-frame", "mask-owner", { relationship: "descendant-frame" }, true,
+    "accepts a mask in a descendant frame of the page tree"
+  )
+  semantic_vector(
+    "mask-owner-sibling-frame", "mask-owner", { relationship: "sibling-frame" }, true,
+    "accepts a mask in a sibling frame of the page tree"
+  )
+  semantic_vector(
+    "mask-owner-foreign-page", "mask-owner", { relationship: "foreign-page" }, false,
+    "rejects a mask owned by a foreign page"
+  )
+]
+
+artifact_vectors := ["saved", "absent", "disabled", "failed", "timed-out"].map (outcome) ->
+  semantic_vector(
+    `artifact-${outcome}`, "artifact-outcome", { outcome }, true,
+    `projects artifact collection as ${outcome}`
+  )
+
+export BROWSER_SEMANTIC_VECTORS: readonly BrowserSemanticVector[] := Object.freeze [
+  semantic_vector(
+    "url-absolute-positive", "url",
+    { pattern_kind: "absolute", pattern: "https://example.test/ready",
+      actual: "https://example.test/ready" },
+    true, "accepts the exact absolute page URL"
+  )
+  semantic_vector(
+    "url-origin-relative-positive", "url",
+    { pattern_kind: "origin-relative", pattern: "/ready",
+      actual: "https://example.test/ready", base_url: "https://example.test/base" },
+    true, "accepts the same-origin relative page URL"
+  )
+  semantic_vector(
+    "url-regex-positive", "url",
+    { pattern_kind: "regex", pattern_source: "\\/ready$",
+      actual: "https://example.test/ready" },
+    true, "accepts a page URL matched by RegExp"
+  )
+  semantic_vector(
+    "text-exact-target-positive", "text-pattern",
+    { public_path: "text target", pattern_kind: "exact", pattern: "Ready", actual: "Ready" },
+    true, "matches exact text constructed by a public target"
+  )
+  semantic_vector(
+    "text-contains-filter-positive", "text-pattern",
+    { public_path: "filtered target", pattern_kind: "contains", pattern: "Ready",
+      actual: "All Ready Now" },
+    true, "matches containing text constructed by a public filter"
+  )
+  semantic_vector(
+    "text-regex-event-positive", "text-pattern",
+    { public_path: "console event", pattern_kind: "regex", pattern_source: "Ready\\s+Now",
+      actual: "Ready Now" },
+    true, "matches RegExp text constructed by a public event"
+  )
+  ...delegated_vectors
+  ...route_vectors
+  ...popup_vectors
+  ...mask_vectors
+  ...artifact_vectors
+]
+
+export type BrowserConformanceClassification =
+  | "same-semantic-corpus"
+  | "backend-specific-live"
+  | "structural-or-existence"
+  | "lifecycle-fault"
+
+export interface BrowserConformanceEvidenceRow
+  readonly evidence_id: string
+  readonly obligation_ids: readonly string[]
+  readonly classification: BrowserConformanceClassification
+  readonly evidence_paths: readonly string[]
+  readonly vector_ids?: readonly string[]
+  readonly adapter_ids?: readonly string[]
+  readonly normal_engines?: readonly string[]
+  readonly fault_targets?: readonly string[]
+  readonly applied_backends?: readonly string[]
+
+classification_row := (
+  row: Omit<BrowserConformanceEvidenceRow, "obligation_ids" | "evidence_paths"> & {
+    obligation_ids: string[], evidence_paths: string[]
+  }
+): BrowserConformanceEvidenceRow =>
+  held: any := {
+    ...row
+    obligation_ids: Object.freeze [...row.obligation_ids]
+    evidence_paths: Object.freeze [...row.evidence_paths]
+  }
+  held.vector_ids = Object.freeze([...row.vector_ids]) if row.vector_ids
+  held.adapter_ids = Object.freeze([...row.adapter_ids]) if row.adapter_ids
+  held.normal_engines = Object.freeze([...row.normal_engines]) if row.normal_engines
+  held.fault_targets = Object.freeze([...row.fault_targets]) if row.fault_targets
+  held.applied_backends = Object.freeze([...row.applied_backends]) if row.applied_backends
+  Object.freeze held
+
+export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRow[] := Object.freeze [
+  classification_row {
+    evidence_id: "shared-browser-semantic-corpus"
+    obligation_ids: ["G10-1", "G10-2"]
+    classification: "same-semantic-corpus"
+    evidence_paths: [
+      "spec/browser-driver-semantic-corpus.civet"
+      "spec/browser-driver-semantic-fake.spec.civet"
+      "spec-browser/browser-driver-semantic-chromium.spec.civet"
+    ]
+    vector_ids: BROWSER_SEMANTIC_VECTORS.map((vector) -> vector.id)
+    adapter_ids: ["fake", "chromium"]
+    normal_engines: ["chromium"]
+  }
+  classification_row {
+    evidence_id: "public-dismiss-dialog-live"
+    obligation_ids: ["G10-3"]
+    classification: "backend-specific-live"
+    evidence_paths: ["spec-browser/examples/dismiss-dialog-public.spec.civet"]
+  }
+  classification_row {
+    evidence_id: "browser-driver-structural-recorder"
+    obligation_ids: ["G10-4"]
+    classification: "structural-or-existence"
+    evidence_paths: ["spec/browser-driver.spec.civet"]
+  }
+  classification_row {
+    evidence_id: "browser-driver-lifecycle-fault-corpus"
+    obligation_ids: ["G10-4"]
+    classification: "lifecycle-fault"
+    evidence_paths: ["spec/browser-driver-conformance.civet", "spec/browser-driver.spec.civet"]
+    fault_targets: ["run", "attempt"]
+    applied_backends: ["fake"]
+  }
+]
+
+export conformance_evidence_paths_are_tracked := (
+  paths: readonly string[], tracked: ReadonlySet<string>
+): boolean => paths.every (path) ->
+  not path.startsWith("dev-docs/") and not path.startsWith("studies/") and
+    not path.startsWith("/") and not path.split("/").includes("..") and tracked.has(path)
+
+adapter_name := (adapter: BrowserSemanticAdapterIdentity): string =>
+  adapter.backend is "fake" ? "fake" : adapter.engine
+
+invalid_adapter := (message: string): never =>
+  error := Object.assign new Error(message), { code: "browser-semantic-adapter-invalid" }
+  throw error
+
+closed_adapter := (value: BrowserSemanticAdapterIdentity): BrowserSemanticAdapterIdentity =>
+  keys := Object.keys(value).sort()
+  if value?.backend is "fake"
+    invalid_adapter "fake semantic adapter accepts only backend" unless
+      JSON.stringify(keys) is JSON.stringify(["backend"])
+    return Object.freeze { backend: "fake" }
+  if value?.backend is "browser"
+    invalid_adapter "browser semantic adapter requires backend and engine" unless
+      JSON.stringify(keys) is JSON.stringify(["backend", "engine"])
+    invalid_adapter `unknown semantic browser engine ${(value as any).engine}` unless
+      ["chromium", "firefox", "webkit"].includes value.engine
+    return Object.freeze { backend: "browser", engine: value.engine }
+  invalid_adapter `unknown semantic adapter backend ${(value as any)?.backend}`
+
+export interface BrowserSemanticPlanEntry
+  readonly vector: BrowserSemanticVector
+  readonly adapter: BrowserSemanticAdapterIdentity
+  readonly title: string
+
+export interface BrowserSemanticAdapter
+  readonly identity: BrowserSemanticAdapterIdentity
+  acquire(family: string, input: Readonly<Record<string, unknown>>):
+    BrowserSemanticAcquisition | Promise<BrowserSemanticAcquisition>
+
+export interface BrowserSemanticAcquisition
+  readonly native: unknown
+  release?(): unknown | Promise<unknown>
+
+export semantic_registration_plan := (
+  adapter: BrowserSemanticAdapterIdentity
+): readonly BrowserSemanticPlanEntry[] =>
+  adapter = closed_adapter adapter
+  Object.freeze BROWSER_SEMANTIC_VECTORS.map((vector) =>
+    Object.freeze {
+      vector, adapter,
+      title: `${vector.id} ${vector.expected.effect} through ${adapter_name(adapter)}`
+    }
+  )
+
+export semantic_engine_plan := (
+  selection: string | undefined = process.env.CIVETAN_BROWSER_ENGINES
+): readonly BrowserSemanticPlanEntry[] =>
+  engines := selection is undefined ? ["chromium"] : selection.split ","
+  valid := ["chromium", "firefox", "webkit"]
+  invalid := engines.length is 0 or engines.some((engine) -> not engine or not valid.includes(engine)) or
+    new Set(engines).size is not engines.length
+  if invalid
+    throw Object.assign new Error(
+      `invalid semantic browser engine selection ${JSON.stringify selection}`
+    ), { code: "browser-semantic-engine-selection-invalid" }
+  Object.freeze engines.flatMap (engine) ->
+    semantic_registration_plan {
+      backend: "browser", engine: engine as "chromium" | "firefox" | "webkit"
+    }
+
+assertion_from := (input: Readonly<Record<string, unknown>>): DriverAssertion =>
+  kind := input.assertion_kind as DriverAssertion["kind"]
+  criterion := input.criterion
+  return { kind } as DriverAssertion if kind is "visible" or kind is "hidden"
+  return { kind: "text", expected: text_pattern(String criterion) } if kind is "text"
+  return { kind: "url", expected: url_pattern(String criterion) } if kind is "url"
+  { kind, expected: criterion } as DriverAssertion
+
+export semantic_driver_assertion := assertion_from
+
+semantic_verdict := (
+  family: string, input: Readonly<Record<string, unknown>>, native: any
+): Readonly<{ readonly pass: boolean }> =>
+  pass := if family is "url"
+    pattern := if input.pattern_kind is "regex"
+      new RegExp String(input.pattern_source)
+    else
+      String input.pattern
+    matches_url url_pattern(pattern), String(native),
+      typeof input.base_url is "string" ? input.base_url : undefined, "semantic URL"
+  else if family is "text-pattern"
+    pattern := if input.pattern_kind is "contains"
+      contains_pattern String(input.pattern)
+    else if input.pattern_kind is "regex"
+      regex_pattern new RegExp(String input.pattern_source)
+    else
+      text_pattern String(input.pattern)
+    driver_assertion_matches({ kind: "text", expected: pattern }, native, "positive")
+  else if family is "delegated-assertion"
+    driver_assertion_matches(
+      assertion_from(input), native, input.polarity as "positive" | "complement"
+    )
+  else if family is "route"
+    native?.pattern_kind is input.pattern_kind and native?.outcome_kind is input.outcome_kind
+  else if family is "popup-owner"
+    browser_popup_candidate_matches native?.candidate, native?.owner
+  else if family is "mask-owner"
+    try
+      assert_screenshot_mask_owner native?.subject, native?.mask
+      true
+    catch
+      false
+  else if family is "artifact-outcome"
+    native?.outcome is input.outcome
+  else
+    throw new Error `unknown browser semantic family ${family}`
+  Object.freeze { pass }
+
+export register_browser_semantic_corpus := (
+  register_case: (name: string, body: () => unknown | Promise<unknown>) => void,
+  adapter: BrowserSemanticAdapter
+): void =>
+  for entry of semantic_registration_plan adapter.identity
+    register_case entry.title, async ->
+      acquired := await adapter.acquire entry.vector.family, entry.vector.input
+      try
+        actual := semantic_verdict entry.vector.family, entry.vector.input, acquired.native
+        unless actual.pass is entry.vector.expected.pass
+          error := Object.assign new Error(
+            `${entry.title}: expected semantic pass ${entry.vector.expected.pass}, got ${actual.pass}`
+          ), {
+            code: "browser-semantic-mismatch", vector_id: entry.vector.id,
+            expected: entry.vector.expected, actual
+          }
+          throw error
+      finally
+        await acquired.release?()
+      return
+  return

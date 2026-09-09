@@ -1,0 +1,23 @@
+import { after_all, describe, should, subject } from "civetan-dance"
+import {
+  browse, button, by_css, click, create_playwright_driver, dismiss_dialog,
+  have_text, register_browser_driver, visit,
+} from "civetan-dance/browser"
+
+registration := register_browser_driver create_playwright_driver(), {
+  browser: "chromium", headless: true
+}
+after_all -> registration.cancel()
+
+page := "data:text/html," + encodeURIComponent """
+  <!doctype html><title>dialog</title>
+  <button onclick="result.textContent = confirm('continue?') ? 'accepted' : 'cancelled'">Ask</button>
+  <p id="result">waiting</p>
+"""
+
+describe "public dismiss_dialog example through chromium", ->
+  it := subject -> browse().does
+    visit page
+    dismiss_dialog from: click button "Ask"
+
+  it should have_text "cancelled", in: by_css "#result"

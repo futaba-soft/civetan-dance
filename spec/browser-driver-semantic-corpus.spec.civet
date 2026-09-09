@@ -1,0 +1,204 @@
+import { describe, subject, should, eq } from "#civetan"
+import {
+  BROWSER_CONFORMANCE_CLASSIFICATION, BROWSER_SEMANTIC_VECTORS,
+  conformance_evidence_paths_are_tracked, semantic_engine_plan, semantic_registration_plan,
+} from "./browser-driver-semantic-corpus.civet"
+import { execFileSync } from "node:child_process"
+import { by_css, filtered, have_url, log_console, text } from "../dist/browser-vocabulary.js"
+
+describe "browser driver semantic corpus", ->
+  it := subject ->
+    fake := semantic_registration_plan { backend: "fake" }
+    chromium := semantic_registration_plan { backend: "browser", engine: "chromium" }
+    { fake, chromium }
+
+  it "builds identical frozen vector plans for fake and chromium", ({ fake, chromium }: any) ->
+    fake.map((entry: any) -> entry.vector.id) should eq
+      BROWSER_SEMANTIC_VECTORS.map((vector) -> vector.id)
+    chromium.map((entry: any) -> entry.vector.id) should eq
+      BROWSER_SEMANTIC_VECTORS.map((vector) -> vector.id)
+    fake.map((entry: any) -> entry.vector.input) should eq
+      chromium.map((entry: any) -> entry.vector.input)
+    fake.map((entry: any) -> entry.vector.expected) should eq
+      chromium.map((entry: any) -> entry.vector.expected)
+    fake.every((entry: any, index: number) ->
+      entry.vector.input is chromium[index].vector.input and
+      entry.vector.expected is chromium[index].vector.expected and
+      entry.title.includes("fake")) should eq true
+    chromium.every((entry: any) -> entry.title.includes("chromium")) should eq true
+
+  it "freezes every semantic vector and gives it one backend-neutral verdict", ->
+    for vector of BROWSER_SEMANTIC_VECTORS
+      Object.keys(vector).sort() should eq ["expected", "family", "id", "input"]
+      Object.isFrozen(vector) should eq true
+      Object.isFrozen(vector.input) should eq true
+      Object.isFrozen(vector.expected) should eq true
+      Object.keys(vector.expected).sort() should eq ["effect", "pass"]
+      Object.hasOwn(vector.expected, "backend") should eq false
+      Object.hasOwn(vector.expected, "engine") should eq false
+    rejected := try
+      semantic_registration_plan {
+        backend: "fake", expected: { pass: false }, skip: true
+      } as any
+      undefined
+    catch error
+      error as any
+    rejected?.code should eq "browser-semantic-adapter-invalid"
+
+  it "closes reachable URL patterns at absolute, origin-relative, and regex", ->
+    public_kinds := [
+      have_url("https://example.test/ready")
+      have_url("/ready")
+      have_url(/\/ready$/)
+    ].map (expected: any) -> expected.driver_assertion.expected.kind
+    corpus_kinds := BROWSER_SEMANTIC_VECTORS
+      .filter((vector) -> vector.family is "url")
+      .map((vector) -> vector.input.pattern_kind)
+    [...new Set(public_kinds)].sort() should eq ["absolute", "origin-relative", "regex"]
+    corpus_kinds.sort() should eq ["absolute", "origin-relative", "regex"]
+
+  it "records the public construction path for exact, contains, and regex text patterns", ->
+    constructed := [
+      { public_path: "text target", kind: ((text exactly: "Ready") as any).recipe.text.kind }
+      { public_path: "filtered target", kind:
+        ((filtered by_css("li"), text_containing: "Ready") as any).recipe.has_text.kind }
+      { public_path: "console event", kind:
+        ((log_console message: /Ready/) as any).observation.query.message.kind }
+    ]
+    corpus := BROWSER_SEMANTIC_VECTORS
+      .filter((vector) -> vector.family is "text-pattern")
+      .map((vector) -> {
+        public_path: vector.input.public_path, kind: vector.input.pattern_kind
+      })
+    constructed should eq [
+      { public_path: "text target", kind: "exact" }
+      { public_path: "filtered target", kind: "contains" }
+      { public_path: "console event", kind: "regex" }
+    ]
+    corpus should eq constructed
+
+  it "pairs every delegated assertion kind with positive and complement vectors", ->
+    assertion_kinds := [
+      "aria-snapshot", "checked", "count", "enabled", "hidden",
+      "text", "title", "url", "value", "visible"
+    ]
+    expected_pairs := assertion_kinds.flatMap (kind) ->
+      ["positive", "complement"].map (polarity) -> `${kind}:${polarity}`
+    actual_pairs := BROWSER_SEMANTIC_VECTORS
+      .filter((vector) -> vector.family is "delegated-assertion")
+      .map((vector) -> `${vector.input.assertion_kind}:${vector.input.polarity}`)
+    [...actual_pairs].sort() should eq [...expected_pairs].sort()
+    new Set(actual_pairs).size should eq expected_pairs.length
+
+  it "enumerates the nine route pattern and outcome pairs exactly once", ->
+    pattern_kinds := ["exactly", "matching-glob", "matching-regex"]
+    outcome_kinds := ["fulfill", "continue", "abort"]
+    expected_pairs := pattern_kinds.flatMap (pattern) ->
+      outcome_kinds.map (outcome) -> `${pattern}:${outcome}`
+    route_vectors := BROWSER_SEMANTIC_VECTORS.filter((vector) -> vector.family is "route")
+    actual_pairs := route_vectors.map (vector) ->
+      `${vector.input.pattern_kind}:${vector.input.outcome_kind}`
+    [...actual_pairs].sort() should eq [...expected_pairs].sort()
+    new Set(actual_pairs).size should eq 9
+    new Set(route_vectors.map((vector) -> vector.id)).size should eq 9
+
+  it "closes popup ownership over ordinary, direct, nested, and wrong-opener pages", ->
+    popup_vectors := BROWSER_SEMANTIC_VECTORS.filter((vector) -> vector.family is "popup-owner")
+    popup_vectors.map((vector) -> vector.input.topology) should eq [
+      "ordinary", "direct", "nested", "wrong-opener"
+    ]
+    popup_vectors.map((vector) -> vector.expected.pass) should eq [false, true, true, false]
+
+  it "closes mask ownership over one page tree and a foreign page", ->
+    mask_vectors := BROWSER_SEMANTIC_VECTORS.filter((vector) -> vector.family is "mask-owner")
+    mask_vectors.map((vector) -> vector.input.relationship) should eq [
+      "same-page", "descendant-frame", "sibling-frame", "foreign-page"
+    ]
+    mask_vectors.map((vector) -> vector.expected.pass) should eq [true, true, true, false]
+
+  it "closes artifact outcomes at saved, absent, disabled, failed, and timed-out", ->
+    artifact_vectors := BROWSER_SEMANTIC_VECTORS
+      .filter((vector) -> vector.family is "artifact-outcome")
+    artifact_vectors.map((vector) -> vector.input.outcome) should eq [
+      "saved", "absent", "disabled", "failed", "timed-out"
+    ]
+    new Set(artifact_vectors.map((vector) -> vector.id)).size should eq 5
+
+  it "defaults the semantic engine plan to chromium only", ->
+    plan := semantic_engine_plan undefined
+    plan.length should eq BROWSER_SEMANTIC_VECTORS.length
+    [...new Set(plan.map((entry: any) -> entry.adapter.engine))] should eq ["chromium"]
+    plan.map((entry: any) -> entry.vector.id) should eq
+      BROWSER_SEMANTIC_VECTORS.map((vector) -> vector.id)
+    plan.every((entry: any) -> entry.title.includes("chromium")) should eq true
+
+  it "expands the same vector set across chromium, firefox, and webkit when opted in", ->
+    plan := semantic_engine_plan "chromium,firefox,webkit"
+    expected := ["chromium", "firefox", "webkit"].flatMap (engine) ->
+      BROWSER_SEMANTIC_VECTORS.map((vector) -> `${engine}:${vector.id}`)
+    actual := plan.map((entry: any) -> `${entry.adapter.engine}:${entry.vector.id}`)
+    actual should eq expected
+    plan.length should eq BROWSER_SEMANTIC_VECTORS.length * 3
+    (plan.length > semantic_engine_plan(undefined).length) should eq true
+    plan.every((entry: any) -> entry.title.includes(entry.adapter.engine)) should eq true
+    plan.every((entry: any) -> not entry.title.endsWith("through playwright")) should eq true
+
+  it "rejects unknown, duplicate, or empty semantic engine selections", ->
+    errors := ["chromium,gecko", "chromium,chromium", "chromium,,webkit", ""].map (value) ->
+      try
+        semantic_engine_plan value
+        undefined
+      catch error
+        error as any
+    errors.map((error) -> error?.code) should eq [
+      "browser-semantic-engine-selection-invalid"
+      "browser-semantic-engine-selection-invalid"
+      "browser-semantic-engine-selection-invalid"
+      "browser-semantic-engine-selection-invalid"
+    ]
+
+  it "classifies every conformance evidence row exactly once in tracked data", ->
+    allowed := new Set [
+      "same-semantic-corpus", "backend-specific-live",
+      "structural-or-existence", "lifecycle-fault"
+    ]
+    rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
+    rows.every((row) -> allowed.has(row.classification)) should eq true
+    new Set(rows.map((row) -> row.evidence_id)).size should eq rows.length
+    rows.every((row) -> row.obligation_ids.length > 0 and row.evidence_paths.length > 0) should eq true
+    referenced := rows.filter((row) -> row.classification is "same-semantic-corpus")
+      .flatMap((row) -> row.vector_ids)
+    [...referenced].sort() should eq BROWSER_SEMANTIC_VECTORS.map((vector) -> vector.id).sort()
+    new Set(referenced).size should eq BROWSER_SEMANTIC_VECTORS.length
+
+  it "allows shared rows to reference only corpus vectors run by fake and chromium", ->
+    rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
+    shared := rows.filter((row) -> row.classification is "same-semantic-corpus")
+    shared.length should eq 1
+    shared.0.adapter_ids should eq ["fake", "chromium"]
+    shared.0.normal_engines should eq ["chromium"]
+    shared.0.evidence_paths should eq [
+      "spec/browser-driver-semantic-corpus.civet"
+      "spec/browser-driver-semantic-fake.spec.civet"
+      "spec-browser/browser-driver-semantic-chromium.spec.civet"
+    ]
+    rows.filter((row) -> row.classification is not "same-semantic-corpus")
+      .every((row) -> not Object.hasOwn(row, "vector_ids") and
+        not Object.hasOwn(row, "normal_engines")) should eq true
+
+  it "rejects ignored or untracked conformance evidence paths", ->
+    tracked_or_new := new Set execFileSync(
+      "git", ["ls-files", "--cached", "--others", "--exclude-standard", "spec", "spec-browser"],
+      { encoding: "utf8" }
+    ).trim().split "\n"
+    paths := BROWSER_CONFORMANCE_CLASSIFICATION.flatMap((row) -> row.evidence_paths)
+    conformance_evidence_paths_are_tracked(paths, tracked_or_new) should eq true
+    conformance_evidence_paths_are_tracked(
+      ["dev-docs/browser-phase-d-progress.md"], tracked_or_new
+    ) should eq false
+    conformance_evidence_paths_are_tracked(
+      ["studies/browser-canonical/README.md"], tracked_or_new
+    ) should eq false
+    conformance_evidence_paths_are_tracked(
+      ["spec/browser-driver-semantic-untracked.spec.civet"], tracked_or_new
+    ) should eq false
