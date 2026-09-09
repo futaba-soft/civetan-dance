@@ -1,9 +1,17 @@
 import { describe, subject, should, eq } from "#civetan"
 import {
-  BROWSER_CONFORMANCE_CLASSIFICATION, BROWSER_SEMANTIC_VECTORS,
-  conformance_evidence_paths_are_tracked, semantic_engine_plan, semantic_registration_plan,
+  BROWSER_ARTIFACT_LIVE_VECTORS, BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS,
+  BROWSER_CONFORMANCE_CLASSIFICATION, BROWSER_POPUP_LIVE_VECTORS,
+  BROWSER_ROUTE_LIVE_VECTORS, BROWSER_SEMANTIC_EXCLUSIONS, BROWSER_SEMANTIC_VECTORS,
+  browser_semantic_verdict, conformance_evidence_paths_are_tracked, evidence_git_argv,
+  register_browser_semantic_corpus, require_semantic_observation,
+  semantic_engine_plan, semantic_registration_plan,
+  type BrowserSemanticAdapter,
 } from "./browser-driver-semantic-corpus.civet"
 import { execFileSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { by_css, filtered, have_url, log_console, text } from "../dist/browser-vocabulary.js"
 
 describe "browser driver semantic corpus", ->
@@ -45,13 +53,162 @@ describe "browser driver semantic corpus", ->
       error as any
     rejected?.code should eq "browser-semantic-adapter-invalid"
 
+  it "rejects an echo adapter that never asks a backend for a verdict", async ->
+    bodies: Array<() => unknown | Promise<unknown>> := []
+    # This intentionally violates BrowserSemanticAdapter at compile time. Bypass the type here
+    # to prove that an `as any` caller still meets a fail-closed runtime boundary.
+    echo := ({
+      identity: Object.freeze { backend: "fake" }
+      acquire: (family: string, input: Readonly<Record<string, unknown>>) ->
+        native := if family is "route"
+          { pattern_kind: input.pattern_kind, outcome_kind: input.outcome_kind }
+        else if family is "artifact-outcome"
+          { outcome: input.outcome }
+        else if family is "mask-owner"
+          tree := {}
+          generation := {}
+          owner := (page_tree: object) -> Object.freeze {
+            page_tree, frame: {}, generation, live: -> true
+          }
+          Object.freeze {
+            pass: input.relationship is not "foreign-page"
+            operand: Object.freeze {
+              subject: owner(tree)
+              mask: owner(input.relationship is "foreign-page" ? {} : tree)
+            }
+          }
+        else if family is "popup-owner"
+          undefined
+        else
+          input.actual
+        { native }
+    } as unknown) as BrowserSemanticAdapter
+    register_browser_semantic_corpus ((_, body) -> bodies.push body; return), echo
+    errors := await Promise.all bodies.map async (body) ->
+      try
+        await body()
+        undefined
+      catch error
+        error as any
+    errors.length should eq BROWSER_SEMANTIC_VECTORS.length
+    errors.every((error) -> error?.code is "browser-semantic-acquisition-invalid") should eq true
+
+  it "rejects a constant backend verdict against the acquired mask operand", async ->
+    cases := new Map<string, () => unknown | Promise<unknown>>
+    constant: BrowserSemanticAdapter := {
+      identity: Object.freeze { backend: "fake" }
+      acquire: (_family, input) ->
+        tree := {}
+        generation := {}
+        owner := (page_tree: object) -> Object.freeze {
+          page_tree, frame: {}, generation, live: -> true
+        }
+        operand := Object.freeze {
+          subject: owner(tree)
+          mask: owner(input.relationship is "foreign-page" ? {} : tree)
+        }
+        { verdict: { pass: true, operand } }
+    }
+    register_browser_semantic_corpus ((name, body) -> cases.set(name, body); return), constant
+    foreign := [...cases.entries()].find(([name]) -> name.includes("foreign-page"))?.1
+    error := try
+      await foreign!()
+      undefined
+    catch caught
+      caught as any
+    error?.code should eq "browser-semantic-mismatch"
+    error?.actual.backend.pass should eq true
+    error?.actual.oracle.pass should eq false
+
+  it "rejects a backend verdict with no operand", async ->
+    cases := new Map<string, () => unknown | Promise<unknown>>
+    # Omitting operand is also a compile-time contract error; keep the cast local to this
+    # runtime-boundary regression test.
+    missing := ({
+      identity: Object.freeze { backend: "fake" }
+      acquire: -> ({ verdict: { pass: true } })
+    } as unknown) as BrowserSemanticAdapter
+    register_browser_semantic_corpus ((name, body) -> cases.set(name, body); return), missing
+    error := try
+      await [...cases.values()].0!()
+      undefined
+    catch caught
+      caught as any
+    error?.code should eq "browser-semantic-acquisition-invalid"
+    error?.message should eq "semantic backend verdict must contain an observed operand"
+
+  it "rejects a negative backend verdict whose mask observation is missing", async ->
+    cases := new Map<string, () => unknown | Promise<unknown>>
+    missing: BrowserSemanticAdapter := {
+      identity: Object.freeze { backend: "fake" }
+      acquire: (_family, input) -> ({
+        verdict: {
+          pass: input.relationship is not "foreign-page"
+          operand: {}
+        }
+      })
+    }
+    register_browser_semantic_corpus ((name, body) -> cases.set(name, body); return), missing
+    negative := [...cases.entries()].find(([name]) -> name.includes("foreign-page"))?.1
+    error := try
+      await negative!()
+      undefined
+    catch caught
+      caught as any
+    error?.code should eq "browser-semantic-acquisition-invalid"
+
+  it "rejects missing popup and artifact observations instead of treating them as negative", ->
+    errors := ["popup-owner", "artifact-outcome"].map (family) ->
+      try
+        require_semantic_observation family, {}
+        undefined
+      catch error
+        error as any
+    errors.map((error) -> error?.code) should eq [
+      "browser-semantic-acquisition-invalid", "browser-semantic-acquisition-invalid"
+    ]
+
+  it "rejects a route verdict without an observed native effect", ->
+    error := try
+      require_semantic_observation "route", {
+        present: true, pattern: "/semantic-route/exact", observed: "fulfill"
+      }
+      undefined
+    catch caught
+      caught as any
+    error?.code should eq "browser-semantic-acquisition-invalid"
+
+  it "keeps the semantic authority sensitive to value and polarity", ->
+    positive := { assertion_kind: "visible", criterion: true, polarity: "positive" }
+    complement := { assertion_kind: "visible", criterion: true, polarity: "complement" }
+    [
+      browser_semantic_verdict("delegated-assertion", positive, true).pass
+      browser_semantic_verdict("delegated-assertion", positive, false).pass
+      browser_semantic_verdict("delegated-assertion", complement, false).pass
+      browser_semantic_verdict("delegated-assertion", complement, true).pass
+    ] should eq [true, false, true, false]
+
+  it "rejects a catch-all route abort classification with the wrong failure reason", ->
+    input := { outcome_kind: "abort" }
+    acquisition := {
+      present: true, pattern: "/semantic-route/exact",
+      requested_url: "http://127.0.0.1/semantic-route/exact",
+      status: undefined, body: undefined, server_hits: 0, navigation_failed: true,
+      navigation_failure: {
+        name: "Error", code: "net::ERR_NAME_NOT_RESOLVED",
+        message: "navigation failed for the target URL", requested_url_matches: true
+      },
+      control: { status: 202, body: "semantic-continued", server_hits: 1 }
+    }
+    browser_semantic_verdict("route", input, acquisition).pass should eq false
+
   it "closes reachable URL patterns at absolute, origin-relative, and regex", ->
     public_kinds := [
       have_url("https://example.test/ready")
       have_url("/ready")
       have_url(/\/ready$/)
     ].map (expected: any) -> expected.driver_assertion.expected.kind
-    corpus_kinds := BROWSER_SEMANTIC_VECTORS
+    corpus_kinds := BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS
       .filter((vector) -> vector.family is "url")
       .map((vector) -> vector.input.pattern_kind)
     [...new Set(public_kinds)].sort() should eq ["absolute", "origin-relative", "regex"]
@@ -65,7 +222,7 @@ describe "browser driver semantic corpus", ->
       { public_path: "console event", kind:
         ((log_console message: /Ready/) as any).observation.query.message.kind }
     ]
-    corpus := BROWSER_SEMANTIC_VECTORS
+    corpus := BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS
       .filter((vector) -> vector.family is "text-pattern")
       .map((vector) -> {
         public_path: vector.input.public_path, kind: vector.input.pattern_kind
@@ -84,7 +241,7 @@ describe "browser driver semantic corpus", ->
     ]
     expected_pairs := assertion_kinds.flatMap (kind) ->
       ["positive", "complement"].map (polarity) -> `${kind}:${polarity}`
-    actual_pairs := BROWSER_SEMANTIC_VECTORS
+    actual_pairs := BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS
       .filter((vector) -> vector.family is "delegated-assertion")
       .map((vector) -> `${vector.input.assertion_kind}:${vector.input.polarity}`)
     [...actual_pairs].sort() should eq [...expected_pairs].sort()
@@ -95,7 +252,7 @@ describe "browser driver semantic corpus", ->
     outcome_kinds := ["fulfill", "continue", "abort"]
     expected_pairs := pattern_kinds.flatMap (pattern) ->
       outcome_kinds.map (outcome) -> `${pattern}:${outcome}`
-    route_vectors := BROWSER_SEMANTIC_VECTORS.filter((vector) -> vector.family is "route")
+    route_vectors := BROWSER_ROUTE_LIVE_VECTORS
     actual_pairs := route_vectors.map (vector) ->
       `${vector.input.pattern_kind}:${vector.input.outcome_kind}`
     [...actual_pairs].sort() should eq [...expected_pairs].sort()
@@ -103,7 +260,7 @@ describe "browser driver semantic corpus", ->
     new Set(route_vectors.map((vector) -> vector.id)).size should eq 9
 
   it "closes popup ownership over ordinary, direct, nested, and wrong-opener pages", ->
-    popup_vectors := BROWSER_SEMANTIC_VECTORS.filter((vector) -> vector.family is "popup-owner")
+    popup_vectors := BROWSER_POPUP_LIVE_VECTORS
     popup_vectors.map((vector) -> vector.input.topology) should eq [
       "ordinary", "direct", "nested", "wrong-opener"
     ]
@@ -117,12 +274,22 @@ describe "browser driver semantic corpus", ->
     mask_vectors.map((vector) -> vector.expected.pass) should eq [true, true, true, false]
 
   it "closes artifact outcomes at saved, absent, disabled, failed, and timed-out", ->
-    artifact_vectors := BROWSER_SEMANTIC_VECTORS
-      .filter((vector) -> vector.family is "artifact-outcome")
+    artifact_vectors := BROWSER_ARTIFACT_LIVE_VECTORS
     artifact_vectors.map((vector) -> vector.input.outcome) should eq [
       "saved", "absent", "disabled", "failed", "timed-out"
     ]
     new Set(artifact_vectors.map((vector) -> vector.id)).size should eq 5
+
+  it "records why six families cannot claim unscripted fake parity", ->
+    BROWSER_SEMANTIC_VECTORS.map((vector) -> vector.family) should eq [
+      "mask-owner", "mask-owner", "mask-owner", "mask-owner"
+    ]
+    BROWSER_SEMANTIC_EXCLUSIONS.flatMap((entry) -> entry.families) should eq [
+      "url", "text-pattern", "delegated-assertion", "route", "popup-owner",
+      "artifact-outcome"
+    ]
+    BROWSER_SEMANTIC_EXCLUSIONS.every((entry) -> entry.reason.length > 0) should eq true
+    BROWSER_SEMANTIC_VECTORS.length + BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.length should eq 48
 
   it "defaults the semantic engine plan to chromium only", ->
     plan := semantic_engine_plan undefined
@@ -166,10 +333,22 @@ describe "browser driver semantic corpus", ->
     rows.every((row) -> allowed.has(row.classification)) should eq true
     new Set(rows.map((row) -> row.evidence_id)).size should eq rows.length
     rows.every((row) -> row.obligation_ids.length > 0 and row.evidence_paths.length > 0) should eq true
-    referenced := rows.filter((row) -> row.classification is "same-semantic-corpus")
-      .flatMap((row) -> row.vector_ids)
-    [...referenced].sort() should eq BROWSER_SEMANTIC_VECTORS.map((vector) -> vector.id).sort()
-    new Set(referenced).size should eq BROWSER_SEMANTIC_VECTORS.length
+    semantic_rows := rows.filter((row) ->
+      row.classification is "same-semantic-corpus" or row.evidence_id is "browser-only-semantic-live")
+    referenced := semantic_rows.flatMap((row) -> row.vector_ids ?? [])
+    inventory := [...BROWSER_SEMANTIC_VECTORS, ...BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS]
+      .map((vector) -> vector.id)
+    [...referenced].sort() should eq [...inventory].sort()
+    new Set(referenced).size should eq inventory.length
+    shared_ids := new Set(semantic_rows
+      .filter((row: any) -> row.classification is "same-semantic-corpus")
+      .flatMap((row: any) -> row.vector_ids ?? []))
+    live_ids := semantic_rows
+      .filter((row) -> row.evidence_id is "browser-only-semantic-live")
+      .flatMap((row) -> row.vector_ids ?? [])
+    live_ids.every((id) -> not shared_ids.has(id)) should eq true
+    browser_only_ids := BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.map((vector) -> vector.id).sort()
+    [...live_ids].sort() should eq browser_only_ids
 
   it "allows shared rows to reference only corpus vectors run by fake and chromium", ->
     rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
@@ -182,23 +361,88 @@ describe "browser driver semantic corpus", ->
       "spec/browser-driver-semantic-fake.spec.civet"
       "spec-browser/browser-driver-semantic-chromium.spec.civet"
     ]
-    rows.filter((row) -> row.classification is not "same-semantic-corpus")
+    live := rows.find((row) -> row.evidence_id is "browser-only-semantic-live")
+    live.adapter_ids should eq ["chromium"]
+    live.normal_engines should eq ["chromium"]
+    rows.filter((row) ->
+      row.classification is not "same-semantic-corpus" and
+        row.evidence_id is not "browser-only-semantic-live")
       .every((row) -> not Object.hasOwn(row, "vector_ids") and
         not Object.hasOwn(row, "normal_engines")) should eq true
 
+  it "keeps every G10 claim in exactly one pre-review status with its scope", ->
+    rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
+    allowed_statuses := new Set ["candidate", "accepted", "rejected", "deferred"]
+    new Set(rows.map((row) -> row.claim_id)).size should eq rows.length
+    rows.every((row) -> allowed_statuses.has(row.status)) should eq true
+    rows.every((row) ->
+      typeof row.measurement is "string" and row.measurement.length > 0 and
+      Array.isArray(row.known_bad) and row.known_bad.length > 0 and
+      Array.isArray(row.unverified_scope)) should eq true
+    [...new Set(rows.flatMap((row) -> row.obligation_ids))].sort() should eq [
+      "G10-1", "G10-2", "G10-3", "G10-4", "G10-5"
+    ]
+    rows.every((row) -> row.status is not "accepted") should eq true
+
+  it "keeps accepted claims tied to named rejection tests and known-bad history separate", ->
+    rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
+    rejection_tests := new Set [
+      "echo", "constant-verdict", "missing-operand", "wrong-operand",
+      "route-effect-inversion", "catch-all-classification", "registry-lie-row",
+      "silent-vector-deletion", "wrong-target", "operation-deletion",
+      "fault-swallowing", "missing-lifecycle-observation", "self-reported-abandoned"
+    ]
+    rows.filter((row) -> row.status is "accepted").every((row) ->
+      row.known_bad.length > 0 and
+        row.known_bad.every((name: string) -> rejection_tests.has(name))) should eq true
+    known_bad_revisions := rows.flatMap((row) ->
+      row.known_bad_evidence.map((entry: any) -> entry.revision))
+    known_bad_revisions.includes("98b8b5f") should eq true
+    rows.every((row) -> not row.acceptance_evidence.includes("98b8b5f")) should eq true
+    deferred := rows.find((row) -> row.claim_id is "G10-4.lifecycle.abandoned-ownership-token")
+    deferred.status should eq "deferred"
+    deferred.defer should eq {
+      owner: "post-Phase-D execution-contract work"
+      blocking: "requires a production contract change in src/execution.civet"
+      release_blocking: false
+    }
+
   it "rejects ignored or untracked conformance evidence paths", ->
-    tracked_or_new := new Set execFileSync(
-      "git", ["ls-files", "--cached", "--others", "--exclude-standard", "spec", "spec-browser"],
+    tracked := new Set execFileSync(
+      "git", [...evidence_git_argv()],
       { encoding: "utf8" }
     ).trim().split "\n"
     paths := BROWSER_CONFORMANCE_CLASSIFICATION.flatMap((row) -> row.evidence_paths)
-    conformance_evidence_paths_are_tracked(paths, tracked_or_new) should eq true
+    conformance_evidence_paths_are_tracked(paths, tracked) should eq true
     conformance_evidence_paths_are_tracked(
-      ["dev-docs/browser-phase-d-progress.md"], tracked_or_new
+      ["dev-docs/browser-phase-d-progress.md"], tracked
     ) should eq false
     conformance_evidence_paths_are_tracked(
-      ["studies/browser-canonical/README.md"], tracked_or_new
+      ["studies/browser-canonical/README.md"], tracked
     ) should eq false
     conformance_evidence_paths_are_tracked(
-      ["spec/browser-driver-semantic-untracked.spec.civet"], tracked_or_new
+      ["spec/browser-driver-semantic-untracked.spec.civet"], tracked
     ) should eq false
+
+  it "builds the evidence set from cached Git paths only", ->
+    argv := evidence_git_argv()
+    argv should eq ["ls-files", "--cached"]
+    argv.includes("--others") should eq false
+
+  it "accepts intent-to-add evidence but rejects a file absent from the index", ->
+    repo := mkdtempSync join(tmpdir(), "civetan-evidence-index-")
+    try
+      execFileSync "git", ["init", "--quiet"], { cwd: repo }
+      mkdirSync join(repo, "spec")
+      intended := "spec/intent-to-add.spec.civet"
+      untracked := "spec/untracked.spec.civet"
+      writeFileSync join(repo, intended), "# intended evidence\n"
+      writeFileSync join(repo, untracked), "# untracked evidence\n"
+      execFileSync "git", ["add", "-N", "--", intended], { cwd: repo }
+      tracked := new Set execFileSync(
+        "git", [...evidence_git_argv()], { cwd: repo, encoding: "utf8" }
+      ).trim().split "\n"
+      conformance_evidence_paths_are_tracked([intended], tracked) should eq true
+      conformance_evidence_paths_are_tracked([untracked], tracked) should eq false
+    finally
+      rmSync repo, { recursive: true, force: true }

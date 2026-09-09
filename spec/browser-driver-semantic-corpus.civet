@@ -2,8 +2,7 @@ import {
   contains_pattern, matches_url, regex_pattern, text_pattern, url_pattern,
 } from "../dist/browser-ir.js"
 import {
-  assert_screenshot_mask_owner, browser_popup_candidate_matches, driver_assertion_matches,
-  type DriverAssertion,
+  assert_screenshot_mask_owner, driver_assertion_matches, type DriverAssertion,
 } from "../dist/browser-driver.js"
 
 export interface BrowserSemanticVector
@@ -59,15 +58,16 @@ route_outcomes := Object.freeze [
   { kind: "abort", observed: "aborted" }
 ]
 
-route_vectors := route_patterns.flatMap (pattern) -> route_outcomes.map (outcome) ->
-  semantic_vector(
-    `route-${pattern.kind}-${outcome.kind}`, "route",
-    { pattern_kind: pattern.kind, pattern: pattern.pattern, outcome_kind: outcome.kind,
-      observed: outcome.observed },
-    true, `${pattern.kind} route produces the ${outcome.kind} effect`
-  )
+export BROWSER_ROUTE_LIVE_VECTORS: readonly BrowserSemanticVector[] := Object.freeze(
+  route_patterns.flatMap (pattern) -> route_outcomes.map (outcome) ->
+    semantic_vector(
+      `route-${pattern.kind}-${outcome.kind}`, "route",
+      { pattern_kind: pattern.kind, pattern: pattern.pattern, outcome_kind: outcome.kind,
+        observed: outcome.observed },
+      true, `${pattern.kind} route produces the ${outcome.kind} effect`
+    ))
 
-popup_vectors := [
+export BROWSER_POPUP_LIVE_VECTORS: readonly BrowserSemanticVector[] := Object.freeze [
   semantic_vector(
     "popup-owner-ordinary", "popup-owner",
     { topology: "ordinary", owner_scope: "context" }, false,
@@ -90,7 +90,7 @@ popup_vectors := [
   )
 ]
 
-mask_vectors := [
+mask_vectors := Object.freeze [
   semantic_vector(
     "mask-owner-same-page", "mask-owner", { relationship: "same-page" }, true,
     "accepts a mask on the subject page"
@@ -109,13 +109,14 @@ mask_vectors := [
   )
 ]
 
-artifact_vectors := ["saved", "absent", "disabled", "failed", "timed-out"].map (outcome) ->
-  semantic_vector(
-    `artifact-${outcome}`, "artifact-outcome", { outcome }, true,
-    `projects artifact collection as ${outcome}`
-  )
+export BROWSER_ARTIFACT_LIVE_VECTORS: readonly BrowserSemanticVector[] := Object.freeze(
+  ["saved", "absent", "disabled", "failed", "timed-out"].map (outcome) ->
+    semantic_vector(
+      `artifact-${outcome}`, "artifact-outcome", { outcome }, true,
+      `projects artifact collection as ${outcome}`
+    ))
 
-export BROWSER_SEMANTIC_VECTORS: readonly BrowserSemanticVector[] := Object.freeze [
+assertion_vectors: readonly BrowserSemanticVector[] := Object.freeze [
   semantic_vector(
     "url-absolute-positive", "url",
     { pattern_kind: "absolute", pattern: "https://example.test/ready",
@@ -152,11 +153,37 @@ export BROWSER_SEMANTIC_VECTORS: readonly BrowserSemanticVector[] := Object.free
     true, "matches RegExp text constructed by a public event"
   )
   ...delegated_vectors
-  ...route_vectors
-  ...popup_vectors
-  ...mask_vectors
-  ...artifact_vectors
 ]
+
+export BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS: readonly BrowserSemanticVector[] := Object.freeze [
+  ...assertion_vectors
+  ...BROWSER_ROUTE_LIVE_VECTORS
+  ...BROWSER_POPUP_LIVE_VECTORS
+  ...BROWSER_ARTIFACT_LIVE_VECTORS
+]
+
+export BROWSER_SEMANTIC_EXCLUSIONS := Object.freeze [
+  Object.freeze {
+    families: Object.freeze ["url", "text-pattern", "delegated-assertion"]
+    reason: "the fake assertion API can answer only from scripted verdicts"
+  }
+  Object.freeze {
+    families: Object.freeze ["route"]
+    reason: "the fake mutation API records route IR but executes no request effect"
+  }
+  Object.freeze {
+    families: Object.freeze ["popup-owner"]
+    reason: "the fake driver has no unscripted popup capture source"
+  }
+  Object.freeze {
+    families: Object.freeze ["artifact-outcome"]
+    reason: "the fake artifact API cannot independently produce all five outcomes"
+  }
+]
+
+# Mask ownership is the only reviewed family for which both production drivers can derive a
+# verdict from fixture state without scripting the answer into the fake backend.
+export BROWSER_SEMANTIC_VECTORS: readonly BrowserSemanticVector[] := mask_vectors
 
 export type BrowserConformanceClassification =
   | "same-semantic-corpus"
@@ -164,9 +191,31 @@ export type BrowserConformanceClassification =
   | "structural-or-existence"
   | "lifecycle-fault"
 
+export type BrowserConformanceClaimStatus =
+  | "candidate"
+  | "accepted"
+  | "rejected"
+  | "deferred"
+
+export interface BrowserConformanceKnownBadEvidence
+  readonly revision: string
+  readonly reason: string
+
+export interface BrowserConformanceDefer
+  readonly owner: string
+  readonly blocking: string
+  readonly release_blocking: boolean
+
 export interface BrowserConformanceEvidenceRow
+  readonly claim_id: string
   readonly evidence_id: string
   readonly obligation_ids: readonly string[]
+  readonly status: BrowserConformanceClaimStatus
+  readonly measurement: string
+  readonly known_bad: readonly string[]
+  readonly unverified_scope: readonly string[]
+  readonly known_bad_evidence: readonly BrowserConformanceKnownBadEvidence[]
+  readonly acceptance_evidence: readonly string[]
   readonly classification: BrowserConformanceClassification
   readonly evidence_paths: readonly string[]
   readonly vector_ids?: readonly string[]
@@ -174,16 +223,25 @@ export interface BrowserConformanceEvidenceRow
   readonly normal_engines?: readonly string[]
   readonly fault_targets?: readonly string[]
   readonly applied_backends?: readonly string[]
+  readonly defer?: BrowserConformanceDefer
 
 classification_row := (
-  row: Omit<BrowserConformanceEvidenceRow, "obligation_ids" | "evidence_paths"> & {
-    obligation_ids: string[], evidence_paths: string[]
+  row: Omit<BrowserConformanceEvidenceRow,
+    "obligation_ids" | "evidence_paths" | "known_bad" | "unverified_scope" |
+      "known_bad_evidence" | "acceptance_evidence"> & {
+    obligation_ids: string[], evidence_paths: string[], known_bad: string[],
+    unverified_scope: string[], known_bad_evidence: BrowserConformanceKnownBadEvidence[],
+    acceptance_evidence: string[]
   }
 ): BrowserConformanceEvidenceRow =>
   held: any := {
     ...row
     obligation_ids: Object.freeze [...row.obligation_ids]
     evidence_paths: Object.freeze [...row.evidence_paths]
+    known_bad: Object.freeze [...row.known_bad]
+    unverified_scope: Object.freeze [...row.unverified_scope]
+    known_bad_evidence: Object.freeze row.known_bad_evidence.map((entry) -> Object.freeze {...entry})
+    acceptance_evidence: Object.freeze [...row.acceptance_evidence]
   }
   held.vector_ids = Object.freeze([...row.vector_ids]) if row.vector_ids
   held.adapter_ids = Object.freeze([...row.adapter_ids]) if row.adapter_ids
@@ -194,8 +252,18 @@ classification_row := (
 
 export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRow[] := Object.freeze [
   classification_row {
+    claim_id: "G10-1.acquire.mask-owner"
     evidence_id: "shared-browser-semantic-corpus"
     obligation_ids: ["G10-1", "G10-2"]
+    status: "candidate"
+    measurement: "backend acquisition: fake and Chromium production resolve/screenshot return complete owner operands and verdicts for canonical reinspection"
+    known_bad: ["echo", "constant-verdict", "missing-operand", "wrong-operand"]
+    unverified_scope: ["firefox", "webkit", "fake branches outside mask-owner"]
+    known_bad_evidence: [{
+      revision: "98b8b5f"
+      reason: "shared oracle and scripted fixtures did not establish backend acquisition conformance"
+    }]
+    acceptance_evidence: []
     classification: "same-semantic-corpus"
     evidence_paths: [
       "spec/browser-driver-semantic-corpus.civet"
@@ -207,26 +275,91 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     normal_engines: ["chromium"]
   }
   classification_row {
+    claim_id: "G10-1.acquire.browser-only-live"
+    evidence_id: "browser-only-semantic-live"
+    obligation_ids: ["G10-1", "G10-2", "G10-5"]
+    status: "candidate"
+    measurement: "backend acquisition and native effect: Chromium production entries expose complete actuals or closed effect observations for canonical external verdict calculation"
+    known_bad: ["constant-verdict", "missing-operand", "wrong-operand", "route-effect-inversion", "catch-all-classification"]
+    unverified_scope: ["firefox", "webkit", "unscripted fake coverage for these branches"]
+    known_bad_evidence: [{
+      revision: "98b8b5f"
+      reason: "browser-only vectors were absent from the tracked classification and mixed acquisition with verdict calculation"
+    }]
+    acceptance_evidence: []
+    classification: "backend-specific-live"
+    evidence_paths: [
+      "spec/browser-driver-semantic-corpus.civet"
+      "spec-browser/browser-driver-semantic-chromium.spec.civet"
+    ]
+    vector_ids: BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.map((vector) -> vector.id)
+    adapter_ids: ["chromium"]
+    normal_engines: ["chromium"]
+  }
+  classification_row {
+    claim_id: "G10-3.dismiss-dialog.public-live"
     evidence_id: "public-dismiss-dialog-live"
     obligation_ids: ["G10-3"]
+    status: "candidate"
+    measurement: "native effect: the public dismiss_dialog path closes a real Chromium dialog"
+    known_bad: ["wrong-target", "operation-deletion"]
+    unverified_scope: ["firefox", "webkit"]
+    known_bad_evidence: []
+    acceptance_evidence: []
     classification: "backend-specific-live"
     evidence_paths: ["spec-browser/examples/dismiss-dialog-public.spec.civet"]
   }
   classification_row {
+    claim_id: "G10-4.classification.registry-closure"
     evidence_id: "browser-driver-structural-recorder"
     obligation_ids: ["G10-4"]
+    status: "candidate"
+    measurement: "semantic authority inventory: tracked classification rows cover the exact declared contract-vector set"
+    known_bad: ["registry-lie-row", "silent-vector-deletion"]
+    unverified_scope: ["semantic truth of arbitrary evidence contents"]
+    known_bad_evidence: []
+    acceptance_evidence: []
     classification: "structural-or-existence"
     evidence_paths: ["spec/browser-driver.spec.civet"]
   }
   classification_row {
+    claim_id: "G10-4.lifecycle.fault-corpus"
     evidence_id: "browser-driver-lifecycle-fault-corpus"
     obligation_ids: ["G10-4"]
+    status: "candidate"
+    measurement: "backend acquisition: fake lifecycle fault cases observe run and attempt failure boundaries"
+    known_bad: ["fault-swallowing", "missing-lifecycle-observation"]
+    unverified_scope: ["Chromium lifecycle faults", "detached native work outside the ownership registry"]
+    known_bad_evidence: []
+    acceptance_evidence: []
     classification: "lifecycle-fault"
     evidence_paths: ["spec/browser-driver-conformance.civet", "spec/browser-driver.spec.civet"]
     fault_targets: ["run", "attempt"]
     applied_backends: ["fake"]
   }
+  classification_row {
+    claim_id: "G10-4.lifecycle.abandoned-ownership-token"
+    evidence_id: "browser-driver-abandoned-ownership-token"
+    obligation_ids: ["G10-4"]
+    status: "deferred"
+    measurement: "backend acquisition: replace the error object's self-reported abandoned flag with an execution-owned token"
+    known_bad: ["self-reported-abandoned"]
+    unverified_scope: ["all backends until the execution ownership contract changes"]
+    known_bad_evidence: []
+    acceptance_evidence: []
+    classification: "lifecycle-fault"
+    evidence_paths: ["src/execution.civet"]
+    defer: Object.freeze {
+      owner: "post-Phase-D execution-contract work"
+      blocking: "requires a production contract change in src/execution.civet"
+      release_blocking: false
+    }
+  }
 ]
+
+# Evidence is intentionally limited to the index. Add a new evidence file with `git add -N`
+# before claiming it; an untracked file that is absent from the index is not evidence.
+export evidence_git_argv := (): readonly string[] => Object.freeze ["ls-files", "--cached"]
 
 export conformance_evidence_paths_are_tracked := (
   paths: readonly string[], tracked: ReadonlySet<string>
@@ -266,7 +399,10 @@ export interface BrowserSemanticAdapter
     BrowserSemanticAcquisition | Promise<BrowserSemanticAcquisition>
 
 export interface BrowserSemanticAcquisition
-  readonly native: unknown
+  readonly verdict: Readonly<{
+    readonly pass: boolean
+    readonly operand: unknown
+  }>
   release?(): unknown | Promise<unknown>
 
 export semantic_registration_plan := (
@@ -306,15 +442,15 @@ assertion_from := (input: Readonly<Record<string, unknown>>): DriverAssertion =>
 
 export semantic_driver_assertion := assertion_from
 
-semantic_verdict := (
-  family: string, input: Readonly<Record<string, unknown>>, native: any
+export browser_semantic_verdict := (
+  family: string, input: Readonly<Record<string, unknown>>, operand: any
 ): Readonly<{ readonly pass: boolean }> =>
   pass := if family is "url"
     pattern := if input.pattern_kind is "regex"
       new RegExp String(input.pattern_source)
     else
       String input.pattern
-    matches_url url_pattern(pattern), String(native),
+    matches_url url_pattern(pattern), String(operand),
       typeof input.base_url is "string" ? input.base_url : undefined, "semantic URL"
   else if family is "text-pattern"
     pattern := if input.pattern_kind is "contains"
@@ -323,26 +459,97 @@ semantic_verdict := (
       regex_pattern new RegExp(String input.pattern_source)
     else
       text_pattern String(input.pattern)
-    driver_assertion_matches({ kind: "text", expected: pattern }, native, "positive")
+    driver_assertion_matches({ kind: "text", expected: pattern }, operand, "positive")
   else if family is "delegated-assertion"
     driver_assertion_matches(
-      assertion_from(input), native, input.polarity as "positive" | "complement"
+      assertion_from(input), operand, input.polarity as "positive" | "complement"
     )
   else if family is "route"
-    native?.pattern_kind is input.pattern_kind and native?.outcome_kind is input.outcome_kind
+    route := operand as any
+    control := route?.control
+    control_ok := control?.status is 202 and control?.body is "semantic-continued" and
+      control?.server_hits is 1
+    if input.outcome_kind is "fulfill"
+      control_ok and route.status is 201 and route.body is "semantic-fulfilled" and
+        route.server_hits is 0 and route.navigation_failed is false
+    else if input.outcome_kind is "continue"
+      control_ok and route.status is 202 and route.body is "semantic-continued" and
+        route.server_hits is 1 and route.navigation_failed is false
+    else
+      control_ok and route.status is undefined and route.body is undefined and
+        route.server_hits is 0 and route.navigation_failed is true and
+        route.navigation_failure?.code is "net::ERR_FAILED" and
+        route.navigation_failure?.requested_url_matches is true
   else if family is "popup-owner"
-    browser_popup_candidate_matches native?.candidate, native?.owner
+    operand?.matched is true and operand?.candidate_observed is true
   else if family is "mask-owner"
     try
-      assert_screenshot_mask_owner native?.subject, native?.mask
+      assert_screenshot_mask_owner operand?.subject, operand?.mask
       true
     catch
       false
   else if family is "artifact-outcome"
-    native?.outcome is input.outcome
+    operand?.outcome is input.outcome
   else
     throw new Error `unknown browser semantic family ${family}`
   Object.freeze { pass }
+
+invalid_acquisition := (message: string): never =>
+  throw Object.assign new Error(message), { code: "browser-semantic-acquisition-invalid" }
+
+backend_verdict := (acquired: BrowserSemanticAcquisition): BrowserSemanticAcquisition["verdict"] =>
+  invalid_acquisition "semantic adapter must return an acquisition object" unless
+    acquired and typeof acquired is "object"
+  verdict := (acquired as any).verdict
+  invalid_acquisition "semantic adapter must return its backend verdict" unless
+    verdict and typeof verdict is "object"
+  invalid_acquisition "semantic backend verdict must contain a boolean pass" unless
+    typeof verdict.pass is "boolean"
+  invalid_acquisition "semantic backend verdict must contain an observed operand" unless
+    Object.hasOwn(verdict, "operand") and verdict.operand is not undefined
+  verdict
+
+export require_semantic_observation := (family: string, operand: unknown): void =>
+  invalid_acquisition `${family} semantic observation is missing` if operand is undefined
+  structural := ["route", "popup-owner", "mask-owner", "artifact-outcome"].includes family
+  invalid_acquisition `${family} semantic observation is missing` if
+    structural and not (operand and typeof operand is "object")
+  if family is "mask-owner"
+    for label of ["subject", "mask"]
+      owner := (operand as any)[label]
+      invalid_acquisition `mask ${label} owner observation is missing` unless
+        owner and typeof owner is "object"
+      invalid_acquisition `mask ${label} owner observation is incomplete` unless
+        ["page_tree", "frame", "generation", "live"].every((key) -> Object.hasOwn(owner, key)) and
+          typeof owner.live is "function"
+  if family is "popup-owner"
+    invalid_acquisition "popup observation is incomplete" unless
+      (operand as any).present is true and typeof (operand as any).matched is "boolean" and
+        typeof (operand as any).candidate_observed is "boolean"
+  if family is "route"
+    route := operand as any
+    invalid_acquisition "route native effect observation is incomplete" unless
+      route.present is true and
+        ["pattern", "requested_url", "status", "body", "server_hits", "navigation_failed",
+          "navigation_failure", "control"].every((key) -> Object.hasOwn(route, key)) and
+        Number.isInteger(route.server_hits) and typeof route.navigation_failed is "boolean" and
+        route.control and typeof route.control is "object" and
+        ["status", "body", "server_hits"].every((key) -> Object.hasOwn(route.control, key)) and
+        Number.isInteger(route.control.server_hits) and
+        (route.navigation_failure is undefined or
+          (route.navigation_failure and typeof route.navigation_failure is "object" and
+            ["name", "code", "message", "requested_url_matches"].every(
+              (key) -> Object.hasOwn(route.navigation_failure, key))))
+  if family is "artifact-outcome"
+    artifact := operand as any
+    invalid_acquisition "artifact observation is incomplete" unless
+      artifact.present is true and typeof artifact.outcome is "string" and
+        artifact.fault and typeof artifact.fault is "object" and
+        typeof artifact.fault.observed is "boolean"
+    invalid_acquisition "artifact fault was not observed" if
+      (artifact.outcome is "failed" or artifact.outcome is "timed-out") and
+        artifact.fault.observed is not true
+  return
 
 export register_browser_semantic_corpus := (
   register_case: (name: string, body: () => unknown | Promise<unknown>) => void,
@@ -352,13 +559,16 @@ export register_browser_semantic_corpus := (
     register_case entry.title, async ->
       acquired := await adapter.acquire entry.vector.family, entry.vector.input
       try
-        actual := semantic_verdict entry.vector.family, entry.vector.input, acquired.native
-        unless actual.pass is entry.vector.expected.pass
+        verdict := backend_verdict acquired
+        require_semantic_observation entry.vector.family, verdict.operand
+        oracle := browser_semantic_verdict entry.vector.family, entry.vector.input, verdict.operand
+        unless verdict.pass is entry.vector.expected.pass and oracle.pass is entry.vector.expected.pass
           error := Object.assign new Error(
-            `${entry.title}: expected semantic pass ${entry.vector.expected.pass}, got ${actual.pass}`
+            `${entry.title}: expected semantic pass ${entry.vector.expected.pass}, ` +
+              `got backend ${verdict.pass} and oracle ${oracle.pass}`
           ), {
             code: "browser-semantic-mismatch", vector_id: entry.vector.id,
-            expected: entry.vector.expected, actual
+            expected: entry.vector.expected, actual: { backend: verdict, oracle }
           }
           throw error
       finally
