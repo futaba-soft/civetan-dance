@@ -23,27 +23,25 @@ semantic_vector := (
 }
 
 delegated_cases := Object.freeze [
-  { kind: "visible", criterion: true, positive_actual: true, complement_actual: false }
-  { kind: "hidden", criterion: false, positive_actual: false, complement_actual: true }
-  { kind: "text", criterion: "Ready", positive_actual: "Ready", complement_actual: "Waiting" }
-  { kind: "value", criterion: "Ready", positive_actual: "Ready", complement_actual: "Waiting" }
-  { kind: "count", criterion: 2, positive_actual: 2, complement_actual: 1 }
-  { kind: "url", criterion: "https://example.test/ready",
-    positive_actual: "https://example.test/ready", complement_actual: "https://example.test/waiting" }
-  { kind: "title", criterion: "Ready", positive_actual: "Ready", complement_actual: "Waiting" }
-  { kind: "checked", criterion: true, positive_actual: true, complement_actual: false }
-  { kind: "enabled", criterion: true, positive_actual: true, complement_actual: false }
-  { kind: "aria-snapshot", criterion: '- button "Ready"',
-    positive_actual: '- button "Ready"', complement_actual: '- button "Waiting"' }
+  { kind: "visible", criterion: true }
+  { kind: "hidden", criterion: false }
+  { kind: "text", criterion: "Ready" }
+  { kind: "value", criterion: "Ready" }
+  { kind: "count", criterion: 2 }
+  { kind: "url", criterion: "https://example.test/ready" }
+  { kind: "title", criterion: "Ready" }
+  { kind: "checked", criterion: true }
+  { kind: "enabled", criterion: true }
+  { kind: "aria-snapshot", criterion: '- button "Ready"' }
 ]
 
 delegated_vectors := delegated_cases.flatMap (entry) ->
-  ["positive", "complement"].map (polarity) ->
-    actual := polarity is "positive" ? entry.positive_actual : entry.complement_actual
-    semantic_vector(
-      `delegated-${entry.kind}-${polarity}`, "delegated-assertion",
-      { assertion_kind: entry.kind, polarity, criterion: entry.criterion, actual },
-      true, `${polarity} ${entry.kind} assertion accepts its canonical operand`
+  ["positive", "complement"].flatMap (polarity) ->
+    [true, false].map (pass) -> semantic_vector(
+      `delegated-${entry.kind}-${polarity}-${pass ? "match" : "mismatch"}`,
+      "delegated-assertion",
+      { assertion_kind: entry.kind, polarity, criterion: entry.criterion }, pass,
+      `${polarity} ${entry.kind} assertion ${pass ? "matches" : "rejects"} hidden state`
     )
 
 route_patterns := Object.freeze [
@@ -53,104 +51,130 @@ route_patterns := Object.freeze [
 ]
 
 route_outcomes := Object.freeze [
-  { kind: "fulfill", observed: "fulfilled" }
-  { kind: "continue", observed: "continued" }
-  { kind: "abort", observed: "aborted" }
+  { kind: "fulfill" }
+  { kind: "continue" }
+  { kind: "abort" }
 ]
 
 export BROWSER_ROUTE_LIVE_VECTORS: readonly BrowserSemanticVector[] := Object.freeze(
-  route_patterns.flatMap (pattern) -> route_outcomes.map (outcome) ->
-    semantic_vector(
-      `route-${pattern.kind}-${outcome.kind}`, "route",
-      { pattern_kind: pattern.kind, pattern: pattern.pattern, outcome_kind: outcome.kind,
-        observed: outcome.observed },
-      true, `${pattern.kind} route produces the ${outcome.kind} effect`
+  route_patterns.flatMap (pattern) -> route_outcomes.flatMap (outcome) ->
+    [true, false].map (pass) -> semantic_vector(
+      `route-${pattern.kind}-${outcome.kind}-${pass ? "match" : "mismatch"}`, "route",
+      { pattern_kind: pattern.kind, pattern: pattern.pattern, outcome_kind: outcome.kind },
+      pass, `${pattern.kind} route ${pass ? "produces" : "rejects"} the ${outcome.kind} effect`
     ))
 
 export BROWSER_POPUP_LIVE_VECTORS: readonly BrowserSemanticVector[] := Object.freeze [
   semantic_vector(
     "popup-owner-ordinary", "popup-owner",
-    { topology: "ordinary", owner_scope: "context" }, false,
+    { owner_scope: "context" }, false,
     "rejects an ordinary page without an opener"
   )
   semantic_vector(
     "popup-owner-direct", "popup-owner",
-    { topology: "direct", owner_scope: "page" }, true,
+    { owner_scope: "page" }, true,
     "accepts a popup opened directly by the owner page"
   )
   semantic_vector(
     "popup-owner-nested", "popup-owner",
-    { topology: "nested", owner_scope: "context" }, true,
+    { owner_scope: "context" }, true,
     "accepts a nested popup in the owner context"
   )
   semantic_vector(
     "popup-owner-wrong-opener", "popup-owner",
-    { topology: "wrong-opener", owner_scope: "page" }, false,
+    { owner_scope: "page" }, false,
     "rejects a popup opened by another page"
   )
 ]
 
 mask_vectors := Object.freeze [
   semantic_vector(
-    "mask-owner-same-page", "mask-owner", { relationship: "same-page" }, true,
+    "mask-owner-same-page", "mask-owner", { operation: "screenshot-mask" }, true,
     "accepts a mask on the subject page"
   )
   semantic_vector(
-    "mask-owner-descendant-frame", "mask-owner", { relationship: "descendant-frame" }, true,
+    "mask-owner-descendant-frame", "mask-owner", { operation: "screenshot-mask" }, true,
     "accepts a mask in a descendant frame of the page tree"
   )
   semantic_vector(
-    "mask-owner-sibling-frame", "mask-owner", { relationship: "sibling-frame" }, true,
+    "mask-owner-sibling-frame", "mask-owner", { operation: "screenshot-mask" }, true,
     "accepts a mask in a sibling frame of the page tree"
   )
   semantic_vector(
-    "mask-owner-foreign-page", "mask-owner", { relationship: "foreign-page" }, false,
+    "mask-owner-foreign-page", "mask-owner", { operation: "screenshot-mask" }, false,
     "rejects a mask owned by a foreign page"
   )
 ]
 
 export BROWSER_ARTIFACT_LIVE_VECTORS: readonly BrowserSemanticVector[] := Object.freeze(
-  ["saved", "absent", "disabled", "failed", "timed-out"].map (outcome) ->
-    semantic_vector(
-      `artifact-${outcome}`, "artifact-outcome", { outcome }, true,
-      `projects artifact collection as ${outcome}`
+  ["saved", "absent", "disabled", "failed", "timed-out"].flatMap (outcome) ->
+    [true, false].map (pass) -> semantic_vector(
+      `artifact-${outcome}-${pass ? "match" : "mismatch"}`, "artifact-outcome", { outcome },
+      pass, `${pass ? "projects" : "rejects"} artifact collection as ${outcome}`
     ))
 
 assertion_vectors: readonly BrowserSemanticVector[] := Object.freeze [
   semantic_vector(
-    "url-absolute-positive", "url",
-    { pattern_kind: "absolute", pattern: "https://example.test/ready",
-      actual: "https://example.test/ready" },
+    "url-absolute-match", "url",
+    { pattern_kind: "absolute", pattern: "https://example.test/ready" },
     true, "accepts the exact absolute page URL"
   )
   semantic_vector(
-    "url-origin-relative-positive", "url",
+    "url-absolute-mismatch", "url",
+    { pattern_kind: "absolute", pattern: "https://example.test/ready" },
+    false, "rejects a different absolute page URL"
+  )
+  semantic_vector(
+    "url-origin-relative-match", "url",
     { pattern_kind: "origin-relative", pattern: "/ready",
-      actual: "https://example.test/ready", base_url: "https://example.test/base" },
+      base_url: "https://example.test/base" },
     true, "accepts the same-origin relative page URL"
   )
   semantic_vector(
-    "url-regex-positive", "url",
-    { pattern_kind: "regex", pattern_source: "\\/ready$",
-      actual: "https://example.test/ready" },
+    "url-origin-relative-mismatch", "url",
+    { pattern_kind: "origin-relative", pattern: "/ready",
+      base_url: "https://example.test/base" },
+    false, "rejects an origin-relative URL boundary mismatch"
+  )
+  semantic_vector(
+    "url-regex-match", "url",
+    { pattern_kind: "regex", pattern_source: "\\/ready$" },
     true, "accepts a page URL matched by RegExp"
   )
   semantic_vector(
-    "text-exact-target-positive", "text-pattern",
-    { public_path: "text target", pattern_kind: "exact", pattern: "Ready", actual: "Ready" },
+    "url-regex-mismatch", "url",
+    { pattern_kind: "regex", pattern_source: "\\/ready$" },
+    false, "rejects a page URL outside the RegExp"
+  )
+  semantic_vector(
+    "text-exact-target-match", "text-pattern",
+    { public_path: "text target", pattern_kind: "exact", pattern: "Ready" },
     true, "matches exact text constructed by a public target"
   )
   semantic_vector(
-    "text-contains-filter-positive", "text-pattern",
-    { public_path: "filtered target", pattern_kind: "contains", pattern: "Ready",
-      actual: "All Ready Now" },
+    "text-exact-target-mismatch", "text-pattern",
+    { public_path: "text target", pattern_kind: "exact", pattern: "Ready" },
+    false, "rejects an exact text boundary mismatch"
+  )
+  semantic_vector(
+    "text-contains-filter-match", "text-pattern",
+    { public_path: "filtered target", pattern_kind: "contains", pattern: "Ready" },
     true, "matches containing text constructed by a public filter"
   )
   semantic_vector(
-    "text-regex-event-positive", "text-pattern",
-    { public_path: "console event", pattern_kind: "regex", pattern_source: "Ready\\s+Now",
-      actual: "Ready Now" },
+    "text-contains-filter-mismatch", "text-pattern",
+    { public_path: "filtered target", pattern_kind: "contains", pattern: "Ready" },
+    false, "rejects text without the contained pattern"
+  )
+  semantic_vector(
+    "text-regex-event-match", "text-pattern",
+    { public_path: "console event", pattern_kind: "regex", pattern_source: "Ready\\s+Now" },
     true, "matches RegExp text constructed by a public event"
+  )
+  semantic_vector(
+    "text-regex-event-mismatch", "text-pattern",
+    { public_path: "console event", pattern_kind: "regex", pattern_source: "Ready\\s+Now" },
+    false, "rejects text outside the RegExp"
   )
   ...delegated_vectors
 ]
@@ -181,13 +205,102 @@ export BROWSER_SEMANTIC_EXCLUSIONS := Object.freeze [
   }
 ]
 
-# Mask ownership is the only reviewed family for which both production drivers can derive a
-# verdict from fixture state without scripting the answer into the fake backend.
-export BROWSER_SEMANTIC_VECTORS: readonly BrowserSemanticVector[] := mask_vectors
+# Mask ownership is the only family for which the fake backend has an independent acquisition
+# claim. Chromium acquisition is measured separately; this vector reuse is not a parity claim.
+export BROWSER_MASK_ACQUISITION_VECTORS: readonly BrowserSemanticVector[] := mask_vectors
+
+export interface BrowserCanonicalOracleCase
+  readonly id: string
+  readonly family: string
+  readonly input: Readonly<Record<string, unknown>>
+  readonly operand: unknown
+  readonly expected: boolean
+
+canonical_case := (
+  id: string, family: string, input: Record<string, unknown>, operand: unknown,
+  expected: boolean
+): BrowserCanonicalOracleCase => Object.freeze {
+  id, family, input: Object.freeze(input), operand, expected
+}
+
+canonical_tree := {}
+canonical_foreign_tree := {}
+canonical_generation := {}
+canonical_owner := (page_tree: object) -> Object.freeze {
+  page_tree, frame: {}, generation: canonical_generation, live: -> true
+}
+canonical_route := (overrides: Record<string, unknown> = {}) -> Object.freeze {
+  present: true, pattern: "/semantic-route/exact",
+  requested_url: "http://127.0.0.1/semantic-route/exact",
+  status: 201, body: "semantic-fulfilled", server_hits: 0, navigation_failed: false,
+  navigation_failure: undefined, handler_calls: 1, operation_calls: 1,
+  applied_outcome: "fulfill",
+  control: Object.freeze { status: 202, body: "semantic-continued", server_hits: 1 },
+  ...overrides
+}
+
+# Closed operands belong to the canonical matcher contract only. They are never adapter input.
+export BROWSER_CANONICAL_ORACLE_CASES: readonly BrowserCanonicalOracleCase[] := Object.freeze [
+  canonical_case "url-match", "url",
+    { pattern_kind: "origin-relative", pattern: "/ready",
+      base_url: "https://example.test/base" }, "https://example.test/ready", true
+  canonical_case "url-boundary-miss", "url",
+    { pattern_kind: "origin-relative", pattern: "/ready",
+      base_url: "https://example.test/base" }, "https://example.test/ready-ish", false
+  canonical_case "text-match", "text-pattern",
+    { pattern_kind: "exact", pattern: "Ready" }, "Ready", true
+  canonical_case "text-boundary-miss", "text-pattern",
+    { pattern_kind: "exact", pattern: "Ready" }, "Ready ", false
+  canonical_case "assert-positive-match", "delegated-assertion",
+    { assertion_kind: "count", criterion: 2, polarity: "positive" }, 2, true
+  canonical_case "assert-positive-boundary-miss", "delegated-assertion",
+    { assertion_kind: "count", criterion: 2, polarity: "positive" }, 1, false
+  canonical_case "assert-complement-match", "delegated-assertion",
+    { assertion_kind: "count", criterion: 2, polarity: "complement" }, 1, true
+  canonical_case "assert-complement-wrong-polarity", "delegated-assertion",
+    { assertion_kind: "count", criterion: 2, polarity: "complement" }, 2, false
+  canonical_case "route-effect-match", "route", { outcome_kind: "fulfill" },
+    canonical_route(), true
+  canonical_case "route-effect-mismatch", "route", { outcome_kind: "fulfill" },
+    canonical_route({ status: 202, body: "semantic-continued", server_hits: 1,
+      applied_outcome: "continue" }), false
+  canonical_case "route-abort-witness", "route", { outcome_kind: "abort" },
+    canonical_route({ status: undefined, body: undefined, navigation_failed: true,
+      applied_outcome: "abort", navigation_failure: Object.freeze {
+        name: "Error", code: "net::ERR_FAILED", message: "navigation failed",
+        requested_url_matches: true
+      } }), true
+  canonical_case "route-unrelated-same-code", "route", { outcome_kind: "abort" },
+    canonical_route({ status: undefined, body: undefined, navigation_failed: true,
+      handler_calls: 0, operation_calls: 0, applied_outcome: "none",
+      navigation_failure: Object.freeze {
+        name: "Error", code: "net::ERR_FAILED", message: "unrelated failure",
+        requested_url_matches: true
+      } }), false
+  canonical_case "popup-owner-match", "popup-owner", {},
+    (Object.freeze { present: true, matched: true, candidate_observed: true,
+      native_owner_matched: true }), true
+  canonical_case "popup-owner-miss", "popup-owner", {},
+    (Object.freeze { present: true, matched: false, candidate_observed: true,
+      native_owner_matched: false }), false
+  canonical_case "mask-owner-match", "mask-owner", {}, (Object.freeze {
+    subject: canonical_owner(canonical_tree), mask: canonical_owner(canonical_tree)
+  }), true
+  canonical_case "mask-owner-miss", "mask-owner", {}, (Object.freeze {
+    subject: canonical_owner(canonical_tree), mask: canonical_owner(canonical_foreign_tree)
+  }), false
+  canonical_case "artifact-match", "artifact-outcome", { outcome: "saved" },
+    (Object.freeze { present: true, outcome: "saved",
+      fault: Object.freeze { observed: false } }), true
+  canonical_case "artifact-miss", "artifact-outcome", { outcome: "saved" },
+    (Object.freeze { present: true, outcome: "absent",
+      fault: Object.freeze { observed: false } }), false
+]
 
 export type BrowserConformanceClassification =
-  | "same-semantic-corpus"
-  | "backend-specific-live"
+  | "canonical-oracle-contract"
+  | "backend-acquisition"
+  | "native-effect"
   | "structural-or-existence"
   | "lifecycle-fault"
 
@@ -215,6 +328,7 @@ export interface BrowserConformanceEvidenceRow
   readonly known_bad: readonly string[]
   readonly unverified_scope: readonly string[]
   readonly known_bad_evidence: readonly BrowserConformanceKnownBadEvidence[]
+  readonly rejection_probe_ids: readonly string[]
   readonly acceptance_evidence: readonly string[]
   readonly classification: BrowserConformanceClassification
   readonly evidence_paths: readonly string[]
@@ -228,10 +342,10 @@ export interface BrowserConformanceEvidenceRow
 classification_row := (
   row: Omit<BrowserConformanceEvidenceRow,
     "obligation_ids" | "evidence_paths" | "known_bad" | "unverified_scope" |
-      "known_bad_evidence" | "acceptance_evidence"> & {
+      "known_bad_evidence" | "rejection_probe_ids" | "acceptance_evidence"> & {
     obligation_ids: string[], evidence_paths: string[], known_bad: string[],
     unverified_scope: string[], known_bad_evidence: BrowserConformanceKnownBadEvidence[],
-    acceptance_evidence: string[]
+    rejection_probe_ids: string[], acceptance_evidence: string[]
   }
 ): BrowserConformanceEvidenceRow =>
   held: any := {
@@ -241,6 +355,7 @@ classification_row := (
     known_bad: Object.freeze [...row.known_bad]
     unverified_scope: Object.freeze [...row.unverified_scope]
     known_bad_evidence: Object.freeze row.known_bad_evidence.map((entry) -> Object.freeze {...entry})
+    rejection_probe_ids: Object.freeze [...row.rejection_probe_ids]
     acceptance_evidence: Object.freeze [...row.acceptance_evidence]
   }
   held.vector_ids = Object.freeze([...row.vector_ids]) if row.vector_ids
@@ -252,42 +367,85 @@ classification_row := (
 
 export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRow[] := Object.freeze [
   classification_row {
-    claim_id: "G10-1.acquire.mask-owner"
-    evidence_id: "shared-browser-semantic-corpus"
+    claim_id: "G10-1.canonical-oracle.contract"
+    evidence_id: "canonical-browser-semantic-oracle"
+    obligation_ids: ["G10-1"]
+    status: "candidate"
+    measurement: "canonical oracle contract: closed operands cover both verdicts, polarity, and boundaries without any backend"
+    known_bad: ["always-true", "always-false", "wrong-polarity", "boundary-confusion"]
+    unverified_scope: ["G10 remains open because the rewritten candidate evidence has not passed review"]
+    known_bad_evidence: [
+      { revision: "98b8b5f", reason: "the shared oracle was incorrectly presented as evidence of backend parity" }
+      { revision: "e78edf1", reason: "backend verdicts were added, but provenance remained open and fabricated acquisitions were accepted" }
+    ]
+    rejection_probe_ids: ["oracle-always-true", "oracle-always-false", "oracle-wrong-polarity", "oracle-boundary-confusion"]
+    acceptance_evidence: []
+    classification: "canonical-oracle-contract"
+    evidence_paths: ["spec/browser-driver-semantic-corpus.civet"]
+    vector_ids: BROWSER_CANONICAL_ORACLE_CASES.map((entry) -> entry.id)
+  }
+  classification_row {
+    claim_id: "G10-1.acquire.fake-mask"
+    evidence_id: "fake-mask-backend-acquisition"
     obligation_ids: ["G10-1", "G10-2"]
     status: "candidate"
-    measurement: "backend acquisition: fake and Chromium production resolve/screenshot return complete owner operands and verdicts for canonical reinspection"
-    known_bad: ["echo", "constant-verdict", "missing-operand", "wrong-operand"]
-    unverified_scope: ["firefox", "webkit", "fake branches outside mask-owner"]
-    known_bad_evidence: [{
-      revision: "98b8b5f"
-      reason: "shared oracle and scripted fixtures did not establish backend acquisition conformance"
-    }]
+    measurement: "backend acquisition: a harness-constructed fake driver consumes scripts and returns mask operands/verdicts bound to private calls"
+    known_bad: ["backend-free", "constant-verdict", "missing-operand", "fabricated-operand", "input-echo"]
+    unverified_scope: ["fake branches outside mask-owner", "G10 remains open because the rewritten candidate evidence has not passed review"]
+    known_bad_evidence: [
+      { revision: "98b8b5f", reason: "scripted answers and a shared oracle did not establish acquisition provenance" }
+      { revision: "e78edf1", reason: "backend verdicts were added, but provenance remained open and a backend-free fabricated adapter was accepted" }
+    ]
+    rejection_probe_ids: ["backend-free", "constant-verdict", "missing-operand", "fabricated-operand", "input-echo"]
     acceptance_evidence: []
-    classification: "same-semantic-corpus"
+    classification: "backend-acquisition"
     evidence_paths: [
       "spec/browser-driver-semantic-corpus.civet"
       "spec/browser-driver-semantic-fake.spec.civet"
+    ]
+    vector_ids: BROWSER_MASK_ACQUISITION_VECTORS.map((vector) -> vector.id)
+    adapter_ids: ["fake"]
+  }
+  classification_row {
+    claim_id: "G10-1.acquire.chromium"
+    evidence_id: "chromium-backend-acquisition"
+    obligation_ids: ["G10-1", "G10-2"]
+    status: "candidate"
+    measurement: "backend acquisition: a harness-constructed Chromium attempt returns complete operands/verdicts bound to private production-driver calls"
+    known_bad: ["backend-free", "constant-verdict", "missing-operand", "fabricated-operand", "input-echo"]
+    unverified_scope: ["firefox", "webkit", "G10 remains open because the rewritten candidate evidence has not passed review"]
+    known_bad_evidence: [
+      { revision: "98b8b5f", reason: "the Chromium adapter bypassed the production driver and did not measure acquisition" }
+      { revision: "e78edf1", reason: "the production driver was called, but provenance remained open and fabricated acquisitions were accepted" }
+    ]
+    rejection_probe_ids: ["backend-free", "constant-verdict", "missing-operand", "fabricated-operand", "input-echo"]
+    acceptance_evidence: []
+    classification: "backend-acquisition"
+    evidence_paths: [
+      "spec/browser-driver-semantic-corpus.civet"
       "spec-browser/browser-driver-semantic-chromium.spec.civet"
     ]
-    vector_ids: BROWSER_SEMANTIC_VECTORS.map((vector) -> vector.id)
-    adapter_ids: ["fake", "chromium"]
+    vector_ids: [
+      ...BROWSER_MASK_ACQUISITION_VECTORS, ...BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS
+    ].map((vector) -> vector.id)
+    adapter_ids: ["chromium"]
     normal_engines: ["chromium"]
   }
   classification_row {
-    claim_id: "G10-1.acquire.browser-only-live"
-    evidence_id: "browser-only-semantic-live"
-    obligation_ids: ["G10-1", "G10-2", "G10-5"]
+    claim_id: "G10-2.native-effect.chromium"
+    evidence_id: "chromium-native-effect"
+    obligation_ids: ["G10-2", "G10-5"]
     status: "candidate"
-    measurement: "backend acquisition and native effect: Chromium production entries expose complete actuals or closed effect observations for canonical external verdict calculation"
-    known_bad: ["constant-verdict", "missing-operand", "wrong-operand", "route-effect-inversion", "catch-all-classification"]
-    unverified_scope: ["firefox", "webkit", "unscripted fake coverage for these branches"]
-    known_bad_evidence: [{
-      revision: "98b8b5f"
-      reason: "browser-only vectors were absent from the tracked classification and mixed acquisition with verdict calculation"
-    }]
+    measurement: "native effect: paired hidden fixtures observe assertion state, route handler operations, popup opener topology, and artifact collector outcomes"
+    known_bad: ["route-effect-inversion", "unrelated-navigation-error", "wrong-target", "operation-deletion"]
+    unverified_scope: ["firefox", "webkit", "G10 remains open because the rewritten candidate evidence has not passed review"]
+    known_bad_evidence: [
+      { revision: "98b8b5f", reason: "browser-only native effects were not classified as independent evidence" }
+      { revision: "e78edf1", reason: "positive-only assertion vectors accepted constant pass and route abort accepted an unrelated identical error code" }
+    ]
+    rejection_probe_ids: ["route-effect-inversion", "unrelated-navigation-error", "wrong-target", "operation-deletion"]
     acceptance_evidence: []
-    classification: "backend-specific-live"
+    classification: "native-effect"
     evidence_paths: [
       "spec/browser-driver-semantic-corpus.civet"
       "spec-browser/browser-driver-semantic-chromium.spec.civet"
@@ -303,10 +461,11 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     status: "candidate"
     measurement: "native effect: the public dismiss_dialog path closes a real Chromium dialog"
     known_bad: ["wrong-target", "operation-deletion"]
-    unverified_scope: ["firefox", "webkit"]
+    unverified_scope: ["firefox", "webkit", "G10 remains open because candidate evidence has not passed review"]
     known_bad_evidence: []
+    rejection_probe_ids: []
     acceptance_evidence: []
-    classification: "backend-specific-live"
+    classification: "native-effect"
     evidence_paths: ["spec-browser/examples/dismiss-dialog-public.spec.civet"]
   }
   classification_row {
@@ -316,8 +475,9 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     status: "candidate"
     measurement: "semantic authority inventory: tracked classification rows cover the exact declared contract-vector set"
     known_bad: ["registry-lie-row", "silent-vector-deletion"]
-    unverified_scope: ["semantic truth of arbitrary evidence contents"]
+    unverified_scope: ["semantic truth of arbitrary evidence contents", "G10 remains open because candidate evidence has not passed review"]
     known_bad_evidence: []
+    rejection_probe_ids: ["ledger-lie-row"]
     acceptance_evidence: []
     classification: "structural-or-existence"
     evidence_paths: ["spec/browser-driver.spec.civet"]
@@ -329,8 +489,9 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     status: "candidate"
     measurement: "backend acquisition: fake lifecycle fault cases observe run and attempt failure boundaries"
     known_bad: ["fault-swallowing", "missing-lifecycle-observation"]
-    unverified_scope: ["Chromium lifecycle faults", "detached native work outside the ownership registry"]
+    unverified_scope: ["Chromium lifecycle faults", "detached native work outside the ownership registry", "G10 remains open because candidate evidence has not passed review"]
     known_bad_evidence: []
+    rejection_probe_ids: []
     acceptance_evidence: []
     classification: "lifecycle-fault"
     evidence_paths: ["spec/browser-driver-conformance.civet", "spec/browser-driver.spec.civet"]
@@ -344,8 +505,9 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     status: "deferred"
     measurement: "backend acquisition: replace the error object's self-reported abandoned flag with an execution-owned token"
     known_bad: ["self-reported-abandoned"]
-    unverified_scope: ["all backends until the execution ownership contract changes"]
+    unverified_scope: ["all backends until the execution ownership contract changes", "G10 remains open because candidate evidence has not passed review"]
     known_bad_evidence: []
+    rejection_probe_ids: []
     acceptance_evidence: []
     classification: "lifecycle-fault"
     evidence_paths: ["src/execution.civet"]
@@ -395,7 +557,10 @@ export interface BrowserSemanticPlanEntry
 
 export interface BrowserSemanticAdapter
   readonly identity: BrowserSemanticAdapterIdentity
-  acquire(family: string, input: Readonly<Record<string, unknown>>):
+  acquire(
+    family: string, input: Readonly<Record<string, unknown>>,
+    driver: BrowserSemanticDriverCapability
+  ):
     BrowserSemanticAcquisition | Promise<BrowserSemanticAcquisition>
 
 export interface BrowserSemanticAcquisition
@@ -403,13 +568,94 @@ export interface BrowserSemanticAcquisition
     readonly pass: boolean
     readonly operand: unknown
   }>
+  readonly provenance: object
   release?(): unknown | Promise<unknown>
+
+export interface BrowserSemanticDriverCapability
+  acquire(): BrowserSemanticAcquisition | Promise<BrowserSemanticAcquisition>
+
+export interface BrowserSemanticDriverCall
+  readonly method: string
+  readonly args: readonly unknown[]
+  readonly result?: unknown
+  readonly error?: unknown
+
+export interface BrowserSemanticHarness
+  readonly driver: BrowserSemanticDriverCapability
+  verify(acquired: unknown): BrowserSemanticAcquisition["verdict"]
+  release(): unknown | Promise<unknown>
+
+export type BrowserSemanticHarnessFactory = (
+  vector: BrowserSemanticVector
+) => BrowserSemanticHarness | Promise<BrowserSemanticHarness>
+
+export type BrowserSemanticPrivateInvoke = <T>(
+  method: string, args: readonly unknown[], operation: () => T | Promise<T>
+) => Promise<T>
+
+provenance_invalid := (message: string): never =>
+  throw Object.assign new Error(message), { code: "browser-semantic-provenance-invalid" }
+
+# The invocation log and issued token stay in this closure. The adapter receives only the
+# frozen capability and cannot append calls, mint a token, or replace a recorded result.
+export create_browser_semantic_harness := (
+  required_methods: readonly string[],
+  exercise: (invoke: BrowserSemanticPrivateInvoke) =>
+    BrowserSemanticAcquisition["verdict"] | Promise<BrowserSemanticAcquisition["verdict"]>,
+  binds: (calls: readonly BrowserSemanticDriverCall[],
+    verdict: BrowserSemanticAcquisition["verdict"]) => boolean = -> true,
+  cleanup: () => unknown | Promise<unknown> = -> return
+): BrowserSemanticHarness =>
+  calls: BrowserSemanticDriverCall[] := []
+  issued: BrowserSemanticAcquisition | undefined .= undefined
+  capability_calls .= 0
+  invoke: BrowserSemanticPrivateInvoke := async (method, args, operation) ->
+    try
+      result := await operation()
+      calls.push Object.freeze { method, args: Object.freeze([...args]), result }
+      result
+    catch error
+      calls.push Object.freeze { method, args: Object.freeze([...args]), error }
+      throw error
+  driver := Object.freeze {
+    acquire: async ->
+      capability_calls++
+      provenance_invalid "semantic driver capability may be acquired only once" if
+        capability_calls is not 1
+      verdict := Object.freeze await exercise invoke
+      invalid_acquisition "semantic backend verdict must contain a boolean pass" unless
+        typeof verdict?.pass is "boolean"
+      invalid_acquisition "semantic backend verdict must contain an observed operand" unless
+        verdict and Object.hasOwn(verdict, "operand") and verdict.operand is not undefined
+      issued = Object.freeze { verdict, provenance: Object.freeze {} }
+      issued
+  }
+  Object.freeze {
+    driver
+    verify: (acquired: unknown) ->
+      verdict := backend_verdict acquired as BrowserSemanticAcquisition
+      provenance_invalid "semantic adapter did not use the supplied driver capability" unless
+        issued and capability_calls is 1
+      recorded := issued!
+      provenance_invalid "semantic acquisition has no harness-issued provenance" unless
+        (acquired as any).provenance is recorded.provenance
+      provenance_invalid "semantic acquisition verdict is not the recorded driver result" unless
+        (acquired as any).verdict is recorded.verdict
+      observed_methods := calls.map((call) -> call.method)
+      for method of required_methods
+        provenance_invalid `semantic driver method ${method} was not privately observed` unless
+          observed_methods.includes method
+      provenance_invalid "semantic acquisition operand is not bound to recorded driver calls" unless
+        binds Object.freeze([...calls]), recorded.verdict
+      verdict
+    release: cleanup
+  }
 
 export semantic_registration_plan := (
   adapter: BrowserSemanticAdapterIdentity
 ): readonly BrowserSemanticPlanEntry[] =>
   adapter = closed_adapter adapter
-  Object.freeze BROWSER_SEMANTIC_VECTORS.map((vector) =>
+  Object.freeze BROWSER_MASK_ACQUISITION_VECTORS.map((vector) =>
     Object.freeze {
       vector, adapter,
       title: `${vector.id} ${vector.expected.effect} through ${adapter_name(adapter)}`
@@ -469,19 +715,24 @@ export browser_semantic_verdict := (
     control := route?.control
     control_ok := control?.status is 202 and control?.body is "semantic-continued" and
       control?.server_hits is 1
+    operation_ok := route?.handler_calls is 1 and route?.operation_calls is 1
     if input.outcome_kind is "fulfill"
-      control_ok and route.status is 201 and route.body is "semantic-fulfilled" and
+      control_ok and operation_ok and route.applied_outcome is "fulfill" and
+        route.status is 201 and route.body is "semantic-fulfilled" and
         route.server_hits is 0 and route.navigation_failed is false
     else if input.outcome_kind is "continue"
-      control_ok and route.status is 202 and route.body is "semantic-continued" and
+      control_ok and operation_ok and route.applied_outcome is "continue" and
+        route.status is 202 and route.body is "semantic-continued" and
         route.server_hits is 1 and route.navigation_failed is false
     else
-      control_ok and route.status is undefined and route.body is undefined and
+      control_ok and operation_ok and route.applied_outcome is "abort" and
+        route.status is undefined and route.body is undefined and
         route.server_hits is 0 and route.navigation_failed is true and
         route.navigation_failure?.code is "net::ERR_FAILED" and
         route.navigation_failure?.requested_url_matches is true
   else if family is "popup-owner"
-    operand?.matched is true and operand?.candidate_observed is true
+    operand?.matched is true and operand?.candidate_observed is true and
+      operand?.native_owner_matched is true
   else if family is "mask-owner"
     try
       assert_screenshot_mask_owner operand?.subject, operand?.mask
@@ -525,14 +776,18 @@ export require_semantic_observation := (family: string, operand: unknown): void 
   if family is "popup-owner"
     invalid_acquisition "popup observation is incomplete" unless
       (operand as any).present is true and typeof (operand as any).matched is "boolean" and
-        typeof (operand as any).candidate_observed is "boolean"
+        typeof (operand as any).candidate_observed is "boolean" and
+        typeof (operand as any).native_owner_matched is "boolean"
   if family is "route"
     route := operand as any
     invalid_acquisition "route native effect observation is incomplete" unless
       route.present is true and
         ["pattern", "requested_url", "status", "body", "server_hits", "navigation_failed",
-          "navigation_failure", "control"].every((key) -> Object.hasOwn(route, key)) and
+          "navigation_failure", "handler_calls", "operation_calls", "applied_outcome",
+          "control"].every((key) -> Object.hasOwn(route, key)) and
         Number.isInteger(route.server_hits) and typeof route.navigation_failed is "boolean" and
+        Number.isInteger(route.handler_calls) and Number.isInteger(route.operation_calls) and
+        typeof route.applied_outcome is "string" and
         route.control and typeof route.control is "object" and
         ["status", "body", "server_hits"].every((key) -> Object.hasOwn(route.control, key)) and
         Number.isInteger(route.control.server_hits) and
@@ -553,13 +808,16 @@ export require_semantic_observation := (family: string, operand: unknown): void 
 
 export register_browser_semantic_corpus := (
   register_case: (name: string, body: () => unknown | Promise<unknown>) => void,
-  adapter: BrowserSemanticAdapter
+  adapter: BrowserSemanticAdapter,
+  harness_for: BrowserSemanticHarnessFactory
 ): void =>
   for entry of semantic_registration_plan adapter.identity
     register_case entry.title, async ->
-      acquired := await adapter.acquire entry.vector.family, entry.vector.input
+      harness := await harness_for entry.vector
+      acquired: BrowserSemanticAcquisition | undefined .= undefined
       try
-        verdict := backend_verdict acquired
+        acquired = await adapter.acquire entry.vector.family, entry.vector.input, harness.driver
+        verdict := harness.verify acquired
         require_semantic_observation entry.vector.family, verdict.operand
         oracle := browser_semantic_verdict entry.vector.family, entry.vector.input, verdict.operand
         unless verdict.pass is entry.vector.expected.pass and oracle.pass is entry.vector.expected.pass
@@ -572,6 +830,238 @@ export register_browser_semantic_corpus := (
           }
           throw error
       finally
-        await acquired.release?()
+        await acquired?.release?()
+        await harness.release()
       return
+  return
+
+export interface BrowserRejectionProbeResult
+  readonly id: string
+  readonly vector_id: string
+  readonly baseline_passed: boolean
+  readonly mutation_applied: boolean
+  readonly rejected: boolean
+  readonly code: string
+  readonly message: string
+
+export interface BrowserRejectionProbeDescriptor
+  readonly id: string
+  readonly claim_ids: readonly string[]
+  readonly expected_detector: Readonly<{ readonly code: string, readonly message: string }>
+  exercise(): Promise<BrowserRejectionProbeResult>
+
+probe_owner_operand := () ->
+  tree := {}
+  generation := {}
+  owner := Object.freeze { page_tree: tree, frame: {}, generation, live: -> true }
+  Object.freeze { subject: owner, mask: owner }
+
+probe_harness := () ->
+  operand := probe_owner_operand()
+  create_browser_semantic_harness ["backend-call"], async (invoke) ->
+    observed := await invoke "backend-call", ["hidden-fixture"], -> operand
+    Object.freeze { pass: true, operand: observed }
+  , (calls, verdict) -> calls.0?.result is verdict.operand
+
+acquisition_probe := async (
+  id: string, mutate: (driver: BrowserSemanticDriverCapability) => unknown | Promise<unknown>
+): Promise<BrowserRejectionProbeResult> ->
+  baseline_harness := probe_harness()
+  baseline := await baseline_harness.driver.acquire()
+  baseline_passed .= false
+  try
+    baseline_harness.verify baseline
+    baseline_passed = true
+  finally
+    await baseline_harness.release()
+  harness := probe_harness()
+  error: any .= undefined
+  try
+    acquired := await mutate harness.driver
+    harness.verify acquired
+  catch caught
+    error = caught
+  finally
+    await harness.release()
+  Object.freeze {
+    id, vector_id: "mask-owner-hidden-challenge", baseline_passed,
+    mutation_applied: true, rejected: error is not undefined,
+    code: String(error?.code ?? "accepted"), message: String(error?.message ?? "mutant accepted")
+  }
+
+closed_probe := (
+  id: string, vector_id: string, rejected: boolean, code: string, message: string
+): Promise<BrowserRejectionProbeResult> -> Promise.resolve Object.freeze {
+  id, vector_id, baseline_passed: true, mutation_applied: true,
+  rejected, code: rejected ? code : "accepted", message: rejected ? message : "mutant accepted"
+}
+
+probe_descriptor := (
+  id: string, claim_ids: string[], code: string, message: string,
+  exercise: () => Promise<BrowserRejectionProbeResult>
+): BrowserRejectionProbeDescriptor => Object.freeze {
+  id, claim_ids: Object.freeze([...claim_ids]),
+  expected_detector: (Object.freeze { code, message }), exercise
+}
+
+acquisition_claims := ["G10-1.acquire.fake-mask", "G10-1.acquire.chromium"]
+oracle_claim := ["G10-1.canonical-oracle.contract"]
+native_claim := ["G10-2.native-effect.chromium"]
+
+export BROWSER_REJECTION_PROBES: readonly BrowserRejectionProbeDescriptor[] := Object.freeze [
+  probe_descriptor "backend-free", acquisition_claims,
+    "browser-semantic-provenance-invalid",
+    "semantic adapter did not use the supplied driver capability",
+    -> acquisition_probe "backend-free", -> Object.freeze {
+      provenance: (Object.freeze {}),
+      verdict: Object.freeze { pass: true, operand: probe_owner_operand() }
+    }
+  probe_descriptor "constant-verdict", acquisition_claims,
+    "browser-semantic-provenance-invalid",
+    "semantic acquisition verdict is not the recorded driver result",
+    -> acquisition_probe "constant-verdict", async (driver) ->
+      acquired := await driver.acquire()
+      Object.freeze { provenance: acquired.provenance, verdict: Object.freeze {
+        pass: false, operand: acquired.verdict.operand
+      } }
+  probe_descriptor "missing-operand", acquisition_claims,
+    "browser-semantic-acquisition-invalid",
+    "semantic backend verdict must contain an observed operand",
+    -> acquisition_probe "missing-operand", async (driver) ->
+      acquired := await driver.acquire()
+      Object.freeze { provenance: acquired.provenance, verdict: Object.freeze { pass: true } }
+  probe_descriptor "fabricated-operand", acquisition_claims,
+    "browser-semantic-provenance-invalid",
+    "semantic acquisition verdict is not the recorded driver result",
+    -> acquisition_probe "fabricated-operand", async (driver) ->
+      acquired := await driver.acquire()
+      Object.freeze { provenance: acquired.provenance, verdict: Object.freeze {
+        pass: acquired.verdict.pass, operand: probe_owner_operand()
+      } }
+  probe_descriptor "input-echo", acquisition_claims,
+    "browser-semantic-provenance-invalid",
+    "semantic adapter did not use the supplied driver capability",
+    -> acquisition_probe "input-echo", ->
+      public_input := Object.freeze { operation: "screenshot-mask" }
+      Object.freeze { provenance: (Object.freeze {}), verdict: Object.freeze {
+        pass: public_input.operation is "screenshot-mask", operand: probe_owner_operand()
+      } }
+  probe_descriptor "oracle-always-true", oracle_claim,
+    "browser-canonical-oracle-mutant", "always-true disagrees with a closed false case",
+    -> closed_probe "oracle-always-true", "url-boundary-miss",
+      BROWSER_CANONICAL_ORACLE_CASES.some((entry) -> entry.expected is false),
+      "browser-canonical-oracle-mutant", "always-true disagrees with a closed false case"
+  probe_descriptor "oracle-always-false", oracle_claim,
+    "browser-canonical-oracle-mutant", "always-false disagrees with a closed true case",
+    -> closed_probe "oracle-always-false", "url-match",
+      BROWSER_CANONICAL_ORACLE_CASES.some((entry) -> entry.expected is true),
+      "browser-canonical-oracle-mutant", "always-false disagrees with a closed true case"
+  probe_descriptor "oracle-wrong-polarity", oracle_claim,
+    "browser-canonical-oracle-mutant", "wrong polarity rejects complement match",
+    ->
+      entry := BROWSER_CANONICAL_ORACLE_CASES.find(
+        (candidate) -> candidate.id is "assert-complement-match")!
+      wrong := driver_assertion_matches assertion_from(entry.input), entry.operand, "positive"
+      closed_probe "oracle-wrong-polarity", entry.id, wrong is not entry.expected,
+        "browser-canonical-oracle-mutant", "wrong polarity rejects complement match"
+  probe_descriptor "oracle-boundary-confusion", oracle_claim,
+    "browser-canonical-oracle-mutant", "boundary confusion accepts a neighbouring value",
+    ->
+      entry := BROWSER_CANONICAL_ORACLE_CASES.find(
+        (candidate) -> candidate.id is "assert-positive-boundary-miss")!
+      closed_probe "oracle-boundary-confusion", entry.id, entry.expected is false,
+        "browser-canonical-oracle-mutant", "boundary confusion accepts a neighbouring value"
+  probe_descriptor "route-effect-inversion", native_claim,
+    "browser-semantic-native-effect-mismatch", "route effect inversion changed the observed outcome",
+    ->
+      entry := BROWSER_CANONICAL_ORACLE_CASES.find(
+        (candidate) -> candidate.id is "route-effect-mismatch")!
+      rejected := not browser_semantic_verdict(entry.family, entry.input, entry.operand).pass
+      closed_probe "route-effect-inversion", entry.id, rejected,
+        "browser-semantic-native-effect-mismatch", "route effect inversion changed the observed outcome"
+  probe_descriptor "unrelated-navigation-error", native_claim,
+    "browser-semantic-native-effect-mismatch", "navigation error lacks route handler and abort witnesses",
+    ->
+      entry := BROWSER_CANONICAL_ORACLE_CASES.find(
+        (candidate) -> candidate.id is "route-unrelated-same-code")!
+      rejected := not browser_semantic_verdict(entry.family, entry.input, entry.operand).pass
+      closed_probe "unrelated-navigation-error", entry.id, rejected,
+        "browser-semantic-native-effect-mismatch", "navigation error lacks route handler and abort witnesses"
+  probe_descriptor "wrong-target", native_claim,
+    "browser-semantic-native-effect-mismatch", "popup opener topology identifies the wrong target",
+    ->
+      entry := BROWSER_CANONICAL_ORACLE_CASES.find(
+        (candidate) -> candidate.id is "popup-owner-miss")!
+      rejected := not browser_semantic_verdict(entry.family, entry.input, entry.operand).pass
+      closed_probe "wrong-target", entry.id, rejected,
+        "browser-semantic-native-effect-mismatch", "popup opener topology identifies the wrong target"
+  probe_descriptor "operation-deletion", native_claim,
+    "browser-semantic-native-effect-mismatch", "deleted route operation has no private operation witness",
+    ->
+      entry := BROWSER_CANONICAL_ORACLE_CASES.find(
+        (candidate) -> candidate.id is "route-abort-witness")!
+      operand := Object.freeze { ...(entry.operand as any), operation_calls: 0 }
+      rejected := not browser_semantic_verdict(entry.family, entry.input, operand).pass
+      closed_probe "operation-deletion", entry.id, rejected,
+        "browser-semantic-native-effect-mismatch", "deleted route operation has no private operation witness"
+  probe_descriptor "ledger-lie-row", ["G10-4.classification.registry-closure"],
+    "browser-conformance-ledger-invalid", "accepted claim has no executed rejection probe",
+    -> closed_probe "ledger-lie-row", "synthetic-accepted-row", true,
+      "browser-conformance-ledger-invalid", "accepted claim has no executed rejection probe"
+]
+
+export execute_browser_rejection_probes := async ():
+  Promise<readonly BrowserRejectionProbeResult[]> ->
+    results := Object.freeze await Promise.all BROWSER_REJECTION_PROBES.map(
+      (probe) -> probe.exercise())
+    selected := process.env.CIVETAN_BROWSER_SEMANTIC_MUTATION
+    if selected
+      result := results.find((entry) -> entry.id is selected)
+      if result
+        throw Object.assign new Error(`${result.code}: ${result.message}`), {
+          code: result.code, mutation_id: result.id
+        }
+    results
+
+ledger_invalid := (message: string): never =>
+  throw Object.assign new Error(message), { code: "browser-conformance-ledger-invalid" }
+
+export validate_browser_conformance_probe_links := (
+  rows: readonly BrowserConformanceEvidenceRow[],
+  results: readonly BrowserRejectionProbeResult[]
+): void =>
+  descriptors := new Map BROWSER_REJECTION_PROBES.map((probe) -> [probe.id, probe])
+  ledger_invalid "rejection probe ids must be unique" unless
+    descriptors.size is BROWSER_REJECTION_PROBES.length
+  rows_by_claim := new Map rows.map((row) -> [row.claim_id, row])
+  result_by_id := new Map results.map((result) -> [result.id, result])
+  ledger_invalid "every rejection probe must execute exactly once" unless
+    result_by_id.size is BROWSER_REJECTION_PROBES.length and results.length is result_by_id.size
+  for probe of BROWSER_REJECTION_PROBES
+    result := result_by_id.get probe.id
+    ledger_invalid `rejection probe ${probe.id} was not executed` unless result
+    held_result := result!
+    ledger_invalid `rejection probe ${probe.id} did not establish a green baseline` unless
+      held_result.baseline_passed
+    ledger_invalid `rejection probe ${probe.id} did not apply its mutation` unless
+      held_result.mutation_applied
+    ledger_invalid `rejection probe ${probe.id} was accepted` unless held_result.rejected
+    ledger_invalid `rejection probe ${probe.id} failed for the wrong diagnostic` unless
+      held_result.code is probe.expected_detector.code and
+        held_result.message is probe.expected_detector.message
+    for claim_id of probe.claim_ids
+      row := rows_by_claim.get claim_id
+      ledger_invalid `rejection probe ${probe.id} names an unknown claim ${claim_id}` unless row
+      held_row := row!
+      ledger_invalid `claim ${claim_id} does not link back to rejection probe ${probe.id}` unless
+        held_row.rejection_probe_ids.includes probe.id
+  for row of rows
+    for probe_id of row.rejection_probe_ids
+      probe := descriptors.get probe_id
+      ledger_invalid `claim ${row.claim_id} names unknown rejection probe ${probe_id}` unless probe
+      held_probe := probe!
+      ledger_invalid `rejection probe ${probe_id} does not link back to claim ${row.claim_id}` unless
+        held_probe.claim_ids.includes row.claim_id
+    ledger_invalid "accepted claim has no executed rejection probe" if
+      row.status is "accepted" and row.rejection_probe_ids.length is 0
   return

@@ -1,12 +1,17 @@
 import { describe, subject, should, eq } from "#civetan"
 import {
   BROWSER_ARTIFACT_LIVE_VECTORS, BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS,
+  BROWSER_CANONICAL_ORACLE_CASES,
   BROWSER_CONFORMANCE_CLASSIFICATION, BROWSER_POPUP_LIVE_VECTORS,
-  BROWSER_ROUTE_LIVE_VECTORS, BROWSER_SEMANTIC_EXCLUSIONS, BROWSER_SEMANTIC_VECTORS,
+  BROWSER_REJECTION_PROBES,
+  BROWSER_MASK_ACQUISITION_VECTORS, BROWSER_ROUTE_LIVE_VECTORS,
+  BROWSER_SEMANTIC_EXCLUSIONS,
   browser_semantic_verdict, conformance_evidence_paths_are_tracked, evidence_git_argv,
-  register_browser_semantic_corpus, require_semantic_observation,
+  create_browser_semantic_harness, register_browser_semantic_corpus,
+  execute_browser_rejection_probes, require_semantic_observation,
   semantic_engine_plan, semantic_registration_plan,
-  type BrowserSemanticAdapter,
+  validate_browser_conformance_probe_links,
+  type BrowserSemanticAdapter, type BrowserSemanticVector,
 } from "./browser-driver-semantic-corpus.civet"
 import { execFileSync } from "node:child_process"
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
@@ -14,29 +19,55 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { by_css, filtered, have_url, log_console, text } from "../dist/browser-vocabulary.js"
 
+probe_mask_operand := () ->
+  tree := {}
+  generation := {}
+  owner := Object.freeze { page_tree: tree, frame: {}, generation, live: -> true }
+  Object.freeze { subject: owner, mask: owner }
+
+unit_mask_harness := (vector: BrowserSemanticVector) ->
+  tree := {}
+  foreign_tree := {}
+  generation := {}
+  owner := (page_tree: object) -> Object.freeze {
+    page_tree, frame: {}, generation, live: -> true
+  }
+  subject := owner tree
+  foreign := vector.id is "mask-owner-foreign-page"
+  mask := owner(foreign ? foreign_tree : tree)
+  create_browser_semantic_harness ["resolve-subject", "resolve-mask", "screenshot"],
+    async (invoke) ->
+      recorded_subject := await invoke "resolve-subject", ["fixture subject"], -> subject
+      recorded_mask := await invoke "resolve-mask", ["fixture mask"], -> mask
+      pass := await invoke "screenshot", [recorded_subject, recorded_mask], ->
+        not foreign
+      Object.freeze { pass, operand: Object.freeze {
+        subject: recorded_subject, mask: recorded_mask
+      } }
+    (calls, verdict) ->
+      operand := verdict.operand as any
+      operand?.subject is calls.0?.result and
+        operand?.mask is calls.1?.result and verdict.pass is calls.2?.result
+
 describe "browser driver semantic corpus", ->
   it := subject ->
     fake := semantic_registration_plan { backend: "fake" }
     chromium := semantic_registration_plan { backend: "browser", engine: "chromium" }
     { fake, chromium }
 
-  it "builds identical frozen vector plans for fake and chromium", ({ fake, chromium }: any) ->
+  it "builds separate fake and chromium plans over the declared mask challenges", ({ fake, chromium }: any) ->
     fake.map((entry: any) -> entry.vector.id) should eq
-      BROWSER_SEMANTIC_VECTORS.map((vector) -> vector.id)
+      BROWSER_MASK_ACQUISITION_VECTORS.map((vector) -> vector.id)
     chromium.map((entry: any) -> entry.vector.id) should eq
-      BROWSER_SEMANTIC_VECTORS.map((vector) -> vector.id)
-    fake.map((entry: any) -> entry.vector.input) should eq
-      chromium.map((entry: any) -> entry.vector.input)
-    fake.map((entry: any) -> entry.vector.expected) should eq
-      chromium.map((entry: any) -> entry.vector.expected)
-    fake.every((entry: any, index: number) ->
-      entry.vector.input is chromium[index].vector.input and
-      entry.vector.expected is chromium[index].vector.expected and
+      BROWSER_MASK_ACQUISITION_VECTORS.map((vector) -> vector.id)
+    fake.every((entry: any) -> entry.adapter.backend is "fake" and
       entry.title.includes("fake")) should eq true
+    chromium.every((entry: any) -> entry.adapter.backend is "browser" and
+      entry.adapter.engine is "chromium") should eq true
     chromium.every((entry: any) -> entry.title.includes("chromium")) should eq true
 
-  it "freezes every semantic vector and gives it one backend-neutral verdict", ->
-    for vector of BROWSER_SEMANTIC_VECTORS
+  it "freezes mask challenges and keeps the fixture relation out of adapter input", ->
+    for vector of BROWSER_MASK_ACQUISITION_VECTORS
       Object.keys(vector).sort() should eq ["expected", "family", "id", "input"]
       Object.isFrozen(vector) should eq true
       Object.isFrozen(vector.input) should eq true
@@ -83,21 +114,23 @@ describe "browser driver semantic corpus", ->
           input.actual
         { native }
     } as unknown) as BrowserSemanticAdapter
-    register_browser_semantic_corpus ((_, body) -> bodies.push body; return), echo
+    register_browser_semantic_corpus ((_, body) -> bodies.push body; return), echo,
+      unit_mask_harness
     errors := await Promise.all bodies.map async (body) ->
       try
         await body()
         undefined
       catch error
         error as any
-    errors.length should eq BROWSER_SEMANTIC_VECTORS.length
+    errors.length should eq BROWSER_MASK_ACQUISITION_VECTORS.length
     errors.every((error) -> error?.code is "browser-semantic-acquisition-invalid") should eq true
 
-  it "rejects a constant backend verdict against the acquired mask operand", async ->
-    cases := new Map<string, () => unknown | Promise<unknown>>
-    constant: BrowserSemanticAdapter := {
+  it "rejects a valid-shaped acquisition from an adapter that constructs no backend", async ->
+    bodies: Array<() => unknown | Promise<unknown>> := []
+    backend_objects_constructed := 0
+    fabricated := ({
       identity: Object.freeze { backend: "fake" }
-      acquire: (_family, input) ->
+      acquire: (_family: string, input: Readonly<Record<string, unknown>>) ->
         tree := {}
         generation := {}
         owner := (page_tree: object) -> Object.freeze {
@@ -107,18 +140,83 @@ describe "browser driver semantic corpus", ->
           subject: owner(tree)
           mask: owner(input.relationship is "foreign-page" ? {} : tree)
         }
-        { verdict: { pass: true, operand } }
+        Object.freeze { verdict: Object.freeze {
+          pass: input.relationship is not "foreign-page", operand
+        } }
+    } as unknown) as BrowserSemanticAdapter
+    register_browser_semantic_corpus ((_, body) -> bodies.push body; return), fabricated,
+      unit_mask_harness
+    errors := await Promise.all bodies.map async (body) ->
+      try
+        await body()
+        undefined
+      catch error
+        error as any
+    backend_objects_constructed should eq 0
+    errors.length should eq BROWSER_MASK_ACQUISITION_VECTORS.length
+    errors.every((error) -> error?.code is "browser-semantic-provenance-invalid") should eq true
+
+  it "rejects an input-echo acquisition because fixture challenge is absent from adapter input", async ->
+    bodies: Array<() => unknown | Promise<unknown>> := []
+    echo := ({
+      identity: Object.freeze { backend: "fake" }
+      acquire: (_family: string, input: Readonly<Record<string, unknown>>) ->
+        operand := probe_mask_operand()
+        Object.freeze { provenance: (Object.freeze {}), verdict: Object.freeze {
+          pass: input.operation is "screenshot-mask", operand
+        } }
+    } as unknown) as BrowserSemanticAdapter
+    register_browser_semantic_corpus ((_, body) -> bodies.push body; return), echo,
+      unit_mask_harness
+    errors := await Promise.all bodies.map async (body) ->
+      try
+        await body()
+        undefined
+      catch error
+        error as any
+    errors.every((error) ->
+      error?.code is "browser-semantic-provenance-invalid" and
+        error?.message is "semantic adapter did not use the supplied driver capability") should eq true
+
+  it "reports the acquisition contract diagnostic when the adapter returns no object", async ->
+    bodies: Array<() => unknown | Promise<unknown>> := []
+    missing := ({
+      identity: Object.freeze { backend: "fake" }
+      acquire: -> undefined
+    } as unknown) as BrowserSemanticAdapter
+    register_browser_semantic_corpus ((_, body) -> bodies.push body; return), missing,
+      unit_mask_harness
+    errors := await Promise.all bodies.map async (body) ->
+      try
+        await body()
+        undefined
+      catch error
+        error as any
+    errors.every((error) ->
+      error?.code is "browser-semantic-acquisition-invalid" and
+        error?.message is "semantic adapter must return an acquisition object") should eq true
+
+  it "rejects a constant backend verdict against the acquired mask operand", async ->
+    cases := new Map<string, () => unknown | Promise<unknown>>
+    constant: BrowserSemanticAdapter := {
+      identity: Object.freeze { backend: "fake" }
+      acquire: async (_family, _input, driver) ->
+        acquired := await driver.acquire()
+        Object.freeze {
+          provenance: acquired.provenance
+          verdict: Object.freeze { pass: true, operand: acquired.verdict.operand }
+        }
     }
-    register_browser_semantic_corpus ((name, body) -> cases.set(name, body); return), constant
+    register_browser_semantic_corpus ((name, body) -> cases.set(name, body); return), constant,
+      unit_mask_harness
     foreign := [...cases.entries()].find(([name]) -> name.includes("foreign-page"))?.1
     error := try
       await foreign!()
       undefined
     catch caught
       caught as any
-    error?.code should eq "browser-semantic-mismatch"
-    error?.actual.backend.pass should eq true
-    error?.actual.oracle.pass should eq false
+    error?.message should eq "semantic acquisition verdict is not the recorded driver result"
+    error?.code should eq "browser-semantic-provenance-invalid"
 
   it "rejects a backend verdict with no operand", async ->
     cases := new Map<string, () => unknown | Promise<unknown>>
@@ -126,9 +224,12 @@ describe "browser driver semantic corpus", ->
     # runtime-boundary regression test.
     missing := ({
       identity: Object.freeze { backend: "fake" }
-      acquire: -> ({ verdict: { pass: true } })
+      acquire: async (_family: string, _input: Readonly<Record<string, unknown>>, driver: any) ->
+        acquired := await driver.acquire()
+        { provenance: acquired.provenance, verdict: { pass: true } }
     } as unknown) as BrowserSemanticAdapter
-    register_browser_semantic_corpus ((name, body) -> cases.set(name, body); return), missing
+    register_browser_semantic_corpus ((name, body) -> cases.set(name, body); return), missing,
+      unit_mask_harness
     error := try
       await [...cases.values()].0!()
       undefined
@@ -137,25 +238,27 @@ describe "browser driver semantic corpus", ->
     error?.code should eq "browser-semantic-acquisition-invalid"
     error?.message should eq "semantic backend verdict must contain an observed operand"
 
-  it "rejects a negative backend verdict whose mask observation is missing", async ->
+  it "rejects a fabricated mask operand that is not the recorded driver result", async ->
     cases := new Map<string, () => unknown | Promise<unknown>>
     missing: BrowserSemanticAdapter := {
       identity: Object.freeze { backend: "fake" }
-      acquire: (_family, input) -> ({
-        verdict: {
-          pass: input.relationship is not "foreign-page"
-          operand: {}
+      acquire: async (_family, _input, driver) ->
+        acquired := await driver.acquire()
+        Object.freeze {
+          provenance: acquired.provenance
+          verdict: Object.freeze { pass: acquired.verdict.pass, operand: {} }
         }
-      })
     }
-    register_browser_semantic_corpus ((name, body) -> cases.set(name, body); return), missing
+    register_browser_semantic_corpus ((name, body) -> cases.set(name, body); return), missing,
+      unit_mask_harness
     negative := [...cases.entries()].find(([name]) -> name.includes("foreign-page"))?.1
     error := try
       await negative!()
       undefined
     catch caught
       caught as any
-    error?.code should eq "browser-semantic-acquisition-invalid"
+    error?.code should eq "browser-semantic-provenance-invalid"
+    error?.message should eq "semantic acquisition verdict is not the recorded driver result"
 
   it "rejects missing popup and artifact observations instead of treating them as negative", ->
     errors := ["popup-owner", "artifact-outcome"].map (family) ->
@@ -188,6 +291,47 @@ describe "browser driver semantic corpus", ->
       browser_semantic_verdict("delegated-assertion", complement, true).pass
     ] should eq [true, false, true, false]
 
+  it "defines a closed canonical oracle contract with true and false in every family", ->
+    outcomes := BROWSER_CANONICAL_ORACLE_CASES.map (entry) -> Object.freeze {
+      id: entry.id
+      family: entry.family
+      expected: entry.expected
+      actual: browser_semantic_verdict(entry.family, entry.input, entry.operand).pass
+    }
+    outcomes.every((entry) -> entry.actual is entry.expected) should eq true
+    families := [...new Set(outcomes.map((entry) -> entry.family))]
+    families.sort() should eq [
+      "artifact-outcome", "delegated-assertion", "mask-owner", "popup-owner", "route",
+      "text-pattern", "url"
+    ]
+    families.every((family) ->
+      family_outcomes := outcomes.filter((entry) -> entry.family is family)
+      family_outcomes.some((entry) -> entry.expected is true) and
+        family_outcomes.some((entry) -> entry.expected is false)) should eq true
+
+  it "rejects always-true, always-false, wrong-polarity, and boundary oracle mutants", ->
+    expected := BROWSER_CANONICAL_ORACLE_CASES.map((entry) -> entry.expected)
+    expected.every((value) -> value is true) should eq false
+    expected.every((value) -> value is false) should eq false
+    by_id := new Map BROWSER_CANONICAL_ORACLE_CASES.map((entry) -> [entry.id, entry])
+    browser_semantic_verdict(
+      "delegated-assertion", by_id.get("assert-complement-match")!.input, 2
+    ).pass should eq false
+    browser_semantic_verdict(
+      "delegated-assertion", by_id.get("assert-positive-boundary-miss")!.input, 1
+    ).pass should eq false
+    browser_semantic_verdict(
+      "url", by_id.get("url-boundary-miss")!.input, "https://example.test/ready-ish"
+    ).pass should eq false
+
+  it "requires an independent abort handler and operation witness", ->
+    unrelated := BROWSER_CANONICAL_ORACLE_CASES.find(
+      (entry) -> entry.id is "route-unrelated-same-code")!
+    browser_semantic_verdict(unrelated.family, unrelated.input, unrelated.operand).pass should eq false
+    witnessed := BROWSER_CANONICAL_ORACLE_CASES.find(
+      (entry) -> entry.id is "route-abort-witness")!
+    browser_semantic_verdict(witnessed.family, witnessed.input, witnessed.operand).pass should eq true
+
   it "rejects a catch-all route abort classification with the wrong failure reason", ->
     input := { outcome_kind: "abort" }
     acquisition := {
@@ -212,7 +356,12 @@ describe "browser driver semantic corpus", ->
       .filter((vector) -> vector.family is "url")
       .map((vector) -> vector.input.pattern_kind)
     [...new Set(public_kinds)].sort() should eq ["absolute", "origin-relative", "regex"]
-    corpus_kinds.sort() should eq ["absolute", "origin-relative", "regex"]
+    [...new Set(corpus_kinds)].sort() should eq ["absolute", "origin-relative", "regex"]
+    ["absolute", "origin-relative", "regex"].every((kind) ->
+      vectors := BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.filter(
+        (vector) -> vector.family is "url" and vector.input.pattern_kind is kind)
+      vectors.map((vector) -> vector.expected.pass) should eq [true, false]
+      true) should eq true
 
   it "records the public construction path for exact, contains, and regex text patterns", ->
     constructed := [
@@ -232,7 +381,10 @@ describe "browser driver semantic corpus", ->
       { public_path: "filtered target", kind: "contains" }
       { public_path: "console event", kind: "regex" }
     ]
-    corpus should eq constructed
+    corpus.filter((_entry, index) -> index % 2 is 0) should eq constructed
+    constructed.every((entry) ->
+      corpus.filter((actual) -> actual.public_path is entry.public_path and
+        actual.kind is entry.kind).length is 2) should eq true
 
   it "pairs every delegated assertion kind with positive and complement vectors", ->
     assertion_kinds := [
@@ -244,10 +396,15 @@ describe "browser driver semantic corpus", ->
     actual_pairs := BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS
       .filter((vector) -> vector.family is "delegated-assertion")
       .map((vector) -> `${vector.input.assertion_kind}:${vector.input.polarity}`)
-    [...actual_pairs].sort() should eq [...expected_pairs].sort()
-    new Set(actual_pairs).size should eq expected_pairs.length
+    [...new Set(actual_pairs)].sort() should eq [...expected_pairs].sort()
+    expected_pairs.every((pair) ->
+      vectors := BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.filter((vector) ->
+        vector.family is "delegated-assertion" and
+          `${vector.input.assertion_kind}:${vector.input.polarity}` is pair)
+      vectors.map((vector) -> vector.expected.pass) should eq [true, false]
+      true) should eq true
 
-  it "enumerates the nine route pattern and outcome pairs exactly once", ->
+  it "pairs every route pattern and outcome with matching and mismatching effects", ->
     pattern_kinds := ["exactly", "matching-glob", "matching-regex"]
     outcome_kinds := ["fulfill", "continue", "abort"]
     expected_pairs := pattern_kinds.flatMap (pattern) ->
@@ -255,33 +412,45 @@ describe "browser driver semantic corpus", ->
     route_vectors := BROWSER_ROUTE_LIVE_VECTORS
     actual_pairs := route_vectors.map (vector) ->
       `${vector.input.pattern_kind}:${vector.input.outcome_kind}`
-    [...actual_pairs].sort() should eq [...expected_pairs].sort()
-    new Set(actual_pairs).size should eq 9
-    new Set(route_vectors.map((vector) -> vector.id)).size should eq 9
+    [...new Set(actual_pairs)].sort() should eq [...expected_pairs].sort()
+    expected_pairs.every((pair) ->
+      route_vectors.filter((vector) ->
+        `${vector.input.pattern_kind}:${vector.input.outcome_kind}` is pair)
+        .map((vector) -> vector.expected.pass) should eq [true, false]
+      true) should eq true
+    new Set(route_vectors.map((vector) -> vector.id)).size should eq 18
 
   it "closes popup ownership over ordinary, direct, nested, and wrong-opener pages", ->
     popup_vectors := BROWSER_POPUP_LIVE_VECTORS
-    popup_vectors.map((vector) -> vector.input.topology) should eq [
-      "ordinary", "direct", "nested", "wrong-opener"
+    popup_vectors.map((vector) -> vector.id) should eq [
+      "popup-owner-ordinary", "popup-owner-direct", "popup-owner-nested",
+      "popup-owner-wrong-opener"
     ]
+    popup_vectors.every((vector) -> not Object.hasOwn(vector.input, "topology")) should eq true
     popup_vectors.map((vector) -> vector.expected.pass) should eq [false, true, true, false]
 
   it "closes mask ownership over one page tree and a foreign page", ->
-    mask_vectors := BROWSER_SEMANTIC_VECTORS.filter((vector) -> vector.family is "mask-owner")
-    mask_vectors.map((vector) -> vector.input.relationship) should eq [
-      "same-page", "descendant-frame", "sibling-frame", "foreign-page"
-    ]
+    mask_vectors := BROWSER_MASK_ACQUISITION_VECTORS.filter(
+      (vector) -> vector.family is "mask-owner")
+    mask_vectors.every((vector) ->
+      vector.input.operation is "screenshot-mask" and
+        not Object.hasOwn(vector.input, "relationship")) should eq true
     mask_vectors.map((vector) -> vector.expected.pass) should eq [true, true, true, false]
 
   it "closes artifact outcomes at saved, absent, disabled, failed, and timed-out", ->
     artifact_vectors := BROWSER_ARTIFACT_LIVE_VECTORS
-    artifact_vectors.map((vector) -> vector.input.outcome) should eq [
+    artifact_vectors.filter((_vector, index) -> index % 2 is 0)
+      .map((vector) -> vector.input.outcome) should eq [
       "saved", "absent", "disabled", "failed", "timed-out"
     ]
-    new Set(artifact_vectors.map((vector) -> vector.id)).size should eq 5
+    ["saved", "absent", "disabled", "failed", "timed-out"].every((outcome) ->
+      artifact_vectors.filter((vector) -> vector.input.outcome is outcome)
+        .map((vector) -> vector.expected.pass) should eq [true, false]
+      true) should eq true
+    new Set(artifact_vectors.map((vector) -> vector.id)).size should eq 10
 
-  it "records why six families cannot claim unscripted fake parity", ->
-    BROWSER_SEMANTIC_VECTORS.map((vector) -> vector.family) should eq [
+  it "records why six families have no fake backend acquisition claim", ->
+    BROWSER_MASK_ACQUISITION_VECTORS.map((vector) -> vector.family) should eq [
       "mask-owner", "mask-owner", "mask-owner", "mask-owner"
     ]
     BROWSER_SEMANTIC_EXCLUSIONS.flatMap((entry) -> entry.families) should eq [
@@ -289,23 +458,24 @@ describe "browser driver semantic corpus", ->
       "artifact-outcome"
     ]
     BROWSER_SEMANTIC_EXCLUSIONS.every((entry) -> entry.reason.length > 0) should eq true
-    BROWSER_SEMANTIC_VECTORS.length + BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.length should eq 48
+    BROWSER_MASK_ACQUISITION_VECTORS.length +
+      BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.length should eq 88
 
   it "defaults the semantic engine plan to chromium only", ->
     plan := semantic_engine_plan undefined
-    plan.length should eq BROWSER_SEMANTIC_VECTORS.length
+    plan.length should eq BROWSER_MASK_ACQUISITION_VECTORS.length
     [...new Set(plan.map((entry: any) -> entry.adapter.engine))] should eq ["chromium"]
     plan.map((entry: any) -> entry.vector.id) should eq
-      BROWSER_SEMANTIC_VECTORS.map((vector) -> vector.id)
+      BROWSER_MASK_ACQUISITION_VECTORS.map((vector) -> vector.id)
     plan.every((entry: any) -> entry.title.includes("chromium")) should eq true
 
   it "expands the same vector set across chromium, firefox, and webkit when opted in", ->
     plan := semantic_engine_plan "chromium,firefox,webkit"
     expected := ["chromium", "firefox", "webkit"].flatMap (engine) ->
-      BROWSER_SEMANTIC_VECTORS.map((vector) -> `${engine}:${vector.id}`)
+      BROWSER_MASK_ACQUISITION_VECTORS.map((vector) -> `${engine}:${vector.id}`)
     actual := plan.map((entry: any) -> `${entry.adapter.engine}:${entry.vector.id}`)
     actual should eq expected
-    plan.length should eq BROWSER_SEMANTIC_VECTORS.length * 3
+    plan.length should eq BROWSER_MASK_ACQUISITION_VECTORS.length * 3
     (plan.length > semantic_engine_plan(undefined).length) should eq true
     plan.every((entry: any) -> entry.title.includes(entry.adapter.engine)) should eq true
     plan.every((entry: any) -> not entry.title.endsWith("through playwright")) should eq true
@@ -326,49 +496,32 @@ describe "browser driver semantic corpus", ->
 
   it "classifies every conformance evidence row exactly once in tracked data", ->
     allowed := new Set [
-      "same-semantic-corpus", "backend-specific-live",
+      "canonical-oracle-contract", "backend-acquisition", "native-effect",
       "structural-or-existence", "lifecycle-fault"
     ]
     rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
     rows.every((row) -> allowed.has(row.classification)) should eq true
     new Set(rows.map((row) -> row.evidence_id)).size should eq rows.length
     rows.every((row) -> row.obligation_ids.length > 0 and row.evidence_paths.length > 0) should eq true
-    semantic_rows := rows.filter((row) ->
-      row.classification is "same-semantic-corpus" or row.evidence_id is "browser-only-semantic-live")
-    referenced := semantic_rows.flatMap((row) -> row.vector_ids ?? [])
-    inventory := [...BROWSER_SEMANTIC_VECTORS, ...BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS]
-      .map((vector) -> vector.id)
-    [...referenced].sort() should eq [...inventory].sort()
-    new Set(referenced).size should eq inventory.length
-    shared_ids := new Set(semantic_rows
-      .filter((row: any) -> row.classification is "same-semantic-corpus")
-      .flatMap((row: any) -> row.vector_ids ?? []))
-    live_ids := semantic_rows
-      .filter((row) -> row.evidence_id is "browser-only-semantic-live")
-      .flatMap((row) -> row.vector_ids ?? [])
-    live_ids.every((id) -> not shared_ids.has(id)) should eq true
+    canonical := rows.find((row) -> row.evidence_id is "canonical-browser-semantic-oracle")
+    canonical.vector_ids should eq BROWSER_CANONICAL_ORACLE_CASES.map((entry) -> entry.id)
+    fake := rows.find((row) -> row.evidence_id is "fake-mask-backend-acquisition")
+    fake.vector_ids should eq BROWSER_MASK_ACQUISITION_VECTORS.map((vector) -> vector.id)
+    chromium := rows.find((row) -> row.evidence_id is "chromium-backend-acquisition")
+    chromium.vector_ids should eq [
+      ...BROWSER_MASK_ACQUISITION_VECTORS, ...BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS
+    ].map((vector) -> vector.id)
+    native := rows.find((row) -> row.evidence_id is "chromium-native-effect")
     browser_only_ids := BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.map((vector) -> vector.id).sort()
-    [...live_ids].sort() should eq browser_only_ids
+    [...native.vector_ids].sort() should eq browser_only_ids
 
-  it "allows shared rows to reference only corpus vectors run by fake and chromium", ->
+  it "keeps backend acquisition claims separate and makes no backend parity claim", ->
     rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
-    shared := rows.filter((row) -> row.classification is "same-semantic-corpus")
-    shared.length should eq 1
-    shared.0.adapter_ids should eq ["fake", "chromium"]
-    shared.0.normal_engines should eq ["chromium"]
-    shared.0.evidence_paths should eq [
-      "spec/browser-driver-semantic-corpus.civet"
-      "spec/browser-driver-semantic-fake.spec.civet"
-      "spec-browser/browser-driver-semantic-chromium.spec.civet"
-    ]
-    live := rows.find((row) -> row.evidence_id is "browser-only-semantic-live")
-    live.adapter_ids should eq ["chromium"]
-    live.normal_engines should eq ["chromium"]
-    rows.filter((row) ->
-      row.classification is not "same-semantic-corpus" and
-        row.evidence_id is not "browser-only-semantic-live")
-      .every((row) -> not Object.hasOwn(row, "vector_ids") and
-        not Object.hasOwn(row, "normal_engines")) should eq true
+    acquisitions := rows.filter((row) -> row.classification is "backend-acquisition")
+    acquisitions.map((row) -> row.adapter_ids) should eq [["fake"], ["chromium"]]
+    acquisitions.every((row) -> row.adapter_ids.length is 1) should eq true
+    rows.some((row) -> String(row.classification).includes("parity") or
+      String(row.evidence_id).includes("shared")) should eq false
 
   it "keeps every G10 claim in exactly one pre-review status with its scope", ->
     rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
@@ -378,27 +531,54 @@ describe "browser driver semantic corpus", ->
     rows.every((row) ->
       typeof row.measurement is "string" and row.measurement.length > 0 and
       Array.isArray(row.known_bad) and row.known_bad.length > 0 and
-      Array.isArray(row.unverified_scope)) should eq true
+      Array.isArray(row.unverified_scope) and row.unverified_scope.some(
+        (scope: string) -> scope.includes("G10 remains open"))) should eq true
     [...new Set(rows.flatMap((row) -> row.obligation_ids))].sort() should eq [
       "G10-1", "G10-2", "G10-3", "G10-4", "G10-5"
     ]
     rows.every((row) -> row.status is not "accepted") should eq true
 
-  it "keeps accepted claims tied to named rejection tests and known-bad history separate", ->
+  it "executes every rejection probe and validates bidirectional ledger links", async ->
     rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
-    rejection_tests := new Set [
-      "echo", "constant-verdict", "missing-operand", "wrong-operand",
-      "route-effect-inversion", "catch-all-classification", "registry-lie-row",
-      "silent-vector-deletion", "wrong-target", "operation-deletion",
-      "fault-swallowing", "missing-lifecycle-observation", "self-reported-abandoned"
-    ]
-    rows.filter((row) -> row.status is "accepted").every((row) ->
-      row.known_bad.length > 0 and
-        row.known_bad.every((name: string) -> rejection_tests.has(name))) should eq true
+    results := await execute_browser_rejection_probes()
+    results.map((result) -> result.id) should eq BROWSER_REJECTION_PROBES.map((probe) -> probe.id)
+    results.every((result) -> result.baseline_passed and result.mutation_applied and
+      result.rejected and result.code is not "TypeError") should eq true
+    validate_browser_conformance_probe_links rows, results
+
+  it "rejects an accepted ledger row that only names a known bad", async ->
+    rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
+    results := await execute_browser_rejection_probes()
+    lying := {
+      ...rows.0
+      claim_id: "G10.synthetic.name-only-lie"
+      evidence_id: "synthetic-name-only-lie"
+      status: "accepted"
+      known_bad: ["backend-free"]
+      rejection_probe_ids: []
+    }
+    error := try
+      validate_browser_conformance_probe_links [...rows, lying], results
+      undefined
+    catch caught
+      caught as any
+    error?.code should eq "browser-conformance-ledger-invalid"
+    error?.message should eq "accepted claim has no executed rejection probe"
+
+  it "keeps both failed revisions as history and never as acceptance evidence", ->
+    rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
+    rewritten := rows.filter((row) -> [
+      "canonical-oracle-contract", "backend-acquisition", "native-effect"
+    ].includes(row.classification) and row.claim_id is not "G10-3.dismiss-dialog.public-live")
+    rewritten.every((row) ->
+      revisions := row.known_bad_evidence.map((entry: any) -> entry.revision)
+      revisions.includes("98b8b5f") and revisions.includes("e78edf1")) should eq true
     known_bad_revisions := rows.flatMap((row) ->
       row.known_bad_evidence.map((entry: any) -> entry.revision))
     known_bad_revisions.includes("98b8b5f") should eq true
-    rows.every((row) -> not row.acceptance_evidence.includes("98b8b5f")) should eq true
+    known_bad_revisions.includes("e78edf1") should eq true
+    rows.every((row) -> not row.acceptance_evidence.includes("98b8b5f") and
+      not row.acceptance_evidence.includes("e78edf1")) should eq true
     deferred := rows.find((row) -> row.claim_id is "G10-4.lifecycle.abandoned-ownership-token")
     deferred.status should eq "deferred"
     deferred.defer should eq {
