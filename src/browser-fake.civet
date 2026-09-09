@@ -8,7 +8,7 @@ import {
 } from "./browser-ir.civet"
 import {
   execution_if_any, is_execution_deadline_reached, register_transferred_owner,
-  start_owned_call,
+  start_owned_call, start_owned_child_call,
   type AttemptScope, type OperationBudget,
 } from "./execution.civet"
 import {
@@ -18,7 +18,7 @@ import {
   identify_browser_resource,
   resource_read_key,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type BrowserArtifactSink,
-  type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
+  type BrowserAttachment, type BrowserAttemptDriver, type BrowserCollectorOutcome, type BrowserDriver,
   type BrowserScreenshotOptions,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
   type DriverAssertionResult, type RawRuntimeOptions, type ResolvedTarget,
@@ -26,6 +26,8 @@ import {
   type ResourceReadResult, type ResourceRegistry,
   type RunScope,
 } from "./browser-driver.civet"
+import { rm } from "node:fs/promises"
+import { basename } from "node:path"
 
 interface FakeResource
   readonly id: number
@@ -820,14 +822,32 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
           collect_artifacts: async (reason: "passed" | "failed" | "timed-out") =>
             ensure_attempt_open "collect artifacts"
             artifact_reasons.push reason
-            attachments := Object.freeze([...(script.artifacts ?? [])])
-            for artifact of attachments
+            attachments: BrowserAttachment[] := []
+            outcomes: BrowserCollectorOutcome[] := []
+            for artifact of script.artifacts ?? []
               transcript.push {
                 op: "artifact", kind: artifact.kind
                 ...(artifact.role ? { role: artifact.role } : {})
                 ...(artifact.name is not undefined ? { name: artifact.name } : {})
               }
-            { attachments }
+              throw new Error "fake artifact collection needs the executor-owned sink" unless _artifacts
+              issued := await start_owned_child_call => _artifacts.write {
+                kind: artifact.kind, file: basename(artifact.path), bytes: new Uint8Array
+                ...(artifact.role is undefined or artifact.role is "expected"
+                  ? {}
+                  : { role: artifact.role })
+                ...(artifact.name is undefined ? {} : { name: artifact.name })
+                ...(artifact.mime is undefined ? {} : { mime: artifact.mime })
+              }
+              attachments.push issued
+              outcomes.push Object.freeze {
+                collector: issued.kind, outcome: "saved" as const, attachment: issued
+              }
+              # Scripted fake evidence has no native payload. Remove its zero-byte stand-in after
+              # the sink has proved placement and issued the receipt, so repeated test runs do not
+              # collide with a stale fixture file.
+              await rm issued.path, force: true
+            { attachments: Object.freeze(attachments), outcomes: Object.freeze(outcomes) }
           close: close_attempt
         }
         try

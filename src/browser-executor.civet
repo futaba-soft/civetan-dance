@@ -10,7 +10,7 @@ import {
 import {
   acquire_browser_run, allocate_browser_attempt, DEFAULT_BROWSER_RUN_CONFIGURATION,
   type ArmedObserver, type BrowserAttemptDriver,
-  type BrowserArtifactSink, type BrowserAttachment, type BrowserDriver,
+  type BrowserArtifactSink, type BrowserAttachment, type BrowserCollectorOutcome, type BrowserDriver,
   type BrowserRunConfiguration, type ExpectedResourceBinding,
   type ComputedBrowserRuntime, type DriverAssertion, type DriverAssertionResult,
   is_browser_preflight_failure,
@@ -24,6 +24,15 @@ import {
   type AttemptScope, type Deadline, type DeadlineClock, type OperationBudget, type OwnedAwaitResult,
 } from "./execution.civet"
 import { is_playwright_driver } from "./browser-playwright-token.civet"
+import {
+  browser_action_intent, browser_expectation_intent, describe_browser_intent,
+  project_browser_comparison,
+} from "./browser-report-projection.civet"
+import {
+  sample_browser_event_evidence, type BrowserComparisonV1, type BrowserMeasurementV1,
+  type BrowserObservedEventsV1,
+} from "./browser-report-contract.civet"
+import { project_browser_event_evidence } from "./browser-driver.civet"
 
 export interface BrowserExpectationGroupRecord
   readonly id: string
@@ -45,6 +54,9 @@ export interface BrowserStepRecord
   readonly detail?: string
   readonly failure_reason?: "mask_owner_mismatch"
   readonly group_path?: readonly BrowserExpectationGroupRecord[]
+  readonly intent: BrowserMeasurementV1
+  readonly observed?: BrowserObservedEventsV1
+  readonly comparison?: BrowserComparisonV1
 
 export interface PreparedRun
   readonly scenario: Scenario
@@ -61,6 +73,8 @@ export interface PreparedRun
   readonly scenario_completed_at: number
   readonly steps: readonly BrowserStepRecord[]
   readonly attachments: readonly BrowserAttachment[]
+  readonly collector_outcomes: readonly BrowserCollectorOutcome[]
+  finalize_artifacts(verdict: "passed" | "failed"): Promise<void>
   readonly failure?: { readonly step: BrowserStepRecord, readonly error: unknown }
   settled(outcome: "passed" | "failed"): void
 
@@ -398,9 +412,16 @@ export interface BrowserSettleResult
   readonly steps: readonly BrowserStepRecord[]
   /** Populated during attempt cleanup, before run_attempt resolves. */
   readonly attachments: readonly BrowserAttachment[]
+  readonly collector_outcomes: readonly BrowserCollectorOutcome[]
+  finalize_artifacts(verdict: "passed" | "failed"): Promise<void>
 
 browser_step_source := (source: SourceSpan, scenario: Scenario): SourceSpan =>
   source.line > 0 and source.file is not "unknown" ? source : scenario.source
+
+assertion_expected_value := (assertion: DriverAssertion): unknown =>
+  return true if assertion.kind is "visible" or assertion.kind is "checked" or assertion.kind is "enabled"
+  return false if assertion.kind is "hidden"
+  assertion.expected
 
 action_target := (action: Action, scenario: Scenario): string | undefined =>
   # Waiting operates nothing, so naming the page beside it would be an invention.
@@ -586,7 +607,8 @@ export prepare_browser_run := async (
   attempt: AttemptScope, configuration: BrowserRunConfiguration = DEFAULT_BROWSER_RUN_CONFIGURATION,
   expectation_parent: Deadline = attempt.deadline,
   expectation_parents?: readonly Deadline[],
-  expectation_group_paths?: readonly (readonly BrowserExpectationGroupRecord[])[]
+  expectation_group_paths?: readonly (readonly BrowserExpectationGroupRecord[])[],
+  polarity: "positive" | "complement" = "positive"
 ): Promise<PreparedRun> =>
   expectations := expectation_tops as unknown as readonly BrowserLeafExpectation[]
   execution := current_execution "prepare a browser run"
@@ -655,6 +677,7 @@ export prepare_browser_run := async (
       text := observation.description
       source := browser_step_source observation.source, planned
       target := observation_target observation
+      intent := browser_expectation_intent expected, polarity
       try
         scope := observation.scope
         unless scope.kind is "resource"
@@ -715,13 +738,13 @@ export prepare_browser_run := async (
         detail := `armed ${armed!.arm.mode}`
         steps.push {
           id, kind: "observation", role: "expectation", text, status: "armed", source, target, detail,
-          group_path: group_paths[expected_index]
+          group_path: group_paths[expected_index], intent
         }
       catch error
         detail := plain_text error
         step: BrowserStepRecord := {
           id, kind: "observation", role: "expectation", text, status: "failed", source, target, detail,
-          group_path: group_paths[expected_index]
+          group_path: group_paths[expected_index], intent
         }
         steps.push step
         failure = { step, error }
@@ -838,13 +861,14 @@ export prepare_browser_run := async (
   await execution.with_stage "run", async =>
     index .= 0
     for action of plan.actions
+      intent := browser_action_intent action
       if failure
         id := `action-${index + 1}`
         kind := action_step_kind action
         text := action.description
         source := browser_step_source action.source, planned
         target := action_target action, planned
-        steps.push { id, kind, role: "action", text, status: "skipped", source, target }
+        steps.push { id, kind, role: "action", text, status: "skipped", source, target, intent }
         index++
         continue
       started := performance.now()
@@ -857,7 +881,7 @@ export prepare_browser_run := async (
       try
         await perform_action action
         duration = performance.now() - started
-        steps.push { id, kind, role: "action", text, status: "passed", duration, source, target }
+        steps.push { id, kind, role: "action", text, status: "passed", duration, source, target, intent }
       catch cause
         duration = performance.now() - started
         composite := cause as Partial<CompositeActionFailure>
@@ -867,7 +891,7 @@ export prepare_browser_run := async (
           : []
         detail := plain_text primary
         step: BrowserStepRecord := {
-          id, kind, role: "action", text, status: "failed", duration, source, target, detail
+          id, kind, role: "action", text, status: "failed", duration, source, target, detail, intent
         }
         error := new BrowserActionFailure `browser action failed: ${text}`, { cause: primary },
           cleanup_failures
@@ -919,7 +943,9 @@ export prepare_browser_run := async (
   {
     scenario: planned, attempt: allocation.driver, artifacts: allocation.artifacts,
     registry: allocation.registry, observers, frozen, unbound,
-    scenario_completed_at, steps, attachments: allocation.attachments, failure, settled,
+    scenario_completed_at, steps, attachments: allocation.attachments,
+    collector_outcomes: allocation.collector_outcomes,
+    finalize_artifacts: allocation.finalize_artifacts, failure, settled,
     deadlines: expectation_deadlines, parents, group_paths
   }
 
@@ -972,6 +998,7 @@ export settle_browser_run := async (
         target
         detail: `not judged: ${reason}`
         group_path: prepared.group_paths[index]
+        intent: browser_expectation_intent expected, polarity
       }
     return
   if prepared.failure
@@ -982,7 +1009,11 @@ export settle_browser_run := async (
     # same sentence twice in one failure, so this names the step and leaves the reason to it.
     stopped := prepared.failure.step
     detail := `the scenario stopped at ${stopped.text}`
-    return { pass: false, detail, failures, steps, attachments: prepared.attachments }
+    return {
+      pass: false, detail, failures, steps, attachments: prepared.attachments
+      collector_outcomes: prepared.collector_outcomes
+      finalize_artifacts: prepared.finalize_artifacts
+    }
   if parent.signal.aborted or parent.expired()
     skip_unjudged "execution was aborted before settle started"
     prepared.settled "failed"
@@ -992,6 +1023,8 @@ export settle_browser_run := async (
       failures
       steps
       attachments: prepared.attachments
+      collector_outcomes: prepared.collector_outcomes
+      finalize_artifacts: prepared.finalize_artifacts
     }
   await execution.with_stage "settle", async =>
     outcomes := await Promise.all expectations.map async (candidate, index) =>
@@ -1011,6 +1044,8 @@ export settle_browser_run := async (
         observation_target expected.observation
       expectation_parent := prepared.parents[index] ?? parent
       expectation_deadline := prepared.deadlines[index] ?? bounded_deadline(expectation_parent, expected.timeout)
+      intent := browser_expectation_intent expected, polarity
+      observed: BrowserObservedEventsV1 | undefined .= undefined
       assertion: DriverAssertion | undefined .= expected.expectation_kind is "observation"
         ? expected.driver_assertion
         : undefined
@@ -1048,7 +1083,7 @@ export settle_browser_run := async (
               undefined, false, compared
             )
           step: BrowserStepRecord := { id, kind: "raw", role: "expectation", text: expected.description,
-            status: "passed", source, target, group_path: prepared.group_paths[index] }
+            status: "passed", source, target, group_path: prepared.group_paths[index], intent }
           return { step, registered_attachments }
         if expected.expectation_kind is "computed"
           available_resources := new Set expected.resources.map (ref) => ref.id
@@ -1104,7 +1139,7 @@ export settle_browser_run := async (
               undefined, false, compared
             )
           step: BrowserStepRecord := { id, kind: "expectation", role: "expectation", text: expected.description,
-            status: "passed", source, target, group_path: prepared.group_paths[index] }
+            status: "passed", source, target, group_path: prepared.group_paths[index], intent }
           return { step, registered_attachments }
         observation := expected.observation
         throw prepared.unbound.get(observation) if prepared.unbound.has observation
@@ -1135,8 +1170,12 @@ export settle_browser_run := async (
             # would replace "expected face 3, received face 2" with "ran out of time", which is
             # the one sentence that tells a reader nothing.
             unless result.pass
+              compared := "actual" in result
+                ? { actual: result.actual, expected: assertion_expected_value(assertion) }
+                : undefined
               throw new BrowserExecutorDiagnostic "browser-expectation-failed",
-                result.detail ?? `browser assertion did not satisfy ${expected.description}`
+                result.detail ?? `browser assertion did not satisfy ${expected.description}`,
+                undefined, false, compared
             time_left(expectation_deadline, expected.description)
           else
             await poll_state prepared, expected, polarity, expectation_deadline
@@ -1151,6 +1190,9 @@ export settle_browser_run := async (
             => observer.wait time_left(expectation_deadline, expected.description)
             expectation_deadline, expected.description
           )
+          observed = sample_browser_event_evidence [
+            project_browser_event_evidence observation.query, value
+          ]
           # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
           pass := await await_owned (=> expected.predicate.test value), expectation_deadline,
             expected.description
@@ -1175,6 +1217,9 @@ export settle_browser_run := async (
               time_left(expectation_deadline, expected.description)
             value = await await_owned (=> observer.freeze()), expectation_deadline,
               expected.description
+          values := Array.isArray(value) ? value : [value]
+          observed = sample_browser_event_evidence values.map (event) =>
+            project_browser_event_evidence observation.query, event
           # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
           pass := await await_owned (=> expected.predicate.test value), expectation_deadline,
             expected.description
@@ -1189,15 +1234,17 @@ export settle_browser_run := async (
             throw new BrowserExecutorDiagnostic "browser-expectation-failed",
               `observed stream did not satisfy ${expected.description}`
         step: BrowserStepRecord := { id, kind: "expectation", role: "expectation", text: expected.description,
-          status: "passed", source, target, group_path: prepared.group_paths[index] }
+          status: "passed", source, target, group_path: prepared.group_paths[index], intent, observed }
         return { step, registered_attachments }
       catch error
         detail := plain_text error
         kind := expected.expectation_kind is "raw" ? "raw" as const : "expectation" as const
         failure_reason := is_browser_preflight_failure(error) ? error.reason : undefined
+        compared := (error as Partial<BrowserExecutorDiagnostic>).compared
+        comparison := compared ? project_browser_comparison(compared.actual, compared.expected) : undefined
         step: BrowserStepRecord := { id, kind, role: "expectation", text: expected.description,
           status: "failed", source, target, detail, failure_reason,
-          group_path: prepared.group_paths[index] }
+          group_path: prepared.group_paths[index], intent, observed, comparison }
         failure: BrowserExpectationFailure := {
           expectation: expected, error, step, group_path: prepared.group_paths[index]
         }
@@ -1222,6 +1269,8 @@ export settle_browser_run := async (
     : undefined
   {
     pass: failures.length is 0, detail, failures, steps, attachments: prepared.attachments
+    collector_outcomes: prepared.collector_outcomes
+    finalize_artifacts: prepared.finalize_artifacts
     ...(only ? { actual: only.actual, expected: only.expected } : {})
   }
 
@@ -1312,7 +1361,7 @@ export execute_browser_matcher := async (
       prepared: PreparedRun .= undefined as unknown as PreparedRun
       try
         prepared = await prepare_browser_run subject, expectations, driver, attempt, configuration,
-          attempt.deadline, expectation_parents, expectation_group_paths
+          attempt.deadline, expectation_parents, expectation_group_paths, polarity
       catch error
         # Planning has no effects. During allocation every external operation is ownership-managed,
         # so cleanup can turn this claim into quiescence only after all recovery has settled.

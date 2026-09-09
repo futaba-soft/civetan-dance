@@ -6,7 +6,7 @@ import {
 # execution capsule's types name AbortSignal, which a consumer without @types/node cannot
 # resolve. What crosses this boundary is described structurally instead, and the browser side
 # — which reaches Node and Playwright types anyway — narrows it back.
-import type { BrowserFailurePayload } from "./reporter.civet"
+import type { BrowserReportEnvelopeV1 } from "./browser-report-contract.civet"
 
 export type Awaitable<T> = T | Promise<T>
 
@@ -32,8 +32,8 @@ export interface MatchResult
   readonly detail?: string
   /** Attempt cleanup failures are secondary and never replace the primary detail. */
   readonly cleanup_failures?: readonly { readonly label: string, readonly error: unknown }[]
-  /** Structured browser diagnostics, emitted only when this result fails its case. */
-  readonly browser?: BrowserFailurePayload
+  /** A complete validated browser result, recorded whether this matcher passes or fails. */
+  readonly browser?: BrowserReportEnvelopeV1
 
 export interface ValueMatcher<in T>
   readonly [MATCHER]: "value"

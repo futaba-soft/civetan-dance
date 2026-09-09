@@ -1,0 +1,315 @@
+import { context, describe, subject, should, eq, include, throw_error } from "#civetan"
+import {
+  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs"
+import { tmpdir } from "node:os"
+import { basename, dirname, join, resolve } from "node:path"
+import {
+  allocate_browser_attempt, browser_artifact_path, create_browser_artifact_sink,
+} from "../dist/browser-driver.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { visitor_plan } from "../dist/browser-ir.js"
+import { create_case_execution } from "../dist/execution.js"
+
+identity := {
+  file: "spec/checkout.spec.civet"
+  path: ["checkout"]
+  retry: 0
+  attempt: 3
+}
+
+describe "Phase C browser artifact sink containment", ->
+  context "with canonical role placement", ->
+    it := subject async ->
+      sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-roles-")
+      root := join sandbox, "artifacts"
+      baseline := join sandbox, "baselines", "expected.png"
+      mkdirSync dirname(baseline), recursive: true
+      writeFileSync baseline, Uint8Array.from([9])
+      sink := create_browser_artifact_sink root, identity
+      produced := []
+      for role of ["actual", "diff", "failure"] as const
+        attachment := await sink.write {
+          kind: "screenshot", role, file: `${role}.png`, bytes: Uint8Array.from([1])
+        }
+        produced.push attachment
+      trace := await sink.write {
+        kind: "trace", file: "trace.zip", bytes: Uint8Array.from([2])
+      }
+      produced.push trace
+      expected := sink.reference {
+        kind: "screenshot", role: "expected", baseline
+      }
+      result := {
+        roles: produced.map((item) -> item.role)
+        inside: produced.every((item) -> resolve(item.path).startsWith(`${resolve(root)}/`))
+        expected: expected.path
+      }
+      rmSync sandbox, recursive: true, force: true
+      result
+
+    it "issues each produced role below its root and expected in its baseline root", (result) ->
+      result.roles should eq ["actual", "diff", "failure", undefined]
+      result.inside should eq true
+      result.expected should include "/baselines/expected.png"
+
+  context "at the one-segment backend boundary", ->
+    it := subject ->
+      sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-names-")
+      sink := create_browser_artifact_sink join(sandbox, "artifacts"), identity
+      invalid := ["", ".", "..", "/absolute.png", "a/b.png", "a\\b.png", "nul\0.png"]
+      attempts := [
+        ...invalid.map (file) -> -> sink.reserve { kind: "screenshot", file }
+        -> sink.reserve {
+          kind: "screenshot", file: "page.png", root: "/tmp/injected"
+        } as any
+        -> sink.reserve {
+          kind: "screenshot", file: "page.png", path: "/tmp/injected.png"
+        } as any
+      ]
+      { attempts, cleanup: -> rmSync sandbox, recursive: true, force: true }
+
+    it "rejects invalid names and role/root/completed-path injection with one validator", (out) ->
+      try
+        for attempt of out.attempts
+          attempt should throw_error Error, /one path segment|unknown browser artifact field/
+      finally
+        out.cleanup()
+
+  context "with a lexical-inside intermediate symlink", ->
+    it := subject async ->
+      sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-sink-")
+      root := join sandbox, "artifacts"
+      outside := join sandbox, "outside"
+      predicted := resolve browser_artifact_path(
+        root, { ...identity, ordinal: 0 }, "page.png", "actual"
+      )
+      escaped := join outside, basename predicted
+      mkdirSync outside
+      mkdirSync dirname(dirname(predicted)), recursive: true
+      symlinkSync outside, dirname(predicted), "dir"
+      sink := create_browser_artifact_sink root, identity
+      error: unknown .= undefined
+      try
+        await sink.write {
+          kind: "screenshot", role: "actual", file: "page.png"
+          bytes: Uint8Array.from [1, 2, 3]
+        }
+      catch caught
+        error = caught
+      result := { rejected: error instanceof Error, escaped: existsSync escaped }
+      rmSync sandbox, recursive: true, force: true
+      result
+
+    it "rejects before any bytes escape the configured root", (result) ->
+      result should eq { rejected: true, escaped: false }
+
+  context "at every produced path component", ->
+    probe := async (vector: "root" | "intermediate" | "final") ->
+      sandbox := mkdtempSync join(tmpdir(), `civetan-phase-c-${vector}-`)
+      root := join sandbox, "artifacts"
+      outside := join sandbox, "outside"
+      predicted := resolve browser_artifact_path(
+        root, { ...identity, ordinal: 0 }, "page.png", "actual"
+      )
+      escaped .= join outside, "escaped.png"
+      mkdirSync outside
+      if vector is "root"
+        symlinkSync outside, root, "dir"
+      else if vector is "intermediate"
+        mkdirSync dirname(dirname(predicted)), recursive: true
+        symlinkSync outside, dirname(predicted), "dir"
+        escaped = join outside, basename predicted
+      else
+        mkdirSync dirname(predicted), recursive: true
+        symlinkSync escaped, predicted, "file"
+      sink := create_browser_artifact_sink root, identity
+      error: unknown .= undefined
+      try
+        await sink.write {
+          kind: "screenshot", role: "actual", file: "page.png"
+          bytes: Uint8Array.from([1])
+        }
+      catch caught
+        error = caught
+      result := { vector, rejected: error instanceof Error, escaped: existsSync escaped }
+      rmSync sandbox, recursive: true, force: true
+      result
+
+    it := subject -> Promise.all [probe("root"), probe("intermediate"), probe("final")]
+
+    it "rejects role root, intermediate, and final symlinks", (results) ->
+      results should eq [
+        { vector: "root", rejected: true, escaped: false }
+        { vector: "intermediate", rejected: true, escaped: false }
+        { vector: "final", rejected: true, escaped: false }
+      ]
+
+  context "at every expected-reference path component", ->
+    probe_reference := (vector: "root" | "intermediate" | "final") ->
+      sandbox := mkdtempSync join(tmpdir(), `civetan-phase-c-expected-${vector}-`)
+      physical := join sandbox, "physical"
+      root := join sandbox, "artifacts"
+      baseline_root := join sandbox, "baselines"
+      mkdirSync physical
+      mkdirSync baseline_root
+      baseline .= join baseline_root, "expected.png"
+      if vector is "root"
+        writeFileSync baseline, Uint8Array.from([1])
+        symlinkSync baseline_root, root, "dir"
+      else if vector is "intermediate"
+        writeFileSync join(physical, "expected.png"), Uint8Array.from([1])
+        symlinkSync physical, join(baseline_root, "linked"), "dir"
+        baseline = join baseline_root, "linked", "expected.png"
+      else
+        writeFileSync join(physical, "expected.png"), Uint8Array.from([1])
+        symlinkSync join(physical, "expected.png"), baseline, "file"
+      sink := create_browser_artifact_sink root, identity
+      error: unknown .= undefined
+      try
+        sink.reference { kind: "screenshot", role: "expected", baseline }
+      catch caught
+        error = caught
+      result := { vector, rejected: error instanceof Error }
+      rmSync sandbox, recursive: true, force: true
+      result
+
+    it := subject -> [
+      probe_reference("root"), probe_reference("intermediate"), probe_reference("final")
+    ]
+
+    it "uses the physical policy for root, intermediate, and final references", (results) ->
+      results should eq [
+        { vector: "root", rejected: true }
+        { vector: "intermediate", rejected: true }
+        { vector: "final", rejected: true }
+      ]
+
+  context "when two allocators select the same logical destination", ->
+    it := subject async ->
+      sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-reservation-")
+      root := join sandbox, "artifacts"
+      first := create_browser_artifact_sink root, identity
+      second := create_browser_artifact_sink root, identity
+      reserved := first.reserve { kind: "trace", file: "trace.zip" }
+      duplicate: unknown .= undefined
+      try
+        second.reserve { kind: "trace", file: "trace.zip" }
+      catch caught
+        duplicate = caught
+      parallel_a := create_browser_artifact_sink root, { ...identity, attempt: 4 }
+      parallel_b := create_browser_artifact_sink root, { ...identity, attempt: 4 }
+      concurrent := await Promise.allSettled [
+        parallel_a.write { kind: "screenshot", file: "page.png", bytes: Uint8Array.from([1]) }
+        parallel_b.write { kind: "screenshot", file: "page.png", bytes: Uint8Array.from([2]) }
+      ]
+      fulfilled := concurrent.filter((item) -> item.status is "fulfilled")
+      written := fulfilled.length is 1
+        ? [...readFileSync((fulfilled.0 as PromiseFulfilledResult<any>).value.path)]
+        : []
+      result := {
+        duplicate_rejected: duplicate instanceof Error
+        concurrent: concurrent.map((item) -> item.status)
+        written
+        reserved_path: reserved.path
+      }
+      rmSync sandbox, recursive: true, force: true
+      result
+
+    it "rejects duplicate reservation and permits exactly one exclusive publish", (result) ->
+      result.duplicate_rejected should eq true
+      result.concurrent.sort() should eq ["fulfilled", "rejected"]
+      ([1, 2].includes result.written.0) should eq true
+      result.reserved_path should include "0-3-0-trace.zip"
+
+  context "with the Phase A execution-attempt golden identity", ->
+    it := subject ->
+      sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-identity-")
+      logical := "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU"
+      execution := "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
+      sink := create_browser_artifact_sink join(sandbox, "artifacts"), {
+        ...identity, logical_case: logical, execution_attempt: execution
+      } as any
+      reservation := sink.reserve { kind: "trace", file: "trace.zip" }
+      result := reservation.path
+      rmSync sandbox, recursive: true, force: true
+      result
+
+    it "places both canonical identities in the reservation/report path", (path) ->
+      path should include "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU"
+      path should include "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
+
+  context "before a reservation becomes a receipt", ->
+    it := subject async ->
+      sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-publish-")
+      sink := create_browser_artifact_sink join(sandbox, "artifacts"), identity
+      unfinished := sink.reserve { kind: "trace", file: "unfinished.zip" }
+      publish_error: unknown .= undefined
+      try sink.publish unfinished
+      catch caught then publish_error = caught
+      replaced := sink.reserve { kind: "trace", file: "replaced.zip" }
+      symlinkSync join(sandbox, "missing.zip"), resolve(replaced.path), "file"
+      replacement_error: unknown .= undefined
+      try sink.publish replaced
+      catch caught then replacement_error = caught
+      saved := await sink.write {
+        kind: "screenshot", file: "page.png", bytes: Uint8Array.from([1])
+      }
+      result := {
+        unfinished_rejected: publish_error instanceof Error
+        replacement_rejected: replacement_error instanceof Error
+        unfinished_issued: sink.issued unfinished
+        replaced_issued: sink.issued replaced
+        saved_issued: sink.issued saved
+        forged_issued: sink.issued { kind: "screenshot", path: saved.path }
+      }
+      rmSync sandbox, recursive: true, force: true
+      result
+
+    it "issues only a completed physically rechecked sink receipt", (result) ->
+      result should eq {
+        unfinished_rejected: true
+        replacement_rejected: true
+        unfinished_issued: false
+        replaced_issued: false
+        saved_issued: true
+        forged_issued: false
+      }
+
+  context "when a backend returns a forged completed attachment", ->
+    it := subject async ->
+      fake := create_fake_browser_driver {
+        assertions: {}
+      }
+      execution := create_case_execution 1_000
+      backing := await fake.start_run {}, execution.run, execution.deadline.budget()
+      run := {
+        ...backing
+        start_attempt: async (...args: any[]) ->
+          driver := await (backing.start_attempt as any)(...args)
+          {
+            ...driver
+            collect_artifacts: async -> {
+              attachments: [{
+                kind: "screenshot", role: "failure", path: "/tmp/forged.png"
+              }]
+              outcomes: []
+            }
+          }
+      }
+      visitor := visitor_plan "Alice"
+      allocation: any .= undefined
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        allocation = await allocate_browser_attempt run as any, [visitor], visitor.page, attempt
+        allocation.settled "failed"
+      await execution.run.close()
+      {
+        cleanup_failures: completion.cleanup_failures.map((failure) ->
+          (failure.error as Error).message)
+        attachments: allocation.attachments
+      }
+
+    it "rejects it at the executor allocation boundary", (result) ->
+      result.attachments should eq []
+      result.cleanup_failures.length should eq 1
+      result.cleanup_failures.0 should include "sink-issued"

@@ -1,0 +1,164 @@
+import { context, describe, subject, should, eq } from "#civetan"
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import {
+  BrowserArtifactCollectionTimeout, allocate_browser_attempt, collect_browser_artifact_tasks,
+  browser_trace_retention, create_browser_artifact_sink, finalize_browser_attempt_state,
+} from "../dist/browser-driver.js"
+import { create_playwright_run_driver } from "../dist/browser-playwright.js"
+import { visitor_plan } from "../dist/browser-ir.js"
+import { create_case_execution } from "../dist/execution.js"
+
+identity := {
+  file: "spec/finalization.spec.civet", path: ["collector outcomes"], retry: 0, attempt: 0
+}
+
+describe "Phase C browser artifact finalization", ->
+  context "collector outcome closure and isolation", ->
+    it := subject async ->
+      sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-collectors-")
+      sink := create_browser_artifact_sink join(sandbox, "artifacts"), identity
+      saved := await sink.write {
+        kind: "screenshot", file: "saved.png", bytes: Uint8Array.from([1])
+      }
+      signals: AbortSignal[] := []
+      budget_for := ->
+        signal := new AbortController().signal
+        signals.push signal
+        { timeout_ms: 25, deadline_at: performance.now() + 25, signal }
+      result := await collect_browser_artifact_tasks [
+        { collector: "screenshot", enabled: true, absent_reason: "not produced",
+          collect: async (_budget) -> saved }
+        { collector: "aria-snapshot", enabled: true, absent_reason: "no tree",
+          collect: async (_budget) -> undefined }
+        { collector: "trace", enabled: false, absent_reason: "off",
+          collect: async (_budget) -> throw new Error("must not run") }
+        { collector: "download", enabled: true, absent_reason: "none",
+          collect: async (_budget) -> throw new Error("download failed") }
+        { collector: "log", enabled: true, absent_reason: "none",
+          collect: async (_budget) -> throw new BrowserArtifactCollectionTimeout("log", 25) }
+        { collector: "video", enabled: true, absent_reason: "none",
+          collect: async (_budget) -> saved }
+      ], budget_for
+      output := {
+        outcomes: result.outcomes.map (item) -> [item.collector, item.outcome]
+        attachments: result.attachments.length
+        unique_signals: new Set(signals).size
+      }
+      rmSync sandbox, recursive: true, force: true
+      output
+
+    it "returns every closed state with an independent budget and preserves later work", (result) ->
+      result should eq {
+        outcomes: [
+          ["screenshot", "saved"], ["aria-snapshot", "absent"], ["trace", "disabled"]
+          ["download", "failed"], ["log", "timed-out"], ["video", "saved"]
+        ]
+        attachments: 2
+        unique_signals: 5
+      }
+
+  context "final verdict and cleanup authority", ->
+    it := subject ->
+      completed_failure := {
+        cleanup_id: "cleanup-1"
+        completion: { kind: "failed", error: new Error("context close failed") }
+        ownership: { owns_live_resource: false }
+      }
+      pending_owner := {
+        cleanup_id: "cleanup-2"
+        completion: { kind: "failed", error: new Error("collector still running") }
+        ownership: {
+          owns_live_resource: true
+          stop: {
+            kind: "underlying_work_pending", observed_until: 10
+            stop_request: { kind: "requested", requested_at: 9 }
+          }
+        }
+      }
+      {
+        cleanup_only: finalize_browser_attempt_state "passed", [completed_failure] as any
+        poisoned: finalize_browser_attempt_state "passed", [pending_owner] as any
+        primary: finalize_browser_attempt_state "failed", []
+        retention: [
+          browser_trace_retention("on", "passed")
+          browser_trace_retention("on-failure", "passed")
+          browser_trace_retention("on-failure", "failed")
+          browser_trace_retention("off", "failed")
+        ]
+      }
+
+    it "uses only cleanup ownership/completion and retains cleanup-only failure traces", (result) ->
+      result.cleanup_only should eq {
+        provisional_verdict: "passed", final_verdict: "failed", poisoned: false
+      }
+      result.poisoned should eq {
+        provisional_verdict: "passed", final_verdict: "failed", poisoned: true
+      }
+      result.primary should eq {
+        provisional_verdict: "failed", final_verdict: "failed", poisoned: false
+      }
+      result.retention should eq ["retain", "discard", "retain", "discard"]
+
+  context "a cleanup-only failure after pre-close trace stop", ->
+    it := subject async ->
+      sandbox := mkdtempSync join(tmpdir(), "civetan-phase-c-cleanup-only-")
+      events: string[] := []
+      page := {
+        context: -> context
+        close: async -> events.push "page-close"; return
+      }
+      context := {
+        tracing: {
+          start: async -> events.push "trace-start"; return
+          stop: async (options?: { path?: string }) ->
+            events.push "trace-stop"
+            writeFileSync options.path, Uint8Array.from([1, 2, 3]) if options?.path
+            return
+        }
+        newPage: async -> page
+        close: async -> events.push "context-close"; return
+      }
+      browser := {
+        isConnected: -> true
+        newContext: async -> context
+        close: async -> return
+      }
+      run := create_playwright_run_driver browser, {}, {
+        artifacts: join(sandbox, "artifacts"), trace: "on-failure", aria_snapshot: "off"
+      }
+      execution := create_case_execution 1_000
+      visitor := visitor_plan "Alice"
+      allocation: any .= undefined
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        allocation = await allocate_browser_attempt run, [visitor], visitor.page, attempt
+        attempt.defer (-> throw new Error("cleanup diagnostic")), label: "cleanup diagnostic"
+        allocation.settled "passed"
+      state := finalize_browser_attempt_state "passed", completion.cleanup_results
+      await allocation.finalize_artifacts state.final_verdict
+      second_error: unknown .= undefined
+      try await allocation.finalize_artifacts state.final_verdict
+      catch caught then second_error = caught
+      result := {
+        state
+        outcomes: allocation.collector_outcomes.map((item: any) -> [item.collector, item.outcome])
+        trace_exists: existsSync allocation.attachments.find((item: any) ->
+          item.kind is "trace").path
+        events
+        second_rejected: second_error instanceof Error
+      }
+      await execution.run.close()
+      rmSync sandbox, recursive: true, force: true
+      result
+
+    it "keeps truthful pre-close outcomes and retains trace exactly once after final verdict", (result) ->
+      result.state should eq {
+        provisional_verdict: "passed", final_verdict: "failed", poisoned: false
+      }
+      result.outcomes should eq [
+        ["screenshot", "absent"], ["aria-snapshot", "disabled"], ["trace", "saved"]
+      ]
+      result.trace_exists should eq true
+      (result.events.indexOf("trace-stop") < result.events.indexOf("context-close")) should eq true
+      result.second_rejected should eq true

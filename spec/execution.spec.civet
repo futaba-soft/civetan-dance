@@ -780,10 +780,13 @@ describe "core execution capsule", ->
         project: "desktop"
       }]
     it "propagates the project and retry number into attempt identity", (result) ->
-      result.identities should eq [
+      result.identities.map(({ ordinal, project, retry }: any) ->
+        { ordinal, project, retry }) should eq [
         { ordinal: 7, project: "desktop", retry: 0 }
         { ordinal: 7, project: "desktop", retry: 1 }
       ]
+      new Set(result.identities.map((identity: any) -> identity.logical_case)).size should eq 1
+      new Set(result.identities.map((identity: any) -> identity.execution_attempt)).size should eq 2
     it "does not replay a failure from another project", (result) ->
       result.replay.status should eq "filtered"
 

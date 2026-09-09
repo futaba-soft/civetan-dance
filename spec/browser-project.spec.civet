@@ -57,9 +57,10 @@ describe "browser project matrix", ->
     snapshot should include '"project":"chromium"'
     snapshot should include '"project":"mobile"'
     failures := cases first, 'should show button "Missing"'
-    failures.map((event: any) -> event.failure.browser.attachments.0.path) should eq [
-      "artifact-chromium.png", "artifact-mobile.png"
-    ]
+    paths := failures.map((event: any) -> event.browser.result.attachments.0.path)
+    paths.0.endsWith("/0-0-0-artifact-chromium.png") should eq true
+    paths.1.endsWith("/0-0-0-artifact-mobile.png") should eq true
+    (paths.0 is paths.1) should eq false
     first.summary.failures should eq [
       { file: "cases.spec.civet", path: ["browser matrix", 'should show button "Missing"'],
         project: "chromium" }

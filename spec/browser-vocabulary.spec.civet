@@ -19,7 +19,17 @@ import { register_browser_driver as register_internal_browser_driver } from "../
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { scenario_execution } from "../dist/browser-ir.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
+import { execution_attempt_identity, logical_case_identity } from "../dist/browser-artifact-identity.js"
 import { documentation, type CaseEvent } from "../dist/reporter.js"
+
+report_case_execution := () =>
+  logical_case := logical_case_identity {
+    declaration_path: "spec/browser-vocabulary.spec.civet", structural_ordinals: [0], case_ordinal: 0
+  }
+  execution_attempt := execution_attempt_identity {
+    run_instance: "browser-vocabulary-spec", logical_case, attempt_ordinal: 0
+  }
+  create_case_execution 1_000, undefined, undefined, { retry: 0, logical_case, execution_attempt }
 
 register_browser_driver := (driver: any) => register_internal_browser_driver driver, {}
 
@@ -335,7 +345,7 @@ describe "S8a browser vocabulary", ->
         assertions: { visible: [{ pass: false, detail: "Saved was not visible" }] }
       }
       registration := register_browser_driver fake
-      execution := create_case_execution 1_000
+      execution := report_case_execution()
       visitor := browse "https://report-plan-secret.invalid"
       expected := show text exactly: "Saved"
       result := await run_with_execution execution, ->
@@ -360,13 +370,13 @@ describe "S8a browser vocabulary", ->
         depth: 0
         status: "failed" as const
         duration: 1
+        browser: result.browser!
         then: 'it should show text exactly: "Saved"'
         location: { file: "spec/browser-vocabulary.spec.civet", line: 1 }
         failure: {
           kind: "assertion" as const
           message: result.detail ?? "browser assertion failed"
           extras: []
-          browser: result.browser!
         }
       } satisfies CaseEvent
       reporter.on event

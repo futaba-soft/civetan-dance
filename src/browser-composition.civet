@@ -1,12 +1,13 @@
-import type { CaseExecution, CleanupFailure } from "./execution.civet"
+import type { AttemptIdentity, CaseExecution, CleanupFailure } from "./execution.civet"
 import type { ActionMatchContext, Awaitable, MatchResult } from "./matcher.civet"
-import type { BrowserFailurePayload } from "./reporter.civet"
+import type { BrowserReportEnvelopeV1 } from "./browser-report-contract.civet"
 import {
   execute_browser_matcher, type BrowserExpectationMatcher, type BrowserSettleResult,
   type ScenarioThunk,
 } from "./browser-executor.civet"
 import {
-  DEFAULT_BROWSER_RUN_CONFIGURATION, type BrowserDriver, type BrowserRunConfiguration,
+  DEFAULT_BROWSER_RUN_CONFIGURATION, finalize_browser_attempt_state,
+  type BrowserDriver, type BrowserRunConfiguration,
 } from "./browser-driver.civet"
 import {
   browser_registration, register_browser_driver as register_driver,
@@ -16,6 +17,7 @@ import type { PlaywrightConfiguration } from "./browser-playwright.civet"
 import {
   playwright_driver_for, type PlaywrightDriverToken,
 } from "./browser-playwright-token.civet"
+import { project_browser_report } from "./browser-report-projection.civet"
 export type { BrowserDriverRegistrationHandle } from "./browser-registry.civet"
 attempt_ordinals := new WeakMap<CaseExecution, number>
 
@@ -42,16 +44,10 @@ with_cleanup_failures := (
     cleanup_failures: Object.freeze [...cleanup_failures]
   }
 
-/** @internal The production projection consumed by the runner/reporters. */
-export project_browser_failure := (result: BrowserSettleResult): MatchResult =>
-  browser: BrowserFailurePayload := Object.freeze {
-    steps: Object.freeze result.steps.map (step) =>
-      { group_path, ...produced } := step
-      void group_path # schema 9 has no public compound-group field
-      Object.freeze { ...produced, source: Object.freeze { ...step.source } }
-    attachments: Object.freeze result.attachments.map (attachment) =>
-      Object.freeze { ...attachment }
-  }
+/** @internal Attach the already-finalized v1 envelope; no legacy payload is produced here. */
+export project_browser_failure := (
+  result: BrowserSettleResult, browser: BrowserReportEnvelopeV1
+): MatchResult =>
   Object.freeze {
     ...result
     browser
@@ -75,13 +71,36 @@ export match_registered_browser_expectation := async (
   ordinal := attempt_ordinals.get(execution) ?? 0
   attempt_ordinals.set execution, ordinal + 1
   execution.exclusive "browser matcher", async =>
+    attempt_identity: AttemptIdentity | undefined .= undefined
     completion := await execution.run_attempt { ordinal, retry: 0 }, (attempt) =>
+      attempt_identity = attempt.identity
       execute_browser_matcher(
         subject as ScenarioThunk, matcher, registration.driver, attempt,
         context.polarity, registration.configuration, "caller"
       )
     if completion.outcome.status is "fulfilled"
-      result := project_browser_failure completion.outcome.value
-      return with_cleanup_failures result, completion.cleanup_failures
+      value := completion.outcome.value
+      cleanup_failures := [...completion.cleanup_failures]
+      final_state := finalize_browser_attempt_state(
+        value.pass ? "passed" : "failed", completion.cleanup_results)
+      final_verdict .= final_state.final_verdict
+      try
+        await value.finalize_artifacts final_verdict
+      catch error
+        cleanup_failures.push { label: "finalize browser artifacts", error }
+        final_verdict = "failed"
+      browser := project_browser_report {
+        attempt_identity: attempt_identity!
+        provisional_verdict: value.pass ? "passed" : "failed"
+        final_verdict
+        poisoned: final_state.poisoned
+        driver: registration.driver
+        configuration: registration.configuration
+        steps: value.steps
+        attachments: value.attachments
+        collectors: value.collector_outcomes
+      }
+      result := project_browser_failure value, browser
+      return with_cleanup_failures result, cleanup_failures
     result: MatchResult := { pass: false, detail: describe_error completion.outcome.reason }
     with_cleanup_failures result, completion.cleanup_failures

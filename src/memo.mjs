@@ -1,4 +1,4 @@
-import { statSync } from "node:fs"
+import { readdirSync, statSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { join, dirname } from "node:path"
 
@@ -32,6 +32,11 @@ export const memo_path = (cwd) => {
     let dir_here = false
     try {
       dir_here = statSync(modules, { throwIfNoEntry: false })?.isDirectory() ?? false
+      // Browser artifacts use node_modules/.cache by default. A first run can therefore
+      // create a nearer cache-only node_modules after MEMO was selected at startup. Do not
+      // let that generated container shadow the dependency directory on the next --failed
+      // run; Node resolution would also continue upward when it finds no package here.
+      if (dir_here) dir_here = readdirSync(modules).some((name) => name !== ".cache")
     } catch { dir_here = false }
     if (dir_here) {
       const key = createHash("sha256").update(cwd).digest("hex").slice(0, 16)

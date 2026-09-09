@@ -25,6 +25,7 @@ import {
 } from "./execution.civet"
 import {
   BrowserDriverDiagnostic, BROWSER_DRIVER_CONTRACT_VERSION, DEFAULT_BROWSER_ARTIFACT_ROOT,
+  BrowserArtifactCollectionTimeout, browser_trace_retention, collect_browser_artifact_tasks,
   create_attempt_artifact_sink,
   assert_screenshot_mask_owner, browser_capture_matches,
   browser_query_matches,
@@ -32,7 +33,7 @@ import {
   identify_browser_resource, resource_read_key,
   type ArmedCapture, type ArmedDialog, type ArmedObserver, type AttemptArtifacts,
   type BrowserArtifactSink,
-  type BrowserAttachment, type BrowserAttemptDriver, type BrowserDriver,
+  type BrowserAttachment, type BrowserAttemptDriver, type BrowserCollectorOutcome, type BrowserDriver,
   type BrowserScreenshotOptions,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
   type DriverAssertionResult, type RawBrowserRuntime, type RawRuntimeOptions,
@@ -46,7 +47,7 @@ import {
 import {
   boolean_value, exact_object, one_of_values, optional, plain_object_value, string_value,
 } from "./browser-options.civet"
-import { mkdir } from "node:fs/promises"
+import { mkdir, rm } from "node:fs/promises"
 import { dirname } from "node:path"
 import type {
   LaunchOptions, BrowserContextOptions, Dialog, Download, Response, Route,
@@ -1230,55 +1231,121 @@ attempt_driver := (
         screenshot selected, deadline.budget()
     }
   collect_artifacts := async (
-    reason: "passed" | "failed" | "timed-out"
+    reason: "passed" | "failed" | "timed-out",
+    budget_for: (collector: BrowserAttachment["kind"]) => OperationBudget
   ): Promise<AttemptArtifacts> =>
     # Before anything closes: a download does not survive its context, and neither does a page
     # that could still be photographed.
-    return { attachments } if closed
+    if closed
+      return {
+        attachments
+        outcomes: [{
+          collector: "screenshot", outcome: "failed"
+          message: "browser attempt was already closed before artifact collection"
+        }]
+      }
     failed := reason is not "passed"
-    if failed
-      try
-        bytes := await own_native_call => primary.screenshot { fullPage: true }
-        attachment := await start_owned_child_call => artifact_sink.write {
-          kind: "screenshot", role: "failure", name: "primary page"
-          file: "page.png", bytes, mime: "image/png"
-        }
-        attachments.push attachment
-      catch
-        # A screenshot that cannot be taken is not the failure being reported.
-      if (settings.aria_snapshot ?? "on-failure") is not "off"
-        try
-          # Role + accessible-name vocabulary is the same coordinate system as a failure such
-          # as `button "Save" matched 2 elements`. Beside that failure this is far shorter and
-          # more immediately readable than the page's complete HTML.
-          snapshot := await own_native_call => primary.ariaSnapshot()
-          attachment := await start_owned_child_call => artifact_sink.write {
+    preclose := await collect_browser_artifact_tasks [
+      {
+        collector: "screenshot", enabled: true
+        absent_reason: "not selected by the provisional artifact policy"
+        collect: async (budget) ->
+          return undefined unless failed
+          bytes := await with_budget_timeout(
+            own_native_call(=> primary.screenshot { fullPage: true }), budget,
+            => new BrowserArtifactCollectionTimeout("screenshot", budget.timeout_ms ?? 0))
+          await start_owned_child_call => artifact_sink.write {
+            kind: "screenshot", role: "failure", name: "primary page"
+            file: "page.png", bytes, mime: "image/png"
+          }
+      }
+      {
+        collector: "aria-snapshot"
+        enabled: (settings.aria_snapshot ?? "on-failure") is not "off"
+        absent_reason: "not selected by the provisional artifact policy"
+        collect: async (budget) ->
+          return undefined unless failed
+          # Role + accessible-name vocabulary is the same coordinate system as a target failure.
+          snapshot := await with_budget_timeout(
+            own_native_call(=> primary.ariaSnapshot()),
+            budget, => new BrowserArtifactCollectionTimeout("aria-snapshot", budget.timeout_ms ?? 0))
+          await start_owned_child_call => artifact_sink.write {
             kind: "aria-snapshot", file: "aria-snapshot.txt"
             bytes: Buffer.from(snapshot, "utf8"), mime: "text/plain"
           }
-          attachments.push attachment
-        catch
-          # An unavailable accessibility tree must not replace the failure being diagnosed.
-    keep_traces := settings.trace is "on" or
-      ((settings.trace ?? "on-failure") is "on-failure" and failed)
+      }
+    ], budget_for
+    attachments.push ...preclose.attachments
+    outcomes: BrowserCollectorOutcome[] := [...preclose.outcomes]
+    pending_traces: BrowserAttachment[] := []
+    trace_policy := settings.trace ?? "on-failure"
+    if trace_policy is "off"
+      outcomes.push Object.freeze { collector: "trace", outcome: "disabled" as const }
     for [index, traced] of traced_contexts.entries()
       continue unless traced.active
       traced.active = false
+      reservation: BrowserAttachment | undefined .= undefined
       try
-        if keep_traces
-          visitor := url_for_description(traced.visitor)
-            .replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "visitor"
-          attachment := artifact_sink.reserve {
-            kind: "trace", file: `trace-${index + 1}-${visitor}.zip`, mime: "application/zip"
-          }
-          await mkdir dirname(attachment.path), recursive: true
-          await own_native_call => traced.context.tracing.stop { path: attachment.path }
+        budget := budget_for "trace"
+        visitor := url_for_description(traced.visitor)
+          .replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "visitor"
+        reserved := artifact_sink.reserve {
+          kind: "trace", file: `trace-${index + 1}-${visitor}.zip`, mime: "application/zip"
+        }
+        reservation = reserved
+        await mkdir dirname(reserved.path), recursive: true
+        await with_budget_timeout(
+          own_native_call(=> traced.context.tracing.stop { path: reserved.path }), budget,
+          => new BrowserArtifactCollectionTimeout("trace", budget.timeout_ms ?? 0))
+        if trace_policy is "on" or failed
+          attachment := artifact_sink.publish reserved
           attachments.push attachment
+          outcomes.push Object.freeze {
+            collector: "trace", outcome: "saved" as const, attachment
+          }
         else
-          await own_native_call => traced.context.tracing.stop()
-      catch
-        # Trace collection is diagnostic and cannot replace the case's primary result.
-    { attachments }
+          pending_traces.push reserved
+      catch error
+        artifact_sink.abandon reservation if reservation and not artifact_sink.issued reservation
+        outcomes.push Object.freeze {
+          collector: "trace"
+          outcome: error instanceof BrowserArtifactCollectionTimeout
+            ? "timed-out" as const
+            : "failed" as const
+          message: error instanceof Error ? error.message : String error
+        }
+    if trace_policy is not "off" and not traced_contexts.length
+      outcomes.push Object.freeze {
+        collector: "trace", outcome: "absent" as const, reason: "no trace context was produced"
+      }
+    finalized .= false
+    finalize := async (verdict: "passed" | "failed"): Promise<void> =>
+      throw new Error "Playwright artifacts were already finalized" if finalized
+      finalized = true
+      retain := browser_trace_retention(trace_policy, verdict) is "retain"
+      for reservation of pending_traces
+        if retain
+          try
+            attachment := artifact_sink.publish reservation
+            attachments.push attachment
+            outcomes.push Object.freeze {
+              collector: "trace", outcome: "saved" as const, attachment
+            }
+          catch error
+            artifact_sink.abandon reservation unless artifact_sink.issued reservation
+            outcomes.push Object.freeze {
+              collector: "trace", outcome: "failed" as const
+              message: error instanceof Error ? error.message : String error
+            }
+        else
+          await rm reservation.path, force: true
+          artifact_sink.abandon reservation
+          outcomes.push Object.freeze {
+            collector: "trace", outcome: "absent" as const
+            reason: "discarded after the final passed verdict"
+          }
+      return
+    { attachments, outcomes, finalize }
   close := (): Promise<void> =>
     closing ??= Promise.resolve().then =>
       return if closed

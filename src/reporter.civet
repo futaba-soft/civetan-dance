@@ -1,5 +1,8 @@
 /** Event stream shared by runners, workers, and reporters. */
 export SCHEMA := 9
+import {
+  validate_browser_report_envelope_v1, type BrowserReportEnvelopeV1, type BrowserReportStepV1,
+} from "./browser-report-contract.civet"
 
 /** Why a case did not run. Kept separate because CI needs to distinguish them. */
 export type Status =
@@ -25,32 +28,6 @@ export interface Failure
   actual_truncated?: boolean
   diff?: DiffLine[]
   extras: { phase: string, message: string }[]
-  /** Additive browser diagnostics. Consumers of schema 9 may ignore this field. */
-  browser?: BrowserFailurePayload
-
-export interface BrowserStepRecord
-  readonly id: string
-  readonly kind: "action" | "observation" | "expectation" | "raw"
-  readonly role: "action" | "expectation"
-  readonly text: string
-  readonly status: "armed" | "passed" | "failed" | "skipped"
-  readonly duration?: number
-  readonly source: Location & { readonly column?: number, readonly text: string }
-  readonly target?: string
-  readonly detail?: string
-  readonly failure_reason?: "mask_owner_mismatch"
-
-export interface BrowserAttachment
-  readonly kind: "screenshot" | "trace" | "video" | "download" | "log" | "aria-snapshot"
-  readonly role?: "expected" | "actual" | "diff" | "failure"
-  readonly name?: string
-  /** Relative to the working directory. */
-  readonly path: string
-  readonly mime?: string
-
-export interface BrowserFailurePayload
-  readonly steps: readonly BrowserStepRecord[]
-  readonly attachments: readonly BrowserAttachment[]
 
 export interface Step
   kind: string
@@ -82,6 +59,7 @@ export interface AttemptRecord
   status: Status
   duration: number
   failure?: Failure
+  browser?: BrowserReportEnvelopeV1
 
 export interface CaseEvent extends CaseRef
   type: "case"
@@ -96,6 +74,8 @@ export interface CaseEvent extends CaseRef
   then?: string
   story?: Step[]
   failure?: Failure
+  /** Complete for both successful and failed browser cases; never a partial legacy payload. */
+  browser?: BrowserReportEnvelopeV1
   /** Every execution of the case. Present only when at least one retry ran. */
   attempts?: readonly AttemptRecord[]
   /** True only when an earlier failed attempt was followed by a passing one. */
@@ -213,7 +193,7 @@ FIELDS: Record<string, Set<string>> :=
   "group": new Set ["type", "name", "depth"]
   "case": new Set [
     "type", "name", "full", "file", "path", "project", "depth", "status", "duration",
-    "location", "then", "story", "failure", "attempts", "flaky",
+    "location", "then", "story", "failure", "browser", "attempts", "flaky",
   ]
   "note": new Set ["type", "level", "text"]
   "output": new Set ["type", "path", "stream", "text"]
@@ -242,60 +222,26 @@ failure_ok := (v: unknown): boolean =>
     return false
   extras_ok := Array.isArray(f.extras) and f.extras.every (x) =>
     !!x and typeof x is "object" and str(x.phase) and str(x.message)
-  extras_ok and browser_ok f.browser
+  extras_ok
 
 attempt_ok := (v: unknown): boolean =>
   return false unless v and typeof v is "object" and not Array.isArray v
   a := v as AttemptRecord
   return false unless Object.keys(v).every (key) =>
-    ["retry", "status", "duration", "failure"].includes key
-  count(a.retry) and one_of(STATUSES)(a.status) and finite(a.duration) and failure_ok(a.failure)
+    ["retry", "status", "duration", "failure", "browser"].includes key
+  count(a.retry) and one_of(STATUSES)(a.status) and finite(a.duration) and failure_ok(a.failure) and
+    browser_envelope_ok(a.browser)
 
 attempts_ok := (v: unknown): boolean =>
   v is undefined or (Array.isArray(v) and v.every attempt_ok)
 
-browser_source_ok := (v: unknown): boolean =>
-  return false unless v and typeof v is "object"
-  source := v as BrowserStepRecord["source"]
-  str(source.file) and count(source.line) and str(source.text) and
-    (source.column is undefined or count source.column)
-
-browser_step_ok := (v: unknown): boolean =>
-  return false unless v and typeof v is "object"
-  step := v as BrowserStepRecord
-  return false unless Object.keys(v).every (key) => [
-    "id", "kind", "role", "text", "status", "duration", "source", "target", "detail", "failure_reason"
-  ].includes key
-  reason_ok := step.failure_reason is undefined or (
-    step.status is "failed" and step.failure_reason is "mask_owner_mismatch")
-  str(step.id) and one_of(["action", "observation", "expectation", "raw"])(step.kind) and
-    one_of(["action", "expectation"])(step.role) and
-    (step.role is "action" ? step.kind is "action" or step.kind is "raw" : step.kind is not "action") and
-    str(step.text) and one_of(["armed", "passed", "failed", "skipped"])(step.status) and
-    (step.duration is undefined or finite step.duration) and browser_source_ok(step.source) and
-    (step.target is undefined or str step.target) and (step.detail is undefined or str step.detail) and
-    reason_ok
-
-browser_attachment_ok := (v: unknown): boolean =>
-  return false unless v and typeof v is "object"
-  attachment := v as BrowserAttachment
-  one_of(["screenshot", "trace", "video", "download", "log", "aria-snapshot"])(attachment.kind) and
-    (attachment.role is undefined or one_of(["expected", "actual", "diff", "failure"])(attachment.role)) and
-    (attachment.name is undefined or str attachment.name) and str(attachment.path) and
-    (attachment.mime is undefined or str attachment.mime)
-
-browser_ok := (v: unknown): boolean =>
-  return true if v is undefined
-  return false unless v and typeof v is "object"
-  browser := v as BrowserFailurePayload
-  return false unless Array.isArray(browser.steps) and browser.steps.every(browser_step_ok) and
-    Array.isArray(browser.attachments) and browser.attachments.every(browser_attachment_ok)
-  ids := new Set browser.steps.map (step) => step.id
-  ids.size is browser.steps.length
-
-/** @internal The same closed payload validator used by worker transcript inspection. */
-export validate_browser_failure_payload := (value: unknown): value is BrowserFailurePayload =>
-  browser_ok value
+browser_envelope_ok := (value: unknown): boolean =>
+  return true if value is undefined
+  try
+    validate_browser_report_envelope_v1 value
+    true
+  catch
+    false
 
 story_ok := (v: unknown): boolean =>
   v is undefined or (Array.isArray(v) and v.every (s) =>
@@ -333,6 +279,7 @@ export inspect := (events: unknown[], schema: number, whole = true): Transcript 
       unless where_ok(c.location) and failure_ok(c.failure) and story_ok(c.story)
           and (c.then is undefined or str c.then)
           and (c.project is undefined or str c.project)
+          and browser_envelope_ok(c.browser)
           and attempts_ok(c.attempts) and (c.flaky is undefined or yes_no c.flaky)
         return bad `the worker sent a case (${c.full}) this one cannot render`
   seen := events as Event[]
@@ -443,45 +390,37 @@ export documentation := (out: Out, style: Style): Reporter =>
     else
       for s of story
         out.line `${p}  ${dim s.kind.padEnd(7)} ${s.text}`
-    browser := f?.browser
+    browser := e.browser?.result
     told_then .= false
     if browser
-      actions := browser.steps.filter (step) => step.role is "action"
-      observations := browser.steps.filter (step) => step.role is "expectation"
-      symbol := (step: BrowserStepRecord): string =>
+      actions := browser.steps.filter (step) => step.kind is "action"
+      observations := browser.steps.filter (step) => step.kind is not "action"
+      symbol := (step: BrowserReportStepV1): string =>
         step.status is "passed" ? "✓" : step.status is "failed" ? "✗" :
           step.status is "armed" ? "○" : "-"
       # A step names one thing the reader wrote. A URL or a selector long enough to wrap
       # stops being that, so the line is cut here and the whole of it stays in the record.
       STEP_ROOM := 120
-      # Enough for a delegated assertion to finish its sentence: what failed, what it looked
-      # at, what it wanted, what it found, and how long it waited. Cutting before "what it
-      # found" leaves the reader with everything except the answer.
-      DETAIL_LINES := 5
       cut := (text: string, room: number): string =>
         text.length <= room ? text : `${text.slice 0, room - 1}…`
-      render_browser_steps := (heading: string, steps: BrowserStepRecord[]): boolean =>
+      render_browser_steps := (heading: string, steps: BrowserReportStepV1[]): boolean =>
         return false unless steps.length
         out.line `${p}  ${heading}`
         for step of steps
           # Named rather than counted: several skipped expectations printed the same
           # sentence several times, and which ones went unjudged was the part that mattered.
-          text := if step.role is "expectation" and step.status is "skipped"
-            `${step.text}  (not judged)`
+          text := if step.kind is not "action" and step.status is "skipped"
+            `${step.description}  (not judged)`
           else
-            step.text
+            step.description
           out.line `${p}    ${symbol step} ${cut text, STEP_ROOM}`
-          # Arm mechanics stay in the record. Only the detail explaining a failed step is useful
-          # in normal documentation output.
-          if step.status is "failed" and step.detail
-            # A backend's message is its own paragraph. Every line of it is indented under the
-            # step it belongs to, because one line falling to the left margin reads as though
-            # the story had ended.
-            said := step.detail.split("\n").map((l) => l.trim()).filter (l) => !!l
-            for line of said.slice 0, DETAIL_LINES
+          if step.status is "failed" and step.diagnostic
+            said := step.diagnostic.text.split("\n").map((line) => line.trim()).filter (line) => !!line
+            for line of said.slice 0, 5
               out.line `${p}        ${cut line, STEP_ROOM}`
-            out.line `${p}        ${dim `…and ${said.length - DETAIL_LINES} more lines`}` if
-              said.length > DETAIL_LINES
+            out.line `${p}        ${dim `…and ${said.length - 5} more lines`}` if said.length > 5
+            if step.diagnostic.truncated
+              out.line `${p}        ${dim `[truncated; ${step.diagnostic.original_utf8_bytes} UTF-8 bytes]`}`
         true
       render_browser_steps "When", actions
       told_then = render_browser_steps "Then", observations

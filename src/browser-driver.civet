@@ -1,23 +1,32 @@
 import type { Awaitable } from "./matcher.civet"
 import type { Browser, BrowserContext, Page } from "playwright"
 import { createHash, randomUUID } from "node:crypto"
-import { mkdir, rename, rm, writeFile } from "node:fs/promises"
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
+import {
+  closeSync, existsSync, lstatSync, mkdirSync, openSync, realpathSync, rmdirSync, unlinkSync,
+} from "node:fs"
+import { link, rm, writeFile } from "node:fs/promises"
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path"
 import type {
   AtomicCommand, BrowserURLPattern, CaptureAction, CaptureDownloadFilter, CapturePopupFilter,
   CaptureResponseFilter, EventObservation, HandlerAction, ResourceKind,
   ResourceRef, StateObservation, RuntimeMutationAction, StreamObservation, Target, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
 import { matches_url, url_for_description } from "./browser-ir.civet"
+import {
+  produced_artifact_identity, type ExecutionAttemptIdentity, type LogicalCaseIdentity,
+} from "./browser-artifact-identity.civet"
 import type {
   AttemptScope, Cleanup, CleanupMetadata, CleanupRegistration, CleanupScope, Deadline,
-  OperationBudget, RunScope as ExecutionRunScope, SharedAllocation,
+  CleanupResult, OperationBudget, RunScope as ExecutionRunScope, SharedAllocation,
 } from "./execution.civet"
 import {
-  await_owned_allocation, create_shared_allocation, register_transferred_owner,
+  await_owned_allocation, classify_cleanup_result, create_shared_allocation, register_transferred_owner,
   start_owned_resource_cleanup,
 } from "./execution.civet"
 import { recording_for } from "./snapshot.civet"
+import {
+  bound_browser_text, type BrowserEventEvidenceV1,
+} from "./browser-report-contract.civet"
 
 /** Internal browser backend contract. It is versioned even though it is not a package export. */
 export BROWSER_DRIVER_CONTRACT_VERSION := 5 as const
@@ -121,6 +130,52 @@ export type DriverAssertion =
 driver_member := (value: any, method: string): any =>
   member := value?.[method]
   typeof member is "function" ? member.call(value) : member
+
+/**
+ * Drop native backend objects at the observation boundary. The report writer receives only
+ * this closed snapshot, so it cannot accidentally serialize headers, bodies, handles, or URL
+ * credentials later.
+ */
+export project_browser_event_evidence := (
+  query: EventObservation<unknown>["query"] | StreamObservation<unknown>["query"], value: any
+): BrowserEventEvidenceV1 =>
+  if query.kind is "request"
+    return Object.freeze {
+      kind: "request", method: String(driver_member(value, "method")),
+      url: url_for_description String(driver_member(value, "url"))
+    }
+  if query.kind is "response"
+    request := driver_member value, "request"
+    return Object.freeze {
+      kind: "response", method: String(driver_member(request, "method")),
+      status: Number(driver_member(value, "status")),
+      url: url_for_description String(driver_member(value, "url"))
+    }
+  if query.kind is "console"
+    return Object.freeze {
+      kind: "console", level: String(driver_member(value, "type")),
+      message: bound_browser_text String(driver_member(value, "text"))
+    }
+  if query.kind is "page-error"
+    return Object.freeze {
+      kind: "page-error", message: bound_browser_text String(driver_member(value, "message") ?? value)
+    }
+  if query.kind is "download"
+    return Object.freeze {
+      kind: "download", filename: bound_browser_text String(driver_member(value, "suggestedFilename"))
+    }
+  if query.kind is "popup" or query.kind is "websocket" or query.kind is "worker"
+    return Object.freeze {
+      kind: query.kind, url: url_for_description String(driver_member(value, "url"))
+    } as BrowserEventEvidenceV1
+  if query.kind is "dialog"
+    return Object.freeze {
+      kind: "dialog", dialog_type: String(driver_member(value, "type")),
+      message: bound_browser_text String(driver_member(value, "message"))
+    }
+  if query.kind is "websocket-frame"
+    return Object.freeze { kind: "websocket-frame", payload: bound_browser_text String(value) }
+  throw new Error `unsupported browser event evidence kind ${(query as { kind: string }).kind}`
 
 matches_text_pattern := (pattern: TextPattern | undefined, actual: string): boolean =>
   return true unless pattern
@@ -315,6 +370,9 @@ export interface BrowserArtifactIdentity
   /** Attachment sequence within this attempt. */
   readonly ordinal: number
   readonly project?: string
+  /** Canonical Phase A identities. Legacy direct helpers omit these; production always supplies both. */
+  readonly logical_case?: LogicalCaseIdentity
+  readonly execution_attempt?: ExecutionAttemptIdentity
 
 export type BrowserComputedEvidence =
   | {
@@ -355,6 +413,12 @@ export interface BrowserArtifactSink
   write(evidence: BrowserArtifactWrite): Promise<BrowserAttachment>
   /** Allocate a path for an API, such as Playwright tracing, that must write it itself. */
   reserve(evidence: BrowserArtifactReservation): BrowserAttachment
+  /** Seal a completed reservation as the only attachment receipt accepted downstream. */
+  publish(reservation: BrowserAttachment): BrowserAttachment
+  /** Release an unsuccessful reservation without issuing an attachment receipt. */
+  abandon(reservation: BrowserAttachment): void
+  /** Runtime provenance check used where backend collection crosses into the executor. */
+  issued(attachment: BrowserAttachment): boolean
   /** Register the baseline itself, refusing an `expected` path below the artifact root. */
   reference(evidence: Extract<BrowserComputedEvidence, { readonly role: "expected" }>): BrowserAttachment
 
@@ -392,6 +456,9 @@ export browser_artifact_path := (
   if role is not undefined and
       not ["expected", "actual", "diff", "failure"].includes role
     throw new Error `unknown browser artifact role: ${JSON.stringify role}`
+  canonical := identity.logical_case is undefined and identity.execution_attempt is undefined
+    ? undefined
+    : produced_artifact_identity identity.logical_case!, identity.execution_attempt!
   root_path := resolve root
   # One readable segment per thing a reader would look for, and a hash only where two of them
   # could collide after being made safe for a filesystem. The default project adds no segment:
@@ -400,9 +467,12 @@ export browser_artifact_path := (
   public_path := identity.path.map url_for_description
   joined_path := public_path.join "-"
   path_key := `${safe_artifact_part joined_path}-${artifact_hash JSON.stringify public_path}`
-  segments := identity.project
+  legacy_segments := identity.project
     ? [file_key, path_key, artifact_key(identity.project)]
     : [file_key, path_key]
+  segments := canonical
+    ? [canonical.logical_case, canonical.execution_attempt, ...legacy_segments]
+    : legacy_segments
   # The retry leads, because a case tried twice writes twice and the second must not land on
   # the evidence of the first.
   candidate := join root_path, ...segments,
@@ -417,6 +487,117 @@ inside_root := (root: string, candidate: string): boolean =>
   below := relative resolve(root), resolve(candidate)
   not (below is ".." or below.startsWith(`..${sep}`) or isAbsolute below)
 
+assert_artifact_input := (
+  value: object, label: string, allowed: readonly string[], required: readonly string[]
+): void =>
+  unless Object.getPrototypeOf(value) is Object.prototype or Object.getPrototypeOf(value) is null
+    throw new Error `${label} needs a plain object`
+  for key of Reflect.ownKeys value
+    if typeof key is "symbol" or not allowed.includes key
+      throw new Error `${label} has unknown browser artifact field ${String key}`
+    descriptor := Object.getOwnPropertyDescriptor(value, key)!
+    unless descriptor.enumerable and Object.hasOwn descriptor, "value"
+      throw new Error `${label}.${String key} needs an enumerable data field`
+  for key of required
+    throw new Error `${label} is missing ${key}` unless Object.hasOwn value, key
+  return
+
+assert_no_symlink_components := (candidate: string, label: string): void =>
+  absolute := resolve candidate
+  anchor := parse(absolute).root
+  current .= anchor
+  rest := relative(anchor, absolute).split(sep).filter(Boolean)
+  for part of rest
+    current = join current, part
+    status .= undefined as ReturnType<typeof lstatSync> | undefined
+    try
+      status = lstatSync current
+    catch error
+      throw error unless (error as NodeJS.ErrnoException).code is "ENOENT"
+    break unless status
+    throw new Error `${label} contains a symbolic link: ${current}` if status.isSymbolicLink()
+  return
+
+assert_physical_placement := (
+  root: string, candidate: string, placement: "inside" | "outside"
+): void =>
+  root_path := resolve root
+  target := resolve candidate
+  assert_no_symlink_components root_path, "browser artifact root"
+  assert_no_symlink_components target,
+    placement is "inside" ? "browser artifact destination" : "browser expected reference"
+  actual_inside := inside_root root_path, target
+  if placement is "inside" and not actual_inside
+    throw new Error "browser artifact path escaped its artifact root"
+  if placement is "outside" and actual_inside
+    throw new Error "expected browser evidence must reference its baseline outside the artifact root"
+  return
+
+prepare_contained_parent := (root: string, candidate: string): void =>
+  root_path := resolve root
+  destination := resolve candidate
+  unless inside_root root_path, destination
+    throw new Error "browser artifact path escaped its artifact root"
+  # Recursive creation is followed by a physical check, so an existing symlink in an ancestor
+  # cannot silently redirect the configured root.
+  mkdirSync root_path, recursive: true
+  assert_no_symlink_components root_path, "browser artifact root"
+  unless realpathSync(root_path) is root_path
+    throw new Error "browser artifact root must not resolve through a symbolic link"
+  parent := dirname destination
+  below := relative root_path, parent
+  current .= root_path
+  for part of below.split(sep).filter(Boolean)
+    current = join current, part
+    if existsSync current
+      status := lstatSync current
+      throw new Error `browser artifact parent contains a symbolic link: ${current}` if
+        status.isSymbolicLink()
+      throw new Error `browser artifact parent is not a directory: ${current}` unless
+        status.isDirectory()
+    else
+      mkdirSync current
+      status := lstatSync current
+      unless status.isDirectory() and not status.isSymbolicLink()
+        throw new Error `browser artifact parent was replaced during creation: ${current}`
+  assert_no_symlink_components parent, "browser artifact parent"
+  unless realpathSync(parent) is parent
+    throw new Error "browser artifact parent must not resolve through a symbolic link"
+  assert_physical_placement root_path, destination, "inside"
+  return
+
+reject_existing_destination := (candidate: string): void =>
+  try
+    status := lstatSync candidate
+    if status.isSymbolicLink()
+      throw new Error `browser artifact destination is a symbolic link: ${candidate}`
+    throw new Error `browser artifact destination already exists: ${candidate}`
+  catch error
+    throw error unless (error as NodeJS.ErrnoException).code is "ENOENT"
+  return
+
+interface ArtifactReservationState
+  readonly destination: string
+  readonly lock: string
+  status: "reserved" | "published" | "abandoned"
+
+issued_artifact_receipts := new WeakSet<object>
+
+prune_empty_artifact_parents := (root: string, destination: string): void =>
+  root_path := resolve root
+  current .= dirname resolve destination
+  while current is not root_path and inside_root(root_path, current)
+    try
+      status := lstatSync current
+      break unless status.isDirectory() and not status.isSymbolicLink()
+      rmdirSync current
+    catch error
+      code := (error as NodeJS.ErrnoException).code
+      break if code is "ENOTEMPTY" or code is "EEXIST"
+      throw error unless code is "ENOENT"
+    current = dirname current
+  return
+
 /** One attempt-wide allocator shared by matcher evidence and backend diagnostics. */
 export create_browser_artifact_sink := (
   root: string, identity: Omit<BrowserArtifactIdentity, "ordinal">
@@ -424,54 +605,114 @@ export create_browser_artifact_sink := (
   unless root
     throw new Error "browser artifact root must not be empty"
   next_ordinal .= 0
+  reservations := new WeakMap<object, ArtifactReservationState>
+  release_lock := (state: ArtifactReservationState): void =>
+    try unlinkSync state.lock
+    catch error
+      throw error unless (error as NodeJS.ErrnoException).code is "ENOENT"
+    return
   reserve := (evidence: BrowserArtifactReservation): BrowserAttachment =>
+    assert_artifact_input evidence, "browser artifact reservation",
+      ["kind", "role", "name", "file", "mime"], ["kind", "file"]
     if (evidence as { readonly role?: BrowserAttachment["role"] }).role is "expected"
       throw new Error "expected browser evidence must reference its baseline outside the artifact root"
-    path := browser_artifact_path root, { ...identity, ordinal: next_ordinal++ },
+    path := browser_artifact_path root, { ...identity, ordinal: next_ordinal },
       evidence.file, evidence.role
-    Object.freeze {
+    destination := resolve path
+    prepare_contained_parent root, destination
+    reject_existing_destination destination
+    lock := join dirname(destination), `.${basename(destination)}.civetan-reservation`
+    handle .= undefined as number | undefined
+    try
+      handle = openSync lock, "wx"
+    catch error
+      if (error as NodeJS.ErrnoException).code is "EEXIST"
+        throw new Error `browser artifact destination is already reserved: ${destination}`
+      throw error
+    finally
+      closeSync handle if handle is not undefined
+    attachment := Object.freeze {
       kind: evidence.kind
       ...(evidence.role ? { role: evidence.role } : {})
       ...(evidence.name is undefined ? {} : { name: evidence.name })
       path
       ...(evidence.mime is undefined ? {} : { mime: evidence.mime })
     } as BrowserAttachment
+    reservations.set attachment, { destination, lock, status: "reserved" }
+    next_ordinal++
+    attachment
+  publish := (reservation: BrowserAttachment): BrowserAttachment =>
+    state := reservations.get reservation
+    unless state and state.status is "reserved"
+      throw new Error "browser artifact publish needs a live reservation from this sink"
+    prepare_contained_parent root, state.destination
+    status := lstatSync state.destination
+    unless status.isFile() and not status.isSymbolicLink()
+      throw new Error "browser artifact publish needs a regular final file"
+    state.status = "published"
+    release_lock state
+    issued_artifact_receipts.add reservation
+    reservation
+  abandon := (reservation: BrowserAttachment): void =>
+    state := reservations.get reservation
+    unless state and state.status is "reserved"
+      throw new Error "browser artifact abandon needs a live reservation from this sink"
+    state.status = "abandoned"
+    release_lock state
+    prune_empty_artifact_parents root, state.destination
+    return
+  issued := (attachment: BrowserAttachment): boolean =>
+    issued_artifact_receipts.has attachment
   write := async (evidence: BrowserArtifactWrite): Promise<BrowserAttachment> =>
+    assert_artifact_input evidence, "browser artifact write",
+      ["kind", "role", "name", "file", "bytes", "mime"], ["kind", "file", "bytes"]
     unless evidence.bytes instanceof Uint8Array
       throw new Error "browser artifact bytes must be a Uint8Array"
     if "path" in evidence or "baseline" in evidence
       throw new Error "produced browser evidence accepts bytes, not a completed path"
     # Snapshot before the first await, so a matcher cannot mutate evidence after registration.
     bytes := Uint8Array.from evidence.bytes
-    attachment := reserve evidence
+    attachment := reserve {
+      kind: evidence.kind, file: evidence.file
+      ...(evidence.role is undefined ? {} : { role: evidence.role })
+      ...(evidence.name is undefined ? {} : { name: evidence.name })
+      ...(evidence.mime is undefined ? {} : { mime: evidence.mime })
+    }
     destination := resolve attachment.path
-    await mkdir dirname(destination), recursive: true
     # Publish only a complete file. The random, exclusive temporary name also keeps workers
     # from sharing partial writes if a caller accidentally duplicates an attempt identity.
     temporary := join dirname(destination),
       `.${basename(destination)}.${process.pid}.${randomUUID()}.tmp`
     try
       await writeFile temporary, bytes, flag: "wx"
-      await rename temporary, destination
+      prepare_contained_parent root, destination
+      await link temporary, destination
+      await rm temporary, force: true
+      publish attachment
     catch error
       await rm temporary, force: true
+      state := reservations.get attachment
+      abandon attachment if state?.status is "reserved"
       throw error
     attachment
   reference := (
     evidence: Extract<BrowserComputedEvidence, { readonly role: "expected" }>
   ): BrowserAttachment =>
+    assert_artifact_input evidence, "browser artifact reference",
+      ["kind", "role", "name", "baseline", "mime"], ["kind", "role", "baseline"]
     unless evidence.baseline
       throw new Error "expected browser evidence needs its baseline path"
     if "bytes" in evidence or "file" in evidence or "path" in evidence
       throw new Error "expected browser evidence must reference its baseline, not copied bytes"
-    if inside_root root, evidence.baseline
-      throw new Error "expected browser evidence must reference its baseline outside the artifact root"
-    Object.freeze {
+    assert_physical_placement root, evidence.baseline, "outside"
+    attachment := Object.freeze {
       kind: evidence.kind, role: "expected", path: evidence.baseline
       ...(evidence.name is undefined ? {} : { name: evidence.name })
       ...(evidence.mime is undefined ? {} : { mime: evidence.mime })
     } as BrowserAttachment
-  { write, reserve, reference }
+    issued_artifact_receipts.add attachment
+    attachment
+  { write, reserve, publish, abandon, issued, reference }
 
 export create_attempt_artifact_sink := (
   root: string, attempt: AttemptScope
@@ -481,10 +722,92 @@ export create_attempt_artifact_sink := (
     file: relative(process.cwd(), owner.file), path: owner.path
     retry: attempt.identity.retry, attempt: attempt.identity.ordinal
     project: attempt.identity.project ?? owner.project
+    ...(attempt.identity.logical_case is undefined ? {} : {
+      logical_case: attempt.identity.logical_case
+      execution_attempt: attempt.identity.execution_attempt!
+    })
+  }
+
+export type BrowserCollectorOutcome =
+  | Readonly<{ collector: BrowserAttachment["kind"], outcome: "saved",
+      attachment: BrowserAttachment }>
+  | Readonly<{ collector: BrowserAttachment["kind"], outcome: "absent", reason: string }>
+  | Readonly<{ collector: BrowserAttachment["kind"], outcome: "disabled" }>
+  | Readonly<{ collector: BrowserAttachment["kind"], outcome: "failed" | "timed-out",
+      message: string }>
+
+export browser_trace_retention := (
+  policy: "off" | "on" | "on-failure", verdict: "passed" | "failed"
+): "retain" | "discard" =>
+  policy is "on" or (policy is "on-failure" and verdict is "failed") ? "retain" : "discard"
+
+export finalize_browser_attempt_state := (
+  provisional_verdict: "passed" | "failed", cleanup_results: readonly CleanupResult[]
+): Readonly<{
+  provisional_verdict: "passed" | "failed"
+  final_verdict: "passed" | "failed"
+  poisoned: boolean
+}> =>
+  poisoned := cleanup_results.some (result) =>
+    classify_cleanup_result(result) is "owned_stop_unconfirmed"
+  cleanup_failed := cleanup_results.some (result) => result.completion.kind is "failed"
+  Object.freeze {
+    provisional_verdict
+    final_verdict: provisional_verdict is "failed" or cleanup_failed or poisoned
+      ? "failed" as const
+      : "passed" as const
+    poisoned
+  }
+
+export interface BrowserArtifactCollectorTask
+  readonly collector: BrowserAttachment["kind"]
+  readonly enabled: boolean
+  readonly absent_reason: string
+  collect(budget: OperationBudget): Promise<BrowserAttachment | undefined>
+
+export class BrowserArtifactCollectionTimeout extends Error
+  readonly collector: BrowserAttachment["kind"]
+  readonly timeout_ms: number
+  @(collector: BrowserAttachment["kind"], timeout_ms: number)
+    super `${collector} collection exceeded ${timeout_ms}ms`
+    @name = "BrowserArtifactCollectionTimeout"
+    @collector = collector
+    @timeout_ms = timeout_ms
+
+export collect_browser_artifact_tasks := async (
+  tasks: readonly BrowserArtifactCollectorTask[],
+  budget_for: (collector: BrowserAttachment["kind"]) => OperationBudget
+): Promise<AttemptArtifacts> =>
+  outcomes := await Promise.all tasks.map async (task): Promise<BrowserCollectorOutcome> =>
+    return Object.freeze { collector: task.collector, outcome: "disabled" as const } unless
+      task.enabled
+    budget := budget_for task.collector
+    try
+      attachment := await task.collect budget
+      return Object.freeze {
+        collector: task.collector, outcome: "absent" as const, reason: task.absent_reason
+      } unless attachment
+      Object.freeze { collector: task.collector, outcome: "saved" as const, attachment }
+    catch error
+      Object.freeze {
+        collector: task.collector
+        outcome: error instanceof BrowserArtifactCollectionTimeout
+          ? "timed-out" as const
+          : "failed" as const
+        message: error instanceof Error ? error.message : String error
+      }
+  attachments := outcomes.flatMap (outcome) =>
+    outcome.outcome is "saved" ? [outcome.attachment] : []
+  Object.freeze {
+    attachments: Object.freeze attachments
+    outcomes: Object.freeze outcomes
   }
 
 export interface AttemptArtifacts
   readonly attachments: readonly BrowserAttachment[]
+  readonly outcomes: readonly BrowserCollectorOutcome[]
+  /** Complete retention/publish only after cleanup determines the final verdict. */
+  finalize?(verdict: "passed" | "failed"): Promise<void>
 
 export interface BrowserAttemptDriver
   /** Resolve within the complete ScopeRecipe, including bound page/frame and iframe boundaries. */
@@ -511,7 +834,10 @@ export interface BrowserAttemptDriver
   arm_capture<T>(action: CaptureAction, budget: OperationBudget): Promise<ArmedCapture<T>>
   arm_dialog(action: HandlerAction, budget: OperationBudget): Promise<ArmedDialog>
   raw_runtime(registry: ResourceRegistry, options?: RawRuntimeOptions): RawBrowserRuntime
-  collect_artifacts(reason: "passed" | "failed" | "timed-out"): Promise<AttemptArtifacts>
+  collect_artifacts(
+    reason: "passed" | "failed" | "timed-out",
+    budget_for: (collector: BrowserAttachment["kind"]) => OperationBudget
+  ): Promise<AttemptArtifacts>
   /** Concurrent and later calls share one Promise outcome and one underlying close effect. */
   close(): Promise<void>
 
@@ -596,6 +922,8 @@ export interface BrowserAttemptAllocation
   readonly artifacts: BrowserArtifactSink
   /** Filled by attempt cleanup before run_attempt resolves. */
   readonly attachments: readonly BrowserAttachment[]
+  readonly collector_outcomes: readonly BrowserCollectorOutcome[]
+  finalize_artifacts(verdict: "passed" | "failed"): Promise<void>
   settled(outcome: "passed" | "failed"): void
 
 REGISTRY_DISPOSE: unique symbol := Symbol "civetan.browser-registry-dispose"
@@ -782,15 +1110,47 @@ export allocate_browser_attempt := async (
     registry[REGISTRY_DISPOSE]()
     throw error
   attachments: BrowserAttachment[] := []
+  collector_outcomes: BrowserCollectorOutcome[] := []
+  collected_artifacts: AttemptArtifacts | undefined .= undefined
   attempt.defer (=> registry[REGISTRY_DISPOSE]()), label: "release browser resource bindings"
   outcome: "passed" | "failed" .= "failed"
   attempt.defer (async =>
     reason := attempt.deadline.signal.aborted ? "timed-out" as const : outcome
-    collected := await register_transferred_owner(=> driver.collect_artifacts reason)
+    budget_for := (_collector: BrowserAttachment["kind"]): OperationBudget =>
+      timeout_ms := 1_000
+      now := performance.now()
+      controller := new AbortController()
+      Object.freeze {
+        timeout_ms, deadline_at: now + timeout_ms, signal: controller.signal
+        deadline_is_signaled: false
+        now: -> performance.now()
+      }
+    collected := await register_transferred_owner(
+      => driver.collect_artifacts reason, budget_for)
+    for attachment of collected.attachments
+      unless artifacts.issued attachment
+        throw new Error "browser backend returned an attachment without a sink-issued receipt"
+    collected_artifacts = collected
     attachments.push ...collected.attachments
+    collector_outcomes.push ...collected.outcomes
     return
   ), label: "collect browser attempt artifacts"
+  finalized .= false
+  finalize_artifacts := async (verdict: "passed" | "failed"): Promise<void> =>
+    throw new Error "browser artifacts were already finalized" if finalized
+    finalized = true
+    collected := collected_artifacts
+    return unless collected
+    attachment_count := collected.attachments.length
+    outcome_count := collected.outcomes.length
+    await collected.finalize? verdict
+    for attachment of collected.attachments.slice attachment_count
+      unless artifacts.issued attachment
+        throw new Error "browser backend returned an attachment without a sink-issued receipt"
+    attachments.push ...collected.attachments.slice attachment_count
+    collector_outcomes.push ...collected.outcomes.slice outcome_count
+    return
   settled := (final_outcome: "passed" | "failed"): void =>
     outcome = final_outcome
     return
-  { driver, registry, artifacts, attachments, settled }
+  { driver, registry, artifacts, attachments, collector_outcomes, finalize_artifacts, settled }

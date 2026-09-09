@@ -1,9 +1,5 @@
 /**
- * Browser report schema 1, fixed ahead of its production writer.
- *
- * This module is intentionally not wired into reporter.civet. G6 Phase C will transport the
- * already-decided fields once their lifecycle owners exist; until then this validator and its
- * golden vector are the contract and cannot accidentally publish a partial schema-1 payload.
+ * Browser report schema 1 and its independent production validation boundary.
  */
 import {
   parse_execution_attempt_identity, parse_logical_case_identity,
@@ -18,19 +14,66 @@ export type BrowserArtifactKindV1 =
 export type BrowserCollectorOutcomeNameV1 =
   "saved" | "absent" | "disabled" | "failed" | "timed-out"
 
+/** Canonical public evidence limits. They belong to the producer boundary, not a renderer. */
+export BROWSER_EVIDENCE_TEXT_UTF8_BYTES := 4_096
+export BROWSER_EVENT_SAMPLE_LIMIT := 20
+
+export interface BrowserBoundedTextV1
+  readonly text: string
+  readonly truncated: boolean
+  readonly original_utf8_bytes: number
+
+export bound_browser_text := (value: string): BrowserBoundedTextV1 =>
+  unless typeof value is "string"
+    throw new TypeError "browser evidence text needs a string"
+  bytes := Buffer.from value, "utf8"
+  if bytes.length <= BROWSER_EVIDENCE_TEXT_UTF8_BYTES
+    return Object.freeze {
+      text: value, truncated: false, original_utf8_bytes: bytes.length
+    }
+  end .= BROWSER_EVIDENCE_TEXT_UTF8_BYTES
+  text .= ""
+  while end >= 0
+    try
+      text = new TextDecoder("utf-8", { fatal: true }).decode bytes.subarray(0, end)
+      break
+    catch
+      end--
+  Object.freeze { text, truncated: true, original_utf8_bytes: bytes.length }
+
 export type BrowserScopeV1 =
   | { readonly kind: "scenario-primary" }
   | {
       readonly kind: "resource"
-      readonly resource_kind: "page" | "context" | "frame"
+      readonly resource_kind:
+        "visitor" | "browser" | "context" | "page" | "frame" | "download" | "request" |
+        "response" | "websocket" | "worker" | "api-response"
       readonly label: string
     }
 
+export type BrowserSubjectV1 = BrowserScopeV1 | {
+  readonly kind: "target"
+  readonly description: string
+  readonly scope: BrowserScopeV1
+}
+
 export type BrowserPatternV1 =
-  | { readonly kind: "exact" | "contains", readonly value: string }
+  | { readonly kind: "exact" | "contains" | "glob", readonly value: string }
   | { readonly kind: "regex", readonly source: string, readonly flags: string }
 
+export type BrowserWindowV1 =
+  | { readonly kind: "scenario" | "after-scenario" }
+  | {
+      readonly kind: "from-binding", readonly binding: BrowserScopeV1,
+      readonly closes:
+        | { readonly kind: "first-match-or-deadline" | "scenario-complete" }
+        | { readonly kind: "duration", readonly for_ms: number }
+    }
+  | { readonly kind: "continuous", readonly for_ms: number }
+
 export type BrowserQueryV1 =
+  | { readonly kind: "visible" | "text" | "value" | "count" | "url" | "title" |
+      "checked" | "enabled" | "aria-snapshot" }
   | { readonly kind: "request", readonly method?: string, readonly url?: BrowserPatternV1 }
   | {
       readonly kind: "response", readonly method?: string, readonly status?: number,
@@ -39,12 +82,13 @@ export type BrowserQueryV1 =
   | { readonly kind: "console", readonly level?: string, readonly message?: BrowserPatternV1 }
   | { readonly kind: "download", readonly filename?: BrowserPatternV1 }
   | { readonly kind: "popup" | "websocket", readonly url?: BrowserPatternV1 }
-  | { readonly kind: "page-error" }
+  | { readonly kind: "page-error" | "dialog" | "worker" | "websocket-frame" }
 
 export type BrowserMeasurementV1 =
   | {
       readonly kind: "action", readonly action: "command", readonly command: string,
-      readonly owner: BrowserScopeV1
+      readonly owner: BrowserScopeV1, readonly subject?: BrowserSubjectV1,
+      readonly url?: BrowserPatternV1
     }
   | {
       readonly kind: "action", readonly action: "capture", readonly owner: BrowserScopeV1,
@@ -59,15 +103,21 @@ export type BrowserMeasurementV1 =
         | { readonly kind: "continue", readonly url?: string, readonly method?: string }
     }
   | {
-      readonly kind: "observation", readonly scope: BrowserScopeV1,
-      readonly window: "scenario" | "from-binding" | "continuous",
+      readonly kind: "observation", readonly scope: BrowserSubjectV1,
+      readonly window: BrowserWindowV1,
+      readonly quantifier: "current" | "first" | "all" | "none",
+      readonly polarity: "positive" | "complement",
       readonly query: BrowserQueryV1
     }
   | {
       readonly kind: "expectation", readonly expectation: "driver" | "computed" | "screenshot",
-      readonly subject: BrowserScopeV1, readonly masks?: readonly BrowserScopeV1[]
+      readonly subject: BrowserSubjectV1, readonly masks?: readonly BrowserSubjectV1[],
+      readonly polarity: "positive" | "complement"
     }
-  | { readonly kind: "raw", readonly role: "action" | "expectation", readonly boundary: "playwright" }
+  | {
+      readonly kind: "raw", readonly role: "action" | "expectation", readonly boundary: "playwright",
+      readonly polarity?: "positive" | "complement"
+    }
 
 export type BrowserEventEvidenceV1 =
   | { readonly kind: "request", readonly method: string, readonly url: string }
@@ -75,10 +125,38 @@ export type BrowserEventEvidenceV1 =
       readonly kind: "response", readonly method: string, readonly status: number,
       readonly url: string
     }
-  | { readonly kind: "console", readonly level: string, readonly message: string }
-  | { readonly kind: "page-error", readonly message: string }
-  | { readonly kind: "download", readonly filename: string }
-  | { readonly kind: "popup" | "websocket", readonly url: string }
+  | { readonly kind: "console", readonly level: string, readonly message: BrowserBoundedTextV1 }
+  | { readonly kind: "page-error", readonly message: BrowserBoundedTextV1 }
+  | { readonly kind: "download", readonly filename: BrowserBoundedTextV1 }
+  | { readonly kind: "popup" | "websocket" | "worker", readonly url: string }
+  | {
+      readonly kind: "dialog", readonly dialog_type: string,
+      readonly message: BrowserBoundedTextV1
+    }
+  | { readonly kind: "websocket-frame", readonly payload: BrowserBoundedTextV1 }
+
+export interface BrowserObservedEventsV1
+  readonly matched_count: number
+  readonly samples: readonly BrowserEventEvidenceV1[]
+  readonly samples_truncated: boolean
+
+export sample_browser_event_evidence := (
+  matched: readonly BrowserEventEvidenceV1[]
+): BrowserObservedEventsV1 =>
+  samples := Object.freeze matched.slice(0, BROWSER_EVENT_SAMPLE_LIMIT)
+  Object.freeze {
+    matched_count: matched.length
+    samples
+    samples_truncated: matched.length > samples.length
+  }
+
+export interface BrowserComparisonV1
+  readonly actual: BrowserBoundedTextV1
+  readonly expected: BrowserBoundedTextV1
+  readonly diff?: readonly {
+    readonly op: "equal" | "delete" | "insert"
+    readonly text: BrowserBoundedTextV1
+  }[]
 
 export interface BrowserExpectationGroupV1
   readonly id: string
@@ -98,8 +176,11 @@ export interface BrowserReportStepV1
   readonly phase: BrowserStepPhaseV1
   readonly status: "armed" | "passed" | "failed" | "skipped"
   readonly failure_reason?: "mask_owner_mismatch"
-  readonly measurement: BrowserMeasurementV1
-  readonly evidence?: readonly BrowserEventEvidenceV1[]
+  readonly description: string
+  readonly intent: BrowserMeasurementV1
+  readonly observed?: BrowserObservedEventsV1
+  readonly comparison?: BrowserComparisonV1
+  readonly diagnostic?: BrowserBoundedTextV1
   readonly group_path?: readonly BrowserExpectationGroupV1[]
 
 export interface BrowserReportAttachmentV1
@@ -125,9 +206,13 @@ export interface BrowserCaseResultV1
     readonly execution_attempt: ExecutionAttemptIdentity
   }
   readonly verdict: BrowserReportStatusV1
+  readonly lifecycle: {
+    readonly provisional_verdict: BrowserReportStatusV1
+    readonly poisoned: boolean
+  }
   readonly driver: {
-    readonly name: "playwright"
-    readonly browser: "chromium" | "firefox" | "webkit"
+    readonly name: string
+    readonly browser?: "chromium" | "firefox" | "webkit"
   }
   readonly configuration: {
     /** Writer-owned versioned snapshot instance ID; deliberately not a content digest. */
@@ -147,6 +232,13 @@ export interface BrowserReportEnvelopeV1
   readonly browser_schema: 1
   readonly result: BrowserCaseResultV1
 
+/**
+ * Versionless construction state. Only `finalize_browser_report_v1` may stamp schema 1.
+ * Production reporting can stamp the version only after every required field exists.
+ */
+export interface BrowserReportDraftV1
+  readonly result: BrowserCaseResultV1
+
 MAX_REPORT_NORMALIZATION_NODES := 100_000
 MAX_REPORT_NORMALIZATION_BYTES := 8 * 1024 * 1024
 MAX_REPORT_NORMALIZATION_DEPTH := 64
@@ -161,7 +253,7 @@ array_limit := (label: string): { readonly maximum: number, readonly name: strin
   return { maximum: 10_000, name: "steps" } if label is "browser envelope.result.steps"
   return { maximum: 1_000, name: "attachments" } if label is "browser envelope.result.attachments"
   return { maximum: 64, name: "collectors" } if label is "browser envelope.result.collectors"
-  return { maximum: 20, name: "evidence" } if label.endsWith ".evidence"
+  return { maximum: BROWSER_EVENT_SAMPLE_LIMIT, name: "samples" } if label.endsWith ".samples"
   return { maximum: 16, name: "group_path" } if label.endsWith ".group_path"
   return { maximum: 64, name: "masks" } if label.endsWith ".masks"
   undefined
@@ -284,14 +376,24 @@ validate_scope := (value: unknown, label: string): void =>
   held := record value, label, keys
   one_of required(held, "kind", label), ["scenario-primary", "resource"], `${label}.kind`
   if held.kind is "resource"
-    one_of required(held, "resource_kind", label), ["page", "context", "frame"],
+    one_of required(held, "resource_kind", label),
+      ["visitor", "browser", "context", "page", "frame", "download", "request", "response",
+        "websocket", "worker", "api-response"],
       `${label}.resource_kind`
     bounded_string required(held, "label", label), `${label}.label`, 256
+
+validate_subject := (value: unknown, label: string): void =>
+  if (value as any)?.kind is not "target"
+    validate_scope value, label
+    return
+  held := record value, label, ["kind", "description", "scope"]
+  bounded_string required(held, "description", label), `${label}.description`
+  validate_scope required(held, "scope", label), `${label}.scope`
 
 validate_pattern := (value: unknown, label: string): void =>
   kind := (value as any)?.kind
   held := record value, label, kind is "regex" ? ["kind", "source", "flags"] : ["kind", "value"]
-  one_of required(held, "kind", label), ["exact", "contains", "regex"], `${label}.kind`
+  one_of required(held, "kind", label), ["exact", "contains", "glob", "regex"], `${label}.kind`
   if kind is "regex"
     source := bounded_string required(held, "source", label), `${label}.source`
     flags := required held, "flags", label
@@ -312,7 +414,9 @@ validate_query := (value: unknown, label: string): void =>
   else ["kind"]
   held := record value, label, keys
   one_of required(held, "kind", label),
-    ["request", "response", "console", "download", "popup", "websocket", "page-error"],
+    ["visible", "text", "value", "count", "url", "title", "checked", "enabled",
+      "aria-snapshot", "request", "response", "console", "download", "popup", "websocket",
+      "page-error", "dialog", "worker", "websocket-frame"],
     `${label}.kind`
   bounded_string held.method, `${label}.method`, 32 if held.method is not undefined
   finite_integer held.status, `${label}.status`, 100 if held.status is not undefined
@@ -324,28 +428,34 @@ validate_query := (value: unknown, label: string): void =>
 validate_measurement := (value: unknown, label: string): void =>
   kind := (value as any)?.kind
   if kind is "raw"
-    held := record value, label, ["kind", "role", "boundary"]
+    held := record value, label, ["kind", "role", "boundary", "polarity"]
     one_of required(held, "role", label), ["action", "expectation"], `${label}.role`
     one_of required(held, "boundary", label), ["playwright"], `${label}.boundary`
+    one_of held.polarity, ["positive", "complement"], `${label}.polarity` if
+      held.polarity is not undefined
     return
   if kind is "observation"
-    held := record value, label, ["kind", "scope", "window", "query"]
-    validate_scope required(held, "scope", label), `${label}.scope`
-    one_of required(held, "window", label), ["scenario", "from-binding", "continuous"],
-      `${label}.window`
+    held := record value, label,
+      ["kind", "scope", "window", "quantifier", "polarity", "query"]
+    validate_subject required(held, "scope", label), `${label}.scope`
+    validate_window required(held, "window", label), `${label}.window`
+    one_of required(held, "quantifier", label), ["current", "first", "all", "none"],
+      `${label}.quantifier`
+    one_of required(held, "polarity", label), ["positive", "complement"], `${label}.polarity`
     validate_query required(held, "query", label), `${label}.query`
     return
   if kind is "expectation"
-    held := record value, label, ["kind", "expectation", "subject", "masks"]
+    held := record value, label, ["kind", "expectation", "subject", "masks", "polarity"]
     one_of required(held, "expectation", label), ["driver", "computed", "screenshot"],
       `${label}.expectation`
-    validate_scope required(held, "subject", label), `${label}.subject`
+    validate_subject required(held, "subject", label), `${label}.subject`
+    one_of required(held, "polarity", label), ["positive", "complement"], `${label}.polarity`
     if held.masks is not undefined
       throw new Error `${label}.masks needs an array` unless Array.isArray held.masks
-      validate_scope mask, `${label}.masks[${index}]` for [index, mask] of held.masks.entries()
+      validate_subject mask, `${label}.masks[${index}]` for [index, mask] of held.masks.entries()
     return
   action := (value as any)?.action
-  action_keys := if action is "command" then ["kind", "action", "command", "owner"]
+  action_keys := if action is "command" then ["kind", "action", "command", "owner", "subject", "url"]
   else if action is "capture" then ["kind", "action", "owner", "capture", "trigger"]
   else if action is "route" then ["kind", "action", "pattern", "outcome"]
   else ["kind", "action"]
@@ -355,6 +465,10 @@ validate_measurement := (value: unknown, label: string): void =>
   if held.action is "command"
     bounded_string required(held, "command", label), `${label}.command`, 128
     validate_scope required(held, "owner", label), `${label}.owner`
+    validate_subject held.subject, `${label}.subject` if held.subject is not undefined
+    validate_pattern held.url, `${label}.url` if held.url is not undefined
+    if held.command is "visit" and held.url is undefined
+      throw new Error `${label}.url is required for visit`
   else if held.action is "capture"
     validate_scope required(held, "owner", label), `${label}.owner`
     capture := record required(held, "capture", label), `${label}.capture`, ["kind", "filter"]
@@ -379,26 +493,96 @@ validate_measurement := (value: unknown, label: string): void =>
     safe_url outcome.url, `${label}.outcome.url` if outcome.url is not undefined
     bounded_string outcome.method, `${label}.outcome.method`, 32 if outcome.method is not undefined
 
+validate_window := (value: unknown, label: string): void =>
+  kind := (value as any)?.kind
+  keys := if kind is "from-binding" then ["kind", "binding", "closes"]
+  else if kind is "continuous" then ["kind", "for_ms"] else ["kind"]
+  held := record value, label, keys
+  one_of required(held, "kind", label),
+    ["scenario", "from-binding", "after-scenario", "continuous"], `${label}.kind`
+  if kind is "from-binding"
+    validate_scope required(held, "binding", label), `${label}.binding`
+    close_kind := (held.closes as any)?.kind
+    closes := record required(held, "closes", label), `${label}.closes`,
+      close_kind is "duration" ? ["kind", "for_ms"] : ["kind"]
+    one_of required(closes, "kind", `${label}.closes`),
+      ["first-match-or-deadline", "scenario-complete", "duration"], `${label}.closes.kind`
+    if close_kind is "duration"
+      finite_integer required(closes, "for_ms", `${label}.closes`), `${label}.closes.for_ms`
+  else if kind is "continuous"
+    finite_integer required(held, "for_ms", label), `${label}.for_ms`
+
 validate_evidence := (value: unknown, label: string): void =>
   kind := (value as any)?.kind
   keys := if kind is "request" then ["kind", "method", "url"]
   else if kind is "response" then ["kind", "method", "status", "url"]
   else if kind is "console" then ["kind", "level", "message"]
   else if kind is "page-error" then ["kind", "message"]
-  else if kind is "download" then ["kind", "filename"] else ["kind", "url"]
+  else if kind is "download" then ["kind", "filename"]
+  else if kind is "dialog" then ["kind", "dialog_type", "message"]
+  else if kind is "websocket-frame" then ["kind", "payload"]
+  else ["kind", "url"]
   held := record value, label, keys
   one_of required(held, "kind", label),
-    ["request", "response", "console", "page-error", "download", "popup", "websocket"],
+    ["request", "response", "console", "page-error", "download", "popup", "websocket",
+      "worker", "dialog", "websocket-frame"],
     `${label}.kind`
   bounded_string required(held, "method", label), `${label}.method`, 32 if
     kind is "request" or kind is "response"
   finite_integer required(held, "status", label), `${label}.status`, 100 if kind is "response"
   safe_url required(held, "url", label), `${label}.url` if
-    kind is "request" or kind is "response" or kind is "popup" or kind is "websocket"
+    kind is "request" or kind is "response" or kind is "popup" or kind is "websocket" or
+      kind is "worker"
   bounded_string required(held, "level", label), `${label}.level`, 32 if kind is "console"
-  bounded_string required(held, "message", label), `${label}.message` if
-    kind is "console" or kind is "page-error"
-  bounded_string required(held, "filename", label), `${label}.filename`, 512 if kind is "download"
+  bounded_string required(held, "dialog_type", label), `${label}.dialog_type`, 32 if kind is "dialog"
+  validate_bounded_text required(held, "message", label), `${label}.message` if
+    kind is "console" or kind is "page-error" or kind is "dialog"
+  validate_bounded_text required(held, "filename", label), `${label}.filename` if kind is "download"
+  validate_bounded_text required(held, "payload", label), `${label}.payload` if
+    kind is "websocket-frame"
+
+validate_bounded_text := (value: unknown, label: string): void =>
+  held := record value, label, ["text", "truncated", "original_utf8_bytes"]
+  text := required held, "text", label
+  unless typeof text is "string"
+    throw new Error `${label}.text needs a string`
+  bytes := Buffer.byteLength text, "utf8"
+  if bytes > BROWSER_EVIDENCE_TEXT_UTF8_BYTES
+    throw new Error `${label}.text exceeds ${BROWSER_EVIDENCE_TEXT_UTF8_BYTES} UTF-8 bytes`
+  truncated := required held, "truncated", label
+  unless typeof truncated is "boolean"
+    throw new Error `${label}.truncated needs a boolean`
+  original := finite_integer required(held, "original_utf8_bytes", label),
+    `${label}.original_utf8_bytes`
+  unless original >= bytes and truncated is (original > bytes)
+    throw new Error `${label}.truncated must equal original_utf8_bytes > text UTF-8 bytes`
+
+validate_observed := (value: unknown, label: string): void =>
+  held := record value, label, ["matched_count", "samples", "samples_truncated"]
+  count := finite_integer required(held, "matched_count", label), `${label}.matched_count`
+  samples := required held, "samples", label
+  throw new Error `${label}.samples needs an array` unless Array.isArray samples
+  throw new Error `${label}.samples exceeds ${BROWSER_EVENT_SAMPLE_LIMIT} entries` if
+    samples.length > BROWSER_EVENT_SAMPLE_LIMIT
+  throw new Error `${label}.matched_count is smaller than samples` if count < samples.length
+  marker := required held, "samples_truncated", label
+  unless typeof marker is "boolean"
+    throw new Error `${label}.samples_truncated needs a boolean`
+  unless marker is (count > samples.length)
+    throw new Error `${label}.samples_truncated must equal matched_count > samples.length`
+  validate_evidence sample, `${label}.samples[${index}]` for [index, sample] of samples.entries()
+
+validate_comparison := (value: unknown, label: string): void =>
+  held := record value, label, ["actual", "expected", "diff"]
+  validate_bounded_text required(held, "actual", label), `${label}.actual`
+  validate_bounded_text required(held, "expected", label), `${label}.expected`
+  if held.diff is not undefined
+    throw new Error `${label}.diff needs an array` unless Array.isArray held.diff
+    for [index, entry] of held.diff.entries()
+      line_label := `${label}.diff[${index}]`
+      line := record entry, line_label, ["op", "text"]
+      one_of required(line, "op", line_label), ["equal", "delete", "insert"], `${line_label}.op`
+      validate_bounded_text required(line, "text", line_label), `${line_label}.text`
 
 validate_group_path := (value: unknown, label: string): void =>
   throw new Error `${label} needs a non-empty array` unless Array.isArray(value) and value.length > 0
@@ -433,7 +617,8 @@ validate_group_path := (value: unknown, label: string): void =>
 
 validate_step := (value: unknown, label: string): void =>
   held := record value, label,
-    ["id", "kind", "phase", "status", "failure_reason", "measurement", "evidence", "group_path"]
+    ["id", "kind", "phase", "status", "failure_reason", "description", "intent", "observed",
+      "comparison", "diagnostic", "group_path"]
   bounded_string required(held, "id", label), `${label}.id`, 128
   one_of required(held, "kind", label), ["action", "observation", "expectation"], `${label}.kind`
   one_of required(held, "phase", label), ["prepare", "run", "settle"], `${label}.phase`
@@ -441,22 +626,27 @@ validate_step := (value: unknown, label: string): void =>
   if held.failure_reason is not undefined
     throw new Error `${label}.failure_reason belongs only to failed steps` unless held.status is "failed"
     one_of held.failure_reason, ["mask_owner_mismatch"], `${label}.failure_reason`
-  measurement := required held, "measurement", label
-  validate_measurement measurement, `${label}.measurement`
-  measurement_kind := (measurement as any).kind
-  measurement_role := (measurement as any).role
-  aligned := measurement_kind is held.kind or
-    (measurement_kind is "raw" and measurement_role is held.kind)
-  throw new Error `${label} kind does not match its measurement` unless aligned
+  bounded_string required(held, "description", label), `${label}.description`
+  intent := required held, "intent", label
+  validate_measurement intent, `${label}.intent`
+  intent_kind := (intent as any).kind
+  intent_role := (intent as any).role
+  aligned := intent_kind is held.kind or
+    (held.kind is "expectation" and intent_kind is "observation") or
+    (intent_kind is "raw" and intent_role is held.kind)
+  throw new Error `${label} kind does not match its intent` unless aligned
   if held.group_path is not undefined
     throw new Error `${label}.group_path belongs only to expectation or observation steps` if
       held.kind is "action"
     validate_group_path held.group_path, `${label}.group_path`
-  if held.evidence is not undefined
-    throw new Error `${label}.evidence needs an array` unless Array.isArray held.evidence
-    throw new Error `${label}.evidence exceeds 20 entries` if held.evidence.length > 20
-    validate_evidence evidence, `${label}.evidence[${index}]` for
-      [index, evidence] of held.evidence.entries()
+  if held.observed is not undefined
+    unless intent_kind is "observation"
+      throw new Error `${label}.observed belongs only to observation intent`
+    validate_observed held.observed, `${label}.observed`
+  validate_comparison held.comparison, `${label}.comparison` if held.comparison is not undefined
+  if held.diagnostic is not undefined
+    throw new Error `${label}.diagnostic belongs only to failed steps` unless held.status is "failed"
+    validate_bounded_text held.diagnostic, `${label}.diagnostic`
 
 validate_attachment := (value: unknown, label: string): void =>
   held := record value, label, ["kind", "role", "name", "path", "mime"]
@@ -497,7 +687,8 @@ export validate_browser_report_envelope_v1 := (
   unless version is 1
     throw new Error `unsupported browser schema ${JSON.stringify version}; expected 1`
   result := record required(envelope, "result", "browser envelope"), "browser result",
-    ["identity", "verdict", "driver", "configuration", "steps", "attachments", "collectors"]
+    ["identity", "verdict", "lifecycle", "driver", "configuration", "steps", "attachments",
+      "collectors"]
   identity := record required(result, "identity", "browser result"), "browser result.identity",
     ["logical_case", "execution_attempt"]
   logical := parse_logical_case_identity required(identity, "logical_case", "browser result.identity")
@@ -507,12 +698,23 @@ export validate_browser_report_envelope_v1 := (
     throw new Error "browser result.identity execution_attempt does not belong to logical_case"
   one_of required(result, "verdict", "browser result"), ["passed", "failed"],
     "browser result.verdict"
+  lifecycle := record required(result, "lifecycle", "browser result"),
+    "browser result.lifecycle", ["provisional_verdict", "poisoned"]
+  provisional := required lifecycle, "provisional_verdict", "browser result.lifecycle"
+  one_of provisional, ["passed", "failed"], "browser result.lifecycle.provisional_verdict"
+  unless typeof lifecycle.poisoned is "boolean"
+    throw new Error "browser result.lifecycle.poisoned needs a boolean"
+  if result.verdict is "passed" and (provisional is "failed" or lifecycle.poisoned)
+    throw new Error "passed browser result disagrees with failed or poisoned lifecycle"
   driver := record required(result, "driver", "browser result"), "browser result.driver",
     ["name", "browser"]
-  one_of required(driver, "name", "browser result.driver"), ["playwright"],
-    "browser result.driver.name"
-  one_of required(driver, "browser", "browser result.driver"), ["chromium", "firefox", "webkit"],
-    "browser result.driver.browser"
+  name := bounded_string required(driver, "name", "browser result.driver"),
+    "browser result.driver.name", 128
+  if name is "playwright"
+    one_of required(driver, "browser", "browser result.driver"),
+      ["chromium", "firefox", "webkit"], "browser result.driver.browser"
+  else if driver.browser is not undefined
+    one_of driver.browser, ["chromium", "firefox", "webkit"], "browser result.driver.browser"
   configuration := record required(result, "configuration", "browser result"),
     "browser result.configuration", ["identity", "effective"]
   bounded_string required(configuration, "identity", "browser result.configuration"),
@@ -534,9 +736,21 @@ export validate_browser_report_envelope_v1 := (
     throw new Error `browser result.${field} needs an array` unless Array.isArray result[field]
   validate_step step, `browser result.steps[${index}]` for [index, step] of
     (result.steps as unknown[]).entries()
+  step_ids := new Set (result.steps as any[]).map (step) => step.id
+  unless step_ids.size is (result.steps as unknown[]).length
+    throw new Error "browser result step ids must be unique"
   validate_attachment attachment, `browser result.attachments[${index}]` for
     [index, attachment] of (result.attachments as unknown[]).entries()
   attachments := result.attachments as unknown[]
   validate_collector collector, `browser result.collectors[${index}]`, attachments for
     [index, collector] of (result.collectors as unknown[]).entries()
   normalized as BrowserReportEnvelopeV1
+
+/** Seal a complete draft by passing the resulting plain data through the independent validator. */
+export finalize_browser_report_v1 := (
+  draft: BrowserReportDraftV1
+): BrowserReportEnvelopeV1 =>
+  validate_browser_report_envelope_v1 {
+    browser_schema: 1
+    result: draft.result
+  }

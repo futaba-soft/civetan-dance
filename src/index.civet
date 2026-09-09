@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks"
+import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { relative } from "node:path"
 import {
@@ -32,6 +33,8 @@ import {
   type Awaitable, type Matcher, type MatchResult, type ValueMatcher,
   is_browser_matcher, is_matcher, inspects, refuses_negation } from "./matcher.civet"
 import { browser_project_names } from "./browser-registry.civet"
+import { execution_attempt_identity, logical_case_identity } from "./browser-artifact-identity.civet"
+import { merge_browser_reports } from "./browser-report-projection.civet"
 export * from "./matcher.civet"
 /**
  * Which module a name resolves to, said before anything imports it.
@@ -143,6 +146,7 @@ interface Example extends Mode
   body: () => unknown
   where?: Src
   browser?: boolean
+  structural_ordinal: number
 type Around = (run: () => Promise<void>) => Awaitable<unknown>
 interface SuiteHook
   body: Thunk
@@ -171,6 +175,7 @@ interface Group extends Mode
   after_all: SuiteHook[]
   around: Around[]
   steps: Step[]
+  structural_ordinal?: number
 
 root: Group := {
   name: "", children: [], before: [], after: [], owned_after: [], release: [], before_all: [], after_all: [],
@@ -213,6 +218,7 @@ define := (name: string | Function, body: () => void, mode: Mode): void =>
     parent: current, expects_error: new Set
     children: [], before: [], after: [], owned_after: [], release: [], before_all: [], after_all: [],
     around: [], steps: [], ...mode
+    structural_ordinal: current.children.length
   }
   if mode.only
     has_only = true
@@ -248,6 +254,7 @@ export begin_file := (name: string): (() => void) =>
   g: Group := {
     name, parent: root, file: true, expects_error: new Set
     children: [], before: [], after: [], owned_after: [], release: [], before_all: [], after_all: [], around: [], steps: []
+    structural_ordinal: root.children.length
   }
   root.children.push g
   previous := current
@@ -548,7 +555,9 @@ register := (
   if mode.only
     has_only = true
     focus_here()
-  current.children.push { name, body, where, browser, ...mode }
+  current.children.push {
+    name, body, where, browser, ...mode, structural_ordinal: current.children.length
+  }
   registered++
   return
 
@@ -591,7 +600,12 @@ action_match := (m: ActionMatcher, action: () => Awaitable<unknown>, negated: bo
   polarity := negated ? "complement" as const : "positive" as const
   execution := current_execution operation
   match_context := { polarity, execution }
-  m[MATCH_WITH_CONTEXT] action, match_context
+  result := m[MATCH_WITH_CONTEXT] action, match_context
+  record := (value: MatchResult): MatchResult =>
+    execution.record_browser_result value.browser if value.browser
+    value
+  return Promise.resolve(result).then record if is_thenable result
+  record result as MatchResult
 
 /** it should eq X — applied to a subject, this registers one case */
 export function should<T>(s: Subject<T>, m: NoInfer<Applicable<T>>): void
@@ -864,6 +878,8 @@ run_body := (options: RunOptions): Promise<Summary> =>
   cleanup_limit := options.cleanup_timeout ?? 2000
   retries := options.retries ?? 0
   run_scope := create_run_scope cleanup_limit, true
+  run_instance := randomUUID()
+  case_attempt_ordinal .= 0
   totals := blank()
   timed_out .= false
   failures: CaseRef[] := []
@@ -1094,9 +1110,20 @@ run_body := (options: RunOptions): Promise<Summary> =>
           soft_failures = []
           set_phase "case"
           started := performance.now()
+          declaration_path := where_from or relative(process.cwd(), home)
+          logical_case := logical_case_identity {
+            declaration_path
+            structural_ordinals: ch.filter((entry) -> entry is not root and not entry.file)
+              .map((entry) -> entry.structural_ordinal!)
+            case_ordinal: c.structural_ordinal
+          }
+          execution_attempt := execution_attempt_identity {
+            run_instance, logical_case, attempt_ordinal: case_attempt_ordinal++
+          }
+          canonical := { retry, logical_case, execution_attempt }
           attempt_identity := selected_project is undefined
-            ? { retry }
-            : { retry, project: selected_project }
+            ? canonical
+            : { ...canonical, project: selected_project }
           execution := create_case_execution limit, run_scope, cleanup_limit, attempt_identity
           errors: PhaseError[] := []
           fail := (phase: Phase, error: unknown) => errors.push { phase, error }
@@ -1226,8 +1253,12 @@ run_body := (options: RunOptions): Promise<Summary> =>
             # Prevent late callbacks from using this attempt's interception state.
             set_active_spec undefined
           duration := performance.now() - started
+          browser := merge_browser_reports execution.browser_results
 
-          return { ...base, status: "passed", duration } if errors.length is 0
+          return {
+            ...base, status: "passed", duration,
+            ...(browser is undefined ? {} : { browser })
+          } if errors.length is 0
           # Report the earliest failing phase as the primary error.
           ordered := [...errors].sort (a, b) => PRIORITY.indexOf(a.phase) - PRIORITY.indexOf(b.phase)
           e := ordered[0].error
@@ -1261,9 +1292,9 @@ run_body := (options: RunOptions): Promise<Summary> =>
           # Rendered once each: these are the two most expensive things in a failure
           want := compared ? detailed compared.expected : undefined
           got := compared ? detailed compared.actual : undefined
-          browser := e instanceof ExpectationError ? e.result?.browser : undefined
           {
-            ...base, status: "failed", duration, story
+            ...base, status: "failed", duration, story,
+            ...(browser is undefined ? {} : { browser })
             location: place where
             then: where?.text
             failure: {
@@ -1279,7 +1310,6 @@ run_body := (options: RunOptions): Promise<Summary> =>
                       : l.tag is "+" ? "insert" as const : "equal" as const
                     text: l.text
                 : undefined
-              browser
               extras: ordered.slice(1).map (x) =>
                 phase: PHASE_LABEL[x.phase]
                 message: describe_error x.error
@@ -1291,8 +1321,14 @@ run_body := (options: RunOptions): Promise<Summary> =>
         for retry .= 0; retry <= retries; retry++
           final = await execute_attempt retry
           record := final.failure
-            ? { retry, status: final.status, duration: final.duration, failure: final.failure }
-            : { retry, status: final.status, duration: final.duration }
+            ? {
+                retry, status: final.status, duration: final.duration, failure: final.failure,
+                ...(final.browser is undefined ? {} : { browser: final.browser })
+              }
+            : {
+                retry, status: final.status, duration: final.duration,
+                ...(final.browser is undefined ? {} : { browser: final.browser })
+              }
           records.push record
           break if final.status is "passed" or not run_gate("retry") or left_running
         result .= final as CaseEvent

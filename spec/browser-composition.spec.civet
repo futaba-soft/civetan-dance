@@ -5,8 +5,17 @@ import {
 import { register_browser_driver as register_internal_browser_driver } from "../dist/browser-registry.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
+import { execution_attempt_identity, logical_case_identity } from "../dist/browser-artifact-identity.js"
 
 register_browser_driver := (driver: any) => register_internal_browser_driver driver, {}
+case_execution := () =>
+  logical_case := logical_case_identity {
+    declaration_path: "spec/browser-composition.spec.civet", structural_ordinals: [0], case_ordinal: 0
+  }
+  execution_attempt := execution_attempt_identity {
+    run_instance: "browser-composition-spec", logical_case, attempt_ordinal: 0
+  }
+  create_case_execution 1_000, undefined, undefined, { retry: 0, logical_case, execution_attempt }
 
 describe "browser matcher composition root", ->
   context "without a registered driver", ->
@@ -39,7 +48,7 @@ describe "browser matcher composition root", ->
         artifacts: [{ kind: "screenshot", path: ".civetan/artifacts/failure.png" }]
       }
       registration := register_browser_driver fake
-      execution := create_case_execution 1_000
+      execution := case_execution()
       result := await run_with_execution execution, ->
         expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
           polarity: "positive"
@@ -55,10 +64,11 @@ describe "browser matcher composition root", ->
       result.cleanup_failures.length should eq 1
       result.cleanup_failures[0].label should include "fake-browser attempt"
       result.cleanup_failures[0].error.message should eq "context close failed"
-      result.browser.steps.map((step: any) -> step.kind) should eq ["expectation"]
-      result.browser.attachments should eq [
-        { kind: "screenshot", path: ".civetan/artifacts/failure.png" }
-      ]
+      result.browser.browser_schema should eq 1
+      result.browser.result.steps.map((step: any) -> step.kind) should eq ["expectation"]
+      result.browser.result.attachments.length should eq 1
+      result.browser.result.attachments.0.kind should eq "screenshot"
+      result.browser.result.attachments.0.path should include "/0-0-0-failure.png"
 
   context "attempt cleanup failure after a passing assertion", ->
     it := subject async ->
@@ -73,7 +83,7 @@ describe "browser matcher composition root", ->
         close_attempts: { 0: { kind: "fail", error: new Error("context close failed") } }
       }
       registration := register_browser_driver fake
-      execution := create_case_execution 1_000
+      execution := case_execution()
       result := await run_with_execution execution, ->
         expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
           polarity: "positive"
@@ -87,6 +97,10 @@ describe "browser matcher composition root", ->
       result.pass should eq false
       result.detail should include "cleanup failed"
       result.cleanup_failures.length should eq 1
+      result.browser.result.verdict should eq "failed"
+      result.browser.result.lifecycle should eq {
+        provisional_verdict: "passed", poisoned: false
+      }
 
   context "two contextual browser matches", ->
     it := subject async ->
@@ -114,7 +128,7 @@ describe "browser matcher composition root", ->
         assertions: { visible: [{ pass: true }, { pass: true }] }
       }
       registration := register_browser_driver fake
-      execution := create_case_execution 1_000
+      execution := case_execution()
       run_one := (plan: any) -> run_with_execution execution, ->
         plan.expected[MATCH_WITH_CONTEXT]((-> scenario(
           [plan.visitor], plan.visitor.page, [plan.action]

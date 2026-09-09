@@ -1,0 +1,334 @@
+import {
+  computed_report_subject, url_for_description,
+  type Action, type BrowserLeafExpectation, type BrowserURLPattern, type Observation,
+  type ObservationScope, type ObservationWindow, type ResourceRef, type RoutePattern,
+  type ScopeRecipe, type Target, type TextPattern,
+} from "./browser-ir.civet"
+import type {
+  BrowserAttachment, BrowserCollectorOutcome, BrowserDriver, BrowserRunConfiguration,
+} from "./browser-driver.civet"
+import {
+  bound_browser_text, finalize_browser_report_v1,
+  type BrowserCaseResultV1, type BrowserComparisonV1, type BrowserMeasurementV1,
+  type BrowserPatternV1, type BrowserReportAttachmentV1, type BrowserReportEnvelopeV1,
+  type BrowserReportStepV1, type BrowserScopeV1, type BrowserSubjectV1, type BrowserWindowV1,
+} from "./browser-report-contract.civet"
+import type { AttemptIdentity } from "./execution.civet"
+
+resource_scope := (ref: ResourceRef<unknown>): BrowserScopeV1 => Object.freeze {
+  kind: "resource" as const, resource_kind: ref.kind, label: ref.label
+}
+
+scope_recipe := (scope: ScopeRecipe): BrowserScopeV1 =>
+  return Object.freeze { kind: "scenario-primary" as const } if scope.kind is "scenario-default"
+  return resource_scope scope.ref if scope.kind is "resource"
+  scope_recipe scope.parent
+
+target_subject := (target: Target): BrowserSubjectV1 => Object.freeze {
+  kind: "target" as const, description: target.description, scope: scope_recipe(target.scope)
+}
+
+observation_subject := (scope: ObservationScope): BrowserSubjectV1 =>
+  scope.kind is "resource" ? resource_scope(scope.ref) : target_subject(scope.target)
+
+pattern := (value: TextPattern | BrowserURLPattern | RoutePattern): BrowserPatternV1 =>
+  if value.kind is "regex" or value.kind is "matching-regex"
+    expression := value.value
+    return Object.freeze { kind: "regex" as const, source: expression.source, flags: expression.flags }
+  if value.kind is "contains"
+    return Object.freeze { kind: "contains" as const, value: value.value }
+  if value.kind is "matching-glob"
+    return Object.freeze { kind: "glob" as const, value: value.value }
+  raw := value.value
+  text := typeof raw is "string" ? raw : raw.value
+  Object.freeze { kind: "exact" as const, value: url_for_description(text) }
+
+query_intent := (query: Observation<unknown>["query"]): any =>
+  out: Record<string, unknown> := { kind: query.kind }
+  if "method" in query and query.method is not undefined then out.method = query.method
+  if "status" in query and query.status is not undefined then out.status = query.status
+  if "level" in query and query.level is not undefined then out.level = query.level
+  if "url" in query and query.url then out.url = pattern query.url
+  if "message" in query and query.message then out.message = pattern query.message
+  if "filename" in query and query.filename then out.filename = pattern query.filename
+  Object.freeze out
+
+window_intent := (window: ObservationWindow): BrowserWindowV1 =>
+  if window.kind is "scenario-event" or window.kind is "scenario-stream"
+    return Object.freeze { kind: "scenario" as const }
+  if window.kind is "after-scenario"
+    return Object.freeze { kind: "after-scenario" as const }
+  if window.kind is "continuous"
+    return Object.freeze { kind: "continuous" as const, for_ms: window.for_ms }
+  closes := window.closes.kind is "duration"
+    ? Object.freeze { kind: "duration" as const, for_ms: window.closes.for_ms }
+    : Object.freeze { kind: window.closes.kind }
+  Object.freeze { kind: "from-binding" as const, binding: resource_scope(window.ref), closes }
+
+command_subject := (action: Action): BrowserSubjectV1 | undefined =>
+  return command_subject action.trigger if action.kind is "capture" or action.kind is "handler"
+  return undefined unless action.kind is "atomic"
+  command := action.command
+  if "target" in command then return target_subject command.target
+  if command.kind is "drag" then return target_subject command.from
+  undefined
+
+export browser_action_intent := (action: Action): BrowserMeasurementV1 =>
+  if action.kind is "raw"
+    return Object.freeze { kind: "raw" as const, role: "action" as const, boundary: "playwright" as const }
+  if action.kind is "capture"
+    filter: Record<string, unknown> := { kind: action.event }
+    if "method" in action.options and action.options.method is not undefined
+      filter.method = action.options.method
+    if "status" in action.options and action.options.status is not undefined
+      filter.status = action.options.status
+    if "url" in action.options and action.options.url then filter.url = pattern action.options.url
+    if "filename" in action.options and action.options.filename
+      filter.filename = pattern action.options.filename
+    trigger := action.trigger.kind is "atomic" ? action.trigger.command.kind : action.trigger.kind
+    return Object.freeze {
+      kind: "action" as const
+      action: "capture" as const
+      owner: resource_scope action.owner
+      capture: Object.freeze { kind: action.event, filter: Object.freeze(filter) } as any
+      trigger
+    }
+  if action.kind is "runtime-mutation" and action.mutation.kind is "route"
+    mutation := action.mutation
+    outcome: any .= undefined
+    if mutation.outcome.kind is "abort"
+      outcome = Object.freeze { kind: "abort" as const }
+    else if mutation.outcome.kind is "fulfill"
+      outcome = Object.freeze {
+        kind: "fulfill" as const
+        ...(mutation.outcome.options.status is undefined ? {} : { status: mutation.outcome.options.status })
+        ...(mutation.outcome.options.contentType is undefined ? {} : {
+          content_type: mutation.outcome.options.contentType
+        })
+      }
+    else
+      outcome = Object.freeze {
+        kind: "continue" as const
+        ...(mutation.outcome.options.url is undefined ? {} : {
+          url: url_for_description(mutation.outcome.options.url.value)
+        })
+        ...(mutation.outcome.options.method is undefined ? {} : { method: mutation.outcome.options.method })
+      }
+    return Object.freeze {
+      kind: "action" as const, action: "route" as const, pattern: pattern(mutation.pattern), outcome
+    } as BrowserMeasurementV1
+  command := action.kind is "atomic" ? action.command.kind
+    : action.kind is "runtime-mutation" ? action.mutation.kind
+    : action.kind is "handler" ? action.handler
+    : action.kind is "wait" ? `wait-${action.duration_ms}ms`
+    : "action"
+  subject := command_subject action
+  owner := subject?.kind is "target" ? subject.scope : Object.freeze { kind: "scenario-primary" as const }
+  url := action.command.url if action.kind is "atomic" and action.command.kind is "visit"
+  Object.freeze {
+    kind: "action" as const, action: "command" as const, command, owner,
+    ...(subject is undefined ? {} : { subject })
+    ...(url is undefined ? {} : { url: pattern(url) })
+  }
+
+export browser_expectation_intent := (
+  expected: BrowserLeafExpectation, polarity: "positive" | "complement"
+): BrowserMeasurementV1 =>
+  if expected.expectation_kind is "raw"
+    return Object.freeze {
+      kind: "raw" as const, role: "expectation" as const, boundary: "playwright" as const, polarity
+    }
+  if expected.expectation_kind is "observation"
+    observation := expected.observation
+    return Object.freeze {
+      kind: "observation" as const, scope: observation_subject(observation.scope),
+      window: window_intent(observation.window), quantifier: observation.quantifier, polarity,
+      query: query_intent(observation.query)
+    }
+  selected := computed_report_subject expected
+  subject := selected is undefined
+    ? (expected.targets[0] ? target_subject(expected.targets[0]) : Object.freeze { kind: "scenario-primary" as const })
+    : selected is null ? Object.freeze { kind: "scenario-primary" as const } : target_subject(selected)
+  masks := expected.targets.filter((candidate) => candidate is not selected).map(target_subject)
+  Object.freeze {
+    kind: "expectation" as const,
+    expectation: selected is undefined ? "computed" as const : "screenshot" as const,
+    subject, polarity, ...(masks.length ? { masks: Object.freeze masks } : {})
+  }
+
+export describe_browser_intent := (intent: BrowserMeasurementV1): string =>
+  if intent.kind is "raw" then return `run a raw Playwright ${intent.role}`
+  if intent.kind is "action"
+    return `capture ${intent.capture.kind} while ${intent.trigger}` if intent.action is "capture"
+    return `route ${intent.pattern.kind} and ${intent.outcome.kind}` if intent.action is "route"
+    if intent.command is "visit" and intent.url
+      written := intent.url.kind is "regex" ? `/${intent.url.source}/${intent.url.flags}` : intent.url.value
+      return `visit ${JSON.stringify written}`
+    return `${intent.command}${intent.subject?.kind is "target" ? ` ${intent.subject.description}` : ""}`
+  if intent.kind is "observation"
+    if intent.query.kind is "visible" and intent.scope.kind is "target"
+      return `${intent.polarity is "complement" ? "hide" : "show"} ${intent.scope.description}`
+    return `${intent.polarity} ${intent.quantifier} ${intent.query.kind} in ${intent.window.kind} window`
+  `${intent.polarity} ${intent.expectation} expectation`
+
+export project_browser_comparison := (
+  actual: unknown, expected: unknown
+): BrowserComparisonV1 =>
+  render := (value: unknown): string =>
+    try JSON.stringify(value) ?? String(value)
+    catch then String value
+  actual_text := bound_browser_text render actual
+  expected_text := bound_browser_text render expected
+  Object.freeze {
+    actual: actual_text, expected: expected_text,
+    diff: Object.freeze([
+      Object.freeze({ op: "delete" as const, text: actual_text })
+      Object.freeze({ op: "insert" as const, text: expected_text })
+    ])
+  }
+
+configuration_ids := new WeakMap<object, string>
+next_configuration_id .= 0
+configuration_identity := (configuration: object): string =>
+  known := configuration_ids.get configuration
+  return known if known
+  next_configuration_id++
+  id := `cfg1_${next_configuration_id}`
+  configuration_ids.set configuration, id
+  id
+
+export interface BrowserReportableStep
+  readonly id: string
+  readonly kind: "action" | "observation" | "expectation" | "raw"
+  readonly role: "action" | "expectation"
+  readonly status: "armed" | "passed" | "failed" | "skipped"
+  readonly failure_reason?: "mask_owner_mismatch"
+  readonly intent: BrowserMeasurementV1
+  readonly observed?: BrowserReportStepV1["observed"]
+  readonly comparison?: BrowserComparisonV1
+  readonly detail?: string
+  readonly group_path?: readonly {
+    readonly id: string, readonly parent?: string, readonly description: string,
+    readonly timeout?: number,
+    readonly source: { readonly file: string, readonly line: number, readonly column?: number,
+      readonly text: string }
+  }[]
+
+export project_browser_report := (input: {
+  readonly attempt_identity: AttemptIdentity
+  readonly provisional_verdict: "passed" | "failed"
+  readonly final_verdict: "passed" | "failed"
+  readonly poisoned: boolean
+  readonly driver: BrowserDriver<any>
+  readonly configuration: BrowserRunConfiguration
+  readonly steps: readonly BrowserReportableStep[]
+  readonly attachments: readonly BrowserAttachment[]
+  readonly collectors: readonly BrowserCollectorOutcome[]
+}): BrowserReportEnvelopeV1 =>
+  logical_case := input.attempt_identity.logical_case
+  execution_attempt := input.attempt_identity.execution_attempt
+  unless logical_case and execution_attempt
+    throw new Error "browser report needs canonical logical case and execution attempt identities"
+  settings := input.configuration as Record<string, unknown>
+  browser := input.driver.name is "playwright"
+    ? (settings.browser ?? "chromium") as "chromium" | "firefox" | "webkit"
+    : undefined
+  effective: Record<string, unknown> := {}
+  effective.project = settings.project if typeof settings.project is "string"
+  effective.browser = browser if browser
+  effective.headless = settings.headless ?? true if input.driver.name is "playwright"
+  effective.base_url = url_for_description(settings.base_url as string) if
+    typeof settings.base_url is "string"
+  attachments: BrowserReportAttachmentV1[] := input.attachments.map (attachment) => Object.freeze {
+    ...attachment
+  }
+  attachment_index := new Map input.attachments.map((attachment, index) => [attachment, index])
+  collectors := input.collectors.map (collector) =>
+    if collector.outcome is "saved"
+      index := attachment_index.get collector.attachment
+      throw new Error "saved browser collector attachment is missing from final attachments" if index is undefined
+      return Object.freeze { collector: collector.collector, outcome: "saved" as const, attachment: index }
+    Object.freeze { ...collector }
+  steps: BrowserReportStepV1[] := input.steps.map (step) =>
+    kind := step.kind is "raw" ? (step.role is "action" ? "action" as const : "expectation" as const) : step.kind
+    phase := kind is "action" ? "run" as const : kind is "observation" ? "prepare" as const : "settle" as const
+    group_path := step.group_path?.map (group) => Object.freeze {
+      id: group.id, ...(group.parent is undefined ? {} : { parent: group.parent }),
+      description: group.description,
+      ...(group.timeout is undefined ? {} : { timeout_ms: group.timeout }),
+      source: Object.freeze { ...group.source }
+    }
+    Object.freeze {
+      id: step.id, kind, phase, status: step.status,
+      ...(step.failure_reason is undefined ? {} : { failure_reason: step.failure_reason }),
+      description: describe_browser_intent(step.intent), intent: step.intent,
+      ...(step.observed is undefined ? {} : { observed: step.observed }),
+      ...(step.comparison is undefined ? {} : { comparison: step.comparison }),
+      ...(step.status is "failed" and step.detail is not undefined ? {
+        diagnostic: bound_browser_text(step.detail)
+      } : {}),
+      ...(group_path?.length ? { group_path: Object.freeze group_path } : {})
+    }
+  result: BrowserCaseResultV1 := Object.freeze {
+    identity: Object.freeze { logical_case, execution_attempt }
+    verdict: input.final_verdict
+    lifecycle: Object.freeze {
+      provisional_verdict: input.provisional_verdict, poisoned: input.poisoned
+    }
+    driver: Object.freeze {
+      name: input.driver.name, ...(browser is undefined ? {} : { browser })
+    }
+    configuration: Object.freeze {
+      identity: configuration_identity(input.configuration), effective: Object.freeze effective
+    }
+    steps: Object.freeze steps
+    attachments: Object.freeze attachments
+    collectors: Object.freeze collectors
+  }
+  finalize_browser_report_v1 { result }
+
+/** Collapse a case's sequential browser matchers without discarding a successful matcher. */
+export merge_browser_reports := (
+  reports: readonly BrowserReportEnvelopeV1[]
+): BrowserReportEnvelopeV1 | undefined =>
+  return undefined unless reports.length
+  return reports[0] if reports.length is 1
+  first := reports[0].result
+  for report of reports.slice 1
+    result := report.result
+    unless result.identity.logical_case is first.identity.logical_case and
+        result.identity.execution_attempt is first.identity.execution_attempt
+      throw new Error "cannot merge browser reports from different case attempts"
+    unless JSON.stringify(result.driver) is JSON.stringify(first.driver) and
+        JSON.stringify(result.configuration.effective) is JSON.stringify(first.configuration.effective)
+      throw new Error "cannot merge browser reports with different effective backends"
+  attachments: BrowserReportAttachmentV1[] := []
+  collectors: any[] := []
+  steps: BrowserReportStepV1[] := []
+  for [report_index, report] of reports.entries()
+    offset := attachments.length
+    attachments.push ...report.result.attachments
+    for collector of report.result.collectors
+      collectors.push collector.outcome is "saved"
+        ? Object.freeze { ...collector, attachment: collector.attachment + offset }
+        : collector
+    prefix := `matcher-${report_index + 1}/`
+    for step of report.result.steps
+      group_path := step.group_path?.map (group) => Object.freeze {
+        ...group, id: prefix + group.id,
+        ...(group.parent is undefined ? {} : { parent: prefix + group.parent })
+      }
+      steps.push Object.freeze {
+        ...step, id: prefix + step.id,
+        ...(group_path is undefined ? {} : { group_path: Object.freeze group_path })
+      }
+  has_provisional_failure := reports.some (report) =>
+    report.result.lifecycle.provisional_verdict is "failed"
+  provisional_verdict := has_provisional_failure ? "failed" as const : "passed" as const
+  poisoned := reports.some (report) => report.result.lifecycle.poisoned
+  verdict := reports.some((report) => report.result.verdict is "failed") ? "failed" as const : "passed" as const
+  finalize_browser_report_v1 { result: {
+    identity: first.identity, verdict, lifecycle: { provisional_verdict, poisoned },
+    driver: first.driver, configuration: first.configuration,
+    steps, attachments, collectors
+  } }
