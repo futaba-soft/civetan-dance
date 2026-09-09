@@ -21,7 +21,9 @@
 // "is this our frame or the spec's" test no longer recognises them, and caller() would answer
 // with civetan's own declaration. Civet also writes the build machine's absolute path into a
 // map's `sources`, which has no business being in a published file.
-import { readFileSync, writeFileSync, rmSync, mkdirSync, mkdtempSync, readdirSync } from "node:fs"
+import {
+  lstatSync, readFileSync, writeFileSync, rmSync, mkdirSync, mkdtempSync, readdirSync,
+} from "node:fs"
 import { stripTypeScriptTypes } from "node:module"
 import { execFileSync } from "node:child_process"
 import { createHash } from "node:crypto"
@@ -51,6 +53,8 @@ const step = (s) => console.log(`  \x1b[2m${s}\x1b[0m`)
 const own = (path) => fileURLToPath(new URL(`../node_modules/${path}`, import.meta.url))
 const CIVET_CLI = own("@danielx/civet/dist/civet")
 const TSC_CLI = own("typescript/bin/tsc")
+const CIVET_PACKAGE = dirname(own("@danielx/civet/package.json"))
+const TYPESCRIPT_PACKAGE = dirname(own("typescript/package.json"))
 const run = (cli, args) =>
   execFileSync(process.execPath, [cli, ...args], { cwd: ROOT, stdio: ["ignore", "inherit", "inherit"] })
 
@@ -89,35 +93,48 @@ const EXPECTED = {
     .concat("vendor/equals.d.ts", "globals.d.ts", "browser-globals.d.ts"),
 }
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex")
+const framed = (hash, bytes) => {
+  const value = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes)
+  const length = Buffer.alloc(8)
+  length.writeBigUInt64BE(BigInt(value.length))
+  hash.update(length)
+  hash.update(value)
+}
 export const content_build_state = ({ root, inputs, out, outputs, salt }) => {
   const input = createHash("sha256")
-  input.update(`${salt}\0`)
+  framed(input, salt)
   for (const file of [...new Set(inputs)].sort()) {
-    input.update(`${relative(root, file)}\0`)
-    input.update(readFileSync(file))
-    input.update("\0")
+    const stat = lstatSync(file)
+    if (!stat.isFile()) throw new Error(`build input is not a regular file: ${relative(root, file)}`)
+    framed(input, relative(root, file))
+    framed(input, "regular-file")
+    framed(input, String(stat.mode & 0o7777))
+    framed(input, readFileSync(file))
   }
   return {
-    version: 1,
+    version: 2,
     inputs: input.digest("hex"),
     outputs: outputs.map((file) => ({
-      path: relative(out, file), hash: sha256(readFileSync(file)),
+      path: relative(out, file),
+      kind: lstatSync(file).isFile() ? "regular-file" : "non-regular",
+      mode: lstatSync(file).mode & 0o7777,
+      hash: sha256(readFileSync(file)),
     })).sort((a, b) => a.path.localeCompare(b.path)),
   }
 }
-const BUILD_INPUTS = () => [
+export const build_input_files = () => [...new Set([
   ...walk(join(ROOT, "src")),
   join(ROOT, "civetconfig.json"),
   fileURLToPath(import.meta.url),
   join(ROOT, "package.json"),
   join(ROOT, "package-lock.json"),
   join(ROOT, "bin/browser-global-surface.mjs"),
-  own("@danielx/civet/package.json"),
-  own("typescript/package.json"),
-]
+  ...walk(CIVET_PACKAGE),
+  ...walk(TYPESCRIPT_PACKAGE),
+])].sort()
 const state_file = (want) => join(BUILD_STATE, want === dts ? "types.json" : "runtime.json")
 const build_state = (out, want, extra, built) => content_build_state({
-  root: ROOT, inputs: [...BUILD_INPUTS(), ...extra], out, outputs: built,
+  root: ROOT, inputs: [...build_input_files(), ...extra], out, outputs: built,
   salt: `node\0${process.version}`,
 })
 const current = (out, want, extra = []) => {
@@ -262,13 +279,29 @@ const globals = async (out) => {
 }
 
 export const build_tree_drift = (fresh_root, shipped_root) => {
-  const listed = (dir) => walk(dir).map((f) => relative(dir, f)).sort()
-  const [fresh, shipped] = [listed(fresh_root), listed(shipped_root)]
+  const listed = (dir) => walk(dir).map((file) => {
+    const stat = lstatSync(file)
+    return {
+      path: relative(dir, file),
+      kind: stat.isFile() ? "regular-file" : stat.isSymbolicLink() ? "symlink" : "non-regular",
+      mode: stat.mode & 0o7777,
+    }
+  }).sort((a, b) => a.path.localeCompare(b.path))
+  const [fresh_entries, shipped_entries] = [listed(fresh_root), listed(shipped_root)]
+  const fresh = fresh_entries.map(({ path }) => path)
+  const shipped = shipped_entries.map(({ path }) => path)
   if (fresh.join("\n") !== shipped.join("\n")) {
     return `dist holds a different set of files from those produced by this source:\n` +
       `  only in dist:   ${shipped.filter((f) => !fresh.includes(f)).join(", ") || "-"}\n` +
       `  only in a build: ${fresh.filter((f) => !shipped.includes(f)).join(", ") || "-"}`
   }
+  const metadata = fresh_entries.filter((entry, index) =>
+    entry.kind !== shipped_entries[index].kind || entry.mode !== shipped_entries[index].mode)
+    .map(({ path }) => path)
+  if (metadata.length) return `dist metadata is stale: ${metadata.join(", ")}`
+  const non_regular = fresh_entries.filter((entry) => entry.kind !== "regular-file")
+    .map(({ path }) => path)
+  if (non_regular.length) return `a build produced non-regular files: ${non_regular.join(", ")}`
   const differing = fresh.filter((f) =>
     !readFileSync(join(fresh_root, f)).equals(readFileSync(join(shipped_root, f))))
   return differing.length ? `dist is stale: ${differing.join(", ")}` : undefined
@@ -281,7 +314,7 @@ const check = async () => {
     runtime(work)
     await types(work)
     const drift = build_tree_drift(work, DIST)
-    if (drift) throw new Error(drift)
+    if (drift) throw new Error(`[S2-F2-DECL-WIRING] ${drift}`)
     step(`dist matches src (${walk(work).length} files)`)
   } finally {
     rmSync(work, { recursive: true, force: true })

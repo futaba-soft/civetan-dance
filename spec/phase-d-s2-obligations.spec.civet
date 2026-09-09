@@ -1,0 +1,61 @@
+import { describe, subject, should, eq, include } from "#civetan"
+import { execFileSync } from "node:child_process"
+import {
+  PHASE_D_S2_OBLIGATIONS, PHASE_D_S2_DEFERRED_RISKS,
+  phase_d_s2_required_dispatches, validate_phase_d_s2_registry,
+} from "../scripts/phase-d-s2-obligations.mjs"
+import { PHASE_D_S2_DISPATCH } from "../scripts/phase-d-s2-acceptance.mjs"
+
+describe "Phase D Section 2 obligation ledger", ->
+  it := subject -> true
+
+  it "is exactly equal to the executable dispatch registry", ->
+    validate_phase_d_s2_registry PHASE_D_S2_DISPATCH
+    phase_d_s2_required_dispatches() should eq PHASE_D_S2_DISPATCH.map(
+      (entry) -> `${entry.id}@${entry.layer}`
+    ).sort()
+
+  it "rejects duplicate, unknown, and unassigned dispatch IDs", ->
+    duplicate := [...PHASE_D_S2_DISPATCH, PHASE_D_S2_DISPATCH.0]
+    unknown := PHASE_D_S2_DISPATCH.map((entry, index) ->
+      index is 0 ? { ...entry, id: "S2-UNKNOWN" } : entry)
+    unassigned := PHASE_D_S2_DISPATCH.slice 1
+    errors := [duplicate, unknown, unassigned].map (registry) ->
+      try
+        validate_phase_d_s2_registry registry
+        ""
+      catch error
+        String (error as Error).message
+    errors.0 should include "duplicate registered dispatch"
+    errors.1 should include "dispatch registry mismatch"
+    errors.2 should include "unassigned"
+
+  it "keeps the required finding set below accepted with explicit F6 and F7 dispositions", ->
+    PHASE_D_S2_OBLIGATIONS.map((entry) -> entry.id).sort() should eq [
+      "S2-F1-INPUT-FRAMING"
+      "S2-F2-DECL-WIRING"
+      "S2-F3-DIAGNOSTIC-ORACLE"
+      "S2-F4-BOUNDARY-WIRING"
+      "S2-F5-PUBLIC-METADATA"
+      "S2-F6-FILESYSTEM-IDENTITY"
+      "S2-F7-COMPILER-BYTES"
+    ]
+    PHASE_D_S2_OBLIGATIONS.some((entry) -> entry.status is "accepted") should eq false
+    for id of ["S2-F6-FILESYSTEM-IDENTITY", "S2-F7-COMPILER-BYTES"]
+      entry := PHASE_D_S2_OBLIGATIONS.find((held) -> held.id is id)!
+      (String(entry.decision || "").length > 0) should eq true
+      (String(entry.residual_risk || "").length > 0) should eq true
+      (String(entry.tracking || "").length > 0) should eq true
+    PHASE_D_S2_DEFERRED_RISKS.map((entry) -> entry.id) should eq [
+      "S2-F6-BIND-MOUNT-PROVENANCE"
+    ]
+
+  it "fails instead of reporting success when selection dispatches zero obligations", ->
+    message := try
+      execFileSync process.execPath, [
+        "scripts/phase-d-s2-acceptance.mjs", "--id", "S2-NOT-REGISTERED"
+      ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+      ""
+    catch error
+      String((error as any).stderr || (error as Error).message)
+    message should include "dispatched 0 obligations"
