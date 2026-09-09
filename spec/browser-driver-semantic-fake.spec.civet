@@ -1,6 +1,7 @@
 import { describe, subject } from "#civetan"
 import {
-  register_browser_semantic_corpus, type BrowserSemanticAdapter,
+  create_browser_semantic_harness, register_browser_semantic_corpus,
+  type BrowserSemanticAdapter, type BrowserSemanticVector,
 } from "./browser-driver-semantic-corpus.civet"
 import {
   target, text_pattern, visitor_plan, within, within_frame,
@@ -9,16 +10,14 @@ import { allocate_browser_attempt } from "../dist/browser-driver.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution } from "../dist/execution.js"
 
-fake_mask_verdict := async (
-  input: Readonly<Record<string, unknown>>
-): Promise<Readonly<{ pass: boolean, operand: unknown }>> ->
+fake_mask_harness := (vector: BrowserSemanticVector) ->
   alice := visitor_plan "Alice"
   bob := visitor_plan "Bob"
   panel := target { kind: "css", selector: "#panel" }
   ordinary_mask := target { kind: "css", selector: ".mask" }
   first_frame := target { kind: "iframe", titled: text_pattern("First") }
   second_frame := target { kind: "iframe", titled: text_pattern("Second") }
-  relationship := String input.relationship
+  relationship := vector.id.replace "mask-owner-", ""
   subject_target := relationship is "sibling-frame"
     ? within_frame(first_frame, panel)
     : panel
@@ -34,41 +33,64 @@ fake_mask_verdict := async (
     screenshots: new Map [[subject_target, [[1, 2, 3]]]]
   }
   execution := create_case_execution 1_000
-  run := await fake.start_run {}, execution.run, execution.deadline.budget()
-  completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
-    allocation := await allocate_browser_attempt run, [alice, bob], alice.page, scope
-    subject_ := await allocation.driver.resolve subject_target, scope.deadline.budget()
-    mask := await allocation.driver.resolve mask_target, scope.deadline.budget()
-    snapshot_owner := (owner: any) ->
-      live := owner.live()
-      Object.freeze {
-        page_tree: owner.page_tree, frame: owner.frame, generation: owner.generation
-        live: -> live
+  create_browser_semantic_harness [
+    "start_run", "allocate_browser_attempt", "resolve-subject", "resolve-mask", "screenshot"
+  ], async (invoke) ->
+    run := await invoke "start_run", [{}, execution.run], ->
+      fake.start_run {}, execution.run, execution.deadline.budget()
+    completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+      allocation := await invoke "allocate_browser_attempt", [run, [alice, bob], alice.page], ->
+        allocate_browser_attempt run, [alice, bob], alice.page, scope
+      subject_ := await invoke "resolve-subject", [subject_target], ->
+        allocation.driver.resolve subject_target, scope.deadline.budget()
+      mask := await invoke "resolve-mask", [mask_target], ->
+        allocation.driver.resolve mask_target, scope.deadline.budget()
+      snapshot_owner := (owner: any) ->
+        live := owner.live()
+        Object.freeze {
+          page_tree: owner.page_tree, frame: owner.frame, generation: owner.generation
+          live: -> live
+        }
+      operand := Object.freeze {
+        subject: snapshot_owner(subject_.owner), mask: snapshot_owner(mask.owner)
       }
-    operand := Object.freeze {
-      subject: snapshot_owner(subject_.owner), mask: snapshot_owner(mask.owner)
-    }
-    try
-      await allocation.driver.screenshot subject_, scope.deadline.budget(), { mask: [mask] }
-      allocation.settled "passed"
-      Object.freeze { pass: true, operand }
-    catch error
-      throw error unless (error as any)?.code is "browser-mask-owner-mismatch"
-      allocation.settled "failed"
-      Object.freeze { pass: false, operand }
-  await execution.run.close()
-  throw completion.outcome.reason if completion.outcome.status is "rejected"
-  completion.outcome.value as Readonly<{ pass: boolean, operand: unknown }>
+      try
+        await invoke "screenshot", [subject_, { mask: [mask] }], ->
+          allocation.driver.screenshot subject_, scope.deadline.budget(), { mask: [mask] }
+        allocation.settled "passed"
+        Object.freeze { pass: true, operand }
+      catch error
+        throw error unless (error as any)?.code is "browser-mask-owner-mismatch"
+        allocation.settled "failed"
+        Object.freeze { pass: false, operand }
+    await execution.run.close()
+    throw completion.outcome.reason if completion.outcome.status is "rejected"
+    completion.outcome.value as Readonly<{ pass: boolean, operand: unknown }>
+  , (calls, verdict) ->
+    subject_call := calls.find((call) -> call.method is "resolve-subject")
+    mask_call := calls.find((call) -> call.method is "resolve-mask")
+    screenshot_call := calls.find((call) -> call.method is "screenshot")
+    subject_owner := (subject_call?.result as any)?.owner
+    mask_owner := (mask_call?.result as any)?.owner
+    operand := verdict.operand as any
+    operand?.subject?.page_tree is subject_owner?.page_tree and
+      operand?.subject?.frame is subject_owner?.frame and
+      operand?.subject?.generation is subject_owner?.generation and
+      operand?.mask?.page_tree is mask_owner?.page_tree and
+      operand?.mask?.frame is mask_owner?.frame and
+      operand?.mask?.generation is mask_owner?.generation and
+      verdict.pass is not Object.hasOwn(screenshot_call ?? {}, "error")
 
-describe "browser driver semantic corpus through fake", ->
+describe "fake browser backend acquisition", ->
   it := subject -> return
   adapter: BrowserSemanticAdapter := {
     identity: Object.freeze { backend: "fake" }
-    acquire: async (family, input) ->
+    acquire: async (family, _input, driver) ->
       unless family is "mask-owner"
         throw Object.assign new Error(
           `fake semantic fixture is not implemented for ${family}`
         ), { code: "browser-semantic-fixture-missing" }
-      { verdict: await fake_mask_verdict(input) }
+      driver.acquire()
   }
-  register_browser_semantic_corpus ((name, body) -> it name, body), adapter
+  register_browser_semantic_corpus ((name, body) -> it name, body), adapter,
+    fake_mask_harness

@@ -319,9 +319,10 @@ assert_with := async (
     return await expect(locator).toBeVisible wait if want_visible
     return await expect(locator).toBeHidden wait
   if assertion.kind is "text"
-    { value } := pattern_of assertion.expected
+    { value, exact } := pattern_of assertion.expected
     check := positive ? expect(locator) : expect(locator).not
-    return await check.toHaveText value, wait
+    return await check.toHaveText value, wait if exact or value instanceof RegExp
+    return await check.toContainText value, wait
   if assertion.kind is "value"
     check := positive ? expect(locator) : expect(locator).not
     return await check.toHaveValue assertion.expected, wait

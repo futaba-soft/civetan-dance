@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
-  atomic_action, capture_action, event_observation, from_binding_window, handler_action, resource_ref,
+  atomic_action, capture_action, contains_pattern, event_observation, from_binding_window,
+  handler_action, resource_ref,
   runtime_mutation_action, state_observation, stream_observation, target, text_pattern,
   url_pattern, url_string_pattern, within, within_frame,
 } from "../dist/browser-ir.js"
@@ -2060,7 +2061,11 @@ describe "what the Playwright boundary hands over", ->
     calls: any[] := []
     matchers := (negated: boolean) -> ({
       toHaveText: async (value: unknown, options: any) ->
-        calls.push { negated, value, timeout: options?.timeout }
+        calls.push { matcher: "exact", negated, value, timeout: options?.timeout }
+        throw thrown if thrown
+        return
+      toContainText: async (value: unknown, options: any) ->
+        calls.push { matcher: "contains", negated, value, timeout: options?.timeout }
         throw thrown if thrown
         return
     })
@@ -2231,7 +2236,7 @@ describe "what the Playwright boundary hands over", ->
         ]
         outcomes.map((out) -> out.calls) should eq [[], [], []]
 
-  judged := async (limit_ms: number, thrown?: Error) ->
+  judged := async (limit_ms: number, thrown?: Error, expected = text_pattern("Saved")) ->
     recording := recorder thrown
     run := create_playwright_run_driver minimal_browser(), recording.expect, { trace: "off" }
     execution := create_case_execution limit_ms
@@ -2239,7 +2244,7 @@ describe "what the Playwright boundary hands over", ->
     completion := await execution.run_attempt { ordinal: 90, retry: 0 }, async (scope) ->
       allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
       result := await allocation.driver.assert(
-        { kind: "text", expected: text_pattern "Saved" }
+        { kind: "text", expected }
         { native: {} } as any, "positive", scope.deadline.budget()
       )
       allocation.settled "passed"
@@ -2259,6 +2264,12 @@ describe "what the Playwright boundary hands over", ->
     it := subject async -> await judged 1_000
     it "hands over what is left of the case", (out: any) ->
       (out.calls.0.timeout > 0 and out.calls.0.timeout <= 1_000) should be true
+
+  context "a containing text assertion", ->
+    it := subject async -> await judged 1_000, undefined, contains_pattern("Saved")
+    it "uses Playwright containment rather than exact text equality", (out: any) ->
+      out.calls.0.matcher should eq "contains"
+      out.calls.0.value should eq "Saved"
 
   context "when the assertion fails", ->
     message := 'expect(locator).toHaveText(expected) failed\n\n'
