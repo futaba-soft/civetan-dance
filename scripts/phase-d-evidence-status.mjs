@@ -282,3 +282,72 @@ export const assess_phase_d_revision_evidence = ({
     unverified_scope: UNVERIFIED_SCOPE,
   })
 }
+
+// A bundle describing `revision` exactly as this verifier expects to find it, built from the
+// repository and nothing else. The Section 3 counterexamples start from one of these, so they need
+// no file outside the clone: `.build/` holds build products and a reader who clones does not have
+// it. Reading a bundle from there made the suite pass on the machine that had run the challenge
+// and fail everywhere else.
+//
+// What a bundle from here settles: that the repository was read correctly, so a bundle that
+// deviates from it is refused and the reason is named. What it does not settle: that any command
+// ran. Deriving a command digest from the runner's bytes is arithmetic on a file, not a witness to
+// an execution. That an actual challenge run produces an acceptable bundle is measured by
+// `test:phase-d-s2-challenge` and `test:phase-d-s3-challenge`, and is not claimed here.
+export const phase_d_reference_evidence = ({ section, revision, expected_manifest,
+  expected_subject_paths, repository_root = DEFAULT_REPOSITORY_ROOT }) => {
+  const resolved = git_text(repository_root,
+    ["rev-parse", "--verify", "--end-of-options", `${revision}^{commit}`])
+  const tree_oid = resolved &&
+    git_text(repository_root, ["rev-parse", "--verify", `${resolved}^{tree}`])
+  const runner = resolved && git_blob(repository_root, resolved, RUNNER_PATH)
+  if (!resolved || !tree_oid || !runner) return null
+
+  const blobs = new Map()
+  const subjects = []
+  for (const path of [...expected_subject_paths].sort()) {
+    const blob = git_blob(repository_root, resolved, path)
+    if (!blob) return null
+    blobs.set(path, blob.bytes)
+    subjects.push({ path, mode: blob.mode, blob_oid: blob.oid,
+      byte_length: blob.bytes.length, sha256: sha256(blob.bytes) })
+  }
+  const receipt = () => ({ revision: resolved, tree_oid, subjects,
+    subject_manifest_digest: phase_d_subject_manifest_digest(subjects) })
+
+  const baseline = source_digest(expected_subject_paths, blobs)
+  const command_digests = []
+  const results = expected_manifest.map((plan) => {
+    const command = canonical_command(runner.bytes, section, plan)
+    const mutant = mutated_source_digest(expected_subject_paths, blobs, plan.mutation_recipe)
+    command_digests.push(command.digest)
+    const argv = [process.execPath, `${repository_root}/${command.argv[0]}`,
+      ...command.argv.slice(1)]
+    const stages = PHASE_D_REQUIRED_STAGES.map((stage) => ({ stage }))
+    for (const index of COMMAND_STAGE_INDEXES) stages[index].command_digest = command.digest
+    for (const index of ARGV_STAGE_INDEXES) stages[index].argv = argv
+    stages[0].source_digest = baseline
+    stages[2].input_digest = mutant
+    stages[3].source_digest = mutant
+    stages[5].source_digest = baseline
+    return { id: plan.id, layer: plan.layer, status: "pass", stages }
+  })
+
+  const plan_ids = results.map(result_key).sort()
+  const evidence = {
+    protocol_version: 2,
+    schema: "phase-d-acceptance-v2",
+    section,
+    evidence_mode: "revision",
+    before: receipt(),
+    after: receipt(),
+    manifest_digest: phase_d_manifest_digest(expected_manifest),
+    required_plan_ids: plan_ids,
+    executed_plan_ids: plan_ids,
+    command_digests: [...new Set(command_digests)],
+    result_digest: phase_d_result_digest(results),
+    results,
+  }
+  evidence.bundle_digest = phase_d_bundle_digest(evidence)
+  return evidence
+}

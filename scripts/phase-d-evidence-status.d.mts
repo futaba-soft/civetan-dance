@@ -24,3 +24,11 @@ export function assess_phase_d_revision_evidence(options: Readonly<{
   expected_subject_paths: readonly string[]
   repository_root?: string
 }>): PhaseDEvidenceStatus
+
+export function phase_d_reference_evidence(options: Readonly<{
+  section: string
+  revision: string
+  expected_manifest: readonly unknown[]
+  expected_subject_paths: readonly string[]
+  repository_root?: string
+}>): Record<string, unknown> | null

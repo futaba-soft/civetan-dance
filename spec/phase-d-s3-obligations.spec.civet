@@ -1,9 +1,12 @@
 import { describe, subject, should, eq } from "#civetan"
 import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { execFileSync } from "node:child_process"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { assess_phase_d_revision_evidence } from "../scripts/phase-d-evidence-status.mjs"
+import {
+  assess_phase_d_revision_evidence, phase_d_reference_evidence,
+} from "../scripts/phase-d-evidence-status.mjs"
 import {
   PHASE_D_S3_MUTATIONS, PHASE_D_S3_OBLIGATIONS, PHASE_D_S3_REQUIRED_PLAN_IDS,
   PHASE_D_S3_STATUS_RECORD, PHASE_D_S3_STOPPING_BOUNDARY, PHASE_D_S3_SUBJECT_PATHS,
@@ -42,12 +45,25 @@ describe "Phase D Section 3 obligation ledger", ->
     PHASE_D_S3_STATUS_RECORD.status_ceiling should eq "author-verified"
     ["provisional", "author-verified"].includes(PHASE_D_S3_STATUS_RECORD.status) should eq true
 
+  # The counterexamples start from a bundle derived from this repository at HEAD, not from
+  # `.build/`, which is a build product a reader who clones does not have. Reading one from there
+  # made this pass on the machine that had run the challenge and fail on every other.
+  #
+  # The control below shows that a bundle correctly describing the repository is accepted and one
+  # deviating from it is refused by name. It does not show that running the challenge produces an
+  # acceptable bundle: deriving a command digest from the runner's bytes is arithmetic on a file,
+  # not a witness to an execution. `test:phase-d-s3-challenge` is what measures that.
   it "fails closed for incomplete and tampered revision evidence", ->
     work := mkdtempSync join(tmpdir(), "phase-d-status-spec-")
     try
-      actual: any := JSON.parse readFileSync(
-        join(process.cwd(), ".build/phase-d-s3-challenge-v2.json"), "utf8")
-      target := actual.before.revision
+      target := execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim()
+      actual: any := phase_d_reference_evidence {
+        section: "phase-d-s3"
+        revision: target
+        expected_manifest: PHASE_D_S3_MUTATIONS
+        expected_subject_paths: PHASE_D_S3_SUBJECT_PATHS
+        repository_root: process.cwd()
+      }
       expected_plan_ids := PHASE_D_S3_REQUIRED_PLAN_IDS.map((id) -> `${id}@challenge`).sort()
       assess := (name: string, evidence: any, target_revision: string = target) ->
         if evidence? then writeFileSync join(work, name), JSON.stringify(evidence)
