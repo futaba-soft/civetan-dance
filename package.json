@@ -91,7 +91,7 @@
     "pretest:watch": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
     "test": "node bin/civetan.mjs spec",
     "pretest:browser": "node --disable-warning=ExperimentalWarning scripts/build.mjs runtime",
-    "test:browser": "node bin/civetan.mjs spec-browser studies/browser-canonical/application.spec.civet -j 1",
+    "test:browser": "node bin/civetan.mjs spec-browser -j 1",
     "test:failed": "node bin/civetan.mjs spec -f",
     "test:packed": "node --disable-warning=ExperimentalWarning scripts/packed.mjs",
     "test:phase-d-s2-challenge": "node --disable-warning=ExperimentalWarning scripts/phase-d-acceptance.mjs --section phase-d-s2 --challenge",
@@ -99,7 +99,7 @@
     "test:phase-d-targets": "node --disable-warning=ExperimentalWarning scripts/phase-d-acceptance.mjs --section phase-d-s2 --check-target --target HEAD && node --disable-warning=ExperimentalWarning scripts/phase-d-acceptance.mjs --section phase-d-s3 --check-target --target HEAD",
     "test:watch": "node bin/civetan.mjs spec -w",
     "typecheck:browser-docs": "node --disable-warning=ExperimentalWarning scripts/browser-doc-fences.mjs",
-    "typecheck": "node --disable-warning=ExperimentalWarning scripts/build.mjs && npm run typecheck:browser-docs && tsc --noEmit && tsc -p type-tests/tsconfig.browser-exact-optional.json && civet --typecheck --max-errors 0 -c src/*.civet spec/*.spec.civet spec/examples/*.spec.civet spec/.fixtures/using/*.spec.civet -o /dev/null"
+    "typecheck": "node --disable-warning=ExperimentalWarning scripts/build.mjs && npm run typecheck:browser-docs && tsc --noEmit && tsc -p type-tests/tsconfig.browser-exact-optional.json && civet --typecheck --max-errors 0 -c src/*.civet spec/*.spec.civet spec/examples/*.spec.civet spec/.fixtures/using/*.spec.civet spec-browser/application-vocabulary.spec.civet -o /dev/null"
   },
   "files": [
     "bin",

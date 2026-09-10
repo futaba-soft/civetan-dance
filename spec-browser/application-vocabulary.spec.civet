@@ -1,0 +1,140 @@
+# S10 integrated-study test list:
+# [x] an ordinary form can be filled and its client-side validation error observed
+# [x] form submission can be coupled to a response capture and request/response observations
+# [x] a newly opened tab can be captured and inspected through its canonical page ref
+# [x] a row collection can be filtered and an action scoped to the selected row
+# [x] this file uses no raw_playwright_action or raw_playwright_expectation
+#
+# Raw boundary inventory (the conclusion of the S10 study):
+# raw_playwright_action: 0 calls. raw_playwright_expectation: 0 calls.
+import { after_all, before_all, describe, context, subject, should } from "civetan-dance"
+import { createServer } from "node:http"
+import {
+  all_of, browse, button, by_role, capture_popup, capture_response, click, fill, filtered,
+  first, have_count, have_json, have_status, have_title, have_url, link, page_ref,
+  receive_response, response_ref, send_request, show, text, textbox, visit, within,
+} from "civetan-dance/browser"
+import { register_browser_driver, create_playwright_driver } from "civetan-dance/browser"
+
+server := createServer (request, response) ->
+  if request.url is "/"
+    response.writeHead 200, "content-type": "text/html"
+    response.end """
+      <!doctype html>
+      <title>People</title>
+      <form id="invite" novalidate>
+        <label>Email <input name="email" type="email"></label>
+        <button>Invite</button>
+      </form>
+      <p id="validation" role="alert" hidden></p>
+      <p id="saved" role="status" hidden></p>
+      <a href="/help" target="_blank">Help</a>
+      <table><tbody id="people">
+        <tr><td>Alice</td><td>Admin</td><td><button>Delete</button></td></tr>
+        <tr><td>Bob</td><td>Editor</td><td><button>Delete</button></td></tr>
+        <tr><td>Caroline</td><td>Viewer</td></tr>
+      </tbody></table>
+      <script>
+        invite.addEventListener('submit', async event => {
+          event.preventDefault();
+          const email = new FormData(invite).get('email');
+          if (!String(email).includes('@')) {
+            validation.textContent = 'Enter a valid email';
+            validation.hidden = false;
+            return;
+          }
+          validation.hidden = true;
+          const reply = await fetch('/api/invitations', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ email }),
+          });
+          const body = await reply.json();
+          saved.textContent = `Invited ${body.email}`;
+          saved.hidden = false;
+        });
+        people.addEventListener('click', event => {
+          if (event.target.textContent === 'Delete') event.target.closest('tr').remove();
+        });
+      </script>
+    """
+    return
+  if request.url is "/help"
+    response.writeHead 200, "content-type": "text/html"
+    response.end "<!doctype html><title>Help center</title><h1>Inviting people</h1>"
+    return
+  if request.url is "/api/invitations" and request.method is "POST"
+    body .= ""
+    request.on "data", (chunk) -> body += chunk
+    request.on "end", ->
+      email := JSON.parse(body).email
+      response.writeHead 201, "content-type": "application/json"
+      response.end JSON.stringify { created: true, email }
+    return
+  response.writeHead 404, "content-type": "text/plain"
+  response.end "not found"
+  return
+
+await new Promise<void> (resolve) => server.listen 0, "127.0.0.1", resolve
+ORIGIN := `http://127.0.0.1:${(server.address() as { port: number }).port}`
+registration: { cancel: () => void } | undefined .= undefined
+before_all ->
+  registration = register_browser_driver create_playwright_driver(), {
+    browser: "chromium", headless: true, base_url: ORIGIN
+  }
+after_all ->
+  registration!.cancel()
+  await new Promise<void> (resolve, reject) ->
+    server.close (error) -> error ? reject(error) : resolve()
+
+describe "an ordinary people-management UI", ->
+  context "an invalid invitation", ->
+    it := subject -> browse().does
+      visit "/"
+      fill "not-an-email", in: textbox "Email"
+      click button "Invite"
+
+    it should show text exactly: "Enter a valid email"
+
+  context "a valid invitation", ->
+    invitation := response_ref "invitation response"
+    it := subject -> browse().does
+      visit "/"
+      fill "ada@example.test", in: textbox "Email"
+      capture_response invitation,
+        from: click(button "Invite")
+        method: "POST"
+        status: 201
+        url: "/api/invitations"
+
+    it should all_of
+      send_request method: "POST", url: "/api/invitations"
+      receive_response status: 201, url: "/api/invitations"
+      have_status 201, in: invitation
+      have_json { created: true, email: "ada@example.test" }, in: invitation
+      show text exactly: "Invited ada@example.test"
+
+  context "a help link that opens a new tab", ->
+    help_page := page_ref "help tab"
+    it := subject -> browse().does
+      visit "/"
+      capture_popup help_page, from: click(link "Help"), url: "/help"
+
+    it should all_of
+      have_url "/help", in: help_page
+      have_title "Help center", in: help_page
+      show within help_page, text(exactly: "Inviting people")
+
+  context "filtering a list before acting on one row", ->
+    rows := by_role "row", many: true
+    deletable_rows := filtered rows, having: button "Delete"
+    # `filtered` honestly keeps collection cardinality. Even this logically unique selection
+    # needs `first` before an action can require a strict-one target.
+    bob := first filtered(rows, having: text(exactly: "Bob"))
+    it := subject -> browse().does
+      visit "/"
+      click within bob, button "Delete"
+
+    it should all_of
+      have_count 1, in: deletable_rows
+      have_count 2, in: rows
