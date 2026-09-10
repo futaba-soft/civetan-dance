@@ -17,7 +17,8 @@ import {
 import { installed_package_boundary } from "./installed-package-boundary.mjs"
 import { packed_diagnostic_matches } from "./packed-diagnostic.mjs"
 import {
-  phase_d_s2_execution_plans, validate_phase_d_s2_execution_plan, validate_phase_d_s2_registry,
+  PHASE_D_S2_SUBJECT_PATHS, phase_d_s2_execution_plans, validate_phase_d_s2_execution_plan,
+  validate_phase_d_s2_registry,
 } from "./phase-d-s2-obligations.mjs"
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -748,12 +749,7 @@ export const phase_d_s2_adapter = Object.freeze({
   },
   semantic_witness: (plan, root) => verify_semantic_witness(plan, root),
   run_layer: s2_run_layer,
-  subject_paths: Object.freeze([
-    "scripts/phase-d-acceptance.mjs", "scripts/phase-d-acceptance-schema-v2.json",
-    "scripts/phase-d-s2-acceptance.mjs", "scripts/phase-d-s2-obligations.mjs", "scripts/build.mjs",
-    "scripts/packed-diagnostic.mjs", "scripts/installed-package-boundary.mjs",
-    "scripts/browser-packed-policy.mjs", "package.json", "package-lock.json", "README.md",
-  ]),
+  subject_paths: PHASE_D_S2_SUBJECT_PATHS,
 })
 
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {

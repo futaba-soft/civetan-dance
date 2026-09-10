@@ -8,16 +8,17 @@ import {
 import { dirname, join, relative } from "node:path"
 import { tmpdir } from "node:os"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import {
+  PHASE_D_REQUIRED_STAGES, phase_d_bundle_digest, phase_d_manifest_digest, phase_d_result_digest,
+  phase_d_subject_manifest_digest,
+} from "./phase-d-evidence-digests.mjs"
 
 const RUNNER_FILE = fileURLToPath(import.meta.url)
 const VERIFIER_ROOT = dirname(dirname(RUNNER_FILE))
 const ROOT = process.env.PHASE_D_ACCEPT_EXECUTION_ROOT
   ? realpathSync(process.env.PHASE_D_ACCEPT_EXECUTION_ROOT) : VERIFIER_ROOT
 export const ACCEPTANCE_PROTOCOL_VERSION = 2
-export const REQUIRED_SIX_STAGES = Object.freeze([
-  "baseline-pass", "mutation-applied-once", "semantic-witness-satisfied",
-  "mutant-command-run", "target-failure-observed", "restored-control-pass",
-])
+export const REQUIRED_SIX_STAGES = PHASE_D_REQUIRED_STAGES
 export const ACCEPTANCE_SCHEMA = Object.freeze(JSON.parse(
   readFileSync(join(ROOT, "scripts/phase-d-acceptance-schema-v2.json"), "utf8")))
 const EVENT_KEYS = Object.freeze(Object.keys(ACCEPTANCE_SCHEMA.properties).sort())
@@ -301,7 +302,7 @@ const revision_receipt = (root, target, paths) => {
   if (head !== revision) reject("REVISION_MISMATCH", `prepared HEAD ${head} differs from target ${revision}`)
   const tree_oid = git_text(root, ["rev-parse", `${revision}^{tree}`])
   const subjects = git_subject_manifest(root, revision, paths)
-  return { revision, tree_oid, subjects, subject_manifest_digest: sha256(JSON.stringify(subjects)) }
+  return { revision, tree_oid, subjects, subject_manifest_digest: phase_d_subject_manifest_digest(subjects) }
 }
 
 const run_challenge_prepared = async ({ adapter, root, mode, target, output }) => {
@@ -311,7 +312,7 @@ const run_challenge_prepared = async ({ adapter, root, mode, target, output }) =
     : { base_revision: process.env.PHASE_D_ACCEPT_BASE_REVISION || "unavailable", dirty: true,
       snapshot_digest: subject_digest(root, adapter.subject_paths) }
   const required = adapter.required_plan_ids.map((id) => id.includes("@") ? id : `${id}@challenge`).sort()
-  const manifest_digest = sha256(JSON.stringify(adapter.plans))
+  const manifest_digest = phase_d_manifest_digest(adapter.plans)
   const results = []
   for (const plan of adapter.plans) {
     const at = performance.now()
@@ -333,7 +334,7 @@ const run_challenge_prepared = async ({ adapter, root, mode, target, output }) =
     reject("SNAPSHOT_DRIFT", "snapshot subjects changed during execution", { before, after })
   const command_digests = [...new Set(results.flatMap(({ stages }) => stages
     .map(({ command_digest }) => command_digest).filter(Boolean)))].sort()
-  const result_digest = sha256(JSON.stringify(results))
+  const result_digest = phase_d_result_digest(results)
   const evidence = { protocol_version: ACCEPTANCE_PROTOCOL_VERSION, schema: "phase-d-acceptance-v2",
     section: adapter.section, challenge_run_id, status: mode === "revision" ? "author-verified" : "provisional",
     evidence_mode: mode, generated_at: new Date().toISOString(), trust_base: ["common runner", "Git", "Node.js",
@@ -341,7 +342,7 @@ const run_challenge_prepared = async ({ adapter, root, mode, target, output }) =
     environment: { node: process.version, platform: process.platform, arch: process.arch },
     required_plan_ids: required, executed_plan_ids: results.map(plan_key).sort(), command_digests, result_digest,
     results, elapsed_ms: Math.round(performance.now() - started) }
-  evidence.bundle_digest = sha256(JSON.stringify(evidence))
+  evidence.bundle_digest = phase_d_bundle_digest(evidence)
   mkdirSync(dirname(output), { recursive: true }); writeFileSync(output, `${JSON.stringify(evidence, null, 2)}\n`)
   console.log(`phase-d-acceptance section=${adapter.section} protocol=2 plans=${results.length} failed=0 mode=${mode} elapsed_ms=${evidence.elapsed_ms} evidence=${output}`)
   return evidence

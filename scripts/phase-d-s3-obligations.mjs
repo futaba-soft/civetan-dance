@@ -10,7 +10,6 @@ const freeze = (value) => {
 }
 
 export const PHASE_D_ACCEPTANCE_PROTOCOL_VERSION = 2
-export const PHASE_D_S3_TARGET_REVISION = "dbc17061ec6fbf37fe743800e4936259f0a1ee44"
 
 const plan = (id, forbidden, mutation_recipe, witness_kind, failure_code, aliases = []) => freeze({
   id, layer: "challenge", forbidden, aliases,
@@ -85,31 +84,53 @@ export const PHASE_D_S3_MUTATIONS = freeze([
 
 export const PHASE_D_S3_REQUIRED_PLAN_IDS = freeze(PHASE_D_S3_MUTATIONS.map(({ id }) => id).sort())
 
-const phase_d_s3_evidence_status = assess_phase_d_revision_evidence({
-  evidence_path: fileURLToPath(new URL("../.build/phase-d-s3-challenge-v2.json", import.meta.url)),
-  section: "phase-d-s3",
-  target_revision: PHASE_D_S3_TARGET_REVISION,
-  expected_plan_count: PHASE_D_S3_REQUIRED_PLAN_IDS.length,
-})
+export const PHASE_D_S3_SUBJECT_PATHS = freeze([
+  "docs/browser-testing.md", "spec-browser/s9b.spec.civet",
+  "spec-browser/examples/capture-download-public.spec.civet",
+  "spec-browser/examples/dismiss-dialog-public.spec.civet",
+  "spec-browser/examples/uncheck-public.spec.civet", "scripts/browser-doc-fences.mjs",
+  "scripts/phase-d-acceptance.mjs", "scripts/phase-d-acceptance-schema-v2.json",
+  "scripts/phase-d-s3-acceptance.mjs", "scripts/phase-d-s3-obligations.mjs",
+  "bin/civetan.mjs", "package.json", "package-lock.json", "civetconfig.json",
+])
+
+const command_option = (name) => {
+  const index = process.argv.indexOf(name)
+  return index < 0 ? undefined : process.argv[index + 1]
+}
+export const phase_d_s3_evidence_status = (target_revision, options = {}) =>
+  assess_phase_d_revision_evidence({
+    evidence_path: options.evidence_path || fileURLToPath(
+      new URL("../.build/phase-d-s3-challenge-v2.json", import.meta.url)),
+    section: "phase-d-s3", target_revision,
+    expected_plan_ids: PHASE_D_S3_REQUIRED_PLAN_IDS.map((id) => `${id}@challenge`),
+    expected_manifest: PHASE_D_S3_MUTATIONS,
+    expected_subject_paths: PHASE_D_S3_SUBJECT_PATHS,
+    repository_root: options.repository_root,
+  })
+const phase_d_s3_status = phase_d_s3_evidence_status(
+  command_option("--target") || process.env.PHASE_D_STATUS_TARGET || "HEAD")
 
 export const PHASE_D_S3_UNVERIFIED_SCOPE = freeze([
+  "execution-occurrence: whether the declared commands actually ran is not measured by this local verifier; exact-SHA CI with retained artifacts is required",
+  "runtime-observation-authenticity: run IDs, timestamps, elapsed time, cwd, exit/pid observations, and per-stage result digests remain self-reported",
   "unmarked prose and blocks", "natural-language semantic equivalence", "catalog completeness",
   "common runner infallibility", "Firefox and WebKit", "environment bit-for-bit reproducibility",
 ])
 
 export const PHASE_D_S3_OBLIGATIONS = freeze([
   { id: "S3-G12-DOC-ARTIFACT", claim: "the real docs marker set and byte ranges are closed",
-    layers: ["normal", "challenge"], status: phase_d_s3_evidence_status.status },
+    layers: ["normal", "challenge"], status: phase_d_s3_status.status },
   { id: "S3-G12-PROJECTION-P", claim: "listed executable scenarios agree on projection P",
-    layers: ["normal", "challenge"], status: phase_d_s3_evidence_status.status },
+    layers: ["normal", "challenge"], status: phase_d_s3_status.status },
   { id: "S3-G12-PUBLIC-COMPILE", claim: "all three exact byte ranges compile through public entries",
-    layers: ["wiring", "challenge"], status: phase_d_s3_evidence_status.status },
+    layers: ["wiring", "challenge"], status: phase_d_s3_status.status },
   { id: "S3-G12-STRUCTURED-LIVE", claim: "all three exact byte ranges return the listed structured events",
-    layers: ["challenge"], status: phase_d_s3_evidence_status.status },
+    layers: ["challenge"], status: phase_d_s3_status.status },
 ])
 
 export const PHASE_D_S3_STATUS_RECORD = freeze({
-  ...phase_d_s3_evidence_status,
+  ...phase_d_s3_status,
   verified_observations: [
     "three real docs byte ranges were independently extracted",
     "all projection fields then present rejected one-sided differences and omissions",

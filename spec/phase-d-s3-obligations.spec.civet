@@ -1,13 +1,22 @@
 import { describe, subject, should, eq } from "#civetan"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { assess_phase_d_revision_evidence } from "../scripts/phase-d-evidence-status.mjs"
 import {
   PHASE_D_S3_MUTATIONS, PHASE_D_S3_OBLIGATIONS, PHASE_D_S3_REQUIRED_PLAN_IDS,
-  PHASE_D_S3_STATUS_RECORD, PHASE_D_S3_STOPPING_BOUNDARY, PHASE_D_S3_TARGET_REVISION,
-  validate_phase_d_s3_ledger,
+  PHASE_D_S3_STATUS_RECORD, PHASE_D_S3_STOPPING_BOUNDARY, PHASE_D_S3_SUBJECT_PATHS,
+  phase_d_s3_evidence_status, validate_phase_d_s3_ledger,
 } from "../scripts/phase-d-s3-obligations.mjs"
+
+sha256 := (value: string) -> createHash("sha256").update(value).digest("hex")
+clone := (value: any) -> JSON.parse JSON.stringify value
+seal := (evidence: any) ->
+  unsigned := { ...evidence }
+  delete unsigned.bundle_digest
+  evidence.bundle_digest = sha256 JSON.stringify unsigned
+  evidence
 
 describe "Phase D Section 3 obligation ledger", ->
   it := subject -> {
@@ -33,52 +42,166 @@ describe "Phase D Section 3 obligation ledger", ->
     PHASE_D_S3_STATUS_RECORD.status_ceiling should eq "author-verified"
     ["provisional", "author-verified"].includes(PHASE_D_S3_STATUS_RECORD.status) should eq true
 
-  it "keeps missing failed snapshot and wrong-revision evidence provisional", ->
+  it "fails closed for incomplete and tampered revision evidence", ->
     work := mkdtempSync join(tmpdir(), "phase-d-status-spec-")
     try
-      assess := (name: string) -> assess_phase_d_revision_evidence {
-        evidence_path: join(work, name)
-        section: "phase-d-s3"
-        target_revision: PHASE_D_S3_TARGET_REVISION
-        expected_plan_count: 8
-      }
-      missing := assess "missing.json"
-      base: any := {
+      actual: any := JSON.parse readFileSync(
+        join(process.cwd(), ".build/phase-d-s3-challenge-v2.json"), "utf8")
+      target := actual.before.revision
+      expected_plan_ids := PHASE_D_S3_REQUIRED_PLAN_IDS.map((id) -> `${id}@challenge`).sort()
+      assess := (name: string, evidence: any, target_revision: string = target) ->
+        if evidence? then writeFileSync join(work, name), JSON.stringify(evidence)
+        assess_phase_d_revision_evidence {
+          evidence_path: join(work, name)
+          section: "phase-d-s3"
+          target_revision
+          expected_plan_ids
+          expected_manifest: PHASE_D_S3_MUTATIONS
+          expected_subject_paths: PHASE_D_S3_SUBJECT_PATHS
+          repository_root: process.cwd()
+        }
+
+      minimal: any := {
         protocol_version: 2
         schema: "phase-d-acceptance-v2"
         section: "phase-d-s3"
         evidence_mode: "revision"
-        before: { revision: PHASE_D_S3_TARGET_REVISION }
-        after: { revision: PHASE_D_S3_TARGET_REVISION }
+        before: { revision: target }
+        after: { revision: target }
         results: Array.from({ length: 8 }, (_, index) -> {
           id: `S3-${index}`
           layer: "challenge"
           status: "pass"
         })
       }
-      writeFileSync join(work, "passing.json"), JSON.stringify(base)
-      passing := assess "passing.json"
+
+      subject_sha := clone actual
+      subject_sha.before.subjects.0.sha256 = "0".repeat 64
+      subject_sha.before.subject_manifest_digest = sha256 JSON.stringify subject_sha.before.subjects
+      seal subject_sha
+
+      tree := clone actual
+      tree.before.tree_oid = tree.after.tree_oid = "0".repeat 40
+      seal tree
+
+      plan_missing := clone actual
+      plan_missing.required_plan_ids = plan_missing.required_plan_ids.slice 1
+      seal plan_missing
+
+      plan_extra := clone actual
+      plan_extra.required_plan_ids.push "S3-EXTRA@challenge"
+      seal plan_extra
+
+      plan_duplicate := clone actual
+      plan_duplicate.required_plan_ids.0 = plan_duplicate.required_plan_ids.1
+      seal plan_duplicate
+
+      stage := clone actual
+      stage.results.0.stages.splice 2, 1
+      stage.result_digest = sha256 JSON.stringify stage.results
+      seal stage
+
+      subject_manifest := clone actual
+      subject_manifest.before.subject_manifest_digest = "0".repeat 64
+      seal subject_manifest
+
+      executed := clone actual
+      executed.executed_plan_ids = executed.executed_plan_ids.slice 1
+      seal executed
+
+      manifest := clone actual
+      manifest.manifest_digest = "0".repeat 64
+      seal manifest
+
+      result_digest := clone actual
+      result_digest.result_digest = "0".repeat 64
+      seal result_digest
+
+      failed := clone actual
+      failed.results.0.status = "fail"
+      failed.result_digest = sha256 JSON.stringify failed.results
+      seal failed
+
+      fabricated_run := clone actual
+      fabricated_run.challenge_run_id = "fabricated-run-000"
+      fabricated_run.generated_at = "2020-01-01T00:00:00.000Z"
+      fabricated_run.elapsed_ms = 1
+      fabricated_run.results.forEach (result: any) ->
+        result.stages.forEach (stage: any) ->
+          stage.run_id = "fabricated:stage"
+          stage.cwd = "/nowhere"
+          stage.argv = ["/bin/false", "--never-ran"]
+          stage.source_digest = "e".repeat 64
+          stage.command_digest = "f".repeat 64
+          if Object.hasOwn(stage, "result_digest") then stage.result_digest = "0".repeat 64
+      fabricated_run.command_digests = fabricated_run.command_digests.map((_: any) -> "f".repeat 64)
+      fabricated_run.result_digest = sha256 JSON.stringify fabricated_run.results
+      seal fabricated_run
+
+      fabricated_argv := clone actual
+      fabricated_argv.results.forEach (result: any) ->
+        result.stages.0.argv = ["/bin/false", "--never-ran"]
+        result.stages.3.argv = ["/bin/false", "--never-ran"]
+      fabricated_argv.result_digest = sha256 JSON.stringify fabricated_argv.results
+      seal fabricated_argv
+
+      fabricated_source := clone actual
+      fabricated_source.results.forEach (result: any) ->
+        result.stages.0.source_digest = "e".repeat 64
+        result.stages.2.input_digest = "e".repeat 64
+        result.stages.3.source_digest = "e".repeat 64
+        result.stages.5.source_digest = "e".repeat 64
+      fabricated_source.result_digest = sha256 JSON.stringify fabricated_source.results
+      seal fabricated_source
+
+      bundle_digest := clone actual
+      bundle_digest.bundle_digest = "0".repeat 64
+
       cases: any[] := [
-        { name: "failed.json", evidence: { ...base, results: base.results.map(
-          (result: any, index: number) -> index is 0 ? { ...result, status: "fail" } : result
-        ) } }
-        { name: "snapshot.json", evidence: { ...base, evidence_mode: "snapshot" } }
-        { name: "wrong-revision.json", evidence: {
-          ...base
-          before: { revision: "0000000000000000000000000000000000000000" }
-          after: { revision: "0000000000000000000000000000000000000000" }
-        } }
+        { name: "minimal.json", evidence: minimal, reason: "subject-evidence-invalid" }
+        { name: "subject-sha.json", evidence: subject_sha, reason: "before-subject-mismatch" }
+        { name: "tree.json", evidence: tree, reason: "tree-oid-mismatch" }
+        { name: "plan-missing.json", evidence: plan_missing, reason: "required-plan-ids-mismatch" }
+        { name: "plan-extra.json", evidence: plan_extra, reason: "required-plan-ids-mismatch" }
+        { name: "plan-duplicate.json", evidence: plan_duplicate, reason: "required-plan-ids-mismatch" }
+        { name: "stage.json", evidence: stage, reason: "stage-sequence-mismatch" }
+        { name: "subject-manifest.json", evidence: subject_manifest, reason: "subject-manifest-digest-mismatch" }
+        { name: "executed.json", evidence: executed, reason: "executed-plan-ids-mismatch" }
+        { name: "manifest.json", evidence: manifest, reason: "manifest-digest-mismatch" }
+        { name: "result-digest.json", evidence: result_digest, reason: "result-digest-mismatch" }
+        { name: "failed.json", evidence: failed, reason: "failed-results" }
+        { name: "fabricated-run.json", evidence: fabricated_run, reason: "command-digest-mismatch" }
+        { name: "fabricated-argv.json", evidence: fabricated_argv, reason: "command-argv-mismatch" }
+        { name: "fabricated-source.json", evidence: fabricated_source, reason: "source-digest-mismatch" }
+        { name: "bundle-digest.json", evidence: bundle_digest, reason: "bundle-digest-mismatch" }
       ]
-      statuses := [missing, ...cases.map(({ name, evidence }) ->
-        writeFileSync join(work, name), JSON.stringify(evidence)
-        assess name
-      )]
+      statuses := cases.map(({ name, evidence }) -> assess name, evidence)
       statuses.every(({ status }) -> status is "provisional") should eq true
-      statuses.map(({ reasons }) -> reasons.0) should eq [
-        "evidence-missing", "failed-results", "evidence-mode-not-revision", "revision-mismatch"
-      ]
-      passing.status should eq "author-verified"
-      passing.status_ceiling should eq "author-verified"
-      passing.failed should eq 0
+      cases.forEach ({ reason }, index) -> statuses[index].reasons.includes(reason) should eq true
+
+      missing := assess "missing.json", undefined
+      missing.status should eq "provisional"
+      missing.reasons.includes("evidence-missing") should eq true
+      missing.resolved_revision should eq target
+      missing.resolved_tree_oid should eq actual.before.tree_oid
+
+      nonexistent := assess "nonexistent-revision.json", actual, "f".repeat(40)
+      nonexistent.status should eq "provisional"
+      nonexistent.reasons.includes("target-revision-not-found") should eq true
+
+      control_path := join work, "control.json"
+      writeFileSync control_path, JSON.stringify(actual)
+      control := phase_d_s3_evidence_status target, {
+        evidence_path: control_path
+        repository_root: process.cwd()
+      }
+      control.status should eq "author-verified"
+      control.status_ceiling should eq "author-verified"
+      control.resolved_revision should eq target
+      control.resolved_tree_oid should eq actual.before.tree_oid
+      control.failed should eq 0
+      control.verified_scope.some((scope) -> scope.includes "target-revision runner bytes") should eq true
+      control.unverified_scope.some((scope) -> scope.includes(
+        "whether the declared commands actually ran is not measured")) should eq true
     finally
       rmSync work, { recursive: true, force: true }

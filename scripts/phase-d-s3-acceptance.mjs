@@ -6,7 +6,8 @@ import {
   audit_browser_documentation, execute_browser_doc_fences, typecheck_browser_doc_fences,
 } from "./browser-doc-fences.mjs"
 import {
-  PHASE_D_S3_MUTATIONS, PHASE_D_S3_REQUIRED_PLAN_IDS, validate_phase_d_s3_ledger,
+  PHASE_D_S3_MUTATIONS, PHASE_D_S3_REQUIRED_PLAN_IDS, PHASE_D_S3_SUBJECT_PATHS,
+  validate_phase_d_s3_ledger,
 } from "./phase-d-s3-obligations.mjs"
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -69,15 +70,7 @@ const run_layer = (layer, root = ROOT) => {
 export const phase_d_s3_adapter = Object.freeze({
   section: "phase-d-s3", plans: PHASE_D_S3_DISPATCH, required_plan_ids: PHASE_D_S3_REQUIRED_PLAN_IDS,
   validate: validate_phase_d_s3_ledger, execute_protected, semantic_witness, run_layer,
-  subject_paths: Object.freeze([
-    "docs/browser-testing.md", "spec-browser/s9b.spec.civet",
-    "spec-browser/examples/capture-download-public.spec.civet",
-    "spec-browser/examples/dismiss-dialog-public.spec.civet",
-    "spec-browser/examples/uncheck-public.spec.civet", "scripts/browser-doc-fences.mjs",
-    "scripts/phase-d-acceptance.mjs", "scripts/phase-d-acceptance-schema-v2.json",
-    "scripts/phase-d-s3-acceptance.mjs", "scripts/phase-d-s3-obligations.mjs",
-    "bin/civetan.mjs", "package.json", "package-lock.json", "civetconfig.json",
-  ]),
+  subject_paths: PHASE_D_S3_SUBJECT_PATHS,
 })
 
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {

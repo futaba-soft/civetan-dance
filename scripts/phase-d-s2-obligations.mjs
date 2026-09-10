@@ -9,15 +9,9 @@ const freeze = (value) => {
   return value
 }
 
-export const PHASE_D_S2_TARGET_REVISION = "dbc17061ec6fbf37fe743800e4936259f0a1ee44"
-const phase_d_s2_evidence_status = assess_phase_d_revision_evidence({
-  evidence_path: fileURLToPath(new URL("../.build/phase-d-s2-challenge-v2.json", import.meta.url)),
-  section: "phase-d-s2",
-  target_revision: PHASE_D_S2_TARGET_REVISION,
-  expected_plan_count: 12,
-})
-
 export const PHASE_D_S2_UNVERIFIED_SCOPE = freeze([
+  "execution-occurrence: whether the declared commands actually ran is not measured by this local verifier; exact-SHA CI with retained artifacts is required",
+  "runtime-observation-authenticity: run IDs, timestamps, elapsed time, cwd, exit/pid observations, and per-stage result digests remain self-reported",
   "counterexample catalog coverage and unknown failure modes",
   "correctness of the declared trust base",
   "evidence invalidation after revision or command-digest changes",
@@ -187,7 +181,7 @@ const execution = (id, layer, forbidden_variant_id, semantic_witness, expected) 
 })
 
 const obligation = (entry) => freeze(entry)
-export const PHASE_D_S2_OBLIGATIONS = freeze([
+const phase_d_s2_obligation_definitions = [
   obligation({
     id: "S2-F1-INPUT-FRAMING",
     claim: "the listed path/kind/mode/bytes witness has distinct length-prefixed build-input encodings",
@@ -201,7 +195,6 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
       normal: execution("S2-F1-INPUT-FRAMING", "normal", "S2-M1-DELIMITER-FRAMING", "S2-W1-FULL-RECORD-COLLISION", failures.F1),
       wiring: execution("S2-F1-INPUT-FRAMING", "wiring", "S2-M1-DELIMITER-FRAMING", "S2-W1-FULL-RECORD-COLLISION", failures.F1),
     },
-    status: phase_d_s2_evidence_status.status,
   }),
   obligation({
     id: "S2-F2-DECL-WIRING",
@@ -216,7 +209,6 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
       wiring: execution("S2-F2-DECL-WIRING", "wiring", "S2-M2-DIST-SELF-COMPARISON", "S2-W2-STALE-DECLARATION", failures.F2),
       challenge: execution("S2-F2-DECL-WIRING", "challenge", "S2-M2-DIST-SELF-COMPARISON", "S2-W2-STALE-DECLARATION", failures.F2),
     },
-    status: phase_d_s2_evidence_status.status,
   }),
   obligation({
     id: "S2-F3-DIAGNOSTIC-ORACLE",
@@ -231,7 +223,6 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
       normal: execution("S2-F3-DIAGNOSTIC-ORACLE", "normal", "S2-M3-CONSTANT-DIAGNOSTIC", "S2-W3-WRONG-DIAGNOSTIC", failures.F3),
       challenge: execution("S2-F3-DIAGNOSTIC-ORACLE", "challenge", "S2-M3-CONSTANT-DIAGNOSTIC", "S2-W3-WRONG-DIAGNOSTIC", failures.F3),
     },
-    status: phase_d_s2_evidence_status.status,
   }),
   obligation({
     id: "S2-F4-BOUNDARY-WIRING",
@@ -246,7 +237,6 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
       normal: execution("S2-F4-BOUNDARY-WIRING", "normal", "S2-M4-BOUNDARY-ALWAYS-OK", "S2-W4-SYMLINK-ROOT", failures.F4),
       challenge: execution("S2-F4-BOUNDARY-WIRING", "challenge", "S2-M4-BOUNDARY-ALWAYS-OK", "S2-W4-SYMLINK-ROOT", failures.F4),
     },
-    status: phase_d_s2_evidence_status.status,
     residual_risk: "the receipt is a plain object and can be fabricated by a caller that knows the checked fields",
     tracking: "S2-R6-RECEIPT-AUTHORITY",
   }),
@@ -263,7 +253,6 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
       normal: execution("S2-F5-PUBLIC-METADATA", "normal", "S2-M5-EXTRA-EXPORT-CONDITION", "S2-W5-RUNTIME-CONDITION", failures.F5),
       challenge: execution("S2-F5-PUBLIC-METADATA", "challenge", "S2-M5-EXTRA-EXPORT-CONDITION", "S2-W5-RUNTIME-CONDITION", failures.F5),
     },
-    status: phase_d_s2_evidence_status.status,
   }),
   obligation({
     id: "S2-F6-FILESYSTEM-IDENTITY",
@@ -275,7 +264,6 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
     oracle: "each listed altered identity is rejected",
     layers: ["normal"],
     execution: { normal: execution("S2-F6-FILESYSTEM-IDENTITY", "normal", "S2-M6-BYTES-ONLY-DRIFT", "S2-W6-MODE-DRIFT", failures.F6) },
-    status: phase_d_s2_evidence_status.status,
     decision: "mode, file kind, and hardlinks are in scope; bind-mount provenance is outside the current portable threat model",
     residual_risk: "a privileged bind mount can present the same logical path, bytes, kind, and mode from another backing tree",
     tracking: "S2-F6-BIND-MOUNT-PROVENANCE",
@@ -290,12 +278,41 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
     oracle: "all three paths are present",
     layers: ["normal"],
     execution: { normal: execution("S2-F7-COMPILER-BYTES", "normal", "S2-M7-MANIFEST-ONLY-COMPILERS", "S2-W7-COMPILER-IMPLEMENTATION", failures.F7) },
-    status: phase_d_s2_evidence_status.status,
     decision: "include compiler package bytes rather than only package manifests",
     residual_risk: "Node built-ins and OS behavior are represented by Node version rather than hashed executable or kernel bytes",
     tracking: "S2-F7-RUNTIME-PLATFORM-IDENTITY",
   }),
+]
+
+export const PHASE_D_S2_SUBJECT_PATHS = freeze([
+  "scripts/phase-d-acceptance.mjs", "scripts/phase-d-acceptance-schema-v2.json",
+  "scripts/phase-d-s2-acceptance.mjs", "scripts/phase-d-s2-obligations.mjs", "scripts/build.mjs",
+  "scripts/packed-diagnostic.mjs", "scripts/installed-package-boundary.mjs",
+  "scripts/browser-packed-policy.mjs", "package.json", "package-lock.json", "README.md",
 ])
+
+const phase_d_s2_manifest = phase_d_s2_obligation_definitions.flatMap((entry) =>
+  entry.layers.map((layer) => ({ id: entry.id, layer, ...entry.execution[layer] })))
+const command_option = (name) => {
+  const index = process.argv.indexOf(name)
+  return index < 0 ? undefined : process.argv[index + 1]
+}
+export const phase_d_s2_evidence_status = (target_revision, options = {}) =>
+  assess_phase_d_revision_evidence({
+    evidence_path: options.evidence_path || fileURLToPath(
+      new URL("../.build/phase-d-s2-challenge-v2.json", import.meta.url)),
+    section: "phase-d-s2", target_revision,
+    expected_plan_ids: phase_d_s2_manifest.map(({ id, layer }) => `${id}@${layer}`).sort(),
+    expected_manifest: phase_d_s2_manifest,
+    expected_subject_paths: PHASE_D_S2_SUBJECT_PATHS,
+    repository_root: options.repository_root,
+  })
+const phase_d_s2_status = phase_d_s2_evidence_status(
+  command_option("--target") || process.env.PHASE_D_STATUS_TARGET || "HEAD")
+
+export const PHASE_D_S2_OBLIGATIONS = freeze(phase_d_s2_obligation_definitions.map((entry) => ({
+  ...entry, status: phase_d_s2_status.status,
+})))
 
 export const PHASE_D_S2_STOPPING_BOUNDARY = freeze({
   revision: "protocol-v2 revision mode requires a clean detached target and tracked Git subjects",
@@ -330,7 +347,7 @@ export const PHASE_D_S2_STOPPING_BOUNDARY = freeze({
 })
 
 export const PHASE_D_S2_STATUS_RECORD = freeze({
-  ...phase_d_s2_evidence_status,
+  ...phase_d_s2_status,
   unverified_scope: PHASE_D_S2_UNVERIFIED_SCOPE,
 })
 
