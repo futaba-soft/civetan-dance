@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process"
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { closeSync, mkdtempSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { createHash } from "node:crypto"
 import { dirname, isAbsolute, join } from "node:path"
 import { tmpdir } from "node:os"
 import { fileURLToPath } from "node:url"
@@ -11,11 +12,34 @@ export const PHASE_D_S3_IDS = Object.freeze([
   "capture-download-public", "dismiss-dialog-public", "uncheck-public",
 ])
 export const PHASE_D_S3_PROJECTION_FIELDS = Object.freeze([
-  "scenario_id", "input", "public_entries", "argv", "cwd", "fixture", "expected_exit",
+  "scenario_id", "input", "public_entries", "execution_profile", "argv", "cwd", "fixture", "expected_exit",
   "expected_action", "expected_assertion", "expected_value", "live_source",
 ])
 const MARKER_FIELDS = new Set([...PHASE_D_S3_PROJECTION_FIELDS, "mode"])
 const PUBLIC_ENTRIES = new Set(["civetan-dance", "civetan-dance/browser"])
+const FIXED_ARGV = Object.freeze(["node", "bin/civetan.mjs", "{source}", "-j", "1", "-r", "json"])
+export const PHASE_D_S3_EXECUTION_PROFILES = Object.freeze({
+  "capture-download-public": Object.freeze({
+    execution_profile: "browser-doc-capture-download-v1",
+    input: "link trigger; ref unbound before trigger; new download report.csv",
+    fixture: "embedded-data-url", expected_exit: 0, expected_action: "capture-download",
+    expected_assertion: "have_filename", expected_value: "report.csv",
+    live_source: "spec-browser/examples/capture-download-public.spec.civet",
+  }),
+  "dismiss-dialog-public": Object.freeze({
+    execution_profile: "browser-doc-dismiss-dialog-v1",
+    input: "result waiting; click provokes confirm; dismiss yields cancelled",
+    fixture: "embedded-data-url", expected_exit: 0, expected_action: "dismiss-dialog",
+    expected_assertion: "have_text at by_css #result", expected_value: "cancelled",
+    live_source: "spec-browser/examples/dismiss-dialog-public.spec.civet",
+  }),
+  "uncheck-public": Object.freeze({
+    execution_profile: "browser-doc-uncheck-v1", input: "checkbox Ready initially checked",
+    fixture: "embedded-data-url", expected_exit: 0, expected_action: "uncheck",
+    expected_assertion: "negative be_checked", expected_value: "false",
+    live_source: "spec-browser/examples/uncheck-public.spec.civet",
+  }),
+})
 export const PHASE_D_S3_INVENTORY = Object.freeze({
   canonical_response_event: Object.freeze(["method", "URL", "status"]),
   canonical_captured_response: Object.freeze(["status", "JSON body"]),
@@ -68,6 +92,16 @@ export const normalize_phase_d_s3_projection = (record) => {
   if (isAbsolute(record.live_source) || record.live_source.split("/").includes("..") ||
       !/^spec-browser\/examples\/[a-z0-9-]+\.spec\.civet$/.test(record.live_source))
     fail("SOURCE_PATH", `invalid live source ${record.live_source}`)
+  const profile = PHASE_D_S3_EXECUTION_PROFILES[record.scenario_id]
+  if (!profile) fail("UNKNOWN_SCENARIO", `unlisted scenario ${record.scenario_id}`)
+  const assertion_kinds = new Set(Object.values(PHASE_D_S3_EXECUTION_PROFILES).map(({ expected_assertion }) => expected_assertion))
+  if (!assertion_kinds.has(record.expected_assertion))
+    fail("UNKNOWN_ASSERTION_KIND", `unknown assertion kind ${record.expected_assertion}`)
+  const authoritative = { ...profile, public_entries: [...PUBLIC_ENTRIES], argv: [...FIXED_ARGV], cwd: "." }
+  for (const [key, expected] of Object.entries(authoritative))
+    if (JSON.stringify(record[key]) !== JSON.stringify(expected))
+      fail("EXECUTION_PROFILE", `${record.scenario_id} ${key} differs from runner-owned profile`,
+        { observed: record[key], expected })
   return Object.freeze(Object.fromEntries(PHASE_D_S3_PROJECTION_FIELDS.map((key) => [
     key, Array.isArray(record[key]) ? Object.freeze([...record[key]]) : record[key],
   ])))
@@ -248,11 +282,18 @@ export const compare_browser_doc_fences_to_live = (fences, { root = PHASE_D_S3_R
   return Object.freeze(results)
 }
 
-const process_result = (executable, argv, cwd) => {
-  const child = spawnSync(executable, argv, { cwd, encoding: "utf8", env: { ...process.env, NO_COLOR: "1" },
-    timeout: 120_000, maxBuffer: 20 * 1024 * 1024 })
+const process_result = (executable, argv, cwd, { result_file } = {}) => {
+  let result_fd
+  if (result_file) result_fd = openSync(result_file, "wx")
+  let child
+  try {
+    child = spawnSync(executable, argv, { cwd, encoding: "utf8", env: { ...process.env, NO_COLOR: "1" },
+      stdio: result_file ? ["ignore", result_fd, "pipe"] : ["ignore", "pipe", "pipe"],
+      timeout: 120_000, maxBuffer: 20 * 1024 * 1024 })
+  } finally { if (result_fd !== undefined) closeSync(result_fd) }
   return { started: !child.error || child.error.code !== "ENOENT", status: child.status, signal: child.signal,
-    timed_out: child.error?.code === "ETIMEDOUT", stdout: child.stdout || "", stderr: child.stderr || "",
+    timed_out: child.error?.code === "ETIMEDOUT",
+    stdout: result_file && readFileSync(result_file, "utf8") || child.stdout || "", stderr: child.stderr || "",
     error: child.error?.message }
 }
 
@@ -328,18 +369,24 @@ export const validate_browser_doc_result = (fence, result) => {
       { actions: passed_actions.length, expectations: passed_expectations.length })
   const action = passed_actions[1]
   const assertion = passed_expectations[0]
-  const action_ok = fence.projection.expected_action === "capture-download"
+  const profile = PHASE_D_S3_EXECUTION_PROFILES[fence.scenario_id]
+  if (!profile || fence.projection.execution_profile !== profile.execution_profile)
+    fail("EXECUTION_PROFILE", `${fence.scenario_id} did not resolve to its closed execution profile`)
+  const action_ok = profile.expected_action === "capture-download"
     ? action.intent?.action === "capture" && action.intent?.capture?.kind === "download" &&
       action.intent?.trigger?.command === "click"
-    : action.intent?.command === fence.projection.expected_action
+    : action.intent?.command === profile.expected_action
   if (!action_ok) fail("EXPECTED_ACTION_EVENT", `${fence.scenario_id} lacks its exact action event`, { action: action.intent })
-  const assertion_ok = fence.projection.expected_assertion === "have_filename"
-    ? assertion.label === `have_filename "${fence.projection.expected_value}" in report download`
-    : fence.projection.expected_assertion === "have_text at by_css #result"
-      ? assertion.intent?.criterion?.kind === "text" &&
-        assertion.intent?.criterion?.expected?.value === fence.projection.expected_value
-      : assertion.intent?.criterion?.kind === "checked" && assertion.intent?.polarity === "complement" &&
-        assertion.actual === false && fence.projection.expected_value === "false"
+  let assertion_ok
+  if (profile.expected_assertion === "have_filename")
+    assertion_ok = assertion.label === `have_filename "${profile.expected_value}" in report download`
+  else if (profile.expected_assertion === "have_text at by_css #result")
+    assertion_ok = assertion.intent?.criterion?.kind === "text" &&
+      assertion.intent?.criterion?.expected?.value === profile.expected_value
+  else if (profile.expected_assertion === "negative be_checked")
+    assertion_ok = assertion.intent?.criterion?.kind === "checked" && assertion.intent?.polarity === "complement" &&
+      assertion.actual === false && profile.expected_value === "false"
+  else fail("UNKNOWN_ASSERTION_KIND", `unknown assertion kind ${profile.expected_assertion}`)
   if (!assertion_ok)
     fail("EXPECTED_ASSERTION_EVENT", `${fence.scenario_id} lacks its exact structured assertion/value`, { assertion })
   return Object.freeze({ scenario_id: fence.scenario_id, exit: result.status,
@@ -355,9 +402,15 @@ export const execute_browser_doc_fences = (fences = enumerate_browser_doc_fences
     for (const [index, fence] of fences.entries()) {
       const source = join(consumer, `${index + 1}-${fence.scenario_id}.spec.civet`)
       writeFileSync(source, fence.body_bytes)
-      const argv = fence.projection.argv.map((arg) => arg === "{source}" ? source : arg)
-      if (argv[0] !== "node") fail("ARGV_CONTRACT", `${fence.scenario_id} argv executable must be node`)
-      results.push(validate_browser_doc_result(fence, process_result(process.execPath, argv.slice(1), root)))
+      const materialized = readFileSync(source)
+      if (!materialized.equals(fence.body_bytes)) fail("BYTE_RANGE_WRITE", `${fence.scenario_id} materialized bytes differ`)
+      const argv = [join(root, "bin/civetan.mjs"), source, "-j", "1", "-r", "json"]
+      const result_file = join(consumer, `${index + 1}-${fence.scenario_id}.result.jsonl`)
+      const command_sha256 = createHash("sha256").update(JSON.stringify([process.execPath, ...argv])).digest("hex")
+      const result = validate_browser_doc_result(fence, process_result(process.execPath, argv, root, { result_file }))
+      results.push(Object.freeze({ ...result,
+        source_sha256: createHash("sha256").update(materialized).digest("hex"), command_sha256,
+        result_sha256: createHash("sha256").update(readFileSync(result_file)).digest("hex") }))
     }
     return Object.freeze(results)
     } finally { rmSync(consumer, { recursive: true, force: true }) }

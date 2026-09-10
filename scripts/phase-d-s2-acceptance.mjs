@@ -316,7 +316,7 @@ const EXECUTORS = Object.freeze({
 
 export const PHASE_D_S2_DISPATCH = Object.freeze(phase_d_s2_execution_plans())
 
-const execute_handler = async (plan, executors = EXECUTORS) => {
+export const execute_handler = async (plan, executors = EXECUTORS) => {
   const executor = executors[plan.handler_key]
   if (typeof executor !== "function") throw new HarnessFailure("EXECUTOR_MISSING", `missing executor ${plan.handler_key}`)
   const evidence = await executor(plan)
@@ -490,7 +490,7 @@ const record_stream = (witness, records, framed) => {
 
 const imported = (copy, path) => import(`${pathToFileURL(join(copy, path)).href}?witness=${randomUUID()}`)
 
-const verify_semantic_witness = async (plan, copy) => {
+export const verify_semantic_witness = async (plan, copy) => {
   const witness = plan.semantic_witness
   if (witness.kind === "record-framing-collision") {
     for (const record of [...witness.left_records, ...witness.right_records])
@@ -728,17 +728,35 @@ const option = (name) => {
   return index < 0 ? undefined : process.argv[index + 1]
 }
 
+const s2_run_layer = async (layer) => {
+  validate_phase_d_s2_registry(PHASE_D_S2_DISPATCH, Object.keys(EXECUTORS))
+  const selected = PHASE_D_S2_DISPATCH.filter((plan) => plan.layer === layer)
+  if (!selected.length) throw new HarnessFailure("PLAN_SELECTION", `Section 2 layer ${layer} selected no plans`)
+  const results = []
+  for (const plan of selected) results.push({ id: plan.id, layer: plan.layer, evidence: await execute_handler(plan) })
+  return { dispatched: results.length, results }
+}
+
+export const phase_d_s2_adapter = Object.freeze({
+  section: "phase-d-s2", plans: PHASE_D_S2_DISPATCH,
+  required_plan_ids: Object.freeze(PHASE_D_S2_DISPATCH.map(({ id, layer }) => `${id}@${layer}`).sort()),
+  validate: (plans) => validate_phase_d_s2_registry(plans, Object.keys(EXECUTORS)),
+  execute_protected: (plan) => {
+    if (plan.protected_profile !== "phase-d-s2-probe-v1")
+      throw new HarnessFailure("UNKNOWN_PROFILE", `unknown Section 2 protected profile ${plan.protected_profile}`)
+    return execute_handler(plan)
+  },
+  semantic_witness: (plan, root) => verify_semantic_witness(plan, root),
+  run_layer: s2_run_layer,
+  subject_paths: Object.freeze([
+    "scripts/phase-d-acceptance.mjs", "scripts/phase-d-acceptance-schema-v2.json",
+    "scripts/phase-d-s2-acceptance.mjs", "scripts/phase-d-s2-obligations.mjs", "scripts/build.mjs",
+    "scripts/packed-diagnostic.mjs", "scripts/installed-package-boundary.mjs",
+    "scripts/browser-packed-policy.mjs", "package.json", "package-lock.json", "README.md",
+  ]),
+})
+
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
-  const id = option("--id")
-  const layer = option("--layer")
-  if (process.argv.includes("--negative-controls")) {
-    const controls = await run_phase_d_s2_negative_controls()
-    for (const control of controls) console.log(`[${control.id}] REJECTED ${control.rejected_by}`)
-    console.log(`phase-d-s2 negative-controls=${controls.length} failed=0`)
-  } else if (process.argv.includes("--probe")) {
-    validate_phase_d_s2_registry(PHASE_D_S2_DISPATCH, Object.keys(EXECUTORS))
-    const selected = PHASE_D_S2_DISPATCH.filter((entry) => entry.id === id && entry.layer === layer)
-    if (selected.length !== 1) throw new Error(`probe selection needs one execution plan, got ${selected.length}`)
-    process.exitCode = await run_probe(selected[0])
-  } else await run_phase_d_s2_acceptance({ id, layer, challenge: process.argv.includes("--challenge") })
+  process.stderr.write("Section-specific acceptance entry points are disabled; use scripts/phase-d-acceptance.mjs --section phase-d-s2\n")
+  process.exitCode = 2
 }

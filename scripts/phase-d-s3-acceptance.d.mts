@@ -1,4 +1,2 @@
-export function run_phase_d_s3_acceptance(options?: {
-  readonly layer?: "normal" | "wiring"
-  readonly challenge?: boolean
-}): Readonly<Record<string, unknown>>
+export const PHASE_D_S3_DISPATCH: readonly Readonly<Record<string, unknown>>[]
+export const phase_d_s3_adapter: Readonly<Record<string, unknown>>

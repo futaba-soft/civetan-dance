@@ -146,15 +146,11 @@ const failures = freeze({
 })
 
 const execution = (id, layer, forbidden_variant_id, semantic_witness, expected) => freeze({
+  acceptance_protocol_version: 2,
   forbidden_variant_id,
   mutation_recipe: mutations[forbidden_variant_id],
   semantic_witness: witnesses[semantic_witness],
-  protected_command: {
-    executable: "node",
-    argv: ["scripts/phase-d-s2-acceptance.mjs", "--probe", "--id", id, "--layer", layer],
-    cwd: "repository",
-    env: { result_protocol: "PHASE_D_S2_RESULT_FILE", run_id: "PHASE_D_S2_RUN_ID" },
-  },
+  protected_profile: "phase-d-s2-probe-v1",
   expected_failure: {
     process_exit: 1,
     failure_set: [{ obligation_id: id, layer, ...expected }],
@@ -282,13 +278,13 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
 ])
 
 export const PHASE_D_S2_STOPPING_BOUNDARY = freeze({
-  revision: "working-tree; bind evidence to the eventual commit before review",
+  revision: "protocol-v2 revision mode requires a clean detached target and tracked Git subjects",
   C: PHASE_D_S2_OBLIGATIONS.map(({ id, claim, layers }) => ({ id, claim, layers })),
   T: [
     "host OS filesystem and process semantics",
     "Node.js runtime and standard library",
     "installed civetan harness and its dependencies",
-    "phase-d-s2 acceptance runner, result protocol, and mutation interpreter",
+    "common phase-d acceptance runner, protocol-v2 schema, and mutation interpreter",
     "git object database and revision reporting",
   ],
   M: Object.values(mutations).map(({ recipe_id, target, operation }) => ({ recipe_id, target, operation })),
@@ -341,10 +337,10 @@ const nonempty = (value) => typeof value === "string" ? value.length > 0
   : value !== undefined && value !== null
 
 export const validate_phase_d_s2_execution_plan = (plan) => {
-  for (const key of ["id", "layer", "forbidden_variant_id", "mutation_recipe", "semantic_witness", "protected_command", "expected_failure", "evidence", "handler_key"])
+  for (const key of ["id", "layer", "forbidden_variant_id", "mutation_recipe", "semantic_witness", "protected_profile", "expected_failure", "evidence", "handler_key"])
     if (!nonempty(plan[key])) throw new Error(`incomplete execution ${plan.id || "unknown"}@${plan.layer || "unknown"}: ${key}`)
-  if (!nonempty(plan.protected_command.executable) || !nonempty(plan.protected_command.argv))
-    throw new Error(`incomplete execution ${plan.id}@${plan.layer}: protected_command`)
+  if (plan.acceptance_protocol_version !== 2 || plan.protected_profile !== "phase-d-s2-probe-v1")
+    throw new Error(`incomplete execution ${plan.id}@${plan.layer}: protocol/profile`)
   if (!Number.isInteger(plan.expected_failure.process_exit) || !nonempty(plan.expected_failure.failure_set))
     throw new Error(`incomplete execution ${plan.id}@${plan.layer}: expected_failure`)
   if (plan.mutation_recipe.recipe_id !== plan.forbidden_variant_id)

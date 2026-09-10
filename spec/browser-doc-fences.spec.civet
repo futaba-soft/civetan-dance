@@ -10,6 +10,7 @@ projection := {
   scenario_id: "capture-download-public"
   input: "link trigger; ref unbound before trigger; new download report.csv"
   public_entries: ["civetan-dance", "civetan-dance/browser"]
+  execution_profile: "browser-doc-capture-download-v1"
   argv: ["node", "bin/civetan.mjs", "{source}", "-j", "1", "-r", "json"]
   cwd: "."
   fixture: "embedded-data-url"
@@ -32,7 +33,10 @@ describe "Phase D Section 3 browser documentation fences", ->
     second_body := imports + "second := 2\n"
     first := marked projection, first_body
     second_projection := { ...projection, scenario_id: "dismiss-dialog-public",
-      live_source: "spec-browser/examples/dismiss-dialog-public.spec.civet" }
+      execution_profile: "browser-doc-dismiss-dialog-v1",
+      input: "result waiting; click provokes confirm; dismiss yields cancelled",
+      expected_action: "dismiss-dialog", expected_assertion: "have_text at by_css #result",
+      expected_value: "cancelled", live_source: "spec-browser/examples/dismiss-dialog-public.spec.civet" }
     fences := extract_browser_doc_fences(
       first + "between\n" + marked(second_projection, second_body)
       { document_path: "fixture.md" }
