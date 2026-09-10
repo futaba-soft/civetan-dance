@@ -6,6 +6,7 @@ import {
   validate_phase_d_s2_registry,
 } from "../scripts/phase-d-s2-obligations.mjs"
 import { PHASE_D_S2_DISPATCH } from "../scripts/phase-d-s2-acceptance.mjs"
+import { ACCEPTANCE_PROTOCOL_VERSION, REQUIRED_SIX_STAGES } from "../scripts/phase-d-acceptance.mjs"
 
 describe "Phase D Section 2 obligation ledger", ->
   it := subject -> true
@@ -35,16 +36,10 @@ describe "Phase D Section 2 obligation ledger", ->
     for plan of PHASE_D_S2_DISPATCH
       (Boolean(plan.forbidden_variant_id) and Boolean(plan.mutation_recipe.before) and
       Boolean(plan.mutation_recipe.after) and Boolean(plan.semantic_witness) and
-      Boolean(plan.protected_command.executable) and plan.protected_command.argv.length > 0 and
+      plan.acceptance_protocol_version is ACCEPTANCE_PROTOCOL_VERSION and
+      plan.protected_profile is "phase-d-s2-probe-v1" and
       plan.expected_failure.failure_set.length > 0) should eq true
-      plan.evidence.required_stages should eq [
-        "baseline-pass"
-        "mutation-applied-once"
-        "semantic-witness-satisfied"
-        "mutant-command-run"
-        "target-failure-observed"
-        "restored-control-pass"
-      ]
+      plan.evidence.required_stages should eq REQUIRED_SIX_STAGES
     f1 := PHASE_D_S2_OBLIGATIONS.0.execution.normal!.semantic_witness as any
     [...f1.left_records, ...f1.right_records].every((record: any) ->
       ["path", "kind", "mode", "bytes_segments"].every((key) -> Object.hasOwn record, key)
@@ -71,11 +66,13 @@ describe "Phase D Section 2 obligation ledger", ->
 
   it "rejects the listed runner sabotage controls", ->
     output := execFileSync process.execPath, [
-      "scripts/phase-d-s2-acceptance.mjs", "--negative-controls"
+      "scripts/phase-d-acceptance.mjs", "--negative-controls"
     ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
-    for id of PHASE_D_S2_STOPPING_BOUNDARY.N
+    for id of ["ACCEPT-N01-PLAN-SKIPPED", "ACCEPT-N04-MUTATION-NOOP",
+      "ACCEPT-N06-COMMAND-NOT-LAUNCHED", "ACCEPT-N07-RESULT-MISSING",
+      "ACCEPT-N08-WRONG-FAILURE", "ACCEPT-N09-SIGNAL", "ACCEPT-N10-TIMEOUT"]
       output should include `[${id}] REJECTED`
-    output should include "negative-controls=16 failed=0"
+    output should include "negative-controls=13 failed=0"
 
   it "keeps the required finding set below accepted with explicit F6 and F7 dispositions", ->
     PHASE_D_S2_OBLIGATIONS.map((entry) -> entry.id).sort() should eq [
@@ -97,12 +94,12 @@ describe "Phase D Section 2 obligation ledger", ->
       "S2-F6-BIND-MOUNT-PROVENANCE"
     ]
 
-  it "fails instead of reporting success when selection dispatches zero obligations", ->
+  it "disables the former Section-specific acceptance entry point", ->
     message := try
       execFileSync process.execPath, [
-        "scripts/phase-d-s2-acceptance.mjs", "--id", "S2-NOT-REGISTERED"
+        "scripts/phase-d-s2-acceptance.mjs"
       ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
       ""
     catch error
       String((error as any).stderr || (error as Error).message)
-    message should include "dispatched 0 obligations"
+    message should include "Section-specific acceptance entry points are disabled"

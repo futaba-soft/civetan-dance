@@ -4,6 +4,7 @@ export type PhaseDS2Status =
 export type PhaseDS2Layer = "normal" | "wiring" | "challenge"
 
 export interface PhaseDS2Execution {
+  readonly acceptance_protocol_version: 2
   readonly forbidden_variant_id: string
   readonly mutation_recipe: Readonly<{
     recipe_id: string
@@ -13,12 +14,7 @@ export interface PhaseDS2Execution {
     after: string
   }>
   readonly semantic_witness: Readonly<Record<string, unknown>>
-  readonly protected_command: Readonly<{
-    executable: string
-    argv: readonly string[]
-    cwd: string
-    env: Readonly<Record<string, string>>
-  }>
+  readonly protected_profile: "phase-d-s2-probe-v1"
   readonly expected_failure: Readonly<{
     process_exit: number
     failure_set: readonly Readonly<{

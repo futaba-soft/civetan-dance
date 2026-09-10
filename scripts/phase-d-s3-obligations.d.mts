@@ -1,13 +1,31 @@
 export interface PhaseDS3Mutation {
   readonly id: string
   readonly forbidden: string
+  readonly aliases: readonly string[]
   readonly layer: string
+  readonly acceptance_protocol_version: 2
   readonly mutation_recipe: Readonly<Record<string, unknown>>
   readonly semantic_witness: Readonly<Record<string, unknown>>
-  readonly protected_command: Readonly<Record<string, unknown>>
-  readonly expected_failure: Readonly<{ assertion_id: string, failure_code: string, process_exit: number }>
+  readonly protected_profile: "phase-d-s3-full-v1"
+  readonly expected_failure: Readonly<{
+    process_exit: number
+    failure_set: readonly Readonly<{
+      obligation_id: string, layer: string, assertion_id: string, failure_code: string
+    }>[]
+  }>
 }
+export const PHASE_D_ACCEPTANCE_PROTOCOL_VERSION: 2
 export const PHASE_D_S3_MUTATIONS: readonly PhaseDS3Mutation[]
+export const PHASE_D_S3_REQUIRED_PLAN_IDS: readonly string[]
 export const PHASE_D_S3_OBLIGATIONS: readonly Readonly<Record<string, unknown>>[]
+export const PHASE_D_S3_STATUS_RECORD: Readonly<{
+  status: string
+  acceptance: string
+  target_revision: string
+  verified_observations: readonly string[]
+  invalidated_evidence: readonly string[]
+  blockers_closed_by_protocol_v2: readonly string[]
+  status_ceiling: string
+}>
 export const PHASE_D_S3_STOPPING_BOUNDARY: Readonly<Record<"C" | "T" | "M" | "N" | "O", readonly string[]>>
-export function validate_phase_d_s3_ledger(): true
+export function validate_phase_d_s3_ledger(plans?: readonly PhaseDS3Mutation[]): true

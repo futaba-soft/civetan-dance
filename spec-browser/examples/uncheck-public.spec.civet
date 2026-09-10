@@ -1,4 +1,4 @@
-# phase-d-s3-live {"scenario_id":"uncheck-public","input":"checkbox Ready initially checked","public_entries":["civetan-dance","civetan-dance/browser"],"argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"uncheck","expected_assertion":"negative be_checked","expected_value":"false","live_source":"spec-browser/examples/uncheck-public.spec.civet"}
+# phase-d-s3-live {"scenario_id":"uncheck-public","input":"checkbox Ready initially checked","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-uncheck-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"uncheck","expected_assertion":"negative be_checked","expected_value":"false","live_source":"spec-browser/examples/uncheck-public.spec.civet"}
 import { after_all, describe, should_not, subject } from "civetan-dance"
 import {
   be_checked, browse, by_css, checkbox, create_playwright_driver, register_browser_driver,

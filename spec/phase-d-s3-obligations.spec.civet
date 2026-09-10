@@ -1,6 +1,7 @@
 import { describe, subject, should, eq } from "#civetan"
 import {
-  PHASE_D_S3_MUTATIONS, PHASE_D_S3_OBLIGATIONS, PHASE_D_S3_STOPPING_BOUNDARY,
+  PHASE_D_S3_MUTATIONS, PHASE_D_S3_OBLIGATIONS, PHASE_D_S3_REQUIRED_PLAN_IDS,
+  PHASE_D_S3_STATUS_RECORD, PHASE_D_S3_STOPPING_BOUNDARY,
   validate_phase_d_s3_ledger,
 } from "../scripts/phase-d-s3-obligations.mjs"
 
@@ -13,11 +14,16 @@ describe "Phase D Section 3 obligation ledger", ->
     statuses: PHASE_D_S3_OBLIGATIONS.map(({ status }) -> status)
   }
 
-  it "keeps every empty-harness form as one named mutation", ({ mutations, counterexamples, negative_controls }) ->
+  it "keeps one distinct canonical plan per experiment and aliases legacy duplicates", ({ mutations, counterexamples, negative_controls }) ->
     { mutations, counterexamples, negative_controls } should eq {
-      mutations: 39, counterexamples: 30, negative_controls: 9
+      mutations: 8, counterexamples: 8, negative_controls: 13
     }
+    PHASE_D_S3_REQUIRED_PLAN_IDS should eq PHASE_D_S3_MUTATIONS.map(({ id }) -> id).sort()
+    PHASE_D_S3_MUTATIONS.some(({ aliases }) -> aliases.length > 0) should eq true
 
-  it "keeps C T M N and O non-empty and caps status at author-verified", ({ valid, statuses }) ->
+  it "keeps invalidated evidence provisional and preserves verified observations", ({ valid, statuses }) ->
     valid should eq true
-    statuses should eq ["author-verified", "author-verified", "author-verified", "author-verified"]
+    statuses should eq ["provisional", "provisional", "provisional", "provisional"]
+    (PHASE_D_S3_STATUS_RECORD.invalidated_evidence.length > 0) should eq true
+    PHASE_D_S3_STATUS_RECORD.verified_observations.length should eq 3
+    PHASE_D_S3_STATUS_RECORD.status_ceiling should eq "author-verified"
