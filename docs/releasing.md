@@ -32,14 +32,31 @@ mismatch is refused rather than half-honoured.
 ## Before publishing
 
 `npm publish` runs `prepublishOnly`, which is
-`typecheck && test && build:check && test:packed`. It is the gate, not a reminder: a
-publish cannot happen with any of them failing.
+`npm run typecheck && npm test && npm run build:check && npm run test:packed`. This local
+lifecycle gate stops the publish when any of those four commands fails. It does not install
+a browser, run `test:browser`, or run either Phase D challenge.
 
 `test:packed` is the one that matters most here. It installs the tarball into an empty
 project and asks what only that can answer — what `files` left out, what `exports` refuses,
 whether the declarations stand up once the sources are gone.
 
-Beyond the gate:
+Before a release, every job in `.github/workflows/ci.yml` must pass:
+
+- `test` — the Node/OS matrix runs `typecheck`, `build:check`, `test`, and `test:packed`.
+- `phase-d-s2-challenge` — runs `test:phase-d-s2-challenge` on the supported Linux/Node
+  challenge tier.
+- `phase-d-s3-challenge` — installs Chromium and runs `test:phase-d-s3-challenge`, including
+  the executable browser examples from the documentation.
+- `browser` — installs Chromium and runs `test:browser`. This is Chromium coverage only;
+  Firefox and WebKit are not release-gated.
+- `unsupported-node` — checks that Node below the supported lower bound is rejected at
+  startup.
+
+These CI jobs are release conditions, but they are not invoked by `prepublishOnly`. Publishing
+is manual, so the publisher must confirm that the workflow is green rather than treating the
+npm lifecycle as the whole release gate.
+
+Also check the release-only conditions that are not CI jobs:
 
 - `npm audit --omit=dev` must be clean. That is what ships: two dependencies, Civet pinned
   exactly and `jsonc-parser`. Advisories against `vite5` are expected and are not shipped —

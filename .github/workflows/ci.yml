@@ -69,10 +69,27 @@ jobs:
       - run: npm run typecheck
       - run: npm run test:phase-d-s2-challenge
 
+  phase-d-s3-challenge:
+    # S3 protects the executable browser examples in the documentation. Those examples
+    # explicitly launch Chromium, so the challenge needs that browser as well as Node.
+    # As with S2, one supported Linux/Node combination is enough for the mutation tier.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run typecheck
+      - run: npm run test:phase-d-s3-challenge
+
   browser:
-    # A separate job because it is the only one that needs a browser. `npm test` stays
-    # runnable without one, so a contributor who touches nothing browser-shaped installs
-    # nothing extra; this job is the gate that would otherwise pass in silence.
+    # This is intentionally the Chromium-only browser gate; it does not claim Firefox or
+    # WebKit coverage. The suite and executable documentation currently select Chromium,
+    # so a three-engine matrix would mostly repeat Chromium-fixed cases at triple the cost
+    # rather than provide honest cross-engine coverage. Add a targeted multi-engine runner
+    # before widening this gate. `npm test` stays runnable without a browser.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
