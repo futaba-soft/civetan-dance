@@ -5,7 +5,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   PHASE_D_S2_OBLIGATIONS, PHASE_D_S2_DEFERRED_RISKS,
-  PHASE_D_S2_STOPPING_BOUNDARY, phase_d_s2_required_dispatches,
+  PHASE_D_S2_STATUS_RECORD, PHASE_D_S2_STOPPING_BOUNDARY, phase_d_s2_required_dispatches,
   validate_phase_d_s2_registry,
 } from "../scripts/phase-d-s2-obligations.mjs"
 import { PHASE_D_S2_DISPATCH } from "../scripts/phase-d-s2-acceptance.mjs"
@@ -59,6 +59,12 @@ describe "Phase D Section 2 obligation ledger", ->
     PHASE_D_S2_STOPPING_BOUNDARY.T.join(" ") should include "civetan harness"
     PHASE_D_S2_STOPPING_BOUNDARY.T.join(" ") should include "acceptance runner"
     PHASE_D_S2_STOPPING_BOUNDARY.T.join(" ") should include "git"
+
+  it "derives Section 2 status from revision evidence without exceeding author verification", ->
+    PHASE_D_S2_STATUS_RECORD.status_ceiling should eq "author-verified"
+    ["provisional", "author-verified"].includes(PHASE_D_S2_STATUS_RECORD.status) should eq true
+    PHASE_D_S2_OBLIGATIONS.every(({ status }) ->
+      status is PHASE_D_S2_STATUS_RECORD.status) should eq true
 
   it "requires independent evidence fields for review-only states", ->
     changed: any[] := PHASE_D_S2_OBLIGATIONS.map((entry, index) ->

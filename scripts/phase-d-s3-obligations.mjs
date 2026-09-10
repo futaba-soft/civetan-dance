@@ -1,3 +1,6 @@
+import { fileURLToPath } from "node:url"
+import { assess_phase_d_revision_evidence } from "./phase-d-evidence-status.mjs"
+
 const freeze = (value) => {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
     for (const child of Object.values(value)) freeze(child)
@@ -7,6 +10,7 @@ const freeze = (value) => {
 }
 
 export const PHASE_D_ACCEPTANCE_PROTOCOL_VERSION = 2
+export const PHASE_D_S3_TARGET_REVISION = "dbc17061ec6fbf37fe743800e4936259f0a1ee44"
 
 const plan = (id, forbidden, mutation_recipe, witness_kind, failure_code, aliases = []) => freeze({
   id, layer: "challenge", forbidden, aliases,
@@ -81,20 +85,31 @@ export const PHASE_D_S3_MUTATIONS = freeze([
 
 export const PHASE_D_S3_REQUIRED_PLAN_IDS = freeze(PHASE_D_S3_MUTATIONS.map(({ id }) => id).sort())
 
+const phase_d_s3_evidence_status = assess_phase_d_revision_evidence({
+  evidence_path: fileURLToPath(new URL("../.build/phase-d-s3-challenge-v2.json", import.meta.url)),
+  section: "phase-d-s3",
+  target_revision: PHASE_D_S3_TARGET_REVISION,
+  expected_plan_count: PHASE_D_S3_REQUIRED_PLAN_IDS.length,
+})
+
+export const PHASE_D_S3_UNVERIFIED_SCOPE = freeze([
+  "unmarked prose and blocks", "natural-language semantic equivalence", "catalog completeness",
+  "common runner infallibility", "Firefox and WebKit", "environment bit-for-bit reproducibility",
+])
+
 export const PHASE_D_S3_OBLIGATIONS = freeze([
   { id: "S3-G12-DOC-ARTIFACT", claim: "the real docs marker set and byte ranges are closed",
-    layers: ["normal", "challenge"], status: "provisional" },
+    layers: ["normal", "challenge"], status: phase_d_s3_evidence_status.status },
   { id: "S3-G12-PROJECTION-P", claim: "listed executable scenarios agree on projection P",
-    layers: ["normal", "challenge"], status: "provisional" },
+    layers: ["normal", "challenge"], status: phase_d_s3_evidence_status.status },
   { id: "S3-G12-PUBLIC-COMPILE", claim: "all three exact byte ranges compile through public entries",
-    layers: ["wiring", "challenge"], status: "provisional" },
+    layers: ["wiring", "challenge"], status: phase_d_s3_evidence_status.status },
   { id: "S3-G12-STRUCTURED-LIVE", claim: "all three exact byte ranges return the listed structured events",
-    layers: ["challenge"], status: "provisional" },
+    layers: ["challenge"], status: phase_d_s3_evidence_status.status },
 ])
 
 export const PHASE_D_S3_STATUS_RECORD = freeze({
-  status: "provisional", acceptance: "blocked-until-revision-bound-evidence",
-  target_revision: "92c7782a092c1bee47b30d1c25981cbc75454736",
+  ...phase_d_s3_evidence_status,
   verified_observations: [
     "three real docs byte ranges were independently extracted",
     "all projection fields then present rejected one-sided differences and omissions",
@@ -102,7 +117,7 @@ export const PHASE_D_S3_STATUS_RECORD = freeze({
   ],
   invalidated_evidence: ["legacy 39-entry challenge", ".build/phase-d-s3-challenge.json at protocol v1"],
   blockers_closed_by_protocol_v2: ["F1 exact six-stage execution", "F2 closed execution provenance", "F3 Git-tree binding"],
-  status_ceiling: "author-verified",
+  unverified_scope: PHASE_D_S3_UNVERIFIED_SCOPE,
 })
 
 export const PHASE_D_S3_STOPPING_BOUNDARY = freeze({
@@ -116,8 +131,7 @@ export const PHASE_D_S3_STOPPING_BOUNDARY = freeze({
     "ACCEPT-N07-RESULT-MISSING", "ACCEPT-N08-WRONG-FAILURE", "ACCEPT-N09-SIGNAL",
     "ACCEPT-N10-TIMEOUT", "ACCEPT-N11-RESTORE-OMITTED", "ACCEPT-N12-DIRTY-TREE",
     "ACCEPT-N13-COMMAND-OVERRIDE"],
-  O: ["unmarked prose and blocks", "natural-language semantic equivalence", "catalog completeness",
-    "common runner infallibility", "Firefox and WebKit", "environment bit-for-bit reproducibility"],
+  O: PHASE_D_S3_UNVERIFIED_SCOPE,
 })
 
 export const validate_phase_d_s3_ledger = (plans = PHASE_D_S3_MUTATIONS) => {
@@ -133,7 +147,7 @@ export const validate_phase_d_s3_ledger = (plans = PHASE_D_S3_MUTATIONS) => {
   }
   for (const key of ["C", "T", "M", "N", "O"])
     if (!PHASE_D_S3_STOPPING_BOUNDARY[key]?.length) throw new Error(`Section 3 stopping boundary lacks ${key}`)
-  if (PHASE_D_S3_OBLIGATIONS.some(({ status }) => status !== "provisional"))
-    throw new Error("Section 3 must remain provisional until protocol-v2 revision evidence exists")
+  if (PHASE_D_S3_OBLIGATIONS.some(({ status }) => status !== PHASE_D_S3_STATUS_RECORD.status))
+    throw new Error("Section 3 obligation status differs from its evidence assessment")
   return true
 }

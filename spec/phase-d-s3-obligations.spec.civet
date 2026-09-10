@@ -1,7 +1,11 @@
 import { describe, subject, should, eq } from "#civetan"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { assess_phase_d_revision_evidence } from "../scripts/phase-d-evidence-status.mjs"
 import {
   PHASE_D_S3_MUTATIONS, PHASE_D_S3_OBLIGATIONS, PHASE_D_S3_REQUIRED_PLAN_IDS,
-  PHASE_D_S3_STATUS_RECORD, PHASE_D_S3_STOPPING_BOUNDARY,
+  PHASE_D_S3_STATUS_RECORD, PHASE_D_S3_STOPPING_BOUNDARY, PHASE_D_S3_TARGET_REVISION,
   validate_phase_d_s3_ledger,
 } from "../scripts/phase-d-s3-obligations.mjs"
 
@@ -21,9 +25,60 @@ describe "Phase D Section 3 obligation ledger", ->
     PHASE_D_S3_REQUIRED_PLAN_IDS should eq PHASE_D_S3_MUTATIONS.map(({ id }) -> id).sort()
     PHASE_D_S3_MUTATIONS.some(({ aliases }) -> aliases.length > 0) should eq true
 
-  it "keeps invalidated evidence provisional and preserves verified observations", ({ valid, statuses }) ->
+  it "derives every obligation status from evidence and preserves its ceiling", ({ valid, statuses }) ->
     valid should eq true
-    statuses should eq ["provisional", "provisional", "provisional", "provisional"]
+    statuses should eq Array.from({ length: 4 }, -> PHASE_D_S3_STATUS_RECORD.status)
     (PHASE_D_S3_STATUS_RECORD.invalidated_evidence.length > 0) should eq true
     PHASE_D_S3_STATUS_RECORD.verified_observations.length should eq 3
     PHASE_D_S3_STATUS_RECORD.status_ceiling should eq "author-verified"
+    ["provisional", "author-verified"].includes(PHASE_D_S3_STATUS_RECORD.status) should eq true
+
+  it "keeps missing failed snapshot and wrong-revision evidence provisional", ->
+    work := mkdtempSync join(tmpdir(), "phase-d-status-spec-")
+    try
+      assess := (name: string) -> assess_phase_d_revision_evidence {
+        evidence_path: join(work, name)
+        section: "phase-d-s3"
+        target_revision: PHASE_D_S3_TARGET_REVISION
+        expected_plan_count: 8
+      }
+      missing := assess "missing.json"
+      base: any := {
+        protocol_version: 2
+        schema: "phase-d-acceptance-v2"
+        section: "phase-d-s3"
+        evidence_mode: "revision"
+        before: { revision: PHASE_D_S3_TARGET_REVISION }
+        after: { revision: PHASE_D_S3_TARGET_REVISION }
+        results: Array.from({ length: 8 }, (_, index) -> {
+          id: `S3-${index}`
+          layer: "challenge"
+          status: "pass"
+        })
+      }
+      writeFileSync join(work, "passing.json"), JSON.stringify(base)
+      passing := assess "passing.json"
+      cases: any[] := [
+        { name: "failed.json", evidence: { ...base, results: base.results.map(
+          (result: any, index: number) -> index is 0 ? { ...result, status: "fail" } : result
+        ) } }
+        { name: "snapshot.json", evidence: { ...base, evidence_mode: "snapshot" } }
+        { name: "wrong-revision.json", evidence: {
+          ...base
+          before: { revision: "0000000000000000000000000000000000000000" }
+          after: { revision: "0000000000000000000000000000000000000000" }
+        } }
+      ]
+      statuses := [missing, ...cases.map(({ name, evidence }) ->
+        writeFileSync join(work, name), JSON.stringify(evidence)
+        assess name
+      )]
+      statuses.every(({ status }) -> status is "provisional") should eq true
+      statuses.map(({ reasons }) -> reasons.0) should eq [
+        "evidence-missing", "failed-results", "evidence-mode-not-revision", "revision-mismatch"
+      ]
+      passing.status should eq "author-verified"
+      passing.status_ceiling should eq "author-verified"
+      passing.failed should eq 0
+    finally
+      rmSync work, { recursive: true, force: true }

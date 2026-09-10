@@ -1,3 +1,6 @@
+import { fileURLToPath } from "node:url"
+import { assess_phase_d_revision_evidence } from "./phase-d-evidence-status.mjs"
+
 const freeze = (value) => {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
     for (const held of Object.values(value)) freeze(held)
@@ -5,6 +8,23 @@ const freeze = (value) => {
   }
   return value
 }
+
+export const PHASE_D_S2_TARGET_REVISION = "dbc17061ec6fbf37fe743800e4936259f0a1ee44"
+const phase_d_s2_evidence_status = assess_phase_d_revision_evidence({
+  evidence_path: fileURLToPath(new URL("../.build/phase-d-s2-challenge-v2.json", import.meta.url)),
+  section: "phase-d-s2",
+  target_revision: PHASE_D_S2_TARGET_REVISION,
+  expected_plan_count: 12,
+})
+
+export const PHASE_D_S2_UNVERIFIED_SCOPE = freeze([
+  "counterexample catalog coverage and unknown failure modes",
+  "correctness of the declared trust base",
+  "evidence invalidation after revision or command-digest changes",
+  "independent falsification evidence for this working tree",
+  "S2-R6-RECEIPT-AUTHORITY: plain observation receipts can be fabricated",
+  "platform matrix, performance, cryptographic hash collisions, and bind-mount provenance",
+])
 
 const mutations = freeze({
   "S2-M1-DELIMITER-FRAMING": {
@@ -181,7 +201,7 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
       normal: execution("S2-F1-INPUT-FRAMING", "normal", "S2-M1-DELIMITER-FRAMING", "S2-W1-FULL-RECORD-COLLISION", failures.F1),
       wiring: execution("S2-F1-INPUT-FRAMING", "wiring", "S2-M1-DELIMITER-FRAMING", "S2-W1-FULL-RECORD-COLLISION", failures.F1),
     },
-    status: "author-verified",
+    status: phase_d_s2_evidence_status.status,
   }),
   obligation({
     id: "S2-F2-DECL-WIRING",
@@ -196,7 +216,7 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
       wiring: execution("S2-F2-DECL-WIRING", "wiring", "S2-M2-DIST-SELF-COMPARISON", "S2-W2-STALE-DECLARATION", failures.F2),
       challenge: execution("S2-F2-DECL-WIRING", "challenge", "S2-M2-DIST-SELF-COMPARISON", "S2-W2-STALE-DECLARATION", failures.F2),
     },
-    status: "author-verified",
+    status: phase_d_s2_evidence_status.status,
   }),
   obligation({
     id: "S2-F3-DIAGNOSTIC-ORACLE",
@@ -211,7 +231,7 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
       normal: execution("S2-F3-DIAGNOSTIC-ORACLE", "normal", "S2-M3-CONSTANT-DIAGNOSTIC", "S2-W3-WRONG-DIAGNOSTIC", failures.F3),
       challenge: execution("S2-F3-DIAGNOSTIC-ORACLE", "challenge", "S2-M3-CONSTANT-DIAGNOSTIC", "S2-W3-WRONG-DIAGNOSTIC", failures.F3),
     },
-    status: "author-verified",
+    status: phase_d_s2_evidence_status.status,
   }),
   obligation({
     id: "S2-F4-BOUNDARY-WIRING",
@@ -226,7 +246,7 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
       normal: execution("S2-F4-BOUNDARY-WIRING", "normal", "S2-M4-BOUNDARY-ALWAYS-OK", "S2-W4-SYMLINK-ROOT", failures.F4),
       challenge: execution("S2-F4-BOUNDARY-WIRING", "challenge", "S2-M4-BOUNDARY-ALWAYS-OK", "S2-W4-SYMLINK-ROOT", failures.F4),
     },
-    status: "author-verified",
+    status: phase_d_s2_evidence_status.status,
     residual_risk: "the receipt is a plain object and can be fabricated by a caller that knows the checked fields",
     tracking: "S2-R6-RECEIPT-AUTHORITY",
   }),
@@ -243,7 +263,7 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
       normal: execution("S2-F5-PUBLIC-METADATA", "normal", "S2-M5-EXTRA-EXPORT-CONDITION", "S2-W5-RUNTIME-CONDITION", failures.F5),
       challenge: execution("S2-F5-PUBLIC-METADATA", "challenge", "S2-M5-EXTRA-EXPORT-CONDITION", "S2-W5-RUNTIME-CONDITION", failures.F5),
     },
-    status: "author-verified",
+    status: phase_d_s2_evidence_status.status,
   }),
   obligation({
     id: "S2-F6-FILESYSTEM-IDENTITY",
@@ -255,7 +275,7 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
     oracle: "each listed altered identity is rejected",
     layers: ["normal"],
     execution: { normal: execution("S2-F6-FILESYSTEM-IDENTITY", "normal", "S2-M6-BYTES-ONLY-DRIFT", "S2-W6-MODE-DRIFT", failures.F6) },
-    status: "author-verified",
+    status: phase_d_s2_evidence_status.status,
     decision: "mode, file kind, and hardlinks are in scope; bind-mount provenance is outside the current portable threat model",
     residual_risk: "a privileged bind mount can present the same logical path, bytes, kind, and mode from another backing tree",
     tracking: "S2-F6-BIND-MOUNT-PROVENANCE",
@@ -270,7 +290,7 @@ export const PHASE_D_S2_OBLIGATIONS = freeze([
     oracle: "all three paths are present",
     layers: ["normal"],
     execution: { normal: execution("S2-F7-COMPILER-BYTES", "normal", "S2-M7-MANIFEST-ONLY-COMPILERS", "S2-W7-COMPILER-IMPLEMENTATION", failures.F7) },
-    status: "author-verified",
+    status: phase_d_s2_evidence_status.status,
     decision: "include compiler package bytes rather than only package manifests",
     residual_risk: "Node built-ins and OS behavior are represented by Node version rather than hashed executable or kernel bytes",
     tracking: "S2-F7-RUNTIME-PLATFORM-IDENTITY",
@@ -306,14 +326,12 @@ export const PHASE_D_S2_STOPPING_BOUNDARY = freeze({
     "S2-N15-HANDLER-KEY-MISMATCH",
     "S2-N16-EMPTY-LAYERS",
   ],
-  O: [
-    "counterexample catalog coverage and unknown failure modes",
-    "correctness of the declared trust base",
-    "evidence invalidation after revision or command-digest changes",
-    "independent falsification evidence for this working tree",
-    "S2-R6-RECEIPT-AUTHORITY: plain observation receipts can be fabricated",
-    "platform matrix, performance, cryptographic hash collisions, and bind-mount provenance",
-  ],
+  O: PHASE_D_S2_UNVERIFIED_SCOPE,
+})
+
+export const PHASE_D_S2_STATUS_RECORD = freeze({
+  ...phase_d_s2_evidence_status,
+  unverified_scope: PHASE_D_S2_UNVERIFIED_SCOPE,
 })
 
 export const PHASE_D_S2_DEFERRED_RISKS = freeze([

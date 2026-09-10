@@ -55,6 +55,21 @@ export interface PhaseDS2ExecutionPlan extends PhaseDS2Execution {
   readonly layer: PhaseDS2Layer
 }
 
+export const PHASE_D_S2_TARGET_REVISION: string
+export const PHASE_D_S2_UNVERIFIED_SCOPE: readonly string[]
+export const PHASE_D_S2_STATUS_RECORD: Readonly<{
+  status: "provisional" | "author-verified"
+  acceptance: "blocked-until-revision-bound-evidence" | "revision-bound-evidence-satisfied"
+  status_ceiling: "author-verified"
+  section: "phase-d-s2"
+  target_revision: string
+  evidence_path: string
+  evidence_mode: string | null
+  evidence_revision: string | null
+  failed: number | null
+  reasons: readonly string[]
+  unverified_scope: readonly string[]
+}>
 export const PHASE_D_S2_OBLIGATIONS: readonly PhaseDS2Obligation[]
 export const PHASE_D_S2_STOPPING_BOUNDARY: Readonly<{
   revision: string
