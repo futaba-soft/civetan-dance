@@ -15,17 +15,25 @@ export interface PhaseDS3Mutation {
   }>
 }
 export const PHASE_D_ACCEPTANCE_PROTOCOL_VERSION: 2
+export const PHASE_D_S3_TARGET_REVISION: string
 export const PHASE_D_S3_MUTATIONS: readonly PhaseDS3Mutation[]
 export const PHASE_D_S3_REQUIRED_PLAN_IDS: readonly string[]
+export const PHASE_D_S3_UNVERIFIED_SCOPE: readonly string[]
 export const PHASE_D_S3_OBLIGATIONS: readonly Readonly<Record<string, unknown>>[]
 export const PHASE_D_S3_STATUS_RECORD: Readonly<{
-  status: string
-  acceptance: string
+  status: "provisional" | "author-verified"
+  acceptance: "blocked-until-revision-bound-evidence" | "revision-bound-evidence-satisfied"
   target_revision: string
   verified_observations: readonly string[]
   invalidated_evidence: readonly string[]
   blockers_closed_by_protocol_v2: readonly string[]
-  status_ceiling: string
+  status_ceiling: "author-verified"
+  evidence_path: string
+  evidence_mode: string | null
+  evidence_revision: string | null
+  failed: number | null
+  reasons: readonly string[]
+  unverified_scope: readonly string[]
 }>
 export const PHASE_D_S3_STOPPING_BOUNDARY: Readonly<Record<"C" | "T" | "M" | "N" | "O", readonly string[]>>
 export function validate_phase_d_s3_ledger(plans?: readonly PhaseDS3Mutation[]): true
