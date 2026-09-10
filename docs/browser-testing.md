@@ -73,10 +73,11 @@ export default () => () => {
 }
 ```
 
-TypeScript setup helpers can import `BrowserDriver` and
-`BrowserDriverRegistrationHandle` from `civetan-dance/browser`. This makes a reusable custom
-driver and the handle returned by `register_browser_driver` nameable without a deep import;
-the shipped Playwright driver remains the default implementation.
+TypeScript setup helpers can name the shipped factory token as
+`ReturnType<typeof create_playwright_driver>` and can import
+`BrowserDriverRegistrationHandle` from `civetan-dance/browser` for the handle returned by
+`register_browser_driver`. The public browser entry does not expose a reusable custom-driver
+interface; use the shipped Playwright factory.
 
 Run it with `npx civetan spec --setup spec/setup.mjs`. `--browser` and `--headed` still belong
 to the command: whichever project runs, they win over what the setup asked for, so a matrix can
@@ -229,6 +230,99 @@ it should all_of
   have_status 200, in: saved
 ```
 
+### Complete public examples
+
+These three marked examples are complete files. The Section 3 harness extracts their actual byte
+ranges without a hidden preamble, checks them through the public package entries, and runs the
+listed scenarios. This says only that the listed executable scenarios agree on projection P; it
+does not claim that unmarked prose or examples are executable or that documentation and live specs
+are semantically equivalent.
+
+<!-- phase-d-s3 {"scenario_id":"capture-download-public","input":"link trigger; ref unbound before trigger; new download report.csv","public_entries":["civetan-dance","civetan-dance/browser"],"argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"capture-download","expected_assertion":"have_filename","expected_value":"report.csv","live_source":"spec-browser/examples/capture-download-public.spec.civet","mode":"complete"} -->
+```coffee
+# phase-d-s3-live {"scenario_id":"capture-download-public","input":"link trigger; ref unbound before trigger; new download report.csv","public_entries":["civetan-dance","civetan-dance/browser"],"argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"capture-download","expected_assertion":"have_filename","expected_value":"report.csv","live_source":"spec-browser/examples/capture-download-public.spec.civet"}
+import { after_all, describe, should, subject } from "civetan-dance"
+import {
+  browse, capture_download, click, create_playwright_driver, download_ref,
+  have_filename, link, register_browser_driver, visit,
+} from "civetan-dance/browser"
+
+registration := register_browser_driver create_playwright_driver(), {
+  browser: "chromium", headless: true
+}
+after_all -> registration.cancel()
+
+page := "data:text/html," + encodeURIComponent """
+  <!doctype html><title>download</title>
+  <a download="report.csv" href="data:text/csv,month,total%0ASep,42">Download</a>
+"""
+
+describe "public capture_download example through chromium", ->
+  report := download_ref "report download"
+  it := subject -> browse().does
+    visit page
+    capture_download report, from: click link "Download"
+
+  it should have_filename "report.csv", in: report
+```
+
+<!-- phase-d-s3 {"scenario_id":"dismiss-dialog-public","input":"result waiting; click provokes confirm; dismiss yields cancelled","public_entries":["civetan-dance","civetan-dance/browser"],"argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"dismiss-dialog","expected_assertion":"have_text at by_css #result","expected_value":"cancelled","live_source":"spec-browser/examples/dismiss-dialog-public.spec.civet","mode":"complete"} -->
+```coffee
+# phase-d-s3-live {"scenario_id":"dismiss-dialog-public","input":"result waiting; click provokes confirm; dismiss yields cancelled","public_entries":["civetan-dance","civetan-dance/browser"],"argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"dismiss-dialog","expected_assertion":"have_text at by_css #result","expected_value":"cancelled","live_source":"spec-browser/examples/dismiss-dialog-public.spec.civet"}
+import { after_all, describe, should, subject } from "civetan-dance"
+import {
+  browse, button, by_css, click, create_playwright_driver, dismiss_dialog,
+  have_text, register_browser_driver, visit,
+} from "civetan-dance/browser"
+
+registration := register_browser_driver create_playwright_driver(), {
+  browser: "chromium", headless: true
+}
+after_all -> registration.cancel()
+
+page := "data:text/html," + encodeURIComponent """
+  <!doctype html><title>dialog</title>
+  <button onclick="result.textContent = confirm('continue?') ? 'accepted' : 'cancelled'">Ask</button>
+  <p id="result">waiting</p>
+"""
+
+describe "public dismiss_dialog example through chromium", ->
+  it := subject -> browse().does
+    visit page
+    dismiss_dialog from: click button "Ask"
+
+  it should have_text "cancelled", in: by_css "#result"
+```
+
+<!-- phase-d-s3 {"scenario_id":"uncheck-public","input":"checkbox Ready initially checked","public_entries":["civetan-dance","civetan-dance/browser"],"argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"uncheck","expected_assertion":"negative be_checked","expected_value":"false","live_source":"spec-browser/examples/uncheck-public.spec.civet","mode":"complete"} -->
+```coffee
+# phase-d-s3-live {"scenario_id":"uncheck-public","input":"checkbox Ready initially checked","public_entries":["civetan-dance","civetan-dance/browser"],"argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"uncheck","expected_assertion":"negative be_checked","expected_value":"false","live_source":"spec-browser/examples/uncheck-public.spec.civet"}
+import { after_all, describe, should_not, subject } from "civetan-dance"
+import {
+  be_checked, browse, by_css, checkbox, create_playwright_driver, register_browser_driver,
+  uncheck, visit,
+} from "civetan-dance/browser"
+
+registration := register_browser_driver create_playwright_driver(), {
+  browser: "chromium", headless: true
+}
+after_all -> registration.cancel()
+
+page := "data:text/html," + encodeURIComponent """
+  <!doctype html><title>uncheck</title>
+  <label><input type="checkbox" checked> Ready</label>
+"""
+valid_input := by_css "input:valid"
+invalid_input := by_css "input:invalid"
+
+describe "public uncheck example through chromium", ->
+  it := subject -> browse().does
+    visit page
+    uncheck checkbox "Ready"
+
+  it should_not be_checked in: checkbox "Ready"
+```
+
 A reference is a name, not a page. What it stands for exists only while one attempt runs.
 A capture listens to the scenario page unless `in:` names another page or context. The owner is
 part of the capture itself, so a popup can open and capture a second popup without falling back
@@ -329,8 +423,35 @@ where a diff would call a field different even though the expectation accepted i
 
 Request and response event observations intentionally expose only stable matching fields: method,
 URL, and response status. A captured response additionally supports status and JSON body reads.
-There is no canonical request-body or request-header matcher; a suite whose claim is specifically
-about those native request details must use an explicit raw expectation.
+Response headers and non-JSON response bodies, including text and bytes, remain at the explicit raw
+boundary; there are no canonical response-header, response-text, or response-bytes helpers. Request
+headers and bodies likewise have no canonical matcher. A suite whose claim is specifically about
+those native request or response details must use an explicit raw expectation. Native popup opener
+relations also remain raw; canonical popup capture observes URL/title/content through its reference.
+
+<!-- phase-d-s3-inventory {"canonical_response_event":["method","URL","status"],"canonical_captured_response":["status","JSON body"],"raw_response":["headers","non-JSON text body","non-JSON bytes body"],"raw_request":["headers","body"],"raw_popup":["native opener relation"],"forbidden_canonical_helpers":["have_response_headers","have_response_text","have_response_bytes"]} -->
+
+Native constraint validity has a canonical boolean observation: use public CSS targets such as
+`show by_css("input:valid")` and `show by_css("input:invalid")`. Browser-specific
+`validationMessage` strings and individual `ValidityState` properties remain at the explicit raw
+boundary; an application-rendered error is therefore useful but is not the only canonical way to
+observe validity.
+
+The measured ownership and finalization contracts are deliberately narrower than “all Playwright
+behavior”. Popup discovery uses the context `page` event, while delivery uses the captured opener's
+`popup` event: an ordinary `context.newPage()` is not a popup, and each captured direct child is
+delivered once. Screenshot masks must resolve in the same live page tree as the screenshot subject;
+a foreign owner fails as `browser-mask-owner-mismatch`, while a zero-match collection mask is a
+valid no-op. One absolute case deadline covers allocation, actions, delegated assertions, captures,
+dialogs, artifact collection, and bounded cleanup. A resource whose stop cannot be confirmed keeps
+the run unsafe and suppresses retries, later cases, and finalization.
+
+Artifact collection records a closed outcome for each collector (`absent`, `saved`, `failed`, or
+`timed-out`) before the browser-schema-1 result is finalized. Final attachment transport preserves
+that result's attachment order and semantic `expected`, `actual`, `diff`, and `failure` roles; it
+does not turn a raw callback's path into civetan-owned evidence.
+
+<!-- phase-d-s3-contracts {"popup":["context page discovers","opener popup delivers","ordinary context.newPage excluded","captured direct child once"],"mask":["same live page tree","browser-mask-owner-mismatch","zero-match collection no-op"],"deadline":["allocation","action","delegated assertion","capture","dialog","artifact collection","bounded cleanup","unsafe suppresses retry later-case finalization"],"artifact":["closed outcome absent saved failed timed-out","browser-schema-1","final attachment order","roles expected actual diff failure"]} -->
 
 Captured response status/body and download filename are immutable, one-shot resource reads.
 Civetan sends the driver a closed typed query and reads each `(resource reference, query kind)`

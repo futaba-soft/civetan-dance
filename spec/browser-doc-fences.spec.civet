@@ -1,0 +1,161 @@
+import { context, describe, subject, should, eq, throw_error } from "#civetan"
+import { readFileSync } from "node:fs"
+import {
+  audit_browser_documentation, audit_phase_d_s3_content,
+  compare_browser_doc_fences_to_live, enumerate_browser_doc_fences,
+  extract_browser_doc_fences, typecheck_browser_doc_fences,
+} from "../scripts/browser-doc-fences.mjs"
+
+projection := {
+  scenario_id: "capture-download-public"
+  input: "link trigger; ref unbound before trigger; new download report.csv"
+  public_entries: ["civetan-dance", "civetan-dance/browser"]
+  argv: ["node", "bin/civetan.mjs", "{source}", "-j", "1", "-r", "json"]
+  cwd: "."
+  fixture: "embedded-data-url"
+  expected_exit: 0
+  expected_action: "capture-download"
+  expected_assertion: "have_filename"
+  expected_value: "report.csv"
+  live_source: "spec-browser/examples/capture-download-public.spec.civet"
+}
+
+marked := (record: Record<string, unknown>, body: string) ->
+  "<!-- phase-d-s3 " + JSON.stringify({ ...record, mode: "complete" }) + " -->\n" +
+    "```coffee\n" + body + "```\n"
+
+describe "Phase D Section 3 browser documentation fences", ->
+  it := subject ->
+    imports := "import { describe } from \"civetan-dance\"\n" +
+      "import { browse } from \"civetan-dance/browser\"\n"
+    first_body := imports + "first := 1\n"
+    second_body := imports + "second := 2\n"
+    first := marked projection, first_body
+    second_projection := { ...projection, scenario_id: "dismiss-dialog-public",
+      live_source: "spec-browser/examples/dismiss-dialog-public.spec.civet" }
+    fences := extract_browser_doc_fences(
+      first + "between\n" + marked(second_projection, second_body)
+      { document_path: "fixture.md" }
+    )
+    { fences
+      first_body
+      second_body }
+
+  it "extracts every marked complete browser fence exactly once without injecting source", ({ fences, first_body, second_body }) ->
+    fences.map(({ scenario_id, mode, body }) -> { scenario_id, mode, body }) should eq [
+      { scenario_id: "capture-download-public", mode: "complete", body: first_body }
+      { scenario_id: "dismiss-dialog-public", mode: "complete", body: second_body }
+    ]
+
+  context "closed extractor inputs", ->
+    complete := marked projection,
+      "import { describe } from \"civetan-dance\"\n" +
+      "import { browse } from \"civetan-dance/browser\"\n" +
+      "describe \"fixture\", ->\n"
+
+    it := subject -> ({
+      duplicate: -> extract_browser_doc_fences complete + complete
+      fragment: -> extract_browser_doc_fences complete.replace '"mode":"complete"', '"mode":"fragment"'
+      unknown: -> extract_browser_doc_fences complete.replace '"mode":"complete"', '"mode":"future"'
+      traversal: -> extract_browser_doc_fences complete.replace(
+        "spec-browser/examples/capture-download-public.spec.civet", "../capture.spec.civet")
+      missing_fence: -> extract_browser_doc_fences complete.replace "```coffee", "not-a-fence"
+      empty_fence: -> extract_browser_doc_fences complete.replace(
+        /```coffee\n[\s\S]*```\n$/, "```coffee\n```\n")
+      internal_import: -> extract_browser_doc_fences complete.replace(
+        'import { browse } from "civetan-dance/browser"',
+        'import { browse } from "../src/browser-vocabulary.civet"')
+      dist_import: -> extract_browser_doc_fences complete.replace(
+        'import { browse } from "civetan-dance/browser"',
+        'import { browse } from "../dist/browser-public.js"')
+      playwright_import: -> extract_browser_doc_fences complete.replace(
+        'import { browse } from "civetan-dance/browser"',
+        'import { browse } from "playwright"')
+    })
+
+    it "rejects duplicate browser fence ids", ({ duplicate }) ->
+      duplicate should throw_error Error, /duplicate browser fence id/
+
+    it "rejects fragment browser fence mode", ({ fragment }) ->
+      fragment should throw_error Error, /mode must be complete/
+
+    it "rejects every unknown browser fence mode", ({ unknown }) ->
+      unknown should throw_error Error, /mode must be complete/
+
+    it "rejects source path traversal", ({ traversal }) ->
+      traversal should throw_error Error, /invalid live source/
+
+    it "rejects a marker without its fence", ({ missing_fence }) ->
+      missing_fence should throw_error Error, /not followed by a coffee fence/
+
+    it "rejects an empty complete fence", ({ empty_fence }) ->
+      empty_fence should throw_error Error, /empty runnable fence/
+
+    it "rejects repository source imports", ({ internal_import }) ->
+      internal_import should throw_error Error, /non-public entry/
+
+    it "rejects local dist imports", ({ dist_import }) ->
+      dist_import should throw_error Error, /non-public entry/
+
+    it "rejects native Playwright imports", ({ playwright_import }) ->
+      playwright_import should throw_error Error, /non-public entry/
+
+  context "the real documentation artifact", ->
+    it := subject ->
+      fences := enumerate_browser_doc_fences()
+      audit := audit_browser_documentation()
+      { fences, audit, compared: compare_browser_doc_fences_to_live(fences) }
+
+    it "enumerates the closed real-doc marker set rather than a fixture subset", ({ fences }) ->
+      fences.map(({ scenario_id }) -> scenario_id) should eq [
+        "capture-download-public", "dismiss-dialog-public", "uncheck-public"
+      ]
+
+    it "matches all projection P fields from independently parsed docs and live records", ({ compared }) ->
+      compared.map(({ scenario_id }) -> scenario_id) should eq [
+        "capture-download-public", "dismiss-dialog-public", "uncheck-public"
+      ]
+
+    it "matches complete sources including imports setup and expectations", ({ audit }) ->
+      audit should eq {
+        document: "docs/browser-testing.md"
+        fences: 3
+        compared: 3
+        content: audit.content
+      }
+
+  context "the public-only compile roots", ->
+    compile_result := typecheck_browser_doc_fences()
+    it := subject -> compile_result
+
+    it "writes every complete fence byte-for-byte and compiles all three roots", (result) ->
+      result should eq { compile_roots: 3, exit: 0 }
+
+    it "typechecks native validity through public valid and invalid CSS targets", ->
+      source := readFileSync new URL("../spec-browser/examples/uncheck-public.spec.civet", import.meta.url), "utf8"
+      source.includes('by_css "input:valid"') and source.includes('by_css "input:invalid"') should eq true
+
+  context "the tracked boundary inventory and commands", ->
+    it := subject -> audit_phase_d_s3_content()
+
+    it "documents canonical response fields and raw non-JSON response bodies", ({ inventory }) ->
+      inventory should eq {
+        canonical_response_event: ["method", "URL", "status"]
+        canonical_captured_response: ["status", "JSON body"]
+        raw_response: ["headers", "non-JSON text body", "non-JSON bytes body"]
+        raw_request: ["headers", "body"]
+        raw_popup: ["native opener relation"]
+        forbidden_canonical_helpers: ["have_response_headers", "have_response_text", "have_response_bytes"]
+      }
+
+    it "documents the tested popup mask deadline artifact and attachment contracts", ({ contracts }) ->
+      Object.keys(contracts as Record<string, unknown>) should eq ["popup", "mask", "deadline", "artifact"]
+
+    it "shows direct built-tree and clean-tree one-file CLI commands for S9b", ({ s9b }) ->
+      s9b should eq {
+        built: "node bin/civetan.mjs spec-browser/s9b.spec.civet -j 1"
+        clean: "npm run build && node bin/civetan.mjs spec-browser/s9b.spec.civet -j 1"
+      }
+
+    it "connects browser documentation typechecking to the normal typecheck gate", ({ validity_entries }) ->
+      validity_entries should eq 5

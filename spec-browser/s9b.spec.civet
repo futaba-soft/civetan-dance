@@ -1,5 +1,6 @@
 # Real-browser S9b conformance. Do not fold this into `spec/`:
-# `npm run test:browser -- spec-browser/s9b.spec.civet` launches Chromium.
+# Built tree: `node bin/civetan.mjs spec-browser/s9b.spec.civet -j 1` launches only this file.
+# Clean tree: `npm run build && node bin/civetan.mjs spec-browser/s9b.spec.civet -j 1`.
 import { after_all, context, describe, eq, should, subject } from "#civetan"
 import { createServer } from "node:http"
 import { createHash } from "node:crypto"
