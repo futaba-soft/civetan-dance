@@ -294,8 +294,9 @@ const loader = (how) => (url, context, next) => {
           () => ({ code: strip_types(code, url, map), map }),
           publish_and_forward,
           (error) => {
-            // Node 24.20+/26 removed transform mode. Recompile only syntax which strip mode
-            // rejected; files using native `using` stay on the position-preserving strip path.
+            // Supported Node releases differ on whether transform mode is available. Detect
+            // the capability instead of the version: only syntax rejected by strip mode is
+            // recompiled, while native `using` stays on the position-preserving strip path.
             if (error?.code !== "ERR_INVALID_ARG_VALUE") throw error
             return when(how.compile_js(path, source, dialect), publish_and_forward)
           },

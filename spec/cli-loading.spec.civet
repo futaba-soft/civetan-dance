@@ -105,7 +105,8 @@ describe "Node that cannot read .ts", ->
     await cli_with { NODE_OPTIONS: "--no-experimental-strip-types" }, PLAIN
   it "shows that execution could not complete", (r) -> r.code should eq 2
   it "gives the reason", (r) -> r.stderr should include "cannot read .ts files"
-  it "gives the required version", (r) -> r.stderr should include "^22.18.0 || >=24.0.0"
+  it "gives the required version", (r) ->
+    r.stderr should include "^22.18.0 || >=24.0.0 <27.0.0"
 
   # The reason above is only reachable if nothing the entry point statically imports can fail
   # first. A module graph is resolved before any of it runs, so one static import of the build

@@ -10,7 +10,7 @@ A behaviour-driven test framework for TypeScript. Specs are written in
 > civetan-dance is currently a prototype. Its syntax is not yet stable and may
 > change in backward-incompatible ways.
 
-Requires Node.js `^22.18.0 || >=24.0.0 <26.0.0` on Linux or macOS. Windows is not
+Requires Node.js `^22.18.0 || >=24.0.0 <27.0.0` on Linux or macOS. Windows is not
 supported because the runner relies on process groups and POSIX signals.
 
 Type checking specs requires TypeScript 5.4 or newer, the version that brought
@@ -27,7 +27,7 @@ that:
 `classic` resolves no package that describes itself with `exports`, this one included.
 
 <!-- browser-package-boundary:start -->
-Supported Node.js versions are exactly `^22.18.0 || >=24.0.0 <26.0.0`, as declared by
+Supported Node.js versions are exactly `^22.18.0 || >=24.0.0 <27.0.0`, as declared by
 `package.json#engines`. The documented package entry points are `civetan-dance` and
 `civetan-dance/browser`; use their documented global type entries only when enabling the
 corresponding global API. Other package paths are unsupported implementation details.

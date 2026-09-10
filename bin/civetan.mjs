@@ -19,7 +19,7 @@ import { browser_global_values } from "./browser-global-surface.mjs"
 if (!process.features?.typescript) {
   process.stderr.write(
     `this version of Node cannot read .ts files, which is how civetan loads the code you are testing\n`
-    + `  running node ${process.versions.node}; civetan needs ^22.18.0 || >=24.0.0\n`
+    + `  running node ${process.versions.node}; civetan needs ^22.18.0 || >=24.0.0 <27.0.0\n`
     + `  (a node option can also turn it off: --no-experimental-strip-types / --no-strip-types)\n`)
   process.exit(2)
 }
