@@ -16,6 +16,14 @@ export const BROWSER_PACKED_POLICY = Object.freeze({
     'typesVersions:*:civetan-dance/browser=>["./dist/browser-public.d.ts"]',
     'typesVersions:*:civetan-dance/globals=>["./dist/globals.d.ts"]',
   ]),
+  packageOwnedExportTargets: Object.freeze([
+    'exports:civetan-dance/browser/globals:types=>"./dist/browser-globals.d.ts"',
+    'exports:civetan-dance/browser:default=>"./dist/browser-public.js"',
+    'exports:civetan-dance/browser:types=>"./dist/browser-public.d.ts"',
+    'exports:civetan-dance/globals:types=>"./dist/globals.d.ts"',
+    'exports:civetan-dance:default=>"./dist/public.js"',
+    'exports:civetan-dance:types=>"./dist/public.d.ts"',
+  ]),
   node10TypeOnlyDeepImport: Object.freeze({
     resolution: "may-resolve",
     support: "unsupported",
@@ -47,6 +55,15 @@ export const browser_packed_type_targets = (package_json) => {
       targets.push(`typesVersions:${version}:${package_entry(package_json.name, `./${entry}`)}=>${JSON.stringify(target)}`)
   return targets.sort()
 }
+
+export const browser_packed_export_targets = (package_json) =>
+  Object.entries(package_json.exports || {}).flatMap(([entry, target]) => {
+    const name = package_entry(package_json.name, entry)
+    if (typeof target === "string") return [`exports:${name}:default=>${JSON.stringify(target)}`]
+    if (!target || typeof target !== "object") return []
+    return Object.entries(target).map(([condition, path]) =>
+      `exports:${name}:${condition}=>${JSON.stringify(path)}`)
+  }).sort()
 
 export const browser_packed_readme_block = (readme) => {
   const start = "<!-- browser-package-boundary:start -->"

@@ -570,7 +570,9 @@ describe "browser driver semantic corpus", ->
   it "keeps every G10 claim in exactly one pre-review status with its scope", ->
     rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
     g10 := rows.filter((row) -> row.claim_id.startsWith "G10-")
-    allowed_statuses := new Set ["candidate", "accepted", "rejected", "deferred"]
+    allowed_statuses := new Set [
+      "provisional", "author-verified", "independently-challenged", "accepted", "rejected", "deferred"
+    ]
     new Set(rows.map((row) -> row.claim_id)).size should eq rows.length
     rows.every((row) -> allowed_statuses.has(row.status)) should eq true
     rows.every((row) ->
@@ -582,9 +584,9 @@ describe "browser driver semantic corpus", ->
     [...new Set(g10.flatMap((row) -> row.obligation_ids))].sort() should eq [
       "G10-1", "G10-2", "G10-3", "G10-4", "G10-5"
     ]
-    g10.every((row) -> row.status is "candidate") should eq true
+    g10.every((row) -> row.status is "provisional") should eq true
 
-  it "records every G11 claim as an unreviewed candidate with known-bad 8620f6d scope", ->
+  it "records every G11 claim as provisional with known-bad 8620f6d scope", ->
     rows: any[] := BROWSER_CONFORMANCE_CLASSIFICATION.filter(
       (row) -> row.claim_id.startsWith "G11-")
     rows.map((row) -> row.claim_id).sort() should eq [
@@ -592,7 +594,7 @@ describe "browser driver semantic corpus", ->
       "G11-1.packed-signature-gate"
       "G11-2.node10-documented-boundary"
     ]
-    rows.every((row) -> row.status is "candidate" and
+    rows.every((row) -> row.status is "provisional" and
       typeof row.measurement is "string" and row.measurement.length > 0 and
       Array.isArray(row.known_bad) and Array.isArray(row.unverified_scope) and
       row.unverified_scope.length > 0) should eq true
@@ -631,7 +633,7 @@ describe "browser driver semantic corpus", ->
       ...rows.0
       claim_id: "G10.synthetic.name-only-lie"
       evidence_id: "synthetic-name-only-lie"
-      status: "candidate"
+      status: "provisional"
       known_bad: []
       known_bad_probes: []
       rejection_probe_ids: []
@@ -657,8 +659,24 @@ describe "browser driver semantic corpus", ->
     errors.map((error) -> error?.message) should eq [
       "known bad name-only has no probe mapping"
       "known bad unexecuted names an unexecuted probe"
-      "accepted claim has no acceptance evidence"
+      "accepted claim has no independent falsification evidence"
     ]
+
+  it "rejects an independent-review state without independent falsification evidence", ->
+    row: any := {
+      ...BROWSER_CONFORMANCE_CLASSIFICATION.0
+      status: "independently-challenged"
+      known_bad: []
+      known_bad_probes: []
+      rejection_probe_ids: []
+      acceptance_evidence: []
+    }
+    message := try
+      validate_browser_conformance_probe_links [row], []
+      ""
+    catch error
+      String (error as Error).message
+    message should eq "independently-challenged claim has no independent falsification evidence"
 
   it "keeps both failed revisions as history and never as acceptance evidence", ->
     rows: any[] := [...BROWSER_CONFORMANCE_CLASSIFICATION]
@@ -674,11 +692,10 @@ describe "browser driver semantic corpus", ->
     known_bad_revisions.includes("98b8b5f") should eq true
     known_bad_revisions.includes("e78edf1") should eq true
     known_bad_revisions.includes("a6490b3") should eq true
-    rows.every((row) -> not row.acceptance_evidence.includes("98b8b5f") and
-      not row.acceptance_evidence.includes("e78edf1") and
-      not row.acceptance_evidence.includes("a6490b3")) should eq true
+    rows.every((row) -> not row.acceptance_evidence.some((entry: any) ->
+      ["98b8b5f", "e78edf1", "a6490b3"].includes(entry.revision))) should eq true
     ownership := rows.find((row) -> row.claim_id is "G10-4.lifecycle.abandoned-ownership-token")
-    ownership.status should eq "candidate"
+    ownership.status should eq "provisional"
     ownership.defer should eq {
       owner: "post-Phase-D execution-contract work"
       blocking: "requires a production contract change in src/execution.civet"

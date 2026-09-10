@@ -317,7 +317,9 @@ export type BrowserConformanceClassification =
   | "lifecycle-fault"
 
 export type BrowserConformanceClaimStatus =
-  | "candidate"
+  | "provisional"
+  | "author-verified"
+  | "independently-challenged"
   | "accepted"
   | "rejected"
   | "deferred"
@@ -329,6 +331,13 @@ export interface BrowserConformanceKnownBadEvidence
 export interface BrowserConformanceKnownBadProbe
   readonly name: string
   readonly probe_ids: readonly string[]
+
+export interface BrowserConformanceAcceptanceEvidence
+  readonly reviewer: string
+  readonly revision: string
+  readonly command_digest: string
+  readonly result_digest: string
+  readonly counterexample_ids: readonly string[]
 
 export interface BrowserConformanceDefer
   readonly owner: string
@@ -346,7 +355,7 @@ export interface BrowserConformanceEvidenceRow
   readonly unverified_scope: readonly string[]
   readonly known_bad_evidence: readonly BrowserConformanceKnownBadEvidence[]
   readonly rejection_probe_ids: readonly string[]
-  readonly acceptance_evidence: readonly string[]
+  readonly acceptance_evidence: readonly BrowserConformanceAcceptanceEvidence[]
   readonly classification: BrowserConformanceClassification
   readonly evidence_paths: readonly string[]
   readonly vector_ids?: readonly string[]
@@ -364,7 +373,7 @@ classification_row := (
     obligation_ids: string[], evidence_paths: string[], known_bad: string[],
     known_bad_probes: BrowserConformanceKnownBadProbe[],
     unverified_scope: string[], known_bad_evidence: BrowserConformanceKnownBadEvidence[],
-    rejection_probe_ids: string[], acceptance_evidence: string[]
+    rejection_probe_ids: string[], acceptance_evidence: BrowserConformanceAcceptanceEvidence[]
   }
 ): BrowserConformanceEvidenceRow =>
   held: any := {
@@ -392,7 +401,7 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     claim_id: "G10-1.canonical-oracle.contract"
     evidence_id: "canonical-browser-semantic-oracle"
     obligation_ids: ["G10-1"]
-    status: "candidate"
+    status: "provisional"
     measurement: "canonical oracle contract: closed operands cover both verdicts, polarity, and boundaries without any backend"
     known_bad: ["always-true", "always-false", "wrong-polarity", "boundary-confusion"]
     known_bad_probes: [
@@ -418,7 +427,7 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     claim_id: "G10-1.acquire.fake-mask"
     evidence_id: "fake-mask-backend-acquisition"
     obligation_ids: ["G10-1", "G10-2"]
-    status: "candidate"
+    status: "provisional"
     measurement: "backend acquisition: a harness-constructed fake driver consumes scripts and returns mask operands/verdicts bound to private calls"
     known_bad: ["backend-free", "constant-verdict", "missing-operand", "fabricated-operand", "input-echo", "stateful-getter"]
     known_bad_probes: [
@@ -449,7 +458,7 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     claim_id: "G10-1.acquire.chromium"
     evidence_id: "chromium-backend-acquisition"
     obligation_ids: ["G10-1", "G10-2"]
-    status: "candidate"
+    status: "provisional"
     measurement: "backend acquisition: a harness-constructed Chromium attempt returns complete operands/verdicts bound to private production-driver calls"
     known_bad: ["backend-free", "constant-verdict", "missing-operand", "fabricated-operand", "input-echo", "stateful-getter"]
     known_bad_probes: [
@@ -483,7 +492,7 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     claim_id: "G10-2.native-effect.chromium"
     evidence_id: "chromium-native-effect"
     obligation_ids: ["G10-2", "G10-5"]
-    status: "candidate"
+    status: "provisional"
     measurement: "native effect: paired hidden fixtures observe assertion state, route handler operations, popup opener topology, and artifact collector outcomes"
     known_bad: ["route-effect-inversion", "unrelated-navigation-error", "wrong-target", "operation-deletion"]
     known_bad_probes: [
@@ -514,7 +523,7 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     claim_id: "G10-3.dismiss-dialog.public-live"
     evidence_id: "public-dismiss-dialog-live"
     obligation_ids: ["G10-3"]
-    status: "candidate"
+    status: "provisional"
     measurement: "native effect: the public dismiss_dialog path closes a real Chromium dialog"
     known_bad: []
     known_bad_probes: []
@@ -529,7 +538,7 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     claim_id: "G10-4.classification.registry-closure"
     evidence_id: "browser-driver-structural-recorder"
     obligation_ids: ["G10-4"]
-    status: "candidate"
+    status: "provisional"
     measurement: "semantic authority inventory: tracked classification rows cover the exact declared contract-vector set"
     known_bad: ["name-only", "unexecuted-probe-reference", "accepted-empty-evidence"]
     known_bad_probes: [
@@ -550,7 +559,7 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     claim_id: "G10-4.lifecycle.fault-corpus"
     evidence_id: "browser-driver-lifecycle-fault-corpus"
     obligation_ids: ["G10-4"]
-    status: "candidate"
+    status: "provisional"
     measurement: "backend acquisition: fake lifecycle fault cases observe run and attempt failure boundaries"
     known_bad: []
     known_bad_probes: []
@@ -567,7 +576,7 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     claim_id: "G10-4.lifecycle.abandoned-ownership-token"
     evidence_id: "browser-driver-abandoned-ownership-token"
     obligation_ids: ["G10-4"]
-    status: "candidate"
+    status: "provisional"
     measurement: "backend acquisition: replace the error object's self-reported abandoned flag with an execution-owned token"
     known_bad: []
     known_bad_probes: []
@@ -587,7 +596,7 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     claim_id: "G11-1.packed-signature-gate"
     evidence_id: "installed-tarball-browser-signatures"
     obligation_ids: ["G11-1"]
-    status: "candidate"
+    status: "provisional"
     measurement: "installed artifact boundary: a repository-external clean consumer resolves the browser runtime and declaration inside its installed tarball and compiles representative positive and negative public signatures"
     known_bad: []
     known_bad_probes: []
@@ -605,7 +614,7 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     claim_id: "G11-1.packed-runtime-rejections"
     evidence_id: "installed-tarball-browser-runtime-rejections"
     obligation_ids: ["G11-1"]
-    status: "candidate"
+    status: "provisional"
     measurement: "installed artifact boundary: a plain JavaScript consumer observes the exact intended runtime rejection for an unknown configuration key, an invalid owned value, and an arbitrary structural backend"
     known_bad: []
     known_bad_probes: []
@@ -623,7 +632,7 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
     claim_id: "G11-2.node10-documented-boundary"
     evidence_id: "node10-type-only-deep-import-limitation"
     obligation_ids: ["G11-2"]
-    status: "candidate"
+    status: "provisional"
     measurement: "tracked documentation contract: the README states the supported Node range, documented package entries, and that node10-resolvable type-only deep imports remain unsupported"
     known_bad: []
     known_bad_probes: []
@@ -1044,7 +1053,7 @@ export BROWSER_REJECTION_PROBES: readonly BrowserRejectionProbeDescriptor[] := O
   probe_descriptor "ledger-unexecuted-reference", ["G10-4.classification.registry-closure"], "ledger",
     "browser-conformance-ledger-invalid", "known bad unexecuted names an unexecuted probe"
   probe_descriptor "ledger-accepted-empty", ["G10-4.classification.registry-closure"], "ledger",
-    "browser-conformance-ledger-invalid", "accepted claim has no acceptance evidence"
+    "browser-conformance-ledger-invalid", "accepted claim has no independent falsification evidence"
 ]
 
 export observe_browser_rejection_probe := async (
@@ -1166,10 +1175,10 @@ export execute_browser_rejection_probes := async ():
   template := BROWSER_CONFORMANCE_CLASSIFICATION.find(
     (row) -> row.claim_id is "G10-4.classification.registry-closure")!
   blank := Object.assign {}, template, {
-    status: "candidate" as const, known_bad: Object.freeze([] as string[]),
+    status: "provisional" as const, known_bad: Object.freeze([] as string[]),
     known_bad_probes: Object.freeze([] as BrowserConformanceKnownBadProbe[]),
     rejection_probe_ids: Object.freeze([] as string[]),
-    acceptance_evidence: Object.freeze([] as string[])
+    acceptance_evidence: Object.freeze([] as BrowserConformanceAcceptanceEvidence[])
   } as BrowserConformanceEvidenceRow
   ledger_descriptors := BROWSER_REJECTION_PROBES.filter((probe) -> probe.layer is "ledger")
   ledger_results := await Promise.all ledger_descriptors.map (descriptor) ->
@@ -1241,6 +1250,9 @@ export validate_browser_conformance_probe_links := (
       held_probe := probe!
       ledger_invalid `rejection probe ${probe_id} does not link back to claim ${row.claim_id}` unless
         held_probe.claim_ids.includes row.claim_id
-    ledger_invalid "accepted claim has no acceptance evidence" if
-      row.status is "accepted" and row.acceptance_evidence.length is 0
+    if row.status is "independently-challenged" or row.status is "accepted"
+      valid_evidence := row.acceptance_evidence.some((entry) ->
+        Boolean(entry.reviewer) and Boolean(entry.revision) and Boolean(entry.command_digest) and
+          Boolean(entry.result_digest) and entry.counterexample_ids.length > 0)
+      ledger_invalid `${row.status} claim has no independent falsification evidence` unless valid_evidence
   return
