@@ -9,12 +9,15 @@ import { dirname, join, relative } from "node:path"
 import { tmpdir } from "node:os"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
+const RUNNER_FILE = fileURLToPath(import.meta.url)
+const VERIFIER_ROOT = dirname(dirname(RUNNER_FILE))
+const ROOT = process.env.PHASE_D_ACCEPT_EXECUTION_ROOT
+  ? realpathSync(process.env.PHASE_D_ACCEPT_EXECUTION_ROOT) : VERIFIER_ROOT
 export const ACCEPTANCE_PROTOCOL_VERSION = 2
 export const REQUIRED_SIX_STAGES = Object.freeze([
   "baseline-pass", "mutation-applied-once", "semantic-witness-satisfied",
   "mutant-command-run", "target-failure-observed", "restored-control-pass",
 ])
-const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 export const ACCEPTANCE_SCHEMA = Object.freeze(JSON.parse(
   readFileSync(join(ROOT, "scripts/phase-d-acceptance-schema-v2.json"), "utf8")))
 const EVENT_KEYS = Object.freeze(Object.keys(ACCEPTANCE_SCHEMA.properties).sort())
@@ -41,12 +44,13 @@ const temporary_async = async (prefix, fn) => {
   try { return await fn(root) } finally { rmSync(root, { recursive: true, force: true }) }
 }
 const command = (cwd, executable, argv, options = {}) => {
-  const child = spawnSync(executable, argv, { cwd, encoding: options.encoding ?? "utf8",
+  const encoding = Object.hasOwn(options, "encoding") ? options.encoding : "utf8"
+  const child = spawnSync(executable, argv, { cwd, encoding,
     env: { ...process.env, NO_COLOR: "1", ...options.env }, timeout: options.timeout ?? 180_000,
     maxBuffer: 50 * 1024 * 1024 })
   return { started: !child.error || child.error.code !== "ENOENT", timed_out: child.error?.code === "ETIMEDOUT",
-    status: child.status, signal: child.signal, stdout: child.stdout || (options.encoding === null ? Buffer.alloc(0) : ""),
-    stderr: child.stderr || (options.encoding === null ? Buffer.alloc(0) : ""), error: child.error?.message }
+    status: child.status, signal: child.signal, stdout: child.stdout || (encoding === null ? Buffer.alloc(0) : ""),
+    stderr: child.stderr || (encoding === null ? Buffer.alloc(0) : ""), error: child.error?.message }
 }
 const must_command = (result, code, label) => {
   if (!result.started || result.timed_out || result.signal || result.status !== 0)
@@ -94,12 +98,12 @@ const subject_digest = (root, paths) => sha256(Buffer.concat(paths.slice().sort(
 
 const runner_command = (root, section, plan, run_id, source_digest_value) => {
   validate_profile(section, plan)
-  const argv = [join(root, "scripts/phase-d-acceptance.mjs"), "--internal-probe", "--section", section,
+  const argv = [RUNNER_FILE, "--internal-probe", "--section", section,
     "--plan", plan_key(plan)]
   const canonical_argv = ["scripts/phase-d-acceptance.mjs", "--internal-probe", "--section", section,
     "--plan", plan_key(plan)]
   const command_digest = sha256(Buffer.concat([
-    readFileSync(join(root, "scripts/phase-d-acceptance.mjs")), Buffer.from(JSON.stringify({
+    readFileSync(RUNNER_FILE), Buffer.from(JSON.stringify({
       executable: "process.execPath", argv: canonical_argv, profile: plan.protected_profile,
     })),
   ]))
@@ -252,25 +256,43 @@ export const challenge_plan = async (adapter, plan, root, challenge_run_id) => {
   return { id: plan.id, layer: plan.layer, aliases: plan.aliases || [], status: "pass", stages }
 }
 
-const git_text = (root, argv) => must_command(command(root, "git", argv), "GIT_COMMAND", `git ${argv[0]}`).stdout.trim()
+const git_text = (root, argv) => must_command(command(root, "git", argv, { encoding: "utf8" }),
+  "GIT_COMMAND", `git ${argv[0]}`).stdout.trim()
 const assert_clean_tree = (root) => {
   const status = git_text(root, ["status", "--porcelain=v1", "--untracked-files=all"])
   if (status) reject("DIRTY_TREE", "revision-bound checkout is not clean", { status: status.split("\n") })
 }
-const git_subject_manifest = (root, revision, paths) => {
+export const git_subject_manifest = (root, revision, paths, { compare_worktree = true } = {}) => {
   const subjects = []
   for (const path of paths.slice().sort()) {
-    const listed = command(root, "git", ["ls-tree", revision, "--", path])
-    if (listed.status !== 0 || !listed.stdout.trim()) reject("UNTRACKED_SUBJECT", `${path} is not tracked at ${revision}`)
+    const listed = command(root, "git", ["ls-tree", revision, "--", path], { encoding: "utf8" })
+    if (listed.status !== 0 || !listed.stdout.trim())
+      reject("UNTRACKED_SUBJECT", `${path} is not tracked at ${revision}`, { path, revision })
     const match = listed.stdout.trim().match(/^(\d+) blob ([0-9a-f]{40,64})\t(.+)$/)
-    if (!match || match[3] !== path) reject("SUBJECT_MODE", `${path} is not a regular tracked blob`)
+    if (!match || !/^100[0-7]{3}$/.test(match[1]) || match[3] !== path)
+      reject("SUBJECT_MODE", `${path} is not a regular tracked blob`, { path, revision })
     const blob = must_command(command(root, "git", ["show", `${revision}:${path}`], { encoding: null }),
       "GIT_BLOB", `read ${revision}:${path}`).stdout
-    const work = readFileSync(join(root, path))
-    if (!work.equals(blob)) reject("SUBJECT_DIRTY", `${path} working bytes differ from ${revision}`)
+    if (!Buffer.isBuffer(blob)) reject("GIT_BLOB_TYPE", `${path} was not read as binary bytes`)
+    if (compare_worktree) {
+      const work = readFileSync(join(root, path))
+      if (!work.equals(blob)) reject("SUBJECT_DIRTY", `${path} working bytes differ from ${revision}`)
+    }
     subjects.push({ path, mode: match[1], blob_oid: match[2], byte_length: blob.length, sha256: sha256(blob) })
   }
   return subjects
+}
+export const assert_target_subjects = (root, target, paths) => {
+  const revision = git_text(root, ["rev-parse", `${target}^{commit}`])
+  try { git_subject_manifest(root, revision, paths, { compare_worktree: false }) }
+  catch (error) {
+    if (error?.code === "UNTRACKED_SUBJECT" || error?.code === "SUBJECT_MODE")
+      reject("TARGET_SUBJECT_MISSING",
+        `target revision ${revision} does not contain required regular subject ${error.detail?.path || "unknown"}`,
+        { target, revision, subject: error.detail?.path, cause: error.code })
+    throw error
+  }
+  return revision
 }
 const revision_receipt = (root, target, paths) => {
   assert_clean_tree(root)
@@ -335,41 +357,63 @@ const copy_snapshot = (source, holder) => {
   return root
 }
 
-const prepare_revision = (source, target, holder) => {
+export const prepare_checkout = (source, target, holder) => {
   const root = join(holder, "repository")
   must_command(command(holder, "git", ["clone", "--shared", "--no-checkout", source, root], { timeout: 120_000 }),
     "REVISION_CLONE", "clone target revision")
   must_command(command(root, "git", ["checkout", "--detach", target]), "REVISION_CHECKOUT", "checkout target revision")
   assert_clean_tree(root)
+  return root
+}
+
+const prepare_revision = async (source, target, holder, section) => {
+  const root = prepare_checkout(source, target, holder)
   must_command(command(root, "npm", ["ci", "--ignore-scripts"], { timeout: 600_000 }), "DEPENDENCY_INSTALL", "install locked dependencies")
+  const adapter = await load_adapter(root, section)
+  assert_target_subjects(root, target, adapter.subject_paths)
   must_command(command(root, process.execPath, ["scripts/build.mjs"], { timeout: 600_000 }), "REVISION_BUILD", "build target revision")
   assert_clean_tree(root)
   return root
 }
 
-const prepared_child = (root, argv, output) => must_command(command(root, process.execPath,
+export const run_prepared_child = (root, argv, output, extra_env = {}) => must_command(command(root, process.execPath,
   [join(root, "scripts/phase-d-acceptance.mjs"), ...argv], { env: {
-    PHASE_D_ACCEPT_EVIDENCE_OUTPUT: output,
-    PHASE_D_ACCEPT_BASE_REVISION: git_text(ROOT, ["rev-parse", "HEAD"]),
+    ...(output ? { PHASE_D_ACCEPT_EVIDENCE_OUTPUT: output } : {}),
+    PHASE_D_ACCEPT_BASE_REVISION: git_text(VERIFIER_ROOT, ["rev-parse", "HEAD"]),
+    PHASE_D_ACCEPT_EXECUTION_ROOT: root,
+    ...extra_env,
   }, timeout: 1_800_000 }),
 "PREPARED_RUN", "prepared common acceptance run")
 
 export const run_common_acceptance = async ({ section, layer, challenge = false, snapshot = false,
   target = "HEAD", root = ROOT } = {}) => {
-  const adapter = await load_adapter(root, section)
   if (!challenge) {
+    const adapter = await load_adapter(root, section)
     const result = adapter.run_layer ? await adapter.run_layer(layer, root) : undefined
     console.log(`phase-d-acceptance section=${section} layer=${layer} protocol=2 PASS ${JSON.stringify(result)}`)
     return result
   }
   const output = join(ROOT, `.build/${section}-challenge-v2.json`)
   return temporary_async("civetan-accept-prepared-", async (holder) => {
-    const prepared = snapshot ? copy_snapshot(root, holder) : prepare_revision(root, target, holder)
+    const revision = snapshot ? "HEAD" : git_text(root, ["rev-parse", `${target}^{commit}`])
+    const prepared = snapshot ? copy_snapshot(root, holder) : await prepare_revision(root, revision, holder, section)
     const mode = snapshot ? "snapshot" : "revision"
-    const child = prepared_child(prepared, ["--section", section, "--challenge", "--prepared", mode,
-      "--target", snapshot ? "HEAD" : target], output)
+    const child = run_prepared_child(prepared, ["--section", section, "--challenge", "--prepared", mode,
+      "--target", revision], output)
     process.stdout.write(child.stdout); process.stderr.write(child.stderr)
     return JSON.parse(readFileSync(output, "utf8"))
+  })
+}
+
+export const run_common_target_check = async ({ section, target = "HEAD", root = ROOT } = {}) => {
+  const revision = git_text(root, ["rev-parse", `${target}^{commit}`])
+  return temporary_async("civetan-accept-target-check-", async (holder) => {
+    const prepared = prepare_checkout(root, revision, holder)
+    const adapter = await load_adapter(prepared, section)
+    assert_target_subjects(prepared, revision, adapter.subject_paths)
+    const receipt = revision_receipt(prepared, revision, adapter.subject_paths)
+    console.log(`phase-d-acceptance target-check section=${section} revision=${receipt.revision} subjects=${receipt.subjects.length} failed=0`)
+    return revision
   })
 }
 
@@ -462,17 +506,38 @@ const internal_probe = async (section, key) => {
   process.exitCode = exit
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+const main = async () => {
   const section = option("--section")
   if (process.argv.includes("--internal-probe")) await internal_probe(section, option("--plan"))
   else if (process.argv.includes("--negative-controls")) {
     const controls = await run_common_negative_controls()
     for (const control of controls) console.log(`[${control.id}] REJECTED ${control.rejected_by}`)
     console.log(`phase-d-acceptance negative-controls=${controls.length} failed=0`)
+  } else if (process.argv.includes("--check-target")) {
+    if (process.argv.includes("--prepared")) {
+      const adapter = await load_adapter(ROOT, section)
+      const target = option("--target") || "HEAD"
+      assert_target_subjects(ROOT, target, adapter.subject_paths)
+      const receipt = revision_receipt(ROOT, target, adapter.subject_paths)
+      console.log(`phase-d-acceptance target-check section=${section} revision=${receipt.revision} subjects=${receipt.subjects.length} failed=0`)
+    } else await run_common_target_check({ section, target: option("--target") || "HEAD" })
   } else if (process.argv.includes("--prepared")) {
     const adapter = await load_adapter(ROOT, section)
+    if (option("--prepared") === "revision")
+      assert_target_subjects(ROOT, option("--target") || "HEAD", adapter.subject_paths)
     const output = process.env.PHASE_D_ACCEPT_EVIDENCE_OUTPUT || join(ROOT, `.build/${section}-challenge-v2.json`)
     await run_challenge_prepared({ adapter, root: ROOT, mode: option("--prepared"), target: option("--target") || "HEAD", output })
   } else await run_common_acceptance({ section, layer: option("--layer") || "normal",
     challenge: process.argv.includes("--challenge"), snapshot: process.argv.includes("--snapshot"), target: option("--target") || "HEAD" })
+}
+
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(RUNNER_FILE)) {
+  try { await main() }
+  catch (error) {
+    if (!(error instanceof AcceptanceHarnessFailure)) throw error
+    process.stderr.write(`[${error.code}] ${error.message}\n`)
+    if (error.detail && Object.keys(error.detail).length)
+      process.stderr.write(`${JSON.stringify(error.detail, null, 2)}\n`)
+    process.exitCode = 2
+  }
 }

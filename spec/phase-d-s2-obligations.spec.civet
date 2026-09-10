@@ -1,12 +1,18 @@
 import { describe, subject, should, eq, include } from "#civetan"
 import { execFileSync } from "node:child_process"
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import {
   PHASE_D_S2_OBLIGATIONS, PHASE_D_S2_DEFERRED_RISKS,
   PHASE_D_S2_STOPPING_BOUNDARY, phase_d_s2_required_dispatches,
   validate_phase_d_s2_registry,
 } from "../scripts/phase-d-s2-obligations.mjs"
 import { PHASE_D_S2_DISPATCH } from "../scripts/phase-d-s2-acceptance.mjs"
-import { ACCEPTANCE_PROTOCOL_VERSION, REQUIRED_SIX_STAGES } from "../scripts/phase-d-acceptance.mjs"
+import {
+  ACCEPTANCE_PROTOCOL_VERSION, REQUIRED_SIX_STAGES, assert_target_subjects,
+  git_subject_manifest, prepare_checkout, run_prepared_child,
+} from "../scripts/phase-d-acceptance.mjs"
 
 describe "Phase D Section 2 obligation ledger", ->
   it := subject -> true
@@ -73,6 +79,87 @@ describe "Phase D Section 2 obligation ledger", ->
       "ACCEPT-N08-WRONG-FAILURE", "ACCEPT-N09-SIGNAL", "ACCEPT-N10-TIMEOUT"]
       output should include `[${id}] REJECTED`
     output should include "negative-controls=13 failed=0"
+
+  it "reads revision subjects as bytes, including binary blobs", ->
+    paths := [
+      "README.md"
+      "spec-browser/__screenshots__/screenshot.spec.civet/a-recorded-picture-of-a-page-that-has-settled-should-match_s-1083ab1e/settled-d31e0148-linux.png"
+    ]
+    manifest := git_subject_manifest process.cwd(), "HEAD", paths
+    manifest.map(({ path }) -> path) should eq paths
+    manifest.every(({ byte_length, sha256 }) -> byte_length > 0 and sha256.length is 64) should eq true
+
+  it "names a subject missing from the target revision before checkout", ->
+    failure: any := try
+      assert_target_subjects process.cwd(), "HEAD", ["scripts/required-but-absent.mjs"]
+      null
+    catch error
+      error
+    failure.code should eq "TARGET_SUBJECT_MISSING"
+    failure.message should include "scripts/required-but-absent.mjs"
+
+  it "executes the buggy target revision before and after a worktree fix", ->
+    work := mkdtempSync join(tmpdir(), "civetan-target-runner-spec-")
+    try
+      source := join work, "source"
+      runner := join source, "scripts/phase-d-acceptance.mjs"
+      adapter := join source, "scripts/adapter.mjs"
+      obligation := join source, "scripts/obligation.mjs"
+      subject_file := join source, "subject.txt"
+      mkdirSync join(source, "scripts"), { recursive: true }
+      writeFileSync obligation, 'export const obligationValue = "OBLIGATION_REVISION"\n'
+      writeFileSync subject_file, "SUBJECT_REVISION\n"
+      writeFileSync adapter, '''
+        import { readFileSync } from "node:fs"
+        import { obligationValue } from "./obligation.mjs"
+        const subjectValue = readFileSync(new URL("../subject.txt", import.meta.url), "utf8").trim()
+        export const adapterValue = `ADAPTER_REVISION:${obligationValue}:${subjectValue}`
+        '''
+      writeFileSync runner, '''
+        import { adapterValue } from "./adapter.mjs"
+        process.stderr.write(`RUNNER_REVISION:${adapterValue}\n`); process.exitCode = 23
+        '''
+      git := (...args: string[]) -> execFileSync "git", args, {
+        cwd: source, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"]
+      }
+      git "init", "--quiet"
+      git "config", "user.name", "Phase D fixture"
+      git "config", "user.email", "phase-d@example.invalid"
+      git "add", "scripts", "subject.txt"
+      git "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "buggy target"
+      target := git("rev-parse", "HEAD").trim()
+      run_target := (name: string) ->
+        holder := join work, name
+        mkdirSync holder
+        prepared := prepare_checkout source, target, holder
+        try
+          run_prepared_child prepared, ["--revision-probe"]
+          { code: "NOT_REJECTED", stdout: "", stderr: "" }
+        catch error
+          detail := (error as any).detail || {}
+          { code: (error as any).code, stdout: String(detail.stdout), stderr: String(detail.stderr) }
+      before := run_target "before"
+      writeFileSync obligation, 'export const obligationValue = "OBLIGATION_WORKTREE"\n'
+      writeFileSync subject_file, "SUBJECT_WORKTREE\n"
+      writeFileSync adapter, '''
+        import { readFileSync } from "node:fs"
+        import { obligationValue } from "./obligation.mjs"
+        const subjectValue = readFileSync(new URL("../subject.txt", import.meta.url), "utf8").trim()
+        export const adapterValue = `ADAPTER_WORKTREE:${obligationValue}:${subjectValue}`
+        '''
+      writeFileSync runner, '''
+        import { adapterValue } from "./adapter.mjs"
+        process.stdout.write(`RUNNER_WORKTREE:${adapterValue}\n`)
+        '''
+      fixed := execFileSync(process.execPath, [runner], { encoding: "utf8" })
+      after := run_target "after"
+      before.code should eq "PREPARED_RUN"
+      before.stderr should include "RUNNER_REVISION:ADAPTER_REVISION:OBLIGATION_REVISION:SUBJECT_REVISION"
+      fixed should include "RUNNER_WORKTREE:ADAPTER_WORKTREE:OBLIGATION_WORKTREE:SUBJECT_WORKTREE"
+      after.code should eq before.code
+      after.stderr should eq before.stderr
+    finally
+      rmSync work, { recursive: true, force: true }
 
   it "keeps the required finding set below accepted with explicit F6 and F7 dispositions", ->
     PHASE_D_S2_OBLIGATIONS.map((entry) -> entry.id).sort() should eq [
