@@ -6,7 +6,8 @@ import {
   BROWSER_REJECTION_PROBES,
   BROWSER_MASK_ACQUISITION_VECTORS, BROWSER_ROUTE_LIVE_VECTORS,
   BROWSER_SEMANTIC_EXCLUSIONS,
-  browser_semantic_verdict, conformance_evidence_paths_are_tracked, evidence_git_argv,
+  browser_semantic_verdict, conformance_evidence_paths_are_head_blobs,
+  evidence_head_tree_git_argv,
   create_browser_semantic_harness, register_browser_semantic_corpus,
   execute_browser_rejection_probes, require_semantic_observation,
   semantic_engine_plan, semantic_registration_plan,
@@ -702,42 +703,62 @@ describe "browser driver semantic corpus", ->
       release_blocking: false
     }
 
-  it "rejects ignored or untracked conformance evidence paths", ->
-    tracked := new Set execFileSync(
-      "git", [...evidence_git_argv()],
+  it "rejects excluded or unavailable conformance evidence paths", ->
+    head_tree_entries := new Set execFileSync(
+      "git", [...evidence_head_tree_git_argv()],
       { encoding: "utf8" }
-    ).trim().split "\n"
+    ).split("\0").filter(Boolean)
     paths := BROWSER_CONFORMANCE_CLASSIFICATION.flatMap((row) -> row.evidence_paths)
-    conformance_evidence_paths_are_tracked(paths, tracked) should eq true
-    conformance_evidence_paths_are_tracked(
-      ["dev-docs/browser-phase-d-progress.md"], tracked
+    conformance_evidence_paths_are_head_blobs(paths, head_tree_entries) should eq true
+    conformance_evidence_paths_are_head_blobs(
+      ["dev-docs/browser-phase-d-progress.md"], head_tree_entries
     ) should eq false
-    conformance_evidence_paths_are_tracked(
-      ["studies/browser-canonical/README.md"], tracked
+    conformance_evidence_paths_are_head_blobs(
+      ["studies/browser-canonical/README.md"], head_tree_entries
     ) should eq false
-    conformance_evidence_paths_are_tracked(
-      ["spec/browser-driver-semantic-untracked.spec.civet"], tracked
+    conformance_evidence_paths_are_head_blobs(
+      ["spec/browser-driver-semantic-untracked.spec.civet"], head_tree_entries
+    ) should eq false
+    conformance_evidence_paths_are_head_blobs(
+      ["/README.md"], new Set ["blob\t/README.md"]
+    ) should eq false
+    conformance_evidence_paths_are_head_blobs(
+      ["spec/../README.md"], new Set ["blob\tspec/../README.md"]
     ) should eq false
 
-  it "builds the evidence set from cached Git paths only", ->
-    argv := evidence_git_argv()
-    argv should eq ["ls-files", "--cached"]
-    argv.includes("--others") should eq false
+  it "builds the evidence set from HEAD tree blobs", ->
+    argv := evidence_head_tree_git_argv()
+    argv should eq [
+      "ls-tree", "-r", "--full-tree", "--format=%(objecttype)%x09%(path)", "-z", "HEAD"
+    ]
+    argv.includes("--cached") should eq false
 
-  it "accepts intent-to-add evidence but rejects a file absent from the index", ->
-    repo := mkdtempSync join(tmpdir(), "civetan-evidence-index-")
+  it "accepts HEAD evidence but rejects index-only and untracked files", ->
+    repo := mkdtempSync join(tmpdir(), "civetan-evidence-head-")
     try
       execFileSync "git", ["init", "--quiet"], { cwd: repo }
       mkdirSync join(repo, "spec")
+      committed := "spec/committed.spec.civet"
       intended := "spec/intent-to-add.spec.civet"
+      staged := "spec/staged.spec.civet"
       untracked := "spec/untracked.spec.civet"
+      writeFileSync join(repo, committed), "# committed evidence\n"
+      execFileSync "git", ["add", "--", committed], { cwd: repo }
+      execFileSync "git", [
+        "-c", "user.name=Civetan Test", "-c", "user.email=civetan@example.test",
+        "commit", "--quiet", "-m", "committed evidence"
+      ], { cwd: repo }
       writeFileSync join(repo, intended), "# intended evidence\n"
+      writeFileSync join(repo, staged), "# staged evidence\n"
       writeFileSync join(repo, untracked), "# untracked evidence\n"
       execFileSync "git", ["add", "-N", "--", intended], { cwd: repo }
-      tracked := new Set execFileSync(
-        "git", [...evidence_git_argv()], { cwd: repo, encoding: "utf8" }
-      ).trim().split "\n"
-      conformance_evidence_paths_are_tracked([intended], tracked) should eq true
-      conformance_evidence_paths_are_tracked([untracked], tracked) should eq false
+      execFileSync "git", ["add", "--", staged], { cwd: repo }
+      head_tree_entries := new Set execFileSync(
+        "git", [...evidence_head_tree_git_argv()], { cwd: repo, encoding: "utf8" }
+      ).split("\0").filter(Boolean)
+      conformance_evidence_paths_are_head_blobs([committed], head_tree_entries) should eq true
+      conformance_evidence_paths_are_head_blobs([intended], head_tree_entries) should eq false
+      conformance_evidence_paths_are_head_blobs([staged], head_tree_entries) should eq false
+      conformance_evidence_paths_are_head_blobs([untracked], head_tree_entries) should eq false
     finally
       rmSync repo, { recursive: true, force: true }

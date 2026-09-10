@@ -648,15 +648,18 @@ export BROWSER_CONFORMANCE_CLASSIFICATION: readonly BrowserConformanceEvidenceRo
   }
 ]
 
-# Evidence is intentionally limited to the index. Add a new evidence file with `git add -N`
-# before claiming it; an untracked file that is absent from the index is not evidence.
-export evidence_git_argv := (): readonly string[] => Object.freeze ["ls-files", "--cached"]
+# Evidence must be a blob in HEAD so a reader can retrieve the cited version from the commit.
+# A worktree match is deliberately unnecessary: readers receive the HEAD version, not local edits.
+export evidence_head_tree_git_argv := (): readonly string[] => Object.freeze [
+  "ls-tree", "-r", "--full-tree", "--format=%(objecttype)%x09%(path)", "-z", "HEAD"
+]
 
-export conformance_evidence_paths_are_tracked := (
-  paths: readonly string[], tracked: ReadonlySet<string>
+export conformance_evidence_paths_are_head_blobs := (
+  paths: readonly string[], head_tree_entries: ReadonlySet<string>
 ): boolean => paths.every (path) ->
   not path.startsWith("dev-docs/") and not path.startsWith("studies/") and
-    not path.startsWith("/") and not path.split("/").includes("..") and tracked.has(path)
+    not path.startsWith("/") and not path.split("/").includes("..") and
+    head_tree_entries.has(`blob\t${path}`)
 
 adapter_name := (adapter: BrowserSemanticAdapterIdentity): string =>
   adapter.backend is "fake" ? "fake" : adapter.engine
