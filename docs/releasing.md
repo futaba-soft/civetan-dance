@@ -56,6 +56,19 @@ These CI jobs are release conditions, but they are not invoked by `prepublishOnl
 is manual, so the publisher must confirm that the workflow is green rather than treating the
 npm lifecycle as the whole release gate.
 
+The two challenge jobs keep what they measured. Each uploads its evidence bundle and its log as a
+build artifact — on a refused run as well as an accepted one, because a refusal is a measurement
+too — and prints the bundle's SHA-256, the revision it names, its status and its plan count into
+the job summary. Each also fails if the bundle names a revision other than the one that was
+checked out. A bundle produced on a maintainer's own machine says only that the maintainer ran it;
+these artifacts are the same measurement taken where the maintainer does not choose the input, and
+they are what a reader should ask for.
+
+What is still not established by any of this: that the commands in a locally produced bundle ever
+ran. The verifier re-derives every digest from the repository, which makes a tampered bundle
+detectable, but re-deriving a command digest from a runner's bytes is arithmetic over a file, not
+a witness to an execution. Only the CI run closes that, and only for the revision it ran on.
+
 Also check the release-only conditions that are not CI jobs:
 
 - `npm audit --omit=dev` must be clean. That is what ships: two dependencies, Civet pinned

@@ -67,7 +67,51 @@ jobs:
           node-version: "24"
       - run: npm ci
       - run: npm run typecheck
-      - run: npm run test:phase-d-s2-challenge
+      - name: Run the Section 2 challenge
+        shell: bash
+        run: |
+          set -o pipefail
+          npm run test:phase-d-s2-challenge 2>&1 | tee phase-d-s2-challenge.log
+
+      # The bundle is the evidence, and it is kept whether the challenge passed or failed: a
+      # refused run is as much a measurement as an accepted one. The digest and the revision go
+      # into the summary so a reader can tell which commit was measured without opening the file.
+      - name: Record what was measured
+        if: always()
+        shell: bash
+        run: |
+          revision=$(git rev-parse HEAD)
+          {
+            echo "### Phase D Section 2 challenge"
+            echo
+            echo "| what | value |"
+            echo "| --- | --- |"
+            echo "| revision checked out | \`$revision\` (a merge commit on `pull_request`) |"
+            if [ -f .build/phase-d-s2-challenge-v2.json ]; then
+              echo "| bundle sha256 | \`$(sha256sum .build/phase-d-s2-challenge-v2.json | cut -d' ' -f1)\` |"
+              echo "| bundle revision | \`$(jq -r '.before.revision' .build/phase-d-s2-challenge-v2.json)\` |"
+              echo "| bundle status | \`$(jq -r '.status' .build/phase-d-s2-challenge-v2.json)\` |"
+              echo "| plans | $(jq -r '.results | length' .build/phase-d-s2-challenge-v2.json) |"
+            else
+              echo "| bundle | not produced |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Refuse a bundle that does not name the revision that was checked out
+        shell: bash
+        run: |
+          test "$(jq -r '.before.revision' .build/phase-d-s2-challenge-v2.json)" = "$(git rev-parse HEAD)"
+          test "$(jq -r '.after.revision' .build/phase-d-s2-challenge-v2.json)" = "$(git rev-parse HEAD)"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase-d-s2-evidence
+          path: |
+            .build/phase-d-s2-challenge-v2.json
+            phase-d-s2-challenge.log
+          if-no-files-found: warn
+          retention-days: 90
 
   phase-d-s3-challenge:
     # S3 protects the executable browser examples in the documentation. Those examples
@@ -82,7 +126,51 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - run: npm run typecheck
-      - run: npm run test:phase-d-s3-challenge
+      - name: Run the Section 3 challenge
+        shell: bash
+        run: |
+          set -o pipefail
+          npm run test:phase-d-s3-challenge 2>&1 | tee phase-d-s3-challenge.log
+
+      # The bundle is the evidence, and it is kept whether the challenge passed or failed: a
+      # refused run is as much a measurement as an accepted one. The digest and the revision go
+      # into the summary so a reader can tell which commit was measured without opening the file.
+      - name: Record what was measured
+        if: always()
+        shell: bash
+        run: |
+          revision=$(git rev-parse HEAD)
+          {
+            echo "### Phase D Section 3 challenge"
+            echo
+            echo "| what | value |"
+            echo "| --- | --- |"
+            echo "| revision checked out | \`$revision\` (a merge commit on `pull_request`) |"
+            if [ -f .build/phase-d-s3-challenge-v2.json ]; then
+              echo "| bundle sha256 | \`$(sha256sum .build/phase-d-s3-challenge-v2.json | cut -d' ' -f1)\` |"
+              echo "| bundle revision | \`$(jq -r '.before.revision' .build/phase-d-s3-challenge-v2.json)\` |"
+              echo "| bundle status | \`$(jq -r '.status' .build/phase-d-s3-challenge-v2.json)\` |"
+              echo "| plans | $(jq -r '.results | length' .build/phase-d-s3-challenge-v2.json) |"
+            else
+              echo "| bundle | not produced |"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Refuse a bundle that does not name the revision that was checked out
+        shell: bash
+        run: |
+          test "$(jq -r '.before.revision' .build/phase-d-s3-challenge-v2.json)" = "$(git rev-parse HEAD)"
+          test "$(jq -r '.after.revision' .build/phase-d-s3-challenge-v2.json)" = "$(git rev-parse HEAD)"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: phase-d-s3-evidence
+          path: |
+            .build/phase-d-s3-challenge-v2.json
+            phase-d-s3-challenge.log
+          if-no-files-found: warn
+          retention-days: 90
 
   browser:
     # This is intentionally the Chromium-only browser gate; it does not claim Firefox or
