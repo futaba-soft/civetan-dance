@@ -1,0 +1,25 @@
+# phase-d-s3-live {"scenario_id":"uncheck-public","input":"checkbox Ready initially checked","public_entries":["civetan-dance","civetan-dance/browser"],"argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"uncheck","expected_assertion":"negative be_checked","expected_value":"false","live_source":"spec-browser/examples/uncheck-public.spec.civet"}
+import { after_all, describe, should_not, subject } from "civetan-dance"
+import {
+  be_checked, browse, by_css, checkbox, create_playwright_driver, register_browser_driver,
+  uncheck, visit,
+} from "civetan-dance/browser"
+
+registration := register_browser_driver create_playwright_driver(), {
+  browser: "chromium", headless: true
+}
+after_all -> registration.cancel()
+
+page := "data:text/html," + encodeURIComponent """
+  <!doctype html><title>uncheck</title>
+  <label><input type="checkbox" checked> Ready</label>
+"""
+valid_input := by_css "input:valid"
+invalid_input := by_css "input:invalid"
+
+describe "public uncheck example through chromium", ->
+  it := subject -> browse().does
+    visit page
+    uncheck checkbox "Ready"
+
+  it should_not be_checked in: checkbox "Ready"

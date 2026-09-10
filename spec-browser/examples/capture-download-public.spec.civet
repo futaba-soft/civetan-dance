@@ -1,0 +1,24 @@
+# phase-d-s3-live {"scenario_id":"capture-download-public","input":"link trigger; ref unbound before trigger; new download report.csv","public_entries":["civetan-dance","civetan-dance/browser"],"argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"capture-download","expected_assertion":"have_filename","expected_value":"report.csv","live_source":"spec-browser/examples/capture-download-public.spec.civet"}
+import { after_all, describe, should, subject } from "civetan-dance"
+import {
+  browse, capture_download, click, create_playwright_driver, download_ref,
+  have_filename, link, register_browser_driver, visit,
+} from "civetan-dance/browser"
+
+registration := register_browser_driver create_playwright_driver(), {
+  browser: "chromium", headless: true
+}
+after_all -> registration.cancel()
+
+page := "data:text/html," + encodeURIComponent """
+  <!doctype html><title>download</title>
+  <a download="report.csv" href="data:text/csv,month,total%0ASep,42">Download</a>
+"""
+
+describe "public capture_download example through chromium", ->
+  report := download_ref "report download"
+  it := subject -> browse().does
+    visit page
+    capture_download report, from: click link "Download"
+
+  it should have_filename "report.csv", in: report

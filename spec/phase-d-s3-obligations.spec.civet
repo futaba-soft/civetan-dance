@@ -1,0 +1,23 @@
+import { describe, subject, should, eq } from "#civetan"
+import {
+  PHASE_D_S3_MUTATIONS, PHASE_D_S3_OBLIGATIONS, PHASE_D_S3_STOPPING_BOUNDARY,
+  validate_phase_d_s3_ledger,
+} from "../scripts/phase-d-s3-obligations.mjs"
+
+describe "Phase D Section 3 obligation ledger", ->
+  it := subject -> {
+    valid: validate_phase_d_s3_ledger()
+    mutations: PHASE_D_S3_MUTATIONS.length
+    counterexamples: PHASE_D_S3_STOPPING_BOUNDARY.M.length
+    negative_controls: PHASE_D_S3_STOPPING_BOUNDARY.N.length
+    statuses: PHASE_D_S3_OBLIGATIONS.map(({ status }) -> status)
+  }
+
+  it "keeps every empty-harness form as one named mutation", ({ mutations, counterexamples, negative_controls }) ->
+    { mutations, counterexamples, negative_controls } should eq {
+      mutations: 39, counterexamples: 30, negative_controls: 9
+    }
+
+  it "keeps C T M N and O non-empty and caps status at author-verified", ({ valid, statuses }) ->
+    valid should eq true
+    statuses should eq ["author-verified", "author-verified", "author-verified", "author-verified"]
