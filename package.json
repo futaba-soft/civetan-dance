@@ -94,7 +94,7 @@
     "test:browser": "node bin/civetan.mjs spec-browser studies/browser-canonical/application.spec.civet -j 1",
     "test:failed": "node bin/civetan.mjs spec -f",
     "test:packed": "node --disable-warning=ExperimentalWarning scripts/packed.mjs",
-    "test:phase-d-s2-challenge": "node --disable-warning=ExperimentalWarning scripts/phase-d-s2-acceptance.mjs --layer challenge",
+    "test:phase-d-s2-challenge": "node --disable-warning=ExperimentalWarning scripts/phase-d-s2-acceptance.mjs --challenge",
     "test:watch": "node bin/civetan.mjs spec -w",
     "typecheck": "node --disable-warning=ExperimentalWarning scripts/build.mjs && tsc --noEmit && tsc -p type-tests/tsconfig.browser-exact-optional.json && civet --typecheck --max-errors 0 -c src/*.civet spec/*.spec.civet spec/examples/*.spec.civet spec/.fixtures/using/*.spec.civet -o /dev/null"
   },

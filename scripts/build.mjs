@@ -308,13 +308,18 @@ export const build_tree_drift = (fresh_root, shipped_root) => {
 }
 
 /** Whether dist is what this source would produce. A stale dist is a wrong test result. */
-const check = async () => {
+export const check = async () => {
   const work = mkdtempSync(join(tmpdir(), "civetan-check-"))
   try {
     runtime(work)
     await types(work)
     const drift = build_tree_drift(work, DIST)
-    if (drift) throw new Error(`[S2-F2-DECL-WIRING] ${drift}`)
+    if (drift) {
+      const error = new Error(`[S2-F2-DECL-WIRING] ${drift}`)
+      error.code = "DECLARATION_TREE_DRIFT"
+      error.assertion_id = "stale-declaration-is-rejected"
+      throw error
+    }
     step(`dist matches src (${walk(work).length} files)`)
   } finally {
     rmSync(work, { recursive: true, force: true })

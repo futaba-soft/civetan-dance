@@ -2,7 +2,8 @@ import { describe, subject, should, eq, include } from "#civetan"
 import { execFileSync } from "node:child_process"
 import {
   PHASE_D_S2_OBLIGATIONS, PHASE_D_S2_DEFERRED_RISKS,
-  phase_d_s2_required_dispatches, validate_phase_d_s2_registry,
+  PHASE_D_S2_STOPPING_BOUNDARY, phase_d_s2_required_dispatches,
+  validate_phase_d_s2_registry,
 } from "../scripts/phase-d-s2-obligations.mjs"
 import { PHASE_D_S2_DISPATCH } from "../scripts/phase-d-s2-acceptance.mjs"
 
@@ -29,6 +30,52 @@ describe "Phase D Section 2 obligation ledger", ->
     errors.0 should include "duplicate registered dispatch"
     errors.1 should include "dispatch registry mismatch"
     errors.2 should include "unassigned"
+
+  it "derives nonempty six-stage execution contracts from the ledger", ->
+    for plan of PHASE_D_S2_DISPATCH
+      (Boolean(plan.forbidden_variant_id) and Boolean(plan.mutation_recipe.before) and
+      Boolean(plan.mutation_recipe.after) and Boolean(plan.semantic_witness) and
+      Boolean(plan.protected_command.executable) and plan.protected_command.argv.length > 0 and
+      plan.expected_failure.failure_set.length > 0) should eq true
+      plan.evidence.required_stages should eq [
+        "baseline-pass"
+        "mutation-applied-once"
+        "semantic-witness-satisfied"
+        "mutant-command-run"
+        "target-failure-observed"
+        "restored-control-pass"
+      ]
+    f1 := PHASE_D_S2_OBLIGATIONS.0.execution.normal!.semantic_witness as any
+    [...f1.left_records, ...f1.right_records].every((record: any) ->
+      ["path", "kind", "mode", "bytes_segments"].every((key) -> Object.hasOwn record, key)
+    ) should eq true
+
+  it "records finite C T M N O sets and an explicit trust base", ->
+    ["C", "T", "M", "N", "O"].every((key) ->
+      (PHASE_D_S2_STOPPING_BOUNDARY as any)[key].length > 0) should eq true
+    PHASE_D_S2_STOPPING_BOUNDARY.T.join(" ") should include "OS"
+    PHASE_D_S2_STOPPING_BOUNDARY.T.join(" ") should include "Node.js"
+    PHASE_D_S2_STOPPING_BOUNDARY.T.join(" ") should include "civetan harness"
+    PHASE_D_S2_STOPPING_BOUNDARY.T.join(" ") should include "acceptance runner"
+    PHASE_D_S2_STOPPING_BOUNDARY.T.join(" ") should include "git"
+
+  it "requires independent evidence fields for review-only states", ->
+    changed: any[] := PHASE_D_S2_OBLIGATIONS.map((entry, index) ->
+      index is 0 ? { ...entry, status: "independently-challenged" } : entry)
+    message := try
+      validate_phase_d_s2_registry PHASE_D_S2_DISPATCH, undefined, changed
+      ""
+    catch error
+      String (error as Error).message
+    message should include "lacks independent falsification evidence"
+
+  it "rejects the listed runner sabotage controls", ->
+    output := execFileSync process.execPath, [
+      "scripts/phase-d-s2-acceptance.mjs", "--negative-controls"
+    ], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }
+    for id of PHASE_D_S2_STOPPING_BOUNDARY.N
+      output should include `[${id}] REJECTED`
+    output should include "negative-controls=16 failed=0"
 
   it "keeps the required finding set below accepted with explicit F6 and F7 dispositions", ->
     PHASE_D_S2_OBLIGATIONS.map((entry) -> entry.id).sort() should eq [
