@@ -3224,6 +3224,12 @@ describe "an expectation that has to hold for a while", ->
     out.result.pass should eq false
     out.result.failures.0.error.message should include "stopped satisfying"
 
+  it "reports the window mismatch as a canonical comparison with its operand", (out: any) ->
+    step := out.result.failures.0.step
+    step.verdict_basis should eq { kind: "canonical", matches: false }
+    step.actual_evidence should eq { kind: "operand" }
+    step.actual should eq true
+
 
 # Full-review regression: an event that never arrives is the ordinary browser failure, and the
 # backend is handed the same budget the executor bounds it with. Both stop at the same instant

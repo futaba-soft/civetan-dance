@@ -108,7 +108,9 @@ matching the status. The validator rejects a passed result containing any failed
 type must match its criterion (count is a non-negative safe integer). `null` cannot stand in for
 missing evidence. Backend identity, driver contract version, assertion kind, and delegated state
 intent must agree. A passed executable criterion cannot bypass comparison by claiming `execution`.
-A later timeout or protocol error uses an execution failure; any already acquired value is diagnostic.
+Success accepted within the deadline is final; later clock checks, rereads, or report evaluation
+must not overturn it. A timeout or protocol error before a valid comparison completes uses an
+execution failure; any value acquired before that failure is diagnostic.
 
 URL criteria contain the resolved absolute expectation, using the owning visitor/context's base
 URL. Literal text is preserved without URL redaction. Canonical text and title comparisons normalize

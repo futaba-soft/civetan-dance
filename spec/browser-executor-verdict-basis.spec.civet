@@ -1,0 +1,167 @@
+import { describe, subject, should, eq } from "#civetan"
+import type { Deadline } from "../dist/execution.js"
+import { create_case_execution, run_with_execution } from "../dist/execution.js"
+import { prepare_browser_run, settle_browser_run } from "../dist/browser-executor.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import {
+  continuous_window, event_observation, expectation, predicate, scenario,
+  state_observation, stream_observation, visitor_plan,
+} from "../dist/browser-ir.js"
+import { by_css, have_title, remain_hidden } from "../dist/browser-vocabulary.js"
+
+# S1a review TDD list:
+# [x] accepted delegated success survives expiry after owned-await acceptance
+# [x] accepted polling success survives expiry after predicate acceptance
+# [x] accepted event/stream predicates survive the same post-acceptance expiry
+# [x] incomplete comparisons keep execution failures without operand evidence
+# Continuous mismatch and report validation are covered in their existing specs.
+
+# Removing the owned await's abort listener marks the end of its acceptance boundary.
+# Expire there, after its final deadline check, without wall-clock races or call counts.
+expire_after_acceptance := ->
+  signal := new AbortController().signal
+  armed .= false
+  expired .= false
+  remove := signal.removeEventListener.bind signal
+  signal.removeEventListener = (...args: Parameters<typeof remove>) ->
+    remove ...args
+    expired = true if armed
+    return
+  deadline: Deadline := {
+    started_at: 0, deadline_at: 100, signal, signal_drives_deadline: true
+    now: -> expired ? 100 : 0
+    expired: -> expired
+    remaining_ms: -> expired ? 0 : 100
+    budget: -> ({ signal, timeout_ms: 100, deadline_at: 100 })
+  }
+  { deadline, arm: (-> armed = true; return), expire: (-> expired = true; return) }
+
+describe "S1a accepted assertion verdicts", ->
+  it := subject -> return
+  for kind of ["backend-assertion", "canonical"] as const
+    it `keeps ${kind} success when time expires after owned acceptance`, async ->
+      boundary := expire_after_acceptance()
+      visitor := visitor_plan "Alice"
+      expected := have_title "Saved"
+      fake := create_fake_browser_driver()
+      execution := create_case_execution 2_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, []), [expected], fake, attempt
+          )
+          await settle_browser_run {
+            ...prepared, deadlines: [boundary.deadline]
+            attempt: {
+              ...prepared.attempt
+              assert: async ->
+                boundary.arm()
+                {
+                  pass: true, verdict_basis: { kind }
+                  actual_evidence: { kind: kind is "canonical" ? "operand" : "unavailable" }
+                  ...(kind is "canonical" ? { actual: "Saved" } : {})
+                }
+            }
+          }, [expected]
+      await execution.run.close()
+      result := (completion.outcome as any).value
+      boundary.deadline.expired() should eq true
+      result.pass should eq true
+      result.steps[0].verdict_basis.kind should eq kind
+      result.steps[0].verdict_basis.matches should eq true
+      result.steps[0].actual_evidence.kind should eq (kind is "canonical" ? "operand" : "unavailable")
+
+  for continuous of [false, true]
+    it `keeps polling success after predicate acceptance (continuous: ${continuous})`, async ->
+      boundary := expire_after_acceptance()
+      visitor := visitor_plan "Alice"
+      expected := expectation(
+        state_observation<string>(visitor.page, { kind: "title" }, "title",
+          continuous ? continuous_window(1) : undefined)
+        predicate<string>("saved", (value) ->
+          boundary.arm()
+          value is "Saved")
+        continuous ? { driver_assertion: { kind: "title", expected: "Saved" } } : {}
+      )
+      fake := create_fake_browser_driver { reads: { title: ["Saved"] } }
+      execution := create_case_execution 2_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, []), [expected], fake, attempt
+          )
+          # The continuous window has ended by the final sample, independently of timing.
+          await settle_browser_run {
+            ...prepared, deadlines: [boundary.deadline], scenario_completed_at: -100
+          }, [expected]
+      await execution.run.close()
+      result := (completion.outcome as any).value
+      boundary.deadline.expired() should eq true
+      result.pass should eq true
+      result.steps[0].status should eq "passed"
+      if continuous
+        result.steps[0].verdict_basis should eq { kind: "canonical", matches: true }
+        result.steps[0].actual_evidence should eq { kind: "operand" }
+        result.steps[0].actual should eq "Saved"
+
+  for stream of [false, true]
+    it `keeps an accepted observation predicate after expiry (stream: ${stream})`, async ->
+      boundary := expire_after_acceptance()
+      visitor := visitor_plan "Alice"
+      observation := stream
+        ? stream_observation<unknown>(visitor.page, { kind: "console" }, "messages")
+        : event_observation<unknown>(visitor.page, { kind: "console" }, "messages")
+      expected := expectation observation, predicate<unknown>("accepted", ->
+        boundary.arm()
+        true)
+      fake := create_fake_browser_driver {
+        observers: { messages: { value: stream ? [] : { text: "saved" }, fire: stream ? "freeze" : "wait" } }
+      }
+      execution := create_case_execution 2_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, []), [expected], fake, attempt
+          )
+          await settle_browser_run { ...prepared, deadlines: [boundary.deadline] }, [expected]
+      await execution.run.close()
+      boundary.deadline.expired() should eq true
+      (completion.outcome as any).value.pass should eq true
+
+  for failure of ["read", "predicate", "deadline", "unfinished window"]
+    it `reports a continuous ${failure} failure without inventing a comparison`, async ->
+      boundary := expire_after_acceptance()
+      visitor := visitor_plan "Alice"
+      hidden := remain_hidden by_css("#banner"), for_ms: 1
+      expected := {
+        ...hidden
+        predicate: predicate<boolean>("hidden", ->
+          throw new Error "predicate failed" if failure is "predicate"
+          boundary.expire() if failure is "deadline"
+          boundary.arm() if failure is "unfinished window"
+          true)
+      }
+      fake := create_fake_browser_driver { reads: { visible: [false] } }
+      execution := create_case_execution 2_000
+      completion := await run_with_execution execution, ->
+        execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+          prepared := await prepare_browser_run(
+            (-> scenario [visitor], visitor.page, []), [expected], fake, attempt
+          )
+          reader := failure is "read" ? {
+            ...prepared.attempt, read: async -> throw new Error "read failed"
+          } : prepared.attempt
+          await settle_browser_run {
+            ...prepared, attempt: reader, deadlines: [boundary.deadline]
+            scenario_completed_at: failure is "unfinished window" ? Infinity : -100
+          }, [expected]
+      await execution.run.close()
+      result := (completion.outcome as any).value
+      result.pass should eq false
+      result.steps[0].verdict_basis should eq { kind: "execution", outcome: "failed" }
+      Object.hasOwn(result.steps[0], "actual") should eq false
+      Object.hasOwn(result.steps[0], "actual_evidence") should eq false
+      if failure is "deadline" or failure is "unfinished window"
+        result.failures[0].error.code should eq "browser-expectation-timeout"
+      else
+        result.failures[0].error.message should eq `${failure} failed`

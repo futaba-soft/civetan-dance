@@ -597,10 +597,14 @@ time_left := (deadline: Deadline, what: string): OperationBudget =>
       `${what} ran out of time`
   deadline.budget()
 
+type StateComparison =
+  | { readonly matches: true, readonly actual: unknown }
+  | { readonly matches: false, readonly actual: unknown, readonly detail: string }
+
 poll_state := async (
   prepared: PreparedRun, expected: ObservedExpectation<unknown>, polarity: "positive" | "complement",
   deadline: Deadline
-): Promise<unknown> =>
+): Promise<StateComparison> =>
   observation := expected.observation
   unless observation.temporal is "state"
     throw new Error "poll_state needs a state observation"
@@ -616,13 +620,14 @@ poll_state := async (
       # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
       accepted .= await await_owned (=> expected.predicate.test value), deadline,
         expected.description
-      time_left deadline, expected.description
       accepted = not accepted if polarity is "complement"
       unless accepted
-        throw new BrowserExecutorDiagnostic "browser-expectation-failed",
-          `state stopped satisfying ${expected.description} during its ${window.for_ms}ms window`
+        return {
+          matches: false, actual: value
+          detail: `state stopped satisfying ${expected.description} during its ${window.for_ms}ms window`
+        }
       remaining_window := finishes_at - performance.now()
-      return value if remaining_window <= 0
+      return { matches: true, actual: value } if remaining_window <= 0
       await pause_before_retry deadline, Math.min(5, remaining_window)
   while true
     value := await await_owned(
@@ -631,9 +636,8 @@ poll_state := async (
     # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
     accepted .= await await_owned (=> expected.predicate.test value), deadline,
       expected.description
-    time_left deadline, expected.description
     accepted = not accepted if polarity is "complement"
-    return value if accepted
+    return { matches: true, actual: value } if accepted
     await pause_before_retry deadline
 
 export prepare_browser_run := async (
@@ -1249,13 +1253,14 @@ export settle_browser_run := async (
               throw new BrowserExecutorDiagnostic "browser-expectation-failed",
                 result.detail ?? `browser assertion did not satisfy ${expected.description}`,
                 undefined, false, compared
-            time_left(expectation_deadline, expected.description)
           else
             polled := await poll_state prepared, expected, polarity, expectation_deadline
             if assertion
-              criterion_actual = project_browser_criterion_actual assertion, polled
-              verdict_basis = { kind: "canonical", matches: true }
+              criterion_actual = project_browser_criterion_actual assertion, polled.actual
+              verdict_basis = { kind: "canonical", matches: polled.matches }
               actual_evidence = { kind: "operand" }
+            unless polled.matches
+              throw new BrowserExecutorDiagnostic "browser-expectation-failed", polled.detail
         else if observation.temporal is "event"
           observer := prepared.observers.get observation
           throw new BrowserExecutorDiagnostic("browser-observer-missing",
@@ -1273,7 +1278,6 @@ export settle_browser_run := async (
           # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
           pass := await await_owned (=> expected.predicate.test value), expectation_deadline,
             expected.description
-          time_left(expectation_deadline, expected.description)
           unless pass
             throw new BrowserExecutorDiagnostic "browser-expectation-failed",
               `observed event did not satisfy ${expected.description}`
@@ -1300,7 +1304,6 @@ export settle_browser_run := async (
           # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
           pass := await await_owned (=> expected.predicate.test value), expectation_deadline,
             expected.description
-          time_left(expectation_deadline, expected.description)
           unless pass
             if observation.quantifier is "none" and Array.isArray value
               count := value.length
@@ -1318,8 +1321,8 @@ export settle_browser_run := async (
           ...(verdict_basis is undefined ? {} : { verdict_basis }) }
         return { step, registered_attachments }
       catch error
-        # A successful sample followed by a deadline/protocol failure is diagnostic evidence,
-        # not proof that the failed step's predicate was false.
+        # A value acquired before a protocol failure is diagnostic evidence, not proof that
+        # the predicate was false. Completed comparisons retain their own failure basis.
         if verdict_basis is undefined or verdict_basis.matches
           verdict_basis = { kind: "execution", outcome: "failed" }
           actual_evidence = { kind: "diagnostic" } if criterion_actual is not undefined

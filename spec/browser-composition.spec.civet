@@ -25,7 +25,7 @@ describe "browser matcher composition root", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       expected := expectation(
-        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
         predicate<boolean>("ready", -> true)
         driver_assertion: { kind: "visible" }
       )
@@ -153,7 +153,7 @@ describe "browser matcher composition root", ->
       visitor := visitor_plan "Alice"
       action := raw_action "author action label", (async -> return), timeout_ms: 200
       expected := expectation(
-        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
         predicate<boolean>("ready", -> true)
         driver_assertion: { kind: "visible" }
       )
@@ -178,7 +178,7 @@ describe "browser matcher composition root", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       expected := expectation(
-        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
         predicate<boolean>("ready", -> true)
         driver_assertion: { kind: "visible" }
       )
@@ -207,7 +207,7 @@ describe "browser matcher composition root", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       expected := expectation(
-        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
         predicate<boolean>("ready", -> true)
       )
       expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
@@ -223,7 +223,7 @@ describe "browser matcher composition root", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       expected := expectation(
-        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
         predicate<boolean>("ready", -> true)
         driver_assertion: { kind: "visible" }
       )
@@ -259,7 +259,7 @@ describe "browser matcher composition root", ->
     it := subject async ->
       visitor := visitor_plan "Alice"
       expected := expectation(
-        state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+        state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
         predicate<boolean>("ready", -> true)
         driver_assertion: { kind: "visible" }
       )
@@ -299,7 +299,7 @@ describe "browser matcher composition root", ->
       make_match := (label: string, wait: boolean) ->
         visitor := visitor_plan label
         expected := expectation(
-          state_observation<boolean>(visitor.page, { kind: "url" }, `${label} ready`)
+          state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, `${label} ready`)
           predicate<boolean>("ready", -> true)
           driver_assertion: { kind: "visible" }
         )
@@ -351,7 +351,7 @@ describe "it should browser expectation", ->
   visitor := visitor_plan "Alice"
   it := subject -> scenario [visitor], visitor.page, []
   it should expectation(
-    state_observation<boolean>(visitor.page, { kind: "url" }, "ready")
+    state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
     predicate<boolean>("ready", -> true)
     driver_assertion: { kind: "visible" }
   )

@@ -1,5 +1,5 @@
 import { after_all, describe, subject, should } from "#civetan"
-import { expectation, predicate, atomic_action, scenario, state_observation, visitor_plan } from "../../dist/browser-ir.js"
+import { expectation, predicate, atomic_action, scenario, state_observation, target, visitor_plan } from "../../dist/browser-ir.js"
 import { browser_artifact_path } from "../../dist/browser-driver.js"
 import { register_browser_driver } from "../../dist/browser-registry.js"
 import { create_fake_browser_driver } from "../../dist/browser-fake.js"
@@ -19,7 +19,7 @@ registration := register_browser_driver fake, {}
 after_all -> registration.cancel()
 visitor := visitor_plan "Alice"
 ready := expectation(
-  state_observation<boolean>(visitor.page, { kind: "url" }, "Saved")
+  state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "Saved")
   predicate<boolean>("show Saved", -> true)
   description: "show Saved"
   driver_assertion: { kind: "visible" }

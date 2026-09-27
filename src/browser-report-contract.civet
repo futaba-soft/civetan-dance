@@ -930,6 +930,9 @@ validate_step := (value: unknown, label: string, attachments: readonly unknown[]
     unless typeof basis.matches is "boolean" and status is not "skipped" and
         basis.matches is (status is "passed")
       throw new Error `${label}.matches contradicts status`
+    query_kind := (intent as any).query?.kind
+    unless query_kind is criterion.kind or (criterion.kind is "hidden" and query_kind is "visible")
+      throw new Error `${label}.query does not match comparison criterion`
     if basis.kind is "canonical"
       record basis, `${label}.verdict_basis`, ["kind", "matches"]
       unless evidence and ["operand", "redacted"].includes evidence.kind as string
@@ -940,10 +943,8 @@ validate_step := (value: unknown, label: string, attachments: readonly unknown[]
       record basis, `${label}.verdict_basis`, ["kind", "matches", "backend", "contract_version", "assertion"]
       unless basis.backend is backend and basis.contract_version is 5 and basis.assertion is criterion.kind
         throw new Error `${label}.backend assertion identity does not match driver, contract, or criterion`
-      query_kind := (intent as any).query?.kind
-      unless query_kind is criterion.kind or (criterion.kind is "hidden" and query_kind is "visible")
-        throw new Error `${label}.query does not match backend criterion`
-      unless intent_kind is "observation" and (intent as any).window.kind is "after-scenario"
+      unless intent_kind is "observation" and (intent as any).window.kind is "after-scenario" and
+          (intent as any).quantifier is "current"
         throw new Error `${label}.backend assertion needs a delegated state observation`
       unless evidence and (evidence.kind is "unavailable" or
           (evidence.kind is "diagnostic" and status is "failed"))

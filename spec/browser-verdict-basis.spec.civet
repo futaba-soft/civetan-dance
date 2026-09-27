@@ -57,6 +57,28 @@ describe "S1a verdict authority", ->
     report.result.steps[0].description = describe_browser_measurement_v1 report.result.steps[0].intent
     (-> validate_browser_report_envelope_v2 report) should throw_error Error, /query.*criterion/
 
+  it "rejects a canonical comparison attached to a different query", ->
+    report := envelope { kind: "canonical", matches: true }, "operand", "Ready"
+    report.result.steps[0].intent.query = { kind: "title" }
+    report.result.steps[0].description = describe_browser_measurement_v1 report.result.steps[0].intent
+    (-> validate_browser_report_envelope_v2 report) should throw_error Error, /query.*criterion/
+
+  it "rejects a backend assertion used as a none observation", ->
+    report := envelope backend(), "unavailable"
+    report.result.steps[0].intent.quantifier = "none"
+    report.result.steps[0].description = describe_browser_measurement_v1 report.result.steps[0].intent
+    (-> validate_browser_report_envelope_v2 report) should throw_error Error, /delegated state observation/
+
+  for canonical of [false, true]
+    it `accepts a hidden criterion with a visible query (canonical: ${canonical})`, ->
+      basis := canonical ? { kind: "canonical", matches: false } : { ...backend(false), assertion: "hidden" }
+      report := envelope basis, canonical ? "operand" : "diagnostic", true
+      step := report.result.steps[0]
+      step.intent.criterion = { kind: "hidden", polarity: "positive" }
+      step.intent.query = { kind: "visible" }
+      step.description = describe_browser_measurement_v1 step.intent
+      validate_browser_report_envelope_v2(report).result.verdict should eq "failed"
+
   for [name, change] of [
     ["missing basis", (step: any) -> delete step.verdict_basis]
     ["unknown basis", (step: any) -> step.verdict_basis.kind = "unknown"]
