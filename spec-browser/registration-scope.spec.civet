@@ -1,0 +1,29 @@
+import { describe, subject, should, eq } from "#civetan"
+import { workspace } from "../spec/support.civet"
+
+describe "each spec owns its browser registration", ->
+  it := subject async ->
+    w := workspace "browser-file-scope"
+    try
+      serial := await w.run "-j", "1", "--timeout", "1500"
+      worker := await w.run "-j", "2", "--timeout", "1500"
+      { serial, worker }
+    finally
+      w.dispose()
+  it "uses each file's HTTP server in serial and workers", ({ serial, worker }) ->
+    worker.code should eq 0
+    worker.summary.totals.passed should eq 2
+    serial.code should eq 0
+    serial.summary.totals.passed should eq 2
+
+  overridden := subject async ->
+    w := workspace "browser-file-scope"
+    try
+      for file of ["a.spec.civet", "b.spec.civet"]
+        w.write file, w.read(file).replace "headless: true", 'headless: true, browser: "firefox"'
+      await w.run "-j", "1", "--browser", "chromium", "--timeout", "1500"
+    finally
+      w.dispose()
+  overridden "applies CLI browser overrides to each local configuration", (run) ->
+    run.code should eq 0
+    run.summary.totals.passed should eq 2

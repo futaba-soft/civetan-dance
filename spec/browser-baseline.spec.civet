@@ -5,10 +5,16 @@
 # TDD list:
 # [x] a whole update run removes the baseline of an assertion that is gone, and says so
 # [x] a run that is not updating only counts them
-import { context, describe, given, subject, should, eq, include } from "#civetan"
-import { readdirSync, copyFileSync } from "node:fs"
+# S3 regression TDD list:
+# [x] earlier files do not erase usage before later files are swept, with and without -u
+# [x] local named/unnamed registrations and setup inheritance keep their own coverage
+# [x] unused baselines are pruned only within each file's project and platform coverage
+# [x] sweep/reset discard prior-run usage (browser-screenshot.spec.civet)
+import { context, describe, given, subject, should, should_not, eq, include } from "#civetan"
+import { readdirSync, copyFileSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { workspace, once, note_texts } from "./support.civet"
+import { workspace, once, note_texts, cli_in_with } from "./support.civet"
+import { create_baseline_store } from "../dist/browser-screenshot.js"
 
 ONE_PICTURE := '''
 import { describe, subject, should } from "#civetan"
@@ -88,3 +94,112 @@ describe "screenshot update scope", ->
     result.before.length should eq 5
     result.after_selected should eq result.before
     result.after_complete should eq result.before
+
+for flags of [[], ["-u"]]
+  describe `screenshot usage after an earlier file is swept ${flags.join " "}`, ->
+    it := subject async ->
+      w := workspace "browser-baseline"
+      try
+        recorded := await w.there "-j", "1", "--setup", "setup.mjs"
+        before := pictures w.dir
+        w.write "a.spec.civet", '''
+          import { describe, subject, should, eq } from "#civetan"
+          describe "an earlier ordinary file", ->
+            it := subject -> 42
+            it should eq 42
+        '''
+        counted := await cli_in_with w.dir, { CI: "true" }, ".", "-r", "json", "-j", "1", "--setup", "setup.mjs", ...flags
+        { recorded, before, counted, after: pictures w.dir }
+      finally
+        w.dispose()
+    it "keeps the later file's existing pictures in use", (result) ->
+      result.recorded.code should eq 0
+      result.before.length should eq 2
+      result.counted.code should eq 0
+      result.counted.summary.totals.passed should eq 3
+      result.after should eq result.before
+      note_texts(result.counted) should_not include "no longer used"
+
+scope_registration := (projects: (string | undefined)[]): string ->
+  'import { register } from "./helper.mjs"\n' + projects.map((project) ->
+    `register ${project is undefined ? "undefined" : JSON.stringify project}\n`
+  ).join ""
+
+all_pictures := (dir: string) ->
+  root := join dir, "__screenshots__"
+  (readdirSync(root, { recursive: true }) as string[])
+    .filter((name) -> name.endsWith ".png").sort()
+    .map (name) -> [name, readFileSync(join(root, name)).toString "hex"]
+
+scope_combinations: { name: string, setup: (string | undefined)[], first: (string | undefined)[], last: (string | undefined)[], passed: number }[] := [
+  { name: "named then unnamed", setup: [], first: ["desktop"], last: [undefined], passed: 2 }
+  { name: "unnamed then named", setup: [], first: [undefined], last: ["mobile"], passed: 2 }
+  { name: "inherited matrix then local unnamed", setup: ["desktop", "mobile"], first: [], last: [undefined], passed: 3 }
+  { name: "local named then inherited unnamed", setup: [undefined], first: ["desktop"], last: [], passed: 2 }
+  { name: "same project in both files", setup: [], first: ["shared"], last: ["shared"], passed: 2 }
+]
+
+for combination of scope_combinations
+  for flags of [[], ["-u"]]
+    describe `baseline file coverage: ${combination.name} ${flags.join " "}`, ->
+      it := subject async ->
+        w := workspace "browser-baseline-scope"
+        try
+          w.write "setup.civet", scope_registration combination.setup
+          w.write "a.spec.civet", scope_registration(combination.first) + ONE_PICTURE
+          w.write "b.spec.civet", scope_registration(combination.last) + ONE_PICTURE
+          # Seed each file alone so the regression cannot delete the fixture's initial baselines.
+          seeded := [] as number[]
+          for file of ["a.spec.civet", "b.spec.civet"]
+            run := await cli_in_with w.dir, {}, file, "-r", "json", "-j", "1", "--setup", "setup.civet"
+            seeded.push run.code
+          before := all_pictures w.dir
+          run := await cli_in_with w.dir, { CI: "true" }, ".", "-r", "json", "-j", "1", "--setup", "setup.civet", ...flags
+          { seeded, before, run, after: all_pictures w.dir }
+        finally
+          w.dispose()
+      it "retains every used baseline and its bytes without an obsolete notice", (result) ->
+        result.seeded should eq [0, 0]
+        result.before.length should eq combination.passed
+        result.run.code should eq 0
+        result.run.summary.totals.passed should eq combination.passed
+        result.after should eq result.before
+        note_texts(result.run) should_not include "no longer used"
+
+for flags of [[], ["-u"]]
+  describe `unused baseline coverage across files ${flags.join " "}`, ->
+    it := subject async ->
+      w := workspace "browser-baseline-scope"
+      try
+        w.write "a.spec.civet", scope_registration(["desktop"]) + ONE_PICTURE
+        w.write "b.spec.civet", scope_registration([undefined]) + ONE_PICTURE
+        seeded := [] as number[]
+        for file of ["a.spec.civet", "b.spec.civet"]
+          run := await cli_in_with w.dir, {}, file, "-r", "json", "-j", "1"
+          seeded.push run.code
+        used := all_pictures w.dir
+        store := create_baseline_store()
+        # The other file's project is deliberately outside this file's coverage.
+        for [file, project] of [["a.spec.civet", undefined], ["b.spec.civet", "desktop"]] as const
+          store.write { file: join(w.dir, file), path: ["unused"], name: "uncovered", project, platform: process.platform }, Uint8Array.from [1]
+        for [file, project] of [["a.spec.civet", "desktop"], ["b.spec.civet", undefined]] as const
+          store.write { file: join(w.dir, file), path: ["unused"], name: "foreign", project, platform: "foreign" }, Uint8Array.from [2]
+        preserved := all_pictures w.dir
+        for [file, project] of [["a.spec.civet", "desktop"], ["b.spec.civet", undefined]] as const
+          store.write { file: join(w.dir, file), path: ["unused"], name: "obsolete", project, platform: process.platform }, Uint8Array.from [3]
+        before := all_pictures w.dir
+        run := await cli_in_with w.dir, { CI: "true" }, ".", "-r", "json", "-j", "1", ...flags
+        { seeded, used, preserved, before, run, after: all_pictures w.dir }
+      finally
+        w.dispose()
+    it "counts or removes only unused pictures in each file's own coverage", (result) ->
+      result.seeded should eq [0, 0]
+      result.used.length should eq 2
+      result.preserved.length should eq 6
+      result.before.length should eq 8
+      result.run.code should eq 0
+      result.run.summary.totals.passed should eq 2
+      result.after should eq (flags.length ? result.preserved : result.before)
+      note_texts(result.run) should eq (flags.length
+        ? "2 screenshot baselines are no longer used and were removed"
+        : "2 screenshot baselines are no longer used (-u tidies them up)")

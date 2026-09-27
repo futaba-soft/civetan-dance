@@ -57,7 +57,7 @@ export match_registered_browser_expectation := async (
   context: ActionMatchContext
 ): Promise<MatchResult> =>
   execution := context.execution as CaseExecution
-  registration := browser_registration execution.project
+  registration := browser_registration execution.project, execution.browser_file
   unless registration
     return {
       pass: false

@@ -18,7 +18,7 @@ import {
   create_deadline, create_run_scope, current_execution, observe_owned_await, run_with_execution,
   start_owned_call, start_owned_child_call, start_owned_resource_cleanup, type Deadline,
 } from "./execution.civet"
-import { flush_snapshots, reset_sweep_state, set_case, set_new_snapshots, set_update_mode, sweep }
+import { flush_snapshots, reset_sweep_state, set_case, set_new_snapshots, set_update_mode, sweep_scopes }
   from "./snapshot.civet"
 import {
   reporters, blank, case_id, SCHEMA, stdout, type CaseRef, type Event, type Out,
@@ -33,7 +33,10 @@ import {
   MATCH_WITH_CONTEXT, type ActionMatcher, type Applicable,
   type Awaitable, type Matcher, type MatchResult, type ValueMatcher,
   is_browser_matcher, is_matcher, inspects, refuses_negation } from "./matcher.civet"
-import { browser_project_names } from "./browser-registry.civet"
+import {
+  begin_browser_file, browser_project_names, mark_browser_registrations,
+  reset_browser_files, unknown_browser_project,
+} from "./browser-registry.civet"
 import { execution_attempt_identity, logical_case_identity } from "./browser-artifact-identity.civet"
 import { BrowserReportConstructionError, merge_browser_reports } from "./browser-report-projection.civet"
 export * from "./matcher.civet"
@@ -262,6 +265,7 @@ export begin_file := (name: string): (() => void) =>
   current = g
   # An interception is one spec's, so which spec is being read is part of registering one.
   set_active_spec name
+  end_browser_file := begin_browser_file name
   () =>
     current = previous
     try
@@ -269,6 +273,7 @@ export begin_file := (name: string): (() => void) =>
       settle_interceptions name
     finally
       set_active_spec undefined
+      end_browser_file()
     return
 
 # ═══ param / given: preconditions ═══════════════════════════════════════
@@ -818,6 +823,8 @@ export interface RunOptions
   project?: string
   /** Select one named browser project from registered drivers. */
   browser_project?: string
+  /** @internal Coordinate project discovery before any worker starts cases. */
+  browser_project_collection?: (projects: readonly string[]) => Promise<readonly string[]>
   /** Time limit for after, in ms */
   cleanup_timeout?: number
   /** Re-record snapshots */
@@ -915,15 +922,28 @@ run_body := (options: RunOptions): Promise<Summary> =>
     project is undefined ? { file, path } : { file, path, project }
 
   project_error: string? .= undefined
-  browser_projects: (string | undefined)[] .= []
+  file_projects := new Map<string, (string | undefined)[]>
   try
-    browser_projects = browser_project_names options.browser_project
+    owners := root.children.filter((child): child is Group => "children" in child and !!child.file)
+      .map (group) => group.name
+    owners.push "" unless owners.length
+    available: (string | undefined)[] := []
+    for owner of owners
+      projects := browser_project_names undefined, owner
+      available.push ...projects
+      file_projects.set owner, options.browser_project is undefined ? projects : projects.filter((project) => project is options.browser_project)
+    effective_projects := options.browser_project_collection
+      ? await options.browser_project_collection(available.filter((project): project is string => project is not undefined))
+      : available
+    if options.browser_project is not undefined and not effective_projects.includes(options.browser_project)
+      throw new Error unknown_browser_project(options.browser_project, effective_projects)
   catch error
     project_error = describe_error error
-  projects_for := (example: Example): (string | undefined)[] =>
+  projects_for := (example: Example, owner: string): (string | undefined)[] =>
     return [options.project] if options.project is not undefined
     return [undefined] unless example.browser
-    browser_projects.length ? browser_projects : [undefined]
+    projects := file_projects.get(owner) ?? []
+    projects.length or options.browser_project is not undefined ? projects : [undefined]
 
   # Compute selection once so case status and suite-hook activation agree.
   verdicts := new Map<Example, Status>
@@ -945,7 +965,8 @@ run_body := (options: RunOptions): Promise<Summary> =>
         any = any or hit
         continue
       focused := focus_of(ch) ? (c.only or ch.some((x) => x.only)) : true
-      identities := projects_for(c).map (project) => case_ref(file, [...trail, c.name], project)
+      identities := projects_for(c, owner_of(chain, g)).map (project) => case_ref(file, [...trail, c.name], project)
+      continue unless identities.length
       matched := (not options.grep or fresh_re(options.grep).test(here + c.name))
         and (not asked or identities.some (identity) => asked.has case_id identity)
       status: Status? :=
@@ -1063,7 +1084,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
         continue
       full := here + c.name
       path := [...trail, c.name]
-      for selected_project of projects_for c
+      for selected_project of projects_for c, owner
         base := selected_project is undefined
           ? { type: "case" as const, name: c.name, full, file: where_from, path, depth: depth + 1 }
           : { type: "case" as const, name: c.name, full, file: where_from, path,
@@ -1134,7 +1155,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
               run_instance, logical_case: logical_for(), attempt_ordinal
             } }
           }
-          execution := create_case_execution limit, run_scope, cleanup_limit, canonical
+          execution := create_case_execution limit, run_scope, cleanup_limit, canonical, undefined, owner
           errors: PhaseError[] := []
           fail := (phase: FailurePhase, error: unknown) => errors.push {
             phase: error instanceof BrowserReportConstructionError ? "report" : phase, error
@@ -1425,8 +1446,11 @@ run_body := (options: RunOptions): Promise<Summary> =>
     emit { type: "note", level: "warn", text:
       `${snaps.obsolete.length} snapshots are no longer used (-u tidies them up)` }
   # Whatever else the run records follows the same rules; nothing answers when nothing owns any.
+  sweep_owners := ran.length ? ran : [""]
   swept := run_gate("baseline_sweep") and whole_run
-    ? sweep(ran, !!options.update_snapshots, browser_projects)
+    ? sweep_scopes(sweep_owners.map((file) => ({
+        files: file ? [file] : [], projects: file_projects.get(file)
+      })), !!options.update_snapshots)
     : { obsolete: 0, dropped: 0 }
   if swept.dropped
     emit { type: "note", level: "info", text:
@@ -1475,6 +1499,7 @@ export run := (options: RunOptions = {}): Promise<Summary> =>
 /** @internal Return a rollback function for definitions added while loading one spec. */
 export mark := () =>
   collecting "mark"
+  undo_browser := mark_browser_registrations()
   children := root.children.length
   before_hooks := root.before.length
   after_hooks := root.after.length
@@ -1488,6 +1513,7 @@ export mark := () =>
   only := has_only
   expected := new Set root.expects_error
   () =>
+    undo_browser()
     root.children.length = children
     root.before.length = before_hooks
     root.after.length = after_hooks
@@ -1512,6 +1538,7 @@ export reset := (): void =>
     throw new Error "reset() was called by work a finished run left behind. It would"
       + " discard what the next run is being given"
   reset_sweep_state()
+  reset_browser_files()
   registered = 0
   root.children.length = 0
   root.before.length = 0

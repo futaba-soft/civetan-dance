@@ -1,3 +1,4 @@
+import { resolve } from "node:path"
 import {
   BROWSER_DRIVER_CONTRACT_VERSION, type BrowserDriver, type BrowserRunConfiguration,
 } from "./browser-driver.civet"
@@ -8,12 +9,39 @@ export interface BrowserDriverRegistration
   readonly driver: BrowserDriver<any>
   readonly configuration: BrowserRunConfiguration
   readonly project?: string
+  readonly scope?: string
   active: boolean
 
 export interface BrowserDriverRegistrationHandle
   cancel(): void
 
 registrations: BrowserDriverRegistration[] := []
+active_scope: string | undefined .= undefined
+
+/** @internal Registration ownership while importing one spec. */
+export begin_browser_file := (file: string): (() => void) =>
+  previous := active_scope
+  active_scope = resolve file
+  () =>
+    active_scope = previous
+    return
+
+/** @internal Drop registrations made by an import whose declarations were rolled back. */
+export mark_browser_registrations := (): (() => void) =>
+  before := new Set registrations
+  () =>
+    for registration of registrations
+      registration.active = false unless before.has registration
+    registrations.splice 0, registrations.length, ...registrations.filter((entry) => before.has entry)
+    return
+
+/** @internal File registrations belong to collected declarations, setup survives reset. */
+export reset_browser_files := (): void =>
+  for registration of registrations
+    registration.active = false if registration.scope is not undefined
+  registrations.splice 0, registrations.length, ...registrations.filter((entry) => entry.scope is undefined)
+  active_scope = undefined
+  return
 
 snapshot_value := (value: unknown, seen: WeakMap<object, unknown>): unknown =>
   return value unless value and typeof value is "object"
@@ -140,7 +168,7 @@ export register_browser_driver := <Configuration extends BrowserRunConfiguration
     throw new Error "browser project must be a non-empty string"
   project := raw_project as string | undefined
   registration: BrowserDriverRegistration := {
-    driver, configuration: stable_configuration, project, active: true
+    driver, configuration: stable_configuration, project, scope: active_scope, active: true
   }
   registrations.push registration
   cancelled .= false
@@ -153,19 +181,24 @@ export register_browser_driver := <Configuration extends BrowserRunConfiguration
     return
   { cancel }
 
-active := (): BrowserDriverRegistration[] => registrations.filter (registration) => registration.active
+active := (file?: string): BrowserDriverRegistration[] =>
+  scope := file ? resolve(file) : undefined
+  local := registrations.filter (registration) => registration.active and registration.scope is scope
+  return local if local.length or scope is undefined
+  registrations.filter (registration) => registration.active and registration.scope is undefined
 
 /**
  * The projects a run will use.
  *
  * A registration with no project name is the single default backend, and registering one
- * again replaces it: every spec file that arranges its own browser does exactly that, and in
+ * again replaces it within the same scope: every spec file that arranges its own browser does exactly that, and in
  * a serial run they all land in one process. Named projects are the matrix, and two of them
- * cannot share a name. Where both exist, the named ones are the matrix — an unnamed default
+ * cannot share a name within that scope. A file uses its local set, or inherits the setup
+ * set when it has no local registrations; the two sets are never combined. Where both exist, the named ones are the matrix — an unnamed default
  * alongside them would be a project nobody could select or read in a result.
  */
-validated := (): BrowserDriverRegistration[] =>
-  found := active()
+validated := (file?: string): BrowserDriverRegistration[] =>
+  found := active file
   named := found.filter (registration) => registration.project is not undefined
   seen := new Set<string>
   for registration of named
@@ -177,18 +210,22 @@ validated := (): BrowserDriverRegistration[] =>
   last ? [overridden last] : []
 
 /** @internal Project identities in registration order, after applying a CLI selector. */
-export browser_project_names := (selected?: string): (string | undefined)[] =>
-  found := validated()
+export browser_project_names := (selected?: string, file?: string): (string | undefined)[] =>
+  found := validated file
   if selected is undefined
     return found.map (registration) => registration.project
   chosen := found.find (registration) => registration.project is selected
   return [selected] if chosen
-  available := found.flatMap (registration) => registration.project is undefined ? [] : [registration.project]
+  throw new Error unknown_browser_project(selected, found.map((registration) => registration.project))
+
+/** @internal Shared diagnostic for the union of the effective file collections. */
+export unknown_browser_project := (selected: string, projects: readonly (string | undefined)[]): string =>
+  available := [...new Set projects.filter((project): project is string => project is not undefined)]
   suffix := available.length ? `; registered projects: ${available.join ", "}` : "; no named projects are registered"
-  throw new Error `unknown browser project ${JSON.stringify selected}${suffix}`
+  `unknown browser project ${JSON.stringify selected}${suffix}`
 
 /** @internal Resolve the backend selected by the running case identity. */
-export browser_registration := (project?: string): BrowserDriverRegistration | undefined =>
-  found := validated()
+export browser_registration := (project?: string, file?: string): BrowserDriverRegistration | undefined =>
+  found := validated file
   return found.find((registration) => registration.project is project) if project is not undefined
   found.findLast (registration) => registration.active

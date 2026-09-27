@@ -54,13 +54,21 @@ export reset_sweep_state := (): void =>
 export sweep := (
   files: readonly string[], update: boolean, projects?: readonly (string | undefined)[]
 ): { obsolete: number, dropped: number } =>
+  sweep_scopes [{ files, projects }], update
+
+/** Sweep every file/project scope before discarding the run's shared usage observations. */
+export sweep_scopes := (
+  scopes: readonly { files: readonly string[], projects?: readonly (string | undefined)[] }[]
+  update: boolean
+): { obsolete: number, dropped: number } =>
   obsolete .= 0
   dropped .= 0
   try
     for registered of sweepers
-      counted := registered.sweep files, update, projects
-      obsolete += counted.obsolete
-      dropped += counted.dropped
+      for { files, projects } of scopes
+        counted := registered.sweep files, update, projects
+        obsolete += counted.obsolete
+        dropped += counted.dropped
   finally
     reset_sweep_state()
   { obsolete, dropped }

@@ -66,6 +66,14 @@ under `-j 1`.
 
 ## Browser mode
 
+In both serial runs and workers, browser registrations belong to the spec being imported.
+A spec with local registrations uses that collection; a spec without them inherits the
+setup/CLI collection. Serial execution imports all files before running cases, but a later
+file's registration does not replace an earlier file's browser configuration.
+With `--browser-project`, workers first collect all target files' project sets before starting
+cases, so an unknown project is rejected consistently. The imported workers remain alive
+through this discovery phase; at most `-j` workers execute cases concurrently.
+
 Browser specs need the optional `playwright` peer dependency and its browsers:
 
 ```sh

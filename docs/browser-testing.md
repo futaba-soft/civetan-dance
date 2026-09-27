@@ -38,9 +38,28 @@ the driver comes from `--browser` or from a `--setup` module makes no difference
 
 ## Browser projects
 
-A setup module can register several named browser configurations. A case defined by applying a
-browser expectation to a subject runs once for every project; ordinary unit cases still run once
-and have no project identity.
+A setup module can register several named browser configurations. Each spec uses its own
+file-local registration set if it has one; otherwise it inherits the setup/CLI registration
+set. The local and setup sets are never combined. A case defined by applying a browser
+expectation to a subject runs once for each project in that file's effective set; ordinary
+unit cases still run once and have no project identity. This resolution is the same in serial
+runs (`-j 1`) and workers.
+
+Within one scope, registering an unnamed backend again replaces the previous unnamed backend:
+each spec can arrange its own browser without changing another spec's base URL, context options,
+or artifacts. Named projects take precedence over unnamed registrations in the same scope.
+Duplicate project names are rejected within the effective set, but separate files may reuse a
+project name. Registrations from a spec that fails to import or declares no cases are discarded.
+
+Shared settings belong in `--setup`. For file-local settings, call a registration helper from
+each spec. Importing a shared helper solely for its side effect does not register a browser for
+every importer: the module cache evaluates that helper only once.
+
+`--browser-project X` selects browser rows only in files whose effective set contains `X`.
+Files without `X` do not gain that project or fall back to setup; their ordinary unit cases
+remain independent of the browser selection. If none of the target files has `X`, the run
+reports a setup error. `--browser` and `--headed` apply to the effective local or inherited
+registrations.
 
 ```js
 // spec/setup.mjs

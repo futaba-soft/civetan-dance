@@ -1,0 +1,15 @@
+import { after_all, describe, subject, should } from "#civetan"
+import { createServer } from "node:http"
+import { create_playwright_driver, register_browser_driver, browse, visit, have_title } from "civetan-dance/browser"
+server := createServer (req, res) -> res.end "<title>B</title>"
+await new Promise<void> (resolve) -> server.listen 0, "127.0.0.1", -> resolve()
+registration := register_browser_driver create_playwright_driver(), {
+  base_url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, headless: true
+}
+after_all ->
+  registration.cancel()
+  server.close()
+  return
+describe "B owns its browser", ->
+  it := subject -> browse().does visit "/"
+  it should have_title "B"

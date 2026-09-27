@@ -660,6 +660,8 @@ export interface FinalAttemptSafety
   readonly cleanup_results: readonly CleanupResult[]
 
 export interface CaseExecution
+  /** Spec owning the effective browser registration set. */
+  readonly browser_file?: string
   readonly run: RunScope
   readonly deadline: Deadline
   /** Project fixed by the runner for every browser attempt in this case execution. */
@@ -1122,7 +1124,8 @@ export await_owned_allocation := async <T>(
 /** @internal Construct the state shared by one case and its attempts. */
 export create_case_execution := (
   limit_ms: number, supplied_run?: RunScope, cleanup_limit_ms?: number,
-  attempt_identity?: Omit<AttemptIdentity, "ordinal">, deadline_clock?: DeadlineClock
+  attempt_identity?: Omit<AttemptIdentity, "ordinal">, deadline_clock?: DeadlineClock,
+  browser_file?: string
 ): ManagedCaseExecution =>
   run := supplied_run ?? create_run_scope cleanup_limit_ms
   controller := new AbortController()
@@ -1232,7 +1235,7 @@ export create_case_execution := (
   project := attempt_identity?.project
   base_execution := {
     run, deadline, with_stage, require_stage, exclusive, record_browser_result, run_attempt, abort,
-    close_attempts
+    close_attempts, ...(browser_file ? { browser_file } : {})
   }
   execution := project is undefined ? base_execution : { ...base_execution, project }
   Object.defineProperty execution, "stage", { enumerable: true, get: => stage }

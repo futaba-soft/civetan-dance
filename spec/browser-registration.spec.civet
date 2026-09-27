@@ -1,0 +1,199 @@
+import { describe, subject, should, eq, include, include_properties } from "#civetan"
+import { workspace, successful_node_script } from "./support.civet"
+
+CASE := '''
+import { describe, subject, should } from "#civetan"
+import { browse, show, button } from "civetan-dance/browser"
+describe "browser", ->
+  it := subject -> browse("http://example.test").does()
+  it should show button "Save"
+'''
+
+registration_run := async (files: Record<string, string>, jobs = "1", flags: string[] = []) =>
+  w := workspace "browser-registration"
+  try
+    for [file, contents] of Object.entries files
+      w.write file, contents
+    await w.there "-j", jobs, ...flags
+  finally
+    w.dispose()
+
+register := (project?: string, pass = true) =>
+  'import { register } from "./helper.mjs"\n' + `register ${project is undefined ? "undefined" : JSON.stringify(project)}, ${pass}\n`
+
+describe "browser registration rollback", ->
+  it := subject async ->
+    await registration_run {
+      "setup.mjs": 'import { register } from "./helper.mjs"; register(undefined);'
+      "a.spec.civet": register(undefined, false) + 'throw new Error "broken import"\n'
+      "b.spec.civet": CASE
+    }, "1", ["--setup", "setup.mjs"]
+  it "discards the failed file and keeps setup for its successor", (run) ->
+    run.code should eq 2
+    run.summary.totals should include_properties passed: 1, failed: 0, file_errors: 1
+    run.lines.find((event: any) -> event.type is "file-error").message should include "broken import"
+
+  rollback := subject async ->
+    w := workspace "browser-registration"
+    try
+      w.write "probe.mjs", '''
+        import { mark, begin_file } from "../../dist/index.js";
+        import { browser_project_names } from "../../dist/browser-registry.js";
+        import { register } from "./helper.mjs";
+        const undo = mark();
+        const end = begin_file("failed.spec.civet");
+        register("leaked");
+        end();
+        undo();
+        console.log(JSON.stringify(browser_project_names(undefined, "failed.spec.civet")));
+      '''
+      JSON.parse((await successful_node_script `${w.dir}/probe.mjs`).stdout)
+    finally
+      w.dispose()
+  rollback "removes registrations owned by rolled-back declarations", (names) -> names should eq []
+
+for jobs of ["1", "2"]
+  describe `file registration with -j ${jobs}`, ->
+    same := subject async -> await registration_run {
+      "a.spec.civet": register("shared") + CASE
+      "b.spec.civet": register("shared") + CASE
+    }, jobs
+    same "allows the same project name in different files", (run) ->
+      run.code should eq 0
+      run.summary.totals.passed should eq 2
+
+    duplicate := subject async -> await registration_run {
+      "a.spec.civet": register("same") + 'register "same"\n' + CASE
+    }, jobs
+    duplicate "rejects duplicate names within one scope", (run) ->
+      run.code should eq 2
+      run.lines.find((event: any) -> event.type is "runtime-error").message should include '"same" is registered more than once'
+
+    replaced := subject async -> await registration_run {
+      "a.spec.civet": register(undefined, false) + 'register undefined, true\n' + CASE
+    }, jobs
+    replaced "keeps unnamed replacement within the scope", (run) ->
+      run.code should eq 0
+      run.summary.totals.passed should eq 1
+
+    inherited := subject async -> await registration_run {
+      "setup.mjs": 'import { register } from "./helper.mjs"; register("desktop"); register("mobile");'
+      "a.spec.civet": CASE
+      "b.spec.civet": register("local") + CASE
+    }, jobs, ["--setup", "setup.mjs"]
+    inherited "inherits setup only when the local collection is empty", (run) ->
+      run.code should eq 0
+      run.lines.filter((event: any) -> event.type is "case").map((event: any) -> [event.file.split("/").pop(), event.project]) should eq [
+        ["a.spec.civet", "desktop"], ["a.spec.civet", "mobile"], ["b.spec.civet", "local"]
+      ]
+
+    unnamed := subject async -> await registration_run {
+      "setup.mjs": 'import { register } from "./helper.mjs"; register("desktop", false);'
+      "a.spec.civet": register() + CASE
+    }, jobs, ["--setup", "setup.mjs"]
+    unnamed "lets a local unnamed backend replace the setup matrix", (run) ->
+      run.code should eq 0
+      run.lines.filter((event: any) -> event.type is "case").map((event: any) -> event.project) should eq [undefined]
+
+    empty := subject async -> await registration_run {
+      "setup.mjs": 'import { register } from "./helper.mjs"; register(undefined);'
+      "a.spec.civet": register(undefined, false)
+      "b.spec.civet": CASE
+    }, jobs, ["--setup", "setup.mjs"]
+    empty "discards an empty spec's registrations", (run) ->
+      run.code should eq 2
+      run.summary.totals should include_properties passed: 1, failed: 0, file_errors: 1
+
+    selected := subject async -> await registration_run {
+      "a.spec.civet": register("desktop") + CASE
+      "b.spec.civet": register("mobile") + CASE
+    }, jobs, ["--browser-project", "mobile"]
+    selected "selects matching files without inventing projects for other files", (run) ->
+      run.code should eq 0
+      run.summary.totals.passed should eq 1
+      run.lines.filter((event: any) -> event.type is "case").map((event: any) -> [event.file.split("/").pop(), event.project]) should eq [["b.spec.civet", "mobile"]]
+
+    unknown := subject async -> await registration_run {
+      "a.spec.civet": register("desktop") + CASE
+      "b.spec.civet": register("mobile") + CASE
+    }, jobs, ["--browser-project", "missing"]
+    unknown "reports a project absent from every effective set", (run) ->
+      run.code should eq 2
+      run.summary.totals.passed should eq 0
+      message := run.lines.filter((event: any) -> event.type is "runtime-error").map((event: any) -> event.message).join "\n"
+      message should include "missing"
+      message should include "desktop"
+      message should include "mobile"
+
+for jobs of ["1", "2"]
+  describe `project selection hooks with -j ${jobs}`, ->
+    it := subject async -> await registration_run {
+      "a.spec.civet": register("desktop") + 'import { before_all } from "#civetan"\nbefore_all -> throw new Error "unselected hook ran"\n' + CASE
+      "b.spec.civet": register("mobile") + CASE
+    }, jobs, ["--browser-project", "mobile"]
+    it "does not activate suite hooks for absent browser rows", (run) ->
+      run.code should eq 0
+      run.summary.totals should include_properties passed: 1, hook_errors: 0
+
+for jobs of ["1", "2"]
+  describe `invalid selected registry with -j ${jobs}`, ->
+    it := subject async -> await registration_run {
+      "a.spec.civet": register("mobile") + 'register "mobile"\n' + CASE
+    }, jobs, ["--browser-project", "mobile"]
+    it "reports duplicate projects as setup errors even with a selector", (run) ->
+      run.code should eq 2
+      run.summary.totals.file_errors should eq 0
+      run.lines.filter((event: any) -> event.type is "runtime-error").map((event: any) -> event.message).join("\n") should include '"mobile" is registered more than once'
+
+UNIT := '''
+import { describe as unit_describe, subject as unit_subject, should as unit_should, eq } from "#civetan"
+unit_describe "unit", ->
+  it := unit_subject -> 42
+  unit_should it, eq 42
+'''
+for jobs of ["1", "2"]
+  describe `unit rows with project selection -j ${jobs}`, ->
+    selected := subject async -> await registration_run {
+      "a.spec.civet": register("desktop") + CASE + "\n" + UNIT
+      "b.spec.civet": register("mobile") + CASE
+    }, jobs, ["--browser-project", "mobile"]
+    selected "keeps ordinary cases in files without the selected project", (run) ->
+      run.code should eq 0
+      run.summary.totals.passed should eq 2
+    unknown := subject async -> await registration_run {
+      "a.spec.civet": register("desktop") + CASE + "\n" + UNIT
+      "b.spec.civet": register("mobile") + CASE
+    }, jobs, ["--browser-project", "missing"]
+    unknown "rejects an unknown project before any ordinary case executes", (run) ->
+      run.code should eq 2
+      run.lines.filter((event: any) -> event.type is "case").length should eq 0
+
+describe "worker project discovery across more files than execution slots", ->
+  it := subject async -> await registration_run {
+    "a.spec.civet": register("discarded") + 'throw new Error "broken import"\n'
+    "b.spec.civet": register("desktop") + CASE
+    "c.spec.civet": register("mobile") + CASE
+  }, "2", ["--browser-project", "mobile"]
+  it "finishes discovery after an import failure and runs the matching file", (run) ->
+    run.code should eq 2
+    run.summary.totals should include_properties passed: 1, failed: 0, file_errors: 1, runtime_errors: 0
+
+describe "resetting file registration ownership", ->
+  it := subject async ->
+    w := workspace "browser-registration"
+    try
+      w.write "probe.mjs", '''
+        import { begin_file, reset } from "../../dist/index.js";
+        import { browser_project_names } from "../../dist/browser-registry.js";
+        import { register } from "./helper.mjs";
+        register("setup");
+        const end = begin_file("old.spec.civet");
+        register("local");
+        end();
+        reset();
+        console.log(JSON.stringify(browser_project_names(undefined, "old.spec.civet")));
+      '''
+      JSON.parse((await successful_node_script `${w.dir}/probe.mjs`).stdout)
+    finally
+      w.dispose()
+  it "drops the old file collection while preserving setup", (names) -> names should eq ["setup"]
