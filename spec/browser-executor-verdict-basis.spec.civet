@@ -1,6 +1,7 @@
 import { describe, subject, should, eq } from "#civetan"
 import type { Deadline } from "../dist/execution.js"
-import { create_case_execution, run_with_execution } from "../dist/execution.js"
+import { create_case_execution, create_deadline, run_with_execution } from "../dist/execution.js"
+import { manual_deadline_clock } from "./browser-driver-conformance.civet"
 import { prepare_browser_run, settle_browser_run } from "../dist/browser-executor.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import {
@@ -15,6 +16,10 @@ import { by_css, have_title, remain_hidden } from "../dist/browser-vocabulary.js
 # [x] accepted event/stream predicates survive the same post-acceptance expiry
 # [x] incomplete comparisons keep execution failures without operand evidence
 # Continuous mismatch and report validation are covered in their existing specs.
+# S1a second review TDD list:
+# [x] a finite continuous window cannot first finish after the deadline
+# [x] a completed window keeps success after the deadline delivers abort
+# [x] abort before predicate acceptance prevents success
 
 # Removing the owned await's abort listener marks the end of its acceptance boundary.
 # Expire there, after its final deadline check, without wall-clock races or call counts.
@@ -38,6 +43,70 @@ expire_after_acceptance := ->
 
 describe "S1a accepted assertion verdicts", ->
   it := subject -> return
+  for [window_end, abort_before_acceptance] of [[101, false], [99, false], [99, true]] as const
+    it `accepts only a completed window before deadline 100 (end: ${window_end}, abort before acceptance: ${abort_before_acceptance})`, async ->
+      { clock, advance_to } := manual_deadline_clock()
+      deadline := create_deadline 100, undefined, clock
+      armed .= false
+      accepted_at: number | undefined .= undefined
+      remove := deadline.signal.removeEventListener.bind deadline.signal
+      deadline.signal.removeEventListener = (...args: Parameters<typeof remove>) ->
+        remove ...args
+        if armed
+          armed = false
+          accepted_at = clock.now()
+          advance_to 102
+        return
+      # Use the same clock for the real deadline and the executor's continuous window.
+      original_now := Object.getOwnPropertyDescriptor performance, "now"
+      Object.defineProperty performance, "now", { configurable: true, value: clock.now }
+      execution := create_case_execution 2_000, undefined, undefined, undefined, clock
+      try
+        visitor := visitor_plan "Alice"
+        hidden := remain_hidden by_css("#banner"), for_ms: window_end
+        expected := {
+          ...hidden
+          predicate: predicate<boolean>("hidden", async (value) ->
+            advance_to (abort_before_acceptance ? 102 : 99)
+            armed = not abort_before_acceptance
+            not value)
+        }
+        fake := create_fake_browser_driver { reads: { visible: [false] } }
+        completion := await run_with_execution execution, ->
+          execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+            prepared := await prepare_browser_run(
+              (-> scenario [visitor], visitor.page, []), [expected], fake, attempt
+            )
+            await settle_browser_run {
+              ...prepared, deadlines: [deadline], scenario_completed_at: 0
+            }, [expected]
+        (accepted_at as number | undefined) should eq (abort_before_acceptance ? undefined : 99)
+        clock.now() should eq 102
+        deadline.signal.aborted should eq true
+        completion.outcome.status should eq "fulfilled"
+        result := (completion.outcome as any).value
+        execution.deadline.expired() should eq false
+        if window_end <= 99 and not abort_before_acceptance
+          result.pass should eq true
+          result.steps[0].status should eq "passed"
+          result.steps[0].verdict_basis should eq { kind: "canonical", matches: true }
+          result.steps[0].actual_evidence should eq { kind: "operand" }
+          result.steps[0].actual should eq false
+        else
+          result.pass should eq false
+          result.steps[0].verdict_basis should eq { kind: "execution", outcome: "failed" }
+          Object.hasOwn(result.steps[0], "actual") should eq false
+          Object.hasOwn(result.steps[0], "actual_evidence") should eq false
+          result.failures[0].error.code should eq "browser-expectation-timeout"
+      finally
+        try
+          await execution.run.close()
+        finally
+          if original_now
+            Object.defineProperty performance, "now", original_now
+          else
+            Reflect.deleteProperty performance, "now"
+
   for kind of ["backend-assertion", "canonical"] as const
     it `keeps ${kind} success when time expires after owned acceptance`, async ->
       boundary := expire_after_acceptance()

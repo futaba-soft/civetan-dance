@@ -618,15 +618,19 @@ poll_state := async (
         (=> prepared.attempt.read(observation, time_left(deadline, expected.description))),
         deadline, expected.description)
       # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
-      accepted .= await await_owned (=> expected.predicate.test value), deadline,
-        expected.description
+      comparison := await await_owned (async =>
+        accepted := await expected.predicate.test value
+        # Window completion is part of the accepted comparison, not a later clock read.
+        { accepted, remaining_window: finishes_at - performance.now() }
+      ), deadline, expected.description
+      accepted .= comparison.accepted
       accepted = not accepted if polarity is "complement"
       unless accepted
         return {
           matches: false, actual: value
           detail: `state stopped satisfying ${expected.description} during its ${window.for_ms}ms window`
         }
-      remaining_window := finishes_at - performance.now()
+      remaining_window := comparison.remaining_window
       return { matches: true, actual: value } if remaining_window <= 0
       await pause_before_retry deadline, Math.min(5, remaining_window)
   while true
