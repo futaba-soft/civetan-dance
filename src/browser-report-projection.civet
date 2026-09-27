@@ -424,6 +424,12 @@ export project_browser_report := (input: {
   }
   finalize_browser_report_v2 { result }
 
+/** Reporting failures must sort after an already-established execution/assertion failure. */
+export class BrowserReportConstructionError extends Error
+  @(error: unknown)
+    detail := error instanceof Error ? error.message : String error
+    super `browser report construction failed: ${detail}`, { cause: error }
+
 /** Collapse a case's sequential browser matchers without discarding a successful matcher. */
 export merge_browser_reports := (
   reports: readonly BrowserReportEnvelopeV2[]
@@ -458,6 +464,9 @@ export merge_browser_reports := (
       }
       steps.push Object.freeze {
         ...step, id: prefix + step.id,
+        ...(step.attachments is undefined ? {} : {
+          attachments: Object.freeze step.attachments.map (index) => index + offset
+        })
         ...(group_path is undefined ? {} : { group_path: Object.freeze group_path })
       }
   has_provisional_failure := reports.some (report) =>

@@ -35,7 +35,7 @@ import {
   is_browser_matcher, is_matcher, inspects, refuses_negation } from "./matcher.civet"
 import { browser_project_names } from "./browser-registry.civet"
 import { execution_attempt_identity, logical_case_identity } from "./browser-artifact-identity.civet"
-import { merge_browser_reports } from "./browser-report-projection.civet"
+import { BrowserReportConstructionError, merge_browser_reports } from "./browser-report-projection.civet"
 export * from "./matcher.civet"
 /**
  * Which module a name resolves to, said before anything imports it.
@@ -511,12 +511,14 @@ is_subject := (x: unknown): x is Subject<unknown> =>
 
 # ═══ Assertions ═════════════════════════════════════════════════════════
 export type Phase = "setup" | "around" | "body" | "assertion" | "cleanup"
+type FailurePhase = Phase | "report"
 interface PhaseError
-  phase: Phase
+  phase: FailurePhase
   error: unknown
-PRIORITY: Phase[] := ["setup", "around", "body", "assertion", "cleanup"]
-PHASE_LABEL: Record<Phase, string> := {
+PRIORITY: FailurePhase[] := ["setup", "around", "body", "assertion", "cleanup", "report"]
+PHASE_LABEL: Record<FailurePhase, string> := {
   setup: "setup", around: "around", body: "body", assertion: "assertion", cleanup: "after"
+  report: "report"
 }
 # Include the constructor name for non-expectation errors.
 describe_error := (e: unknown) =>
@@ -1133,7 +1135,9 @@ run_body := (options: RunOptions): Promise<Summary> =>
           }
           execution := create_case_execution limit, run_scope, cleanup_limit, canonical
           errors: PhaseError[] := []
-          fail := (phase: Phase, error: unknown) => errors.push { phase, error }
+          fail := (phase: FailurePhase, error: unknown) => errors.push {
+            phase: error instanceof BrowserReportConstructionError ? "report" : phase, error
+          }
           execution_stopped .= false
           stop_execution := async (): Promise<void> =>
             return if execution_stopped
@@ -1260,7 +1264,13 @@ run_body := (options: RunOptions): Promise<Summary> =>
             # Prevent late callbacks from using this attempt's interception state.
             set_active_spec undefined
           duration := performance.now() - started
-          browser := merge_browser_reports execution.browser_results
+          browser: ReturnType<typeof merge_browser_reports> .= undefined
+          try
+            browser = merge_browser_reports execution.browser_results
+          catch error
+            # Reporting is secondary to any existing assertion or execution failure.
+            # Do not retry the same merge or publish a partially constructed envelope.
+            fail "report", new BrowserReportConstructionError error
 
           return {
             ...base, status: "passed", duration,
@@ -1269,6 +1279,9 @@ run_body := (options: RunOptions): Promise<Summary> =>
           # Report the earliest failing phase as the primary error.
           ordered := [...errors].sort (a, b) => PRIORITY.indexOf(a.phase) - PRIORITY.indexOf(b.phase)
           e := ordered[0].error
+          report_failures := ordered.flatMap ({ error }) =>
+            failure := error instanceof ExpectationError ? error.result?.browser_report_failure : undefined
+            failure ? [{ phase: "report", message: describe_error(failure.error) }] : []
 
           last := new Map<Slot | undefined, number>
           st.forEach (x, i) =>
@@ -1317,9 +1330,12 @@ run_body := (options: RunOptions): Promise<Summary> =>
                       : l.tag is "+" ? "insert" as const : "equal" as const
                     text: l.text
                 : undefined
-              extras: ordered.slice(1).map (x) =>
-                phase: PHASE_LABEL[x.phase]
-                message: describe_error x.error
+              extras: [
+                ...ordered.slice(1).map (x) => ({
+                  phase: PHASE_LABEL[x.phase], message: describe_error x.error
+                })
+                ...report_failures
+              ]
             }
           }
 

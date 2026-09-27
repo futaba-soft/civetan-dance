@@ -1,0 +1,35 @@
+import { after_all, describe, subject, should, eq } from "#civetan"
+import { browse, button, show } from "civetan-dance/browser"
+import { register_browser_driver } from "../../dist/browser-registry.js"
+import { create_fake_browser_driver } from "../../dist/browser-fake.js"
+
+fake := create_fake_browser_driver { assertions: { visible: Array.from({ length: 22 }, -> ({ pass: true, actual: true })) } }
+driver := {
+  ...fake
+  start_run: async (...args: any[]) ->
+    backing := await (fake.start_run as any)(...args)
+    {
+      ...backing
+      start_attempt: async (...args: any[]) ->
+        attempt := await (backing.start_attempt as any)(...args)
+        {
+          ...attempt
+          collect_artifacts: async -> ({
+            attachments: []
+            outcomes: ["screenshot", "aria-snapshot", "trace"].map (collector) -> ({
+              collector, collector_id: collector, owner: "attempt", policy: "off", outcome: "disabled"
+            })
+          })
+        }
+    }
+}
+registration := register_browser_driver driver as any, {}
+after_all -> registration.cancel()
+
+describe "sequential browser reports", ->
+  it := subject -> undefined
+  it "runs 22 matchers before an assertion fails", async ->
+    for _ of [0...22]
+      (-> browse().does()) should show button "Save"
+    "original assertion" should eq "expected"
+  it "runs the following case", -> true should eq true

@@ -19,7 +19,7 @@ import type { PlaywrightConfiguration } from "./browser-playwright.civet"
 import {
   playwright_driver_for, type PlaywrightDriverToken,
 } from "./browser-playwright-token.civet"
-import { project_browser_report } from "./browser-report-projection.civet"
+import { BrowserReportConstructionError, project_browser_report } from "./browser-report-projection.civet"
 export type { BrowserDriverRegistrationHandle } from "./browser-registry.civet"
 attempt_ordinals := new WeakMap<CaseExecution, number>
 
@@ -55,6 +55,17 @@ export project_browser_failure := (
     browser
   }
 
+with_browser_report := (
+  result: MatchResult, input: Parameters<typeof project_browser_report>[0]
+): MatchResult =>
+  try
+    Object.freeze { ...result, browser: project_browser_report input }
+  catch error
+    failure := new BrowserReportConstructionError error
+    throw failure if result.pass
+    # The assertion already has a verdict. Keep it even if its evidence cannot be sealed.
+    Object.freeze { ...result, browser_report_failure: { error: failure } }
+
 /** @internal Production composition root used by every browser ActionMatcher. */
 export match_registered_browser_expectation := async (
   subject: () => Awaitable<unknown>, matcher: BrowserExpectationMatcher,
@@ -85,7 +96,7 @@ export match_registered_browser_expectation := async (
       final_state := await completion.seal_safety value.pass ? "passed" : "failed",
         (final_verdict) => value.finalize_artifacts final_verdict
       cleanup_failures := [...completion.cleanup_failures]
-      browser := project_browser_report {
+      result := with_browser_report value, {
         attempt_identity: attempt_identity!
         safety: final_state
         driver: registration.driver
@@ -94,11 +105,10 @@ export match_registered_browser_expectation := async (
         attachments: value.attachments
         collectors: value.collector_outcomes
       }
-      result := project_browser_failure value, browser
       return with_cleanup_failures result, cleanup_failures
     reason := completion.outcome.reason
     final_state := await completion.seal_safety "failed"
-    browser := project_browser_report {
+    result := with_browser_report { pass: false, detail: describe_error(reason) }, {
       attempt_identity: attempt_identity!
       safety: final_state
       driver: registration.driver
@@ -111,5 +121,4 @@ export match_registered_browser_expectation := async (
         message: describe_error reason
       }
     }
-    result: MatchResult := { pass: false, detail: describe_error(reason), browser }
     with_cleanup_failures result, completion.cleanup_failures

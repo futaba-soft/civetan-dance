@@ -111,6 +111,20 @@ continuation URLs preserve their declared absolute or origin-relative spelling; 
 URLs remain absolute. The envelope normalization budgets, sample limit, and group depth limit
 still apply. Oversized envelopes do not yet have a reduced representation.
 
+Sequential browser matchers in one case are merged into one envelope. Step, group, collector,
+and cleanup IDs receive a matcher prefix; group parents retain the corresponding prefix.
+Both step attachment indices and saved collector attachment indices refer to the combined
+attachment array. A merge requires the same case attempt and effective backend configuration.
+
+There are no separate count caps on steps, attachments, or collectors. The whole envelope
+still has normalization budgets of 100,000 nodes, 8 MiB of charged string/key data, and depth 64
+(these are defensive traversal budgets, not a measurement of serialized JSON size).
+The 20-event sample limit and maximum expectation group depth of 16 also remain.
+If constructing or merging a report fails, the case fails and the runner continues to later
+cases and `run-end`. An existing assertion failure remains the primary cause, with the report
+construction error as an additional cause. The failed envelope is omitted; it is neither
+retried nor replaced with a partial or reduced envelope.
+
 Playwright error messages are sanitized where native calls and assertions enter the adapter:
 userinfo is removed from ordinary embedded URLs delimited by whitespace, double quotes,
 angle brackets (`<`, `>`), or backticks before display bounding. Apostrophes within userinfo

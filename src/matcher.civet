@@ -34,6 +34,8 @@ export interface MatchResult
   readonly cleanup_failures?: readonly { readonly label: string, readonly error: unknown }[]
   /** A complete validated browser result, recorded whether this matcher passes or fails. */
   readonly browser?: BrowserReportEnvelopeV2
+  /** Browser report construction failed after an assertion had already failed. */
+  readonly browser_report_failure?: { readonly error: unknown }
 
 export interface ValueMatcher<in T>
   readonly [MATCHER]: "value"

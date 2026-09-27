@@ -367,9 +367,6 @@ interface JsonSnapshotState
   bytes: number
 
 array_limit := (label: string): { readonly maximum: number, readonly name: string } | undefined =>
-  return { maximum: 10_000, name: "steps" } if label is "browser envelope.result.steps"
-  return { maximum: 1_000, name: "attachments" } if label is "browser envelope.result.attachments"
-  return { maximum: 64, name: "collectors" } if label is "browser envelope.result.collectors"
   return { maximum: BROWSER_EVENT_SAMPLE_LIMIT, name: "samples" } if label.endsWith ".samples"
   return { maximum: 16, name: "group_path" } if label.endsWith ".group_path"
   undefined

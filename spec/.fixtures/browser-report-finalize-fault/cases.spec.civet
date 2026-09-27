@@ -1,0 +1,21 @@
+import { after_all, describe, subject, should, eq, soft } from "#civetan"
+import { browse, button, have_text } from "civetan-dance/browser"
+import { register_browser_driver } from "../../dist/browser-registry.js"
+import { create_fake_browser_driver } from "../../dist/browser-fake.js"
+
+passing := process.env.CIVETAN_REPORT_PRIMARY is "yes"
+large := "x".repeat(8 * 1024 * 1024 + 1)
+registration := register_browser_driver create_fake_browser_driver({
+  assertions: { text: [{ pass: passing, actual: large, detail: "original browser assertion" }] }
+}), {}
+after_all -> registration.cancel()
+
+describe "a report finalization failure", ->
+  it := subject -> browse().does()
+  if passing
+    it "fails reporting after an earlier soft assertion", ->
+      "earlier assertion" should soft eq "expected"
+      (-> browse().does()) should have_text large, in: button "Save"
+  else
+    it should have_text "expected", in: button "Save"
+  it "runs the following case", -> true should eq true

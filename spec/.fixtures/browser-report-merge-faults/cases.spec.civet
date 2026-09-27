@@ -1,0 +1,26 @@
+import { describe, subject, should, eq, soft } from "#civetan"
+import { readFileSync } from "node:fs"
+import { current_execution } from "../../dist/execution.js"
+
+# Fault injection at the already-finalized envelope seam: every input is independently valid.
+golden := JSON.parse readFileSync "spec/.fixtures/browser-phase-a/report-browser-v2.full.golden.json", "utf8"
+mode := process.env.CIVETAN_REPORT_FAULT ?? "backend"
+
+describe "a report construction failure", ->
+  it := subject -> undefined
+  it "contains the failure", ->
+    execution := current_execution "report fault"
+    for index of [0...2]
+      report := structuredClone golden.examples[0].browser
+      if mode is "backend"
+        report.result.driver.name = `backend-${index}`
+      else if mode is "bytes"
+        # Each input fits the budget; merging the two operands exceeds it.
+        report.result.steps[0].intent.capture.filter.url.value = "https://example.test/" + "x".repeat 5 * 1024 * 1024
+      else if mode is "nodes"
+        original := report.result.steps[0]
+        report.result.steps = Array.from { length: 5_100 }, (_, index) -> ({ ...original, id: `step-${index}` })
+      execution.record_browser_result report
+    if process.env.CIVETAN_REPORT_PRIMARY is "yes"
+      "original assertion" should soft eq "expected"
+  it "runs the following case", -> true should eq true

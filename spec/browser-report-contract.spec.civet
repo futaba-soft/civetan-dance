@@ -320,12 +320,6 @@ describe "browser report v2 golden contract", ->
           cursor.next = {}
           cursor = cursor.next
         [
-          -> validate_browser_report_envelope_v2 changed (copy) ->
-            copy.result.steps = new Array 10_001
-          -> validate_browser_report_envelope_v2 changed (copy) ->
-            copy.result.attachments = new Array 1_001
-          -> validate_browser_report_envelope_v2 changed (copy) ->
-            copy.result.collectors = new Array 65
           -> validate_browser_report_envelope_v2 changed (copy) -> copy.extra = deep
           -> validate_browser_report_envelope_v2 changed (copy) ->
             copy.extra = "x".repeat(8 * 1024 * 1024 + 1)
@@ -333,10 +327,9 @@ describe "browser report v2 golden contract", ->
             copy.extra = Array.from({ length: 100_001 }, -> null)
         ]
 
-      it "enforces known array caps plus global depth, byte, and node budgets first", (attempts) ->
+      it "enforces global depth, byte, and node budgets first", (attempts) ->
         patterns := [
-          /steps exceeds 10000 entries/, /attachments exceeds 1000 entries/,
-          /collectors exceeds 64 entries/, /normalization depth/, /normalization byte budget/,
+          /normalization depth/, /normalization byte budget/,
           /normalization node budget/
         ]
         for [index, attempt] of attempts.entries()

@@ -1,0 +1,149 @@
+import { describe, subject, should, eq, throw_error } from "#civetan"
+import { readFileSync } from "node:fs"
+import { merge_browser_reports } from "../dist/browser-report-projection.js"
+import { finalize_browser_report_v2 } from "../dist/browser-report-contract.js"
+import { workspace, cli_with } from "./support.civet"
+
+describe "browser report merge containment", ->
+  it := subject -> undefined
+  it "R1 retains 66 collectors and finishes the CLI run after an assertion failure", async ->
+    w := workspace "browser-report-merge"
+    try
+      out := await w.run "-j", "1"
+      out.code should eq 1
+      out.summary?.type should eq "run-end"
+      cases := out.lines.filter (line) -> line.type is "case"
+      cases.map((item) -> item.status) should eq ["failed", "passed"]
+      cases[0].failure.kind should eq "assertion"
+      cases[0].failure.extras should eq []
+      cases[0].browser.result.collectors.length should eq 66
+      cases[0].browser.result.verdict should eq "passed"
+    finally
+      w.dispose()
+
+# Use complete independently validated reports so the merge must preserve real references.
+golden := (): any => JSON.parse readFileSync(
+  new URL(".fixtures/browser-phase-a/report-browser-v2.full.golden.json", import.meta.url), "utf8"
+)
+report := (): any => structuredClone golden().examples[0].browser
+
+describe "browser report merge references", ->
+  it := subject -> undefined
+  it "R2 offsets step attachments along with saved collector attachments", ->
+    first := report()
+    first.result.steps[2].attachments = [0]
+    second := report()
+    second.result.steps[2].attachments = [0]
+    second.result.attachments[0].path = ".civetan/artifacts/second.png"
+    inputs := [first, second].map (entry) -> finalize_browser_report_v2 { result: entry.result }
+    merged := merge_browser_reports(inputs)!.result
+    indices := merged.steps.filter((step) -> step.attachments).map (step) -> step.attachments![0]
+    indices should eq [0, 1]
+    merged.attachments[indices[1]].path should eq ".civetan/artifacts/second.png"
+    merged.collectors.filter((collector) -> collector.outcome is "saved")
+      .map((collector: any) -> collector.attachment) should eq [0, 1]
+    inputs[1].result.steps[2].attachments should eq [0]
+
+  it "charges 10001 steps against the envelope budget instead of a step count cap", ->
+    input := report()
+    original := input.result.steps[0]
+    input.result.steps = Array.from { length: 10_001 }, (_, index) -> ({ ...original, id: `step-${index}` })
+    (-> finalize_browser_report_v2 { result: input.result }) should throw_error Error, /normalization node budget/
+
+  it "accepts 1001 valid attachments within the normalization budget", ->
+    input := report()
+    input.result.attachments = Array.from { length: 1_001 }, (_, index) -> ({
+      ...input.result.attachments[0], path: `.civetan/artifacts/image-${index}.png`
+    })
+    sealed := finalize_browser_report_v2 { result: input.result }
+    sealed.result.attachments.length should eq 1_001
+
+
+describe "browser report construction failures", ->
+  it := subject -> undefined
+  for mode of ["backend", "bytes", "nodes"]
+    for primary of [false, true]
+      it `${mode} merge failure, prior assertion ${primary}: finishes the case and run`, async ->
+        w := workspace "browser-report-merge-faults"
+        try
+          out := await cli_with {
+            CIVETAN_REPORT_FAULT: mode, CIVETAN_REPORT_PRIMARY: primary ? "yes" : "no"
+          }, w.dir, "-r", "json", "-j", "1"
+          out.code should eq 1
+          out.summary?.type should eq "run-end"
+          cases := out.lines.filter (line) -> line.type is "case"
+          cases.map((item) -> item.status) should eq ["failed", "passed"]
+          (cases[0].browser is undefined) should eq true
+          failure := cases[0].failure
+          diagnostic := mode is "backend" ? "different effective backends" : `normalization ${mode is "bytes" ? "byte" : "node"} budget`
+          if primary
+            failure.kind should eq "assertion"
+            failure.message.includes("original assertion") should eq true
+            failure.extras.some((item: any) -> item.message.includes diagnostic) should eq true
+          else
+            failure.kind should eq "error"
+            failure.message.includes(diagnostic) should eq true
+        finally
+          w.dispose()
+
+  it "keeps a browser assertion as the primary cause when its own envelope cannot finalize", async ->
+    w := workspace "browser-report-finalize-fault"
+    try
+      out := await w.run "-j", "1"
+      out.code should eq 1
+      out.summary?.type should eq "run-end"
+      cases := out.lines.filter (line) -> line.type is "case"
+      cases.map((item) -> item.status) should eq ["failed", "passed"]
+      (cases[0].browser is undefined) should eq true
+      cases[0].failure.kind should eq "assertion"
+      cases[0].failure.message.includes("original browser assertion") should eq true
+      cases[0].failure.extras.some((item: any) -> item.message.includes "normalization byte budget") should eq true
+    finally
+      w.dispose()
+
+  it "keeps an earlier soft assertion primary when a successful matcher cannot finalize", async ->
+    w := workspace "browser-report-finalize-fault"
+    try
+      out := await cli_with { CIVETAN_REPORT_PRIMARY: "yes" }, w.dir, "-r", "json", "-j", "1"
+      out.code should eq 1
+      out.summary?.type should eq "run-end"
+      cases := out.lines.filter (line) -> line.type is "case"
+      cases.map((item) -> item.status) should eq ["failed", "passed"]
+      (cases[0].browser is undefined) should eq true
+      cases[0].failure.kind should eq "assertion"
+      cases[0].failure.message.includes("earlier assertion") should eq true
+      cases[0].failure.extras.some((item: any) -> item.message.includes "normalization byte budget") should eq true
+    finally
+      w.dispose()
+
+
+describe "browser merge identity remapping", ->
+  it := subject -> undefined
+  it "keeps group parents and cleanup IDs local to their matcher without changing the inputs", ->
+    first := report()
+    first.result.steps[2].group_path = golden().examples[1].browser.result.steps[0].group_path
+    first.result.lifecycle.cleanup = [{
+      cleanup_id: "close", completion: "completed", owns_live_resource: false
+    }]
+    second := structuredClone first
+    second.result.steps[2].group_path[0].source.line = 99
+    inputs := [first, second].map (entry) -> finalize_browser_report_v2 { result: entry.result }
+    merged := merge_browser_reports(inputs)!.result
+    grouped := merged.steps.filter (step) -> step.group_path
+    grouped.map((step) -> step.group_path!.map((group) -> [group.id, group.parent])) should eq [
+      [["matcher-1/group-1", undefined], ["matcher-1/group-2", "matcher-1/group-1"]]
+      [["matcher-2/group-1", undefined], ["matcher-2/group-2", "matcher-2/group-1"]]
+    ]
+    grouped.map((step) -> step.id) should eq ["matcher-1/step_03", "matcher-2/step_03"]
+    merged.lifecycle.cleanup.map((entry) -> entry.cleanup_id) should eq ["matcher-1/close", "matcher-2/close"]
+    inputs[1].result.steps[2].group_path![1].parent should eq "group-1"
+    Object.isFrozen(merged) should eq true
+
+  it "retains the public maximum group depth of 16", ->
+    input := report()
+    original := golden().examples[1].browser.result.steps[0].group_path[0]
+    input.result.steps[2].group_path = Array.from { length: 17 }, (_, index) -> ({
+      ...original, id: `group-${index}`,
+      ...(index is 0 ? {} : { parent: `group-${index - 1}` })
+    })
+    (-> finalize_browser_report_v2 { result: input.result }) should throw_error Error, /group_path exceeds 16 entries/
