@@ -1,17 +1,21 @@
 import { describe, subject, should, eq } from "#civetan"
 import { create_playwright_run_driver } from "../dist/browser-playwright.js"
-import { create_resource_registry, identify_browser_resource } from "../dist/browser-driver.js"
+import { create_attempt_artifact_sink, create_resource_registry, identify_browser_resource } from "../dist/browser-driver.js"
 import { resource_ref, target, text_pattern, visitor_plan } from "../dist/browser-ir.js"
 import { create_case_execution, start_owned_call } from "../dist/execution.js"
-import { mkdtempSync, rmSync } from "node:fs"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 
 # Logical time changes only at the fake native boundaries, independent of wall time.
-probe := async <T>(body: (fixture: any) => Promise<T>, cleanup_limit_ms = 2_000) ->
+probe := async <T>(body: (fixture: any) => Promise<T>, cleanup_limit_ms = 2_000,
+    trace: "off" | "on" | "on-failure" = "off") ->
   root := mkdtempSync join(tmpdir(), "civetan-native-budget-")
   clock := { now: 100, cost: 30, counts: 0 }
   calls: any[] := []
+  evaluations: any[] := []
+  # Runs just before the artifact sink reserves a path, e.g. for a trace.
+  hooks := { reserve: -> return }
   controller := new AbortController()
   budget := { timeout_ms: 900, deadline_at: 1000, now: -> clock.now, signal: controller.signal }
   record := (kind: string, options: any) -> calls.push { kind, timeout: options?.timeout }; return
@@ -21,7 +25,9 @@ probe := async <T>(body: (fixture: any) => Promise<T>, cleanup_limit_ms = 2_000)
   }
   locator: any := {
     count: async -> clock.counts++; clock.now += clock.cost; 1
-    evaluate: async -> "IFRAME"
+    evaluate: async (_fn: unknown, _arg: unknown, options: any) ->
+      evaluations.push { timeout: options?.timeout }
+      "IFRAME"
     click: async (options: any) -> record "click", options
     fill: async (_value: any, options: any) -> record "fill", options
     dragTo: async (_other: any, options: any) -> record "drag", options
@@ -40,16 +46,28 @@ probe := async <T>(body: (fixture: any) => Promise<T>, cleanup_limit_ms = 2_000)
     ariaSnapshot: locator.ariaSnapshot
     title: async -> record "title", undefined; "title"
   }
-  context_ := { newPage: async -> page, close: async -> return }
+  tracing := {
+    start: async -> return
+    # Like Playwright, a stop writes the archive to the reserved path.
+    stop: async (options: any) ->
+      calls.push { kind: "trace-stop", timeout: options?.timeout }
+      writeFileSync options.path, "" if options?.path
+      return
+  }
+  context_ := { newPage: async -> page, close: async -> return, tracing }
   browser := { isConnected: -> true, newContext: async -> context_, close: async -> return }
-  run := create_playwright_run_driver browser, expect, { trace: "off", artifacts: root }
+  run := create_playwright_run_driver browser, expect, { trace, artifacts: root }
   execution := create_case_execution 5_000, undefined, cleanup_limit_ms
   visitor := visitor_plan "budget fixture"
   try
     completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
       registry := create_resource_registry()
-      driver := await run.start_attempt [visitor], visitor.page, scope, registry, scope.deadline.budget()
-      value := await body { driver, budget, clock, calls, controller, locator, page, scope, execution, registry, visitor }
+      sink := create_attempt_artifact_sink root, scope
+      artifacts := { ...sink, reserve: (evidence: any) -> hooks.reserve(); sink.reserve evidence }
+      driver := await run.start_attempt [visitor], visitor.page, scope, registry, scope.deadline.budget(), artifacts
+      value := await body {
+        driver, budget, clock, calls, evaluations, hooks, controller, locator, page, scope, execution, registry, visitor
+      }
       scope.confirm_quiescent()
       value
     throw completion.outcome.reason if completion.outcome.status is "rejected"
@@ -300,3 +318,23 @@ describe "S4 frame inspection after a slow count", ->
     result.code
   it "races the inspection against the remaining time, not a fresh full budget", (code) ->
     code should eq "browser-target-timeout"
+
+describe "S4 frame inspection after its count", ->
+  it := subject -> probe async ({ driver, budget, evaluations }) ->
+    await driver.resolve framed(), budget
+    evaluations
+  it "gives the inspection the time left after the count, not the budget's original length", (evaluations) ->
+    evaluations should eq [{ timeout: 870 }]
+
+describe "S4 trace whose reservation spends the cleanup budget", ->
+  it := subject -> probe(async ({ driver, budget, clock, calls, hooks }) ->
+    hooks.reserve = -> clock.now = 1000; return
+    result := await driver.collect_artifacts "failed", -> budget
+    trace := result.outcomes.find (item: any) -> item.collector is "trace"
+    {
+      stops: calls.filter((call: any) -> call.kind is "trace-stop")
+      outcome: trace?.outcome
+    }
+  , 2_000, "on")
+  it "does not start the native trace stop after expiry", (out) ->
+    out should eq { stops: [], outcome: "timed-out" }

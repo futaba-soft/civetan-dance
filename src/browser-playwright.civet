@@ -1381,9 +1381,11 @@ attempt_driver := (
         }
         reservation = reserved
         await mkdir dirname(reserved.path), recursive: true
+        expired := => new BrowserArtifactCollectionTimeout("trace", budget.timeout_ms ?? 0)
+        # Playwright's stop takes no timeout; still, an expired budget must not start it.
+        remaining_timeout budget, expired
         await with_budget_timeout(
-          own_native_call(=> traced.context.tracing.stop { path: reserved.path }), budget,
-          => new BrowserArtifactCollectionTimeout("trace", budget.timeout_ms ?? 0))
+          own_native_call(=> traced.context.tracing.stop { path: reserved.path }), budget, expired)
         if trace_policy is "on" or failed
           attachment := artifact_sink.publish reserved
           attachments.push attachment
