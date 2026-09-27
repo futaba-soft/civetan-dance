@@ -1,3 +1,6 @@
+import { browser_criterion_matches_v1, normalize_browser_text_v1 } from "./browser-comparison.civet"
+export { normalize_browser_text_v1 } from "./browser-comparison.civet"
+import type { BrowserCriterionV1, BrowserCriterionActualV1 } from "./browser-report-contract.civet"
 import type { Awaitable } from "./matcher.civet"
 import type { Browser, BrowserContext, Page } from "playwright"
 import { createHash, randomUUID } from "node:crypto"
@@ -12,7 +15,7 @@ import type {
   CaptureResponseFilter, EventObservation, HandlerAction, ResourceKind,
   ResourceRef, StateObservation, RuntimeMutationAction, StreamObservation, Target, TextPattern, VisitorPlan,
 } from "./browser-ir.civet"
-import { matches_url, url_for_description } from "./browser-ir.civet"
+import { matches_url, resolve_url_pattern, url_for_description } from "./browser-ir.civet"
 import {
   produced_artifact_identity, type ExecutionAttemptIdentity, type LogicalCaseIdentity,
 } from "./browser-artifact-identity.civet"
@@ -133,25 +136,25 @@ export driver_assertion_matches := (
   assertion: DriverAssertion, actual: unknown, polarity: "positive" | "complement",
   base_url?: string
 ): boolean =>
-  matched := if assertion.kind is "visible"
-    actual is true
-  else if assertion.kind is "hidden"
-    actual is false
+  expected: any .= undefined
+  if assertion.kind is "url"
+    resolved := resolve_url_pattern assertion.expected, base_url, "URL assertion"
+    expected = resolved instanceof RegExp
+      ? { kind: "regex", source: resolved.source, flags: resolved.flags }
+      : { kind: "exact", value: resolved }
   else if assertion.kind is "text"
-    typeof actual is "string" and matches_text_pattern(assertion.expected, actual)
-  else if assertion.kind is "value" or assertion.kind is "title"
-    typeof actual is "string" and (assertion.expected instanceof RegExp
-      ? new RegExp(assertion.expected.source, assertion.expected.flags).test(actual)
-      : actual is assertion.expected)
-  else if assertion.kind is "count"
-    actual is assertion.expected
-  else if assertion.kind is "url"
-    typeof actual is "string" and matches_url(assertion.expected, actual, base_url, "URL assertion")
-  else if assertion.kind is "checked" or assertion.kind is "enabled"
-    actual is assertion.expected
-  else
-    actual is assertion.expected
-  polarity is "positive" ? matched : not matched
+    pattern := assertion.expected
+    expected = pattern.kind is "regex"
+      ? { kind: "regex", source: pattern.value.source, flags: pattern.value.flags }
+      : { kind: pattern.kind, value: pattern.value }
+  else if "expected" in assertion
+    value := assertion.expected
+    expected = value instanceof RegExp
+      ? { kind: "regex", source: value.source, flags: value.flags }
+      : value
+  browser_criterion_matches_v1 {
+    kind: assertion.kind, polarity, ...(expected is undefined ? {} : { expected })
+  } as BrowserCriterionV1, actual as BrowserCriterionActualV1
 
 driver_member := (value: any, method: string): any =>
   member := value?.[method]
@@ -210,8 +213,6 @@ export project_browser_event_evidence := (
  * relation. ECMAScript `\s` supplies the ordinary whitespace class; U+200B and U+00AD are
  * removed explicitly because neither is whitespace and the public contract names both.
  */
-export normalize_browser_text_v1 := (raw: string): string =>
-  raw.replace(/[\u200B\u00AD]/g, "").trim().replace(/\s+/g, " ")
 
 matches_text_pattern := (pattern: TextPattern | undefined, actual: string): boolean =>
   return true unless pattern
@@ -310,7 +311,9 @@ export assert_screenshot_mask_owner := (
 
 export interface DriverAssertionResult
   readonly pass: boolean
-  readonly actual: unknown
+  readonly actual?: unknown
+  /** Failed web-first assertions may have no acquisition within the exhausted budget. */
+  readonly actual_unavailable?: true
   readonly detail?: string
 
 export interface ArmRecord

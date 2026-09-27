@@ -43,16 +43,16 @@ When no project is selected, `project` is absent and the identity string and sav
 exactly the same shape as schema 8.
 
 A browser case adds `browser` at the case level on both success and failure. The value is a
-complete, independently validated browser-schema-1 envelope; `failure.browser` is no longer
+complete, independently validated browser-schema-2 envelope; `failure.browser` is no longer
 written. Retry entries carry the envelope for their own attempt as `attempts[].browser`.
 
 ```ts
-interface BrowserReportEnvelopeV1 {
-  readonly browser_schema: 1
-  readonly result: BrowserCaseResultV1
+interface BrowserReportEnvelopeV2 {
+  readonly browser_schema: 2
+  readonly result: BrowserCaseResultV2
 }
 
-interface BrowserReportStepV1 {
+interface BrowserReportStepV2 {
   readonly id: string
   readonly kind: "action" | "observation" | "expectation"
   readonly phase: "prepare" | "run" | "settle"
@@ -83,6 +83,25 @@ the bounded-text wrapper. Event free text is limited to 4096 UTF-8 bytes at proj
 event observations retain the total count plus the first 20 safe samples. Both truncation markers
 are mandatory even when false. Event URLs remove only URL userinfo and retain query values and
 fragments.
+
+Browser schema 2 separates assertion evidence from diagnostics. A step's scalar `actual`
+without `actual_evidence` is complete evidence and is checked against its criterion. URL criteria
+contain the resolved absolute expectation, using the owning visitor/context's base URL.
+
+`actual_evidence` has three closed variants:
+
+- `{ kind: "redacted", matches: boolean }` records the canonical runtime comparison before URL
+  userinfo was removed. It applies only to URL criteria; `actual` is the safe display value.
+- `{ kind: "diagnostic" }` marks a failed step's available diagnostic value, which must not be
+  used to reconstruct the verdict (it may have been acquired at another instant).
+- `{ kind: "unavailable" }` marks a failed assertion for which no scalar was acquired within
+  its budget. Such a step has no `actual`; `null` is not a substitute for missing evidence.
+
+Diagnostic and unavailable evidence cannot justify a passing step. Schema-1 browser envelopes
+are rejected by the schema-2 validator; consumers must switch explicitly. The outer event schema
+remains 9. Literal text criteria are preserved as text, without URL redaction. Text and title
+string comparison normalizes whitespace; regular expressions and value strings retain their
+existing comparison rules.
 
 Attachment paths are relative to the working directory. `name`, when present, identifies the
 matcher or logical artifact set. `role` describes what the attachment proves:
@@ -120,6 +139,13 @@ Role-less schema-9 attachments remain valid, so no existing event changes meanin
 read under this contract.
 
 ## Case identity and retries
+
+Browser artifact identities use declaration paths relative to the fixed repository root (the
+nearest ancestor with `.git`), falling back to the enclosing project/configuration root when
+there is no repository. Display paths remain relative to the working directory. Changing the
+working directory inside the same repository does not change a browser case's logical identity.
+Ordinary unit cases do not require browser artifact identities and may load specs outside that
+root. Browser declarations themselves must stay within their identity root.
 
 Schema 9 adds these fields:
 

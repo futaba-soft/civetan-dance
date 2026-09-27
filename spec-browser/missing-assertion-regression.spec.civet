@@ -1,0 +1,26 @@
+import { describe, subject, should, eq, include } from "#civetan"
+import { workspace, once } from "../spec/support.civet"
+
+missing := once ->
+  w := workspace "browser-matcher-regressions"
+  try
+    await w.run "-j", "1", "--retries", "1"
+  finally
+    w.dispose()
+
+describe "an ordinary missing-element assertion", ->
+  it := subject -> await missing()
+  it "fails both polarities, retries, and continues without poisoning the run", (run) ->
+    run.code should eq 1
+    run.summary.totals.passed should eq 1
+    run.summary.totals.failed should eq 2
+    run.summary.totals.skipped should eq 0
+    cases := run.lines.filter((event: any) -> event.type is "case")
+    for event of cases.slice 0, 2
+      event.attempts.length should eq 2
+      event.failure.message should include "toHaveText"
+      for attempt of event.attempts
+        attempt.browser.result.lifecycle.poisoned should eq false
+        step := attempt.browser.result.steps.find((step: any) -> step.phase is "settle")
+        step.actual_evidence should eq { kind: "unavailable" }
+        Object.hasOwn(step, "actual") should eq false

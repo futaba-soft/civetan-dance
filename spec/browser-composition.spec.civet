@@ -100,7 +100,7 @@ describe "browser matcher composition root", ->
         state_observation<string>(visitor.page, { kind: "url" }, "checkout URL")
         predicate<string>("checkout", -> true)
         driver_assertion: {
-          kind: "url", expected: url_pattern("https://example.test/pay?token=abc#row-2")
+          kind: "url", expected: url_pattern("https://alice:pw@example.test/pay?token=abc#row-2")
         }
       )
       fake := create_fake_browser_driver {
@@ -142,6 +142,7 @@ describe "browser matcher composition root", ->
         [{ kind: "exact", value: "https://example.test/pay?token=abc#row-2" },
           "positive", "https://example.test/pay?token=abc#row-2"]
       ]
+      steps[3].actual_evidence should eq { kind: "redacted", matches: true }
       JSON.stringify(steps) should_not include "alice:pw"
 
   context "for measured action metadata", ->
@@ -192,9 +193,9 @@ describe "browser matcher composition root", ->
       await execution.run.close()
       result
 
-    it "still emits a schema-1 failed attempt with its structured stage", (result: any) ->
+    it "still emits a schema-2 failed attempt with its structured stage", (result: any) ->
       result.pass should eq false
-      result.browser.browser_schema should eq 1
+      result.browser.browser_schema should eq 2
       result.browser.result.attempt_failure.stage should eq "allocate"
       result.browser.result.attempt_failure.message.text should include "context allocation failed"
       result.browser.result.steps should eq []
@@ -245,7 +246,7 @@ describe "browser matcher composition root", ->
       result.cleanup_failures.length should eq 1
       result.cleanup_failures[0].label should include "fake-browser attempt"
       result.cleanup_failures[0].error.message should eq "context close failed"
-      result.browser.browser_schema should eq 1
+      result.browser.browser_schema should eq 2
       result.browser.result.steps.map((step: any) -> step.kind) should eq ["expectation"]
       result.browser.result.attachments.length should eq 1
       result.browser.result.attachments.0.kind should eq "screenshot"

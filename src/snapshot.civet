@@ -38,7 +38,7 @@ whole_run .= true
  * here, and the runner asks without knowing who answered.
  */
 export interface Sweeper
-  (files: readonly string[], update: boolean): { readonly obsolete: number, readonly dropped: number }
+  (files: readonly string[], update: boolean, projects?: readonly (string | undefined)[]): { readonly obsolete: number, readonly dropped: number }
 
 sweepers: { sweep: Sweeper, reset: () => void }[] := []
 
@@ -52,13 +52,13 @@ export reset_sweep_state := (): void =>
   return
 
 export sweep := (
-  files: readonly string[], update: boolean
+  files: readonly string[], update: boolean, projects?: readonly (string | undefined)[]
 ): { obsolete: number, dropped: number } =>
   obsolete .= 0
   dropped .= 0
   try
     for registered of sweepers
-      counted := registered.sweep files, update
+      counted := registered.sweep files, update, projects
       obsolete += counted.obsolete
       dropped += counted.dropped
   finally

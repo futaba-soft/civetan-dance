@@ -1,5 +1,7 @@
+import { browser_criterion_matches_v1 } from "./browser-comparison.civet"
+export { browser_criterion_matches_v1 } from "./browser-comparison.civet"
 /**
- * Browser report schema 1 and its independent production validation boundary.
+ * Browser report schema 2 and its independent production validation boundary.
  */
 import {
   parse_execution_attempt_identity, parse_logical_case_identity,
@@ -110,38 +112,13 @@ export type BrowserCriterionV1 =
       readonly polarity: "positive" | "complement"
     }
 
+/** Schema 2 distinguishes verdict evidence from a later diagnostic or an unavailable read. */
+export type BrowserActualEvidence =
+  | { readonly kind: "redacted", readonly matches: boolean }
+  | { readonly kind: "diagnostic" | "unavailable" }
+
 export type BrowserCriterionActualV1 = string | number | boolean | null
 
-export browser_criterion_matches_v1 := (
-  criterion: BrowserCriterionV1, actual: BrowserCriterionActualV1
-): boolean =>
-  pattern_matches := (expected: BrowserPatternV1, value: string): boolean =>
-    if expected.kind is "exact"
-      if expected.value.startsWith("/")
-        try return new URL(expected.value, value).href is new URL(value).href
-        catch then return false
-      return value is expected.value
-    return value.includes(expected.value) if expected.kind is "contains"
-    if expected.kind is "glob"
-      escaped := expected.value.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")
-      return new RegExp(`^${escaped}$`).test value
-    return new RegExp(expected.source, expected.flags).test value if expected.kind is "regex"
-    false
-  matched := if criterion.kind is "visible"
-    actual is true
-  else if criterion.kind is "hidden"
-    actual is false
-  else if criterion.kind is "text" or criterion.kind is "url"
-    typeof actual is "string" and pattern_matches(criterion.expected, actual)
-  else if criterion.kind is "value" or criterion.kind is "title"
-    typeof actual is "string" and (typeof criterion.expected is "string"
-      ? actual is criterion.expected
-      : pattern_matches(criterion.expected, actual))
-  else if criterion.kind is "count" or criterion.kind is "checked" or
-      criterion.kind is "enabled" or criterion.kind is "aria-snapshot"
-    actual is criterion.expected
-  else false
-  criterion.polarity is "positive" ? matched : not matched
 
 export type BrowserActionDetailsV1 =
   | { readonly kind: "click", readonly mouse_button?: "left" | "right" | "middle" }
@@ -276,7 +253,7 @@ export interface BrowserExpectationGroupV1
     readonly text: string
   }
 
-export interface BrowserReportStepV1
+export interface BrowserReportStepV2
   readonly id: string
   readonly kind: BrowserStepKindV1
   readonly phase: BrowserStepPhaseV1
@@ -296,6 +273,7 @@ export interface BrowserReportStepV1
   readonly observed?: BrowserObservedEventsV1
   readonly comparison?: BrowserComparisonV1
   readonly actual?: BrowserCriterionActualV1
+  readonly actual_evidence?: BrowserActualEvidence
   readonly attachments?: readonly number[]
   readonly diagnostic?: BrowserBoundedTextV1
   readonly group_path?: readonly BrowserExpectationGroupV1[]
@@ -320,7 +298,7 @@ export type BrowserCollectorOutcomeV1 = {
       readonly outcome: "failed" | "timed-out", readonly message: string
     })
 
-export interface BrowserCaseResultV1
+export interface BrowserCaseResultV2
   /** Opaque canonical tokens; never run label/URL/credential/path redaction over them. */
   readonly identity: {
     readonly logical_case: LogicalCaseIdentity
@@ -356,20 +334,20 @@ export interface BrowserCaseResultV1
       readonly base_url?: string
     }
   }
-  readonly steps: readonly BrowserReportStepV1[]
+  readonly steps: readonly BrowserReportStepV2[]
   readonly attachments: readonly BrowserReportAttachmentV1[]
   readonly collectors: readonly BrowserCollectorOutcomeV1[]
 
-export interface BrowserReportEnvelopeV1
-  readonly browser_schema: 1
-  readonly result: BrowserCaseResultV1
+export interface BrowserReportEnvelopeV2
+  readonly browser_schema: 2
+  readonly result: BrowserCaseResultV2
 
 /**
- * Versionless construction state. Only `finalize_browser_report_v1` may stamp schema 1.
+ * Versionless construction state. Only `finalize_browser_report_v2` may stamp schema 2.
  * Production reporting can stamp the version only after every required field exists.
  */
-export interface BrowserReportDraftV1
-  readonly result: BrowserCaseResultV1
+export interface BrowserReportDraftV2
+  readonly result: BrowserCaseResultV2
 
 MAX_REPORT_NORMALIZATION_NODES := 100_000
 MAX_REPORT_NORMALIZATION_BYTES := 8 * 1024 * 1024
@@ -860,7 +838,7 @@ validate_group_path := (value: unknown, label: string): void =>
 validate_step := (value: unknown, label: string, attachments: readonly unknown[]): void =>
   held := record value, label,
     ["id", "kind", "phase", "status", "failure_reason", "label", "description", "source",
-      "duration_ms", "timeout_ms", "intent", "observed", "comparison", "actual", "diagnostic",
+      "duration_ms", "timeout_ms", "intent", "observed", "comparison", "actual", "actual_evidence", "diagnostic",
       "attachments", "group_path"]
   bounded_string required(held, "id", label), `${label}.id`, 128
   one_of required(held, "kind", label), ["action", "observation", "expectation"], `${label}.kind`
@@ -909,6 +887,23 @@ validate_step := (value: unknown, label: string, attachments: readonly unknown[]
       throw new Error `${label}.observed belongs only to observation intent`
     validate_observed held.observed, `${label}.observed`
   criterion := (intent as any).criterion
+  evidence := held.actual_evidence is undefined ? undefined : record(
+    held.actual_evidence, `${label}.actual_evidence`, ["kind", "matches"])
+  if evidence
+    throw new Error `${label}.actual_evidence needs a criterion` unless criterion
+    one_of evidence.kind, ["redacted", "diagnostic", "unavailable"], `${label}.actual_evidence.kind`
+    if evidence.kind is "redacted"
+      unless criterion.kind is "url" and typeof evidence.matches is "boolean"
+        throw new Error `${label}.redacted evidence needs a URL criterion and a boolean matches`
+      unless (held.status is "passed" and evidence.matches) or (held.status is "failed" and not evidence.matches)
+        throw new Error `${label}.status contradicts redacted runtime evidence`
+    else
+      throw new Error `${label}.diagnostic evidence cannot determine a passed verdict` unless held.status is "failed"
+      throw new Error `${label}.diagnostic evidence cannot carry matches` if Object.hasOwn evidence, "matches"
+    if evidence.kind is "unavailable"
+      throw new Error `${label}.unavailable evidence cannot carry actual` if Object.hasOwn held, "actual"
+    else
+      throw new Error `${label}.evidence needs actual` unless Object.hasOwn held, "actual"
   if held.actual is not undefined
     throw new Error `${label}.actual needs a criterion` unless criterion
     unless held.actual is null or typeof held.actual is "string" or
@@ -917,9 +912,9 @@ validate_step := (value: unknown, label: string, attachments: readonly unknown[]
     if criterion.kind is "url" and typeof held.actual is "string"
       safe_url held.actual, `${label}.actual`
     reinspected := browser_criterion_matches_v1 criterion, held.actual as BrowserCriterionActualV1
-    if held.status is "passed" and not reinspected
+    if not evidence and held.status is "passed" and not reinspected
       throw new Error `${label}.status contradicts criterion and actual`
-    if held.status is "failed" and reinspected
+    if not evidence and held.status is "failed" and reinspected
       throw new Error `${label}.status contradicts criterion and actual`
   if held.status is "passed" and criterion and held.actual is undefined
     throw new Error `${label}.actual is required for a passed executable criterion`
@@ -973,14 +968,14 @@ validate_collector := (value: unknown, label: string, attachments: readonly unkn
   else if outcome is "failed" or outcome is "timed-out"
     bounded_string required(held, "message", label), `${label}.message`
 
-export validate_browser_report_envelope_v1 := (
+export validate_browser_report_envelope_v2 := (
   value: unknown
-): BrowserReportEnvelopeV1 =>
+): BrowserReportEnvelopeV2 =>
   normalized := json_snapshot value, "browser envelope"
   envelope := record normalized, "browser envelope", ["browser_schema", "result"]
   version := required envelope, "browser_schema", "browser envelope"
-  unless version is 1
-    throw new Error `unsupported browser schema ${JSON.stringify version}; expected 1`
+  unless version is 2
+    throw new Error `unsupported browser schema ${JSON.stringify version}; expected 2`
   result := record required(envelope, "result", "browser envelope"), "browser result",
     ["identity", "verdict", "lifecycle", "driver", "configuration", "steps", "attachments",
       "collectors", "attempt_failure"]
@@ -1091,13 +1086,13 @@ export validate_browser_report_envelope_v1 := (
       if previous is not undefined and previous is not signature
         throw new Error `browser group id ${JSON.stringify group.id} disagrees across steps`
       groups.set group.id, signature
-  normalized as BrowserReportEnvelopeV1
+  normalized as BrowserReportEnvelopeV2
 
 /** Seal a complete draft by passing the resulting plain data through the independent validator. */
-export finalize_browser_report_v1 := (
-  draft: BrowserReportDraftV1
-): BrowserReportEnvelopeV1 =>
-  validate_browser_report_envelope_v1 {
-    browser_schema: 1
+export finalize_browser_report_v2 := (
+  draft: BrowserReportDraftV2
+): BrowserReportEnvelopeV2 =>
+  validate_browser_report_envelope_v2 {
+    browser_schema: 2
     result: draft.result
   }

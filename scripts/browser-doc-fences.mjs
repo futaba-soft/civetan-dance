@@ -54,7 +54,7 @@ export const PHASE_D_S3_CONTRACTS = Object.freeze({
   popup: Object.freeze(["context page discovers", "opener popup delivers", "ordinary context.newPage excluded", "captured direct child once"]),
   mask: Object.freeze(["same live page tree", "browser-mask-owner-mismatch", "zero-match collection no-op"]),
   deadline: Object.freeze(["allocation", "action", "delegated assertion", "capture", "dialog", "artifact collection", "bounded cleanup", "unsafe suppresses retry later-case finalization"]),
-  artifact: Object.freeze(["closed outcome absent saved failed timed-out", "browser-schema-1", "final attachment order", "roles expected actual diff failure"]),
+  artifact: Object.freeze(["closed outcome absent saved failed timed-out", "browser-schema-2", "final attachment order", "roles expected actual diff failure"]),
 })
 
 export class BrowserDocFenceError extends Error {
@@ -359,8 +359,8 @@ export const validate_browser_doc_result = (fence, result) => {
   if (JSON.stringify(totals) !== JSON.stringify(expected_totals) || cases[0].status !== "passed")
     fail("RESULT_TOTALS", `${fence.scenario_id} did not execute exactly one positive case`, { totals, case_status: cases[0].status })
   const browser = cases[0].browser
-  if (browser?.browser_schema !== 1 || browser.result?.verdict !== "passed")
-    fail("BROWSER_RESULT", `${fence.scenario_id} lacks a passed browser-schema-1 result`)
+  if (browser?.browser_schema !== 2 || browser.result?.verdict !== "passed")
+    fail("BROWSER_RESULT", `${fence.scenario_id} lacks a passed browser-schema-2 result`)
   const steps = browser.result.steps || []
   const passed_actions = steps.filter(({ kind, status }) => kind === "action" && status === "passed")
   const passed_expectations = steps.filter(({ kind, status }) => kind === "expectation" && status === "passed")

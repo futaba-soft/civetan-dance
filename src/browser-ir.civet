@@ -1501,9 +1501,12 @@ export type ComputedExpectationBody = (
   runtime: ComputedBrowserRuntime, polarity: "positive" | "complement"
 ) => Awaitable<MatchResult>
 
+COMPUTED_REPORT_KEY: unique symbol := Symbol "civetan.computed-report-key"
+
 export interface ComputedExpectation extends Expectation
   readonly family: "expectation"
   readonly expectation_kind: "computed"
+  readonly [COMPUTED_REPORT_KEY]: object
   readonly run: ComputedExpectationBody
   readonly resources: readonly ResourceRef<unknown>[]
   readonly targets: readonly Target[]
@@ -1519,19 +1522,20 @@ export interface ComputedExpectation extends Expectation
 # Reporting ownership is execution metadata, not part of the public expectation record. `null`
 # deliberately means the scenario page; `undefined` means an ordinary computed expectation did
 # not nominate a subject and should retain the legacy target/resource fallback.
-computed_report_subjects := new WeakMap<ComputedExpectation, Target | null>
+# The private key survives soft/within_time copies without making core wrappers browser-aware.
+computed_report_subjects := new WeakMap<object, Target | null>
 
 /** @internal Preserve the thing measured separately from auxiliary targets such as masks. */
 export with_computed_report_subject := (
   expectation: ComputedExpectation, subject: Target | null
 ): ComputedExpectation =>
-  computed_report_subjects.set expectation, subject
+  computed_report_subjects.set expectation[COMPUTED_REPORT_KEY], subject
   expectation
 
 /** @internal See `with_computed_report_subject`. */
 export computed_report_subject := (
   expectation: ComputedExpectation
-): Target | null | undefined => computed_report_subjects.get expectation
+): Target | null | undefined => computed_report_subjects.get expectation[COMPUTED_REPORT_KEY]
 
 /** @internal Existentially erased observed leaf used only at the executor boundary. */
 export interface ErasedObservedExpectation extends Expectation
@@ -1677,6 +1681,7 @@ export computed_expectation := (
   base := {
     family: "expectation" as const
     expectation_kind: "computed" as const
+    [COMPUTED_REPORT_KEY]: Object.freeze {}
     run
     resources
     targets

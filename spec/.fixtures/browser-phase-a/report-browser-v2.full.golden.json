@@ -5,7 +5,7 @@
     {
       "status": "passed",
       "browser": {
-        "browser_schema": 1,
+        "browser_schema": 2,
         "result": {
           "identity": {
             "logical_case": "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU",
@@ -126,7 +126,7 @@
     {
       "status": "failed",
       "browser": {
-        "browser_schema": 1,
+        "browser_schema": 2,
         "result": {
           "identity": {
             "logical_case": "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU",
@@ -194,5 +194,5 @@
       }
     }
   ],
-  "production_writer": "schema-1-only"
+  "production_writer": "schema-2-only"
 }

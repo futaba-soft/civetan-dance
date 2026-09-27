@@ -1,7 +1,7 @@
 import { context, describe, subject, should, should_not, eq, throw_error } from "#civetan"
 import {
   bound_browser_text, sample_browser_event_evidence,
-  validate_browser_report_envelope_v1,
+  validate_browser_report_envelope_v2,
 } from "../dist/browser-report-contract.js"
 import { project_browser_event_evidence } from "../dist/browser-driver.js"
 import {
@@ -43,7 +43,7 @@ describe "Phase C browser report evidence boundary", ->
         browser_action_intent raw_action "opaque output", (-> return), outputs: [output]
       ] as any[]
       loaded := JSON.parse readFileSync(
-        new URL(".fixtures/browser-phase-a/report-browser-v1.full.golden.json", import.meta.url), "utf8"
+        new URL(".fixtures/browser-phase-a/report-browser-v2.full.golden.json", import.meta.url), "utf8"
       )
       fixture := loaded.examples[0].browser
       validated := intents.map (intent, index) ->
@@ -56,7 +56,7 @@ describe "Phase C browser report evidence boundary", ->
         }]
         report.result.attachments = []
         report.result.collectors = []
-        validate_browser_report_envelope_v1 report
+        validate_browser_report_envelope_v2 report
       {
         intents, validated,
         field: (intents[0] as any).subject, destination: (intents[5] as any).details.destination
@@ -197,7 +197,7 @@ describe "Phase C browser report evidence boundary", ->
           method: -> "GET", url: -> `https://example.test/api?token=${index}`
         }
       base: any := {
-        browser_schema: 1
+        browser_schema: 2
         result: {
           identity: {
             logical_case: "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU"
@@ -235,10 +235,10 @@ describe "Phase C browser report evidence boundary", ->
         kind: "page-error", message: { text: "Error", original_utf8_bytes: 5 }
       }
       [
-        -> validate_browser_report_envelope_v1 base
-        -> validate_browser_report_envelope_v1 missing_marker
-        -> validate_browser_report_envelope_v1 wrong_marker
-        -> validate_browser_report_envelope_v1 missing_text_marker
+        -> validate_browser_report_envelope_v2 base
+        -> validate_browser_report_envelope_v2 missing_marker
+        -> validate_browser_report_envelope_v2 wrong_marker
+        -> validate_browser_report_envelope_v2 missing_text_marker
       ]
 
     it "requires and verifies every bounded marker at the closed validator", (attempts) ->
@@ -250,7 +250,7 @@ describe "Phase C browser report evidence boundary", ->
   context "for the complete decision matrix", ->
     it := subject ->
       fixture := JSON.parse readFileSync(
-        new URL(".fixtures/browser-phase-a/report-browser-v1.full.golden.json", import.meta.url),
+        new URL(".fixtures/browser-phase-a/report-browser-v2.full.golden.json", import.meta.url),
         "utf8"
       )
       passed := structuredClone fixture.examples[0].browser
@@ -285,7 +285,7 @@ describe "Phase C browser report evidence boundary", ->
       poisoned.result.lifecycle.quiescent = false
       reports := [passed, primary, multiple, negated, never, cleanup_only, artifact_failure, poisoned]
       {
-        validated: reports.map validate_browser_report_envelope_v1
+        validated: reports.map validate_browser_report_envelope_v2
         descriptions: reports.flatMap((report: any) -> report.result.steps.map((step: any) ->
           describe_browser_intent step.intent))
       }

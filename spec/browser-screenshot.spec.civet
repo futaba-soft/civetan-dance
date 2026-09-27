@@ -798,3 +798,23 @@ describe "a picture taken under a project", ->
     written.desktop should include "desktop"
     written.mobile should include "mobile"
     (written.desktop is written.mobile) should eq false
+
+
+describe "baseline pruning coverage", ->
+  ROOT := mkdtempSync join(tmpdir(), "civetan-coverage-")
+  after_all -> rmSync ROOT, recursive: true, force: true
+  it := subject ->
+    store := create_baseline_store()
+    file := join ROOT, "coverage.spec.civet"
+    names := [
+      { file, path: ["page"], name: "removed", project: "desktop", platform: "linux" }
+      { file, path: ["page"], name: "kept", project: "mobile", platform: "linux" }
+      { file, path: ["page"], name: "kept", project: "desktop", platform: "darwin" }
+      { file, path: ["page"], name: "kept", platform: "linux" }
+    ]
+    paths := names.map (identity) -> store.write identity, Uint8Array.from [1]
+    # No screenshot remains in desktop: coverage cannot be inferred from store.used().
+    obsolete := store.obsolete [file], { projects: ["desktop"], platform: "linux" }
+    { paths, obsolete }
+  it "prunes only the covered project and platform, even with no reached pictures", (out) ->
+    out.obsolete should eq [out.paths[0]]

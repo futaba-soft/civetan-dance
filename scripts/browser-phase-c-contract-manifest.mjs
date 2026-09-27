@@ -50,7 +50,7 @@ const writerContracts = Object.freeze([
   },
   {
     vector: "rejected-attempt", spec: "spec/browser-composition.spec.civet",
-    title: "still emits a schema-1 failed attempt with its structured stage",
+    title: "still emits a schema-2 failed attempt with its structured stage",
   },
   {
     vector: "closed-coherence", spec: "spec/browser-report-contract.spec.civet",
@@ -79,8 +79,8 @@ export const PRODUCTION_ENTRY_MANIFEST = Object.freeze([
     probe: "create_playwright_run_driver", contracts: collectorContracts,
   }),
   Object.freeze({
-    id: "src/browser-report-contract.civet#finalize_browser_report_v1", kind: "writer",
-    probe: "finalize_browser_report_v1", contracts: writerContracts,
+    id: "src/browser-report-contract.civet#finalize_browser_report_v2", kind: "writer",
+    probe: "finalize_browser_report_v2", contracts: writerContracts,
   }),
   Object.freeze({
     id: "src/browser-report-projection.civet#project_browser_report", kind: "writer",

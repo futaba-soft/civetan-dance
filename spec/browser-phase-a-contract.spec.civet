@@ -2,7 +2,7 @@
 # path consumes them. Later A7/A8 tests validate these same fixtures against the closed contracts.
 #
 # TDD list:
-# [x] global schema 9 + browser schema 1 golden fixture exists without switching the writer
+# [x] global schema 9 + browser schema 2 golden fixture exists without switching the writer
 # [x] logical/execution identity v1 golden vectors fix canonical tuples, algorithm, and prefixes
 import { describe, subject, should, eq } from "#civetan"
 import { readFileSync } from "node:fs"
@@ -11,13 +11,13 @@ fixture := (name: string): any =>
   JSON.parse readFileSync(new URL(`.fixtures/browser-phase-a/${name}`, import.meta.url), "utf8")
 
 describe "the Phase A browser report version decision", ->
-  it := subject -> fixture "report-browser-v1.golden.json"
+  it := subject -> fixture "report-browser-v2.golden.json"
 
   it "keeps global schema 9 and versions the browser envelope independently", (value) ->
     value should eq {
       schema: 9
       browser: {
-        browser_schema: 1
+        browser_schema: 2
         result: {}
       }
       production_writer: "deferred-to-g6-phase-c"

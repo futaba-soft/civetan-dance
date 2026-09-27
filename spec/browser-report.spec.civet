@@ -2,7 +2,7 @@ import { describe, context, subject, should, should_not, eq, include, throw_erro
 import { browser_artifact_path, create_browser_artifact_sink } from "../dist/browser-driver.js"
 import { documentation, json, type CaseEvent } from "../dist/reporter.js"
 import {
-  bound_browser_text, describe_browser_measurement_v1, finalize_browser_report_v1,
+  bound_browser_text, describe_browser_measurement_v1, finalize_browser_report_v2,
 } from "../dist/browser-report-contract.js"
 import { mkdirSync, rmSync, writeFileSync } from "node:fs"
 
@@ -16,8 +16,8 @@ lines_for := (event: CaseEvent): string[] ->
   lines
 
 # Renderer fixtures deliberately accept the retired schema-9 shape only here. Production has
-# no fallback: this helper constructs and validates the complete schema-1 envelope first.
-fixture_browser := (legacy: any): any => finalize_browser_report_v1({ result: {
+# no fallback: this helper constructs and validates the complete schema-2 envelope first.
+fixture_browser := (legacy: any): any => finalize_browser_report_v2({ result: {
   identity: {
     logical_case: "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU"
     execution_attempt: "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"

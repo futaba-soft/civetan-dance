@@ -1,0 +1,16 @@
+import { describe, subject, should, eq, soft } from "#civetan"
+import { all_of, by_css, match_screenshot, within_time } from "civetan-dance/browser"
+import { browser_expectation_intent } from "../dist/browser-report-projection.js"
+
+describe "screenshot ownership through composed matcher wrappers", ->
+  it := subject ->
+    original := match_screenshot "page", mask: [by_css "#clock"]
+    compound: any := all_of(
+      soft(soft(original)), within_time(1000, soft(original)), soft(within_time(1000, original))
+    )
+    compound.expectations.map (expected: any) -> browser_expectation_intent expected, "positive"
+  it "keeps the page as subject and the clock only as a mask", (intents) ->
+    for intent of intents
+      intent.expectation should eq "screenshot"
+      intent.subject should eq { kind: "scenario-primary" }
+      intent.masks.map((mask: any) -> mask.description) should eq ['by_css "#clock"']

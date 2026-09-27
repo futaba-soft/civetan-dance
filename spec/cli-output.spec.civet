@@ -48,7 +48,7 @@ describe "browser payload through reporters and workers", ->
   it "puts no failure but does put the same complete browser envelope on passing cases", ({ serial, parallel }) ->
     passed(serial).failure should eq undefined
     passed(parallel).failure should eq undefined
-    passed(serial).browser.browser_schema should eq 1
+    passed(serial).browser.browser_schema should eq 2
     passed(parallel).browser.result.verdict should eq "passed"
 
 # ── given interception keeps story output consistent across forms. ──────

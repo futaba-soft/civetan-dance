@@ -150,7 +150,7 @@ describe "worker transcripts", ->
 
   context "with a browser failure payload", ->
     browser := JSON.parse(readFileSync(
-      new URL(".fixtures/browser-phase-a/report-browser-v1.full.golden.json", import.meta.url),
+      new URL(".fixtures/browser-phase-a/report-browser-v2.full.golden.json", import.meta.url),
       "utf8"
     )).examples[1].browser
     failed := {

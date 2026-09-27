@@ -1,0 +1,15 @@
+import { existsSync } from "node:fs"
+import { dirname, join, resolve } from "node:path"
+
+/** Fixed independently of file selection and worker count; labels remain cwd-relative. */
+export declaration_root := (cwd: string): string =>
+  current .= resolve cwd
+  configured: string | undefined .= undefined
+  while true
+    return current if existsSync join(current, ".git")
+    if configured is undefined and ["civetconfig.json", "civet.config.js", "package.json"].some(
+        (name) => existsSync join(current, name))
+      configured = current
+    parent := dirname current
+    return configured ?? resolve(cwd) if parent is current
+    current = parent

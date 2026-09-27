@@ -336,7 +336,13 @@ assert_with := async (
   if assertion.kind is "url"
     check := positive ? expect(page_subject) : expect(page_subject).not
     expected := resolve_url_pattern assertion.expected, base_url, "have_url URL"
-    return await check.toHaveURL expected, wait
+    # The string overload samples document.location (which may omit URL userinfo).
+    # The predicate overload observes the same complete frame URL as page.url().
+    return await check.toHaveURL ((url) =>
+      expected instanceof RegExp
+        ? new RegExp(expected.source, expected.flags).test(url.href)
+        : url.href is expected
+    ), wait
   if assertion.kind is "title"
     check := positive ? expect(page_subject) : expect(page_subject).not
     return await check.toHaveTitle assertion.expected, wait
@@ -349,21 +355,30 @@ assert_with := async (
   check := positive ? expect(locator) : expect(locator).not
   await check.toMatchAriaSnapshot assertion.expected, wait
 
+# Recompute from the absolute deadline; reusing timeout_ms would grant a second full wait.
+remaining_timeout := (budget: OperationBudget): number =>
+  remaining := budget.deadline_at is undefined ? budget.timeout_ms
+    : budget.deadline_at - (budget.now?.() ?? performance.now())
+  if budget.signal.aborted or (remaining is not undefined and remaining <= 0)
+    throw new BrowserDriverDiagnostic "browser-assertion-timeout", "assertion budget expired"
+  remaining is undefined ? 0 : Math.max(1, Math.ceil remaining)
+
 measure_assertion_actual := async (
-  assertion: DriverAssertion, subject: Locator | Page
+  assertion: DriverAssertion, subject: Locator | Page, budget: OperationBudget
 ): Promise<string | number | boolean | null> =>
+  timeout := remaining_timeout budget
   locator := subject as Locator
   page := subject as Page
   return await own_native_call(=> locator.isVisible()) if
     assertion.kind is "visible" or assertion.kind is "hidden"
-  return await own_native_call(=> locator.textContent()) if assertion.kind is "text"
-  return await own_native_call(=> locator.inputValue()) if assertion.kind is "value"
+  return await own_native_call(=> locator.textContent({ timeout })) if assertion.kind is "text"
+  return await own_native_call(=> locator.inputValue({ timeout })) if assertion.kind is "value"
   return await own_native_call(=> locator.count()) if assertion.kind is "count"
   return page.url() if assertion.kind is "url"
   return await own_native_call(=> page.title()) if assertion.kind is "title"
-  return await own_native_call(=> locator.isChecked()) if assertion.kind is "checked"
-  return await own_native_call(=> locator.isEnabled()) if assertion.kind is "enabled"
-  await own_native_call => locator.ariaSnapshot()
+  return await own_native_call(=> locator.isChecked({ timeout })) if assertion.kind is "checked"
+  return await own_native_call(=> locator.isEnabled({ timeout })) if assertion.kind is "enabled"
+  await own_native_call => locator.ariaSnapshot { timeout }
 
 # ═══ The driver ══════════════════════════════════════════════════════════
 
@@ -678,29 +693,35 @@ attempt_driver := (
   base_for_ref := (ref: ResourceRef<unknown>): string | undefined =>
     native := registry.get ref
     base_for_native native
-  scope_for := async (scope: ScopeRecipe, budget: OperationBudget): Promise<Scope> =>
+  scope_for := async (scope: ScopeRecipe, budget: OperationBudget, wait_for_frame = true): Promise<Scope> =>
     return primary if scope.kind is "scenario-default"
     if scope.kind is "resource"
       held := registry.get scope.ref
       return held as Scope
-    parent := await scope_for scope.parent, budget
+    parent := await scope_for scope.parent, budget, wait_for_frame
     return locator_of(parent, scope.container) if scope.kind is "within"
     boundary := locator_of parent, scope.iframe
     description := scope_description scope
-    count := await with_budget_timeout own_native_call((=> boundary.count())), budget, => new BrowserDriverDiagnostic(
+    count .= await with_budget_timeout own_native_call((=> boundary.count())), budget, => new BrowserDriverDiagnostic(
       "browser-target-timeout", `frame boundary ${description} could not be measured in time`)
+    if count is 0 and wait_for_frame
+      try
+        await own_native_call => boundary.first().waitFor { state: "attached", timeout: remaining_timeout(budget) }
+      catch
+        ensure_strict_one_cardinality description, 0, true
+      count = await own_native_call => boundary.count()
     ensure_strict_one_cardinality description, count, true
     tag := await with_budget_timeout own_native_call(
-      => boundary.evaluate((element) => element.tagName)), budget,
+      => boundary.evaluate((element) => element.tagName, undefined, { timeout: remaining_timeout(budget) })), budget,
       => new BrowserDriverDiagnostic(
         "browser-target-timeout", `frame boundary ${description} could not be inspected in time`)
     unless String(tag).toLowerCase() is "iframe"
       throw new BrowserDriverDiagnostic "browser-frame-boundary-not-frame",
         `frame boundary ${description} matched a ${String(tag).toLowerCase()} element, not an iframe`
     boundary.contentFrame()
-  resolve := async (target: Target, budget: OperationBudget): Promise<ResolvedTarget> =>
+  resolve := async (target: Target, budget: OperationBudget, wait_for_frame = true): Promise<ResolvedTarget> =>
     open "resolve a target"
-    native := locator_of await scope_for(target.scope, budget), target.recipe
+    native := locator_of await scope_for(target.scope, budget, wait_for_frame), target.recipe
     { target, native, owner: owner_for_scope(target.scope) }
   act := async (
     command: AtomicCommand, operands: readonly ResolvedTarget[], budget: OperationBudget
@@ -780,17 +801,34 @@ attempt_driver := (
       else undefined
       await assert_with expect, assertion, native, polarity,
         delegated_timeout(budget), assertion_base
-      actual := await measure_assertion_actual assertion, native
+      actual := await measure_assertion_actual assertion, native, budget
       { pass: true, actual }
     catch error
       # Playwright's own rendering names the locator, what was expected and what it found, and
       # the wait it gave up after. Only the first line of that says which assertion failed, so
       # keeping just that line throws away the answer to the reader's actual question.
       detail := plain_text(error).trim()
-      actual: string | number | boolean | null .= null
-      try actual = await measure_assertion_actual assertion, native
-      catch then undefined
-      { pass: false, actual, detail: detail or "the browser assertion failed" }
+      # Keep a scalar already acquired by Playwright, without parsing its diagnostic prose.
+      # Some assertion errors have no operand (notably a missing element).
+      captured .= (error as { matcherResult?: { actual?: unknown } })?.matcherResult?.actual
+      # Playwright represents boolean operands by closed state names in matcherResult.
+      # Decode that typed payload, never the human-readable message or expected verdict.
+      if assertion.kind is "visible" or assertion.kind is "hidden"
+        captured = captured is "visible" if captured is "visible" or captured is "hidden"
+      else if assertion.kind is "checked"
+        captured = captured is "checked" if captured is "checked" or captured is "unchecked"
+      else if assertion.kind is "enabled"
+        captured = captured is "enabled" if captured is "enabled" or captured is "disabled"
+      scalar := if assertion.kind is "text" or assertion.kind is "value" or
+          assertion.kind is "title" or assertion.kind is "url"
+        typeof captured is "string"
+      else if assertion.kind is "count"
+        typeof captured is "number" and Number.isFinite captured
+      else typeof captured is "boolean"
+      return { pass: false, actual: captured, detail } if scalar
+      # The assertion already spent its budget. A diagnostic read must not start another
+      # locator auto-wait, nor pretend an unavailable measurement is the scalar null.
+      { pass: false, actual_unavailable: true, detail: detail or "the browser assertion failed" }
   read := async <T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T> =>
     open "read browser state"
     scope := observation.scope
@@ -1254,7 +1292,7 @@ attempt_driver := (
         return
       defer: (cleanup: Cleanup, metadata: CleanupMetadata): CleanupRegistration =>
         attempt.defer cleanup, metadata
-      resolve: (target: Target): Promise<ResolvedTarget> => resolve target, deadline.budget()
+      resolve: (target: Target): Promise<ResolvedTarget> => resolve target, deadline.budget(), false
       screenshot: (selected?: ResolvedTarget): Promise<Uint8Array> =>
         screenshot selected, deadline.budget()
     }

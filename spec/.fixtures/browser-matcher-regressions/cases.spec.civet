@@ -1,0 +1,15 @@
+import { describe, subject, should, should_not, eq } from "#civetan"
+import {
+  browse, visit, by_css, have_text, within_time, register_browser_driver, create_playwright_driver,
+} from "civetan-dance/browser"
+register_browser_driver create_playwright_driver(), { browser: "chromium", trace: "off", aria_snapshot: "off" }
+attempts .= 0
+describe "missing element", ->
+  it := subject ->
+    attempts++
+    browse().does visit "data:text/html,<p>Present</p>"
+  it should within_time 150, have_text("Expected", in: by_css "#missing")
+  it should_not within_time 150, have_text("Expected", in: by_css "#missing")
+describe "later case", ->
+  it := subject -> attempts
+  it should eq 4

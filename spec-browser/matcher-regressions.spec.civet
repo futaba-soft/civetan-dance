@@ -1,0 +1,61 @@
+import { after_all, describe, subject, should, should_not } from "#civetan"
+import { createServer } from "node:http"
+import {
+  browse, visit, have_text, have_title, have_url, show, iframe, within_frame, by_css,
+  within_time, raw_playwright_action, page_ref, capture_popup, click, button,
+  register_browser_driver, create_playwright_driver,
+} from "civetan-dance/browser"
+
+server := createServer (_request, response) ->
+  response.setHeader "Content-Type", "text/html"
+  response.end `<title>Ready Now</title><button onclick="window.open('/popup')">Popup</button>`
+await new Promise<void> (resolve) -> server.listen 0, "127.0.0.1", resolve
+origin := `http://127.0.0.1:${(server.address() as { port: number }).port}`
+registration := register_browser_driver create_playwright_driver(), {
+  browser: "chromium", base_url: "http://unused.invalid", trace: "off", aria_snapshot: "off"
+}
+after_all ->
+  registration.cancel()
+  server.close()
+  return
+
+for [label, actual, expected] of [
+  ["normalized whitespace", " Alice   Smith ", "Alice Smith"]
+  ["slash-prefixed literal", "/profile", "/profile"]
+  ["URL-shaped literal", "https://alice:example@example.test/path", "https://alice:example@example.test/path"]
+]
+  describe label, ->
+    it := subject -> browse().does visit "data:text/html," + encodeURIComponent `<p>${actual}</p>`
+    it should have_text expected, in: by_css "p"
+    it should_not have_text "different", in: by_css "p"
+
+describe "visitor-owned URL criteria and title normalization", ->
+  it := subject -> browse(origin).does visit "/page"
+  it should have_url "/page"
+  it should_not have_url "/other"
+  it should have_title "  Ready   Now  "
+
+  describe "a popup inheriting its visitor's base", ->
+    popup := page_ref "receipt"
+    it := subject -> browse(origin).does visit("/page"), capture_popup(popup, from: click button "Popup")
+    it should have_url "/popup", in: popup
+
+describe "URL userinfo is compared before report redaction", ->
+  url := origin.replace("http://", "http://alice:example@") + "/page"
+  it := subject -> browse().does visit url
+  it should have_url url
+  it should_not have_url origin.replace("http://", "http://bob:example@") + "/page"
+
+describe "an iframe attached after the scenario", ->
+  it := subject -> browse().does(
+    visit "data:text/html,<body></body>"
+    raw_playwright_action "schedule frame", async ({ page }: any) ->
+      await page.evaluate ->
+        setTimeout (->
+          frame := document.createElement "iframe"
+          frame.title = "Child"
+          frame.srcdoc = "<button>Ready</button>"
+          document.body.append frame
+        ), 150
+  )
+  it should within_time 1500, show within_frame(iframe(titled: "Child"), by_css "button")

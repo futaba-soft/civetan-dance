@@ -4,7 +4,7 @@ import {
   type BrowserLeafExpectation, type CaptureResponseFilter, type ComputedExpectation, type Observation,
   type Expectation, type ObservedExpectation,
   type ResourceRef, type Scenario, type ScopeRecipe,
-  browser_base_url, computed_report_subject, resolve_url_pattern, scenario_default_page, scope_description,
+  browser_base_url, computed_report_subject, resolve_url_pattern, url_pattern, scenario_default_page, scope_description,
   effective_driver_assertion, scenario_execution, type SourceSpan, type Target,
 } from "./browser-ir.civet"
 import {
@@ -30,7 +30,7 @@ import {
   project_browser_comparison, project_browser_criterion_actual,
 } from "./browser-report-projection.civet"
 import {
-  sample_browser_event_evidence, type BrowserComparisonV1, type BrowserMeasurementV1,
+  sample_browser_event_evidence, type BrowserActualEvidence, type BrowserComparisonV1, type BrowserMeasurementV1,
   type BrowserObservedEventsV1,
 } from "./browser-report-contract.civet"
 import { project_browser_event_evidence } from "./browser-driver.civet"
@@ -60,10 +60,12 @@ export interface BrowserStepRecord
   readonly observed?: BrowserObservedEventsV1
   readonly comparison?: BrowserComparisonV1
   readonly actual?: string | number | boolean | null
+  readonly actual_evidence?: BrowserActualEvidence
   readonly attachments?: readonly BrowserAttachment[]
 
 export interface PreparedRun
   readonly scenario: Scenario
+  readonly resolved_assertions: ReadonlyMap<BrowserLeafExpectation, DriverAssertion>
   readonly configuration: BrowserRunConfiguration
   readonly attempt: BrowserAttemptDriver
   readonly artifacts: BrowserArtifactSink
@@ -163,8 +165,10 @@ validate_resource_names := (
   return
 
 validate_scenario_urls := (
-  planned: Scenario, expectations: readonly BrowserLeafExpectation[], configuration: BrowserRunConfiguration
-): void =>
+  planned: Scenario, expectations: readonly BrowserLeafExpectation[], configuration: BrowserRunConfiguration,
+  polarity: "positive" | "complement"
+): ReadonlyMap<BrowserLeafExpectation, DriverAssertion> =>
+  resolved_assertions := new Map<BrowserLeafExpectation, DriverAssertion>
   plan := scenario_execution planned
   supplied_base := (configuration as { readonly base_url?: unknown }).base_url
   if supplied_base is not undefined and typeof supplied_base is not "string"
@@ -225,9 +229,11 @@ validate_scenario_urls := (
     if query.kind is "request" or query.kind is "response" or query.kind is "popup" or
         query.kind is "websocket"
       validate query.url, base, `${query.kind} URL`
-    assertion := expected.driver_assertion
-    validate assertion.expected, base, "have_url URL" if assertion?.kind is "url"
-  return
+    assertion := effective_driver_assertion(expected, polarity).assertion
+    if assertion?.kind is "url"
+      resolved := resolve_url_pattern assertion.expected, base, "have_url URL"
+      resolved_assertions.set expected, { kind: "url", expected: url_pattern(resolved, "have_url URL") }
+  resolved_assertions
 
 interface BoundedDeadline extends Deadline
   close(): void
@@ -675,7 +681,7 @@ export prepare_browser_run := async (
     collect_bindings action
   # URL validity is pure plan work. A missing/unsafe base must fail before a browser process,
   # context, page, listener, or action is allocated.
-  validate_scenario_urls planned, expectations, configuration
+  resolved_assertions := validate_scenario_urls planned, expectations, configuration, polarity
   allocation: Awaited<ReturnType<typeof allocate_browser_attempt>> .= undefined as any
   try
     allocation = await execution.with_stage "allocate", async =>
@@ -711,7 +717,7 @@ export prepare_browser_run := async (
       text := observation.description
       source := browser_step_source observation.source, planned
       target := observation_target observation
-      intent := browser_expectation_intent expected, polarity
+      intent := browser_expectation_intent expected, polarity, resolved_assertions.get(expected)
       try
         scope := observation.scope
         unless scope.kind is "resource"
@@ -982,7 +988,7 @@ export prepare_browser_run := async (
     allocation.settled outcome
     return
   {
-    scenario: planned, configuration, attempt: allocation.driver, artifacts: allocation.artifacts,
+    scenario: planned, configuration, resolved_assertions, attempt: allocation.driver, artifacts: allocation.artifacts,
     registry: allocation.registry, observers, frozen, unbound,
     scenario_completed_at, steps, attachments: allocation.attachments,
     collector_outcomes: allocation.collector_outcomes,
@@ -1086,14 +1092,16 @@ export settle_browser_run := async (
         observation_target expected.observation
       expectation_parent := prepared.parents[index] ?? parent
       expectation_deadline := prepared.deadlines[index] ?? bounded_deadline(expectation_parent, expected.timeout)
-      intent := browser_expectation_intent expected, polarity
+      intent := browser_expectation_intent expected, polarity, prepared.resolved_assertions.get(expected)
       observed: BrowserObservedEventsV1 | undefined .= undefined
       effective := expected.expectation_kind is "observation"
         ? effective_driver_assertion(expected, polarity)
         : Object.freeze { assertion: undefined, polarity }
-      assertion: DriverAssertion | undefined .= effective.assertion
+      assertion: DriverAssertion | undefined .= prepared.resolved_assertions.get(expected) ?? effective.assertion
       assert_polarity := effective.polarity
       criterion_actual: string | number | boolean | null | undefined .= undefined
+      actual_evidence: BrowserActualEvidence | undefined .= undefined
+      criterion_satisfied .= false
       try
         if expected.expectation_kind is "raw"
           primary_visitor := plan.visitors.find (visitor) => visitor.page.id is plan.primary.id
@@ -1203,13 +1211,22 @@ export settle_browser_run := async (
                 assertion, subject, assert_polarity,
                 time_left(expectation_deadline, expected.description))),
               expectation_deadline, expected.description)
+            if result.actual_unavailable and not result.pass and not Object.hasOwn(result, "actual")
+              actual_evidence = { kind: "unavailable" }
+              throw new BrowserExecutorDiagnostic "browser-expectation-failed",
+                result.detail ?? `browser assertion did not satisfy ${expected.description}`
             unless Object.hasOwn result, "actual"
               throw new BrowserExecutorDiagnostic "browser-assertion-protocol",
                 `browser assertion ${assertion.kind} did not return its actual operand`
             criterion_actual = project_browser_criterion_actual assertion, result.actual
-            base_url := (prepared.configuration as { readonly base_url?: unknown }).base_url
-            reinspected := driver_assertion_matches assertion, criterion_actual, assert_polarity,
-              typeof base_url is "string" ? base_url : undefined
+            reinspected := driver_assertion_matches assertion, result.actual, assert_polarity
+            criterion_satisfied = reinspected
+            report_criterion := (intent as any).criterion
+            if assertion.kind is "url" and (criterion_actual is not result.actual or
+                (assertion.expected.kind is not "regex" and
+                  report_criterion.expected.value is not assertion.expected.value))
+              actual_evidence = { kind: "redacted", matches: reinspected }
+            actual_evidence = { kind: "diagnostic" } unless result.pass
             # What the backend said comes first. A delegated assertion waits out the budget it
             # was given, so the clock is spent exactly when it answers; reading the clock first
             # would replace "expected face 3, received face 2" with "ran out of time", which is
@@ -1287,9 +1304,13 @@ export settle_browser_run := async (
         step: BrowserStepRecord := { id, kind: "expectation", role: "expectation", text: expected.description,
           status: "passed", source, target, timeout: expected.timeout,
           group_path: prepared.group_paths[index], intent, observed,
-          ...(criterion_actual is undefined ? {} : { actual: criterion_actual }) }
+          ...(criterion_actual is undefined ? {} : { actual: criterion_actual })
+          ...(actual_evidence is undefined ? {} : { actual_evidence }) }
         return { step, registered_attachments }
       catch error
+        # A successful sample followed by a deadline/protocol failure is diagnostic evidence,
+        # not proof that the failed step's predicate was false.
+        actual_evidence = { kind: "diagnostic" } if criterion_satisfied and criterion_actual is not undefined
         detail := plain_text error
         kind := expected.expectation_kind is "raw" ? "raw" as const : "expectation" as const
         failure_reason := is_browser_preflight_failure(error) ? error.reason : undefined
@@ -1299,6 +1320,7 @@ export settle_browser_run := async (
           status: "failed", source, target, detail, failure_reason,
           timeout: expected.timeout, group_path: prepared.group_paths[index], intent, observed, comparison,
           ...(criterion_actual is undefined ? {} : { actual: criterion_actual })
+          ...(actual_evidence is undefined ? {} : { actual_evidence })
           attachments: Object.freeze([...registered_attachments]) }
         failure: BrowserExpectationFailure := {
           expectation: expected, error, step, group_path: prepared.group_paths[index]

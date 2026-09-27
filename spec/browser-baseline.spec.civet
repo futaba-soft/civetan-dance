@@ -6,7 +6,7 @@
 # [x] a whole update run removes the baseline of an assertion that is gone, and says so
 # [x] a run that is not updating only counts them
 import { context, describe, given, subject, should, eq, include } from "#civetan"
-import { readdirSync } from "node:fs"
+import { readdirSync, copyFileSync } from "node:fs"
 import { join } from "node:path"
 import { workspace, once, note_texts } from "./support.civet"
 
@@ -56,3 +56,35 @@ describe "a baseline nothing takes any more", ->
       note_texts(run.tidied) should include "no longer used and were removed"
       run.after.length should eq 1
       run.after.0 should include "kept"
+
+
+matrix_pictures := once ->
+  w := workspace "browser-baseline"
+  try
+    setup .= w.read "setup.mjs"
+    setup = setup.replace("const registration = ", 'const registrations = ["desktop", "mobile"].map(project => ')
+      .replace('{ browser: "chromium" })', '{ project, browser: "chromium" }))')
+      .replace("registration.cancel()", "registrations.forEach(r => r.cancel())")
+    w.write "setup.mjs", setup
+    await w.there "-j", "1", "-u", "--setup", "setup.mjs"
+    root := join w.dir, "__screenshots__", "cases.spec.civet"
+    all := -> (readdirSync(root, { recursive: true }) as string[]).filter((name) -> name.endsWith ".png").sort()
+    original := all().find((name) -> name.includes "desktop")!
+    foreign := original.replace(`-${process.platform}.png`, "-foreign.png")
+    copyFileSync join(root, original), join(root, foreign)
+    before := all()
+    selected := await w.there "-j", "1", "-u", "--browser-project", "desktop", "--setup", "setup.mjs"
+    after_selected := all()
+    complete := await w.there "-j", "1", "-u", "--setup", "setup.mjs"
+    { before, after_selected, after_complete: all(), selected, complete }
+  finally
+    w.dispose()
+
+describe "screenshot update scope", ->
+  it := subject -> await matrix_pictures()
+  it "preserves unselected projects and other platforms", (result) ->
+    result.selected.code should eq 0
+    result.complete.code should eq 0
+    result.before.length should eq 5
+    result.after_selected should eq result.before
+    result.after_complete should eq result.before

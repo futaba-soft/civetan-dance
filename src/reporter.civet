@@ -1,7 +1,7 @@
 /** Event stream shared by runners, workers, and reporters. */
 export SCHEMA := 9
 import {
-  validate_browser_report_envelope_v1, type BrowserReportEnvelopeV1, type BrowserReportStepV1,
+  validate_browser_report_envelope_v2, type BrowserReportEnvelopeV2, type BrowserReportStepV2,
 } from "./browser-report-contract.civet"
 
 /** Why a case did not run. Kept separate because CI needs to distinguish them. */
@@ -59,7 +59,7 @@ export interface AttemptRecord
   status: Status
   duration: number
   failure?: Failure
-  browser?: BrowserReportEnvelopeV1
+  browser?: BrowserReportEnvelopeV2
 
 export interface CaseEvent extends CaseRef
   type: "case"
@@ -75,7 +75,7 @@ export interface CaseEvent extends CaseRef
   story?: Step[]
   failure?: Failure
   /** Complete for both successful and failed browser cases; never a partial legacy payload. */
-  browser?: BrowserReportEnvelopeV1
+  browser?: BrowserReportEnvelopeV2
   /** Every execution of the case. Present only when at least one retry ran. */
   attempts?: readonly AttemptRecord[]
   /** True only when an earlier failed attempt was followed by a passing one. */
@@ -238,7 +238,7 @@ attempts_ok := (v: unknown): boolean =>
 browser_envelope_ok := (value: unknown): boolean =>
   return true if value is undefined
   try
-    validate_browser_report_envelope_v1 value
+    validate_browser_report_envelope_v2 value
     true
   catch
     false
@@ -395,7 +395,7 @@ export documentation := (out: Out, style: Style): Reporter =>
     if browser
       actions := browser.steps.filter (step) => step.kind is "action"
       observations := browser.steps.filter (step) => step.kind is not "action"
-      symbol := (step: BrowserReportStepV1): string =>
+      symbol := (step: BrowserReportStepV2): string =>
         step.kind is "observation" and step.phase is "prepare" and step.status is "passed" ? "○" :
           step.status is "passed" ? "✓" : step.status is "failed" ? "✗" :
           "-"
@@ -404,7 +404,7 @@ export documentation := (out: Out, style: Style): Reporter =>
       STEP_ROOM := 120
       cut := (text: string, room: number): string =>
         text.length <= room ? text : `${text.slice 0, room - 1}…`
-      render_browser_steps := (heading: string, steps: BrowserReportStepV1[]): boolean =>
+      render_browser_steps := (heading: string, steps: BrowserReportStepV2[]): boolean =>
         return false unless steps.length
         out.line `${p}  ${heading}`
         for step of steps

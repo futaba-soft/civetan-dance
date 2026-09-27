@@ -1,8 +1,9 @@
 # The CLI reading specs: extensions, configuration, and what it says when it cannot.
 import { describe, context, given, subject, should, should_not, eq, include, include_properties, have_length, match } from "#civetan"
 import { workspace, once, cli, cli_in, cli_with, PLAIN } from "./support.civet"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
+import { tmpdir } from "node:os"
 
 # ── Do not silently pass files that register no test cases. ──────
 # a: empty / b: describe only / c: setup only / d: one todo (this passes)
@@ -390,3 +391,32 @@ describe "--init beside a package.json that already has Civet settings", ->
     it "names the place the settings already live", (r) ->
       r.code should eq 2
       r.stderr should include '"civetConfig"."parseOptions"'
+
+
+describe "ordinary specs outside the current directory", ->
+  it := subject ->
+    w := workspace "browser-project"
+    try
+      mkdirSync join(w.dir, "nested")
+      w.write "unit.spec.civet", 'import { describe, subject, should, eq } from "#civetan"\ndescribe "outside", ->\n  it := subject -> 1\n  it should eq 1\n'
+      await cli_in join(w.dir, "nested"), "../unit.spec.civet", "-j", "1", "-r", "json"
+    finally
+      w.dispose()
+  it "emits a passing case and run-end", (run) ->
+    run.code should eq 0
+    run.summary.totals.passed should eq 1
+
+
+describe "unit specs outside the browser identity root", ->
+  it := subject ->
+    dir := mkdtempSync join(tmpdir(), "civetan-outside-unit-")
+    try
+      writeFileSync join(dir, "civetconfig.json"), '{"parseOptions":{"coffeeCompat":true,"operators":["should","should_not"]}}'
+      entry := new URL("../dist/public.js", import.meta.url).href
+      writeFileSync join(dir, "unit.spec.civet"), `import { describe, subject, should, eq } from "${entry}"\ndescribe "outside", ->\n  it := subject -> 1\n  it should eq 1\n`
+      await cli join(dir, "unit.spec.civet"), "-j", "1", "-r", "json"
+    finally
+      rmSync dir, recursive: true, force: true
+  it "does not require a browser artifact identity for an ordinary case", (run) ->
+    run.code should eq 0
+    run.summary.totals.passed should eq 1

@@ -874,10 +874,10 @@ const global_types_update = async (wanted = [GLOBAL_TYPES]) => {
   }
 }
 
-const config_globals_update = async ({ at, nested }, key = "globals") => {
+const config_globals_update = async ({ at, nested }, keys = ["globals"]) => {
   if (!at?.endsWith(".json")) {
     bad(`cannot update ${relative(process.cwd(), at)} automatically; add`
-      + ` "civetan": { "${key}": true } to its Civet settings`)
+      + ` "civetan": { ${keys.map(key => `"${key}": true`).join(", ")} } to its Civet settings`)
   }
   const text = await read_text(at)
   const config = parsed_jsonc(at, text)
@@ -889,10 +889,14 @@ const config_globals_update = async ({ at, nested }, key = "globals") => {
       && (!parent.civetan || typeof parent.civetan !== "object" || Array.isArray(parent.civetan))) {
     bad(`cannot update ${relative(process.cwd(), at)}: civetan is not an object`)
   }
-  const path = nested ? ["civetConfig", "civetan", key] : ["civetan", key]
-  const current = nested ? config.civetConfig?.civetan?.[key] : config.civetan?.[key]
-  if (current === true) return undefined
-  return { file: at, was: text, text: changed_jsonc(text, path, true), verb: "updated" }
+  let updated = text
+  for (const key of keys) {
+    if (parent.civetan?.[key] === true) continue
+    const path = nested ? ["civetConfig", "civetan", key] : ["civetan", key]
+    updated = changed_jsonc(updated, path, true)
+  }
+  if (updated === text) return undefined
+  return { file: at, was: text, text: updated, verb: "updated" }
 }
 
 /** Whether this could write the file — asked of the directory when the file is not there yet. */
@@ -952,14 +956,16 @@ const write_config = async (globals = false, browser_globals = false) => {
       // Validate every file before changing any of them.
       const updates = []
       const wanted = []
+      const keys = []
       if (globals) {
-        updates.push(await config_globals_update({ at, nested }, "globals"))
+        keys.push("globals")
         wanted.push(GLOBAL_TYPES)
       }
       if (browser_globals) {
-        updates.push(await config_globals_update({ at, nested }, "browserGlobals"))
+        keys.push("browserGlobals")
         wanted.push(BROWSER_GLOBAL_TYPES)
       }
+      updates.push(await config_globals_update({ at, nested }, keys))
       updates.push(await global_types_update(wanted))
       await apply_updates(...updates)
       if (!updates.some(Boolean)) console.log("globals are already configured")

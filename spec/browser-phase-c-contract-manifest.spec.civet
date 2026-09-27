@@ -4,7 +4,7 @@ import { auditBrowserPhaseCContractManifest } from "../scripts/browser-phase-c-c
 import { create_attempt_artifact_sink, create_browser_artifact_sink } from "../dist/browser-driver.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_playwright_run_driver } from "../dist/browser-playwright.js"
-import { finalize_browser_report_v1 } from "../dist/browser-report-contract.js"
+import { finalize_browser_report_v2 } from "../dist/browser-report-contract.js"
 import { merge_browser_reports, project_browser_report } from "../dist/browser-report-projection.js"
 
 describe "Phase C production entry contract manifest", ->
@@ -12,7 +12,7 @@ describe "Phase C production entry contract manifest", ->
     types: [
       create_browser_artifact_sink, create_attempt_artifact_sink,
       create_fake_browser_driver, create_playwright_run_driver,
-      finalize_browser_report_v1, project_browser_report, merge_browser_reports,
+      finalize_browser_report_v2, project_browser_report, merge_browser_reports,
     ].map (entry) -> typeof entry
     audit: auditBrowserPhaseCContractManifest()
   }

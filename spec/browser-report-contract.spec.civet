@@ -1,21 +1,21 @@
 import { context, describe, subject, should, eq, throw_error } from "#civetan"
 import { readFileSync } from "node:fs"
 import {
-  finalize_browser_report_v1, validate_browser_report_envelope_v1,
+  describe_browser_measurement_v1, finalize_browser_report_v2, validate_browser_report_envelope_v2,
 } from "../dist/browser-report-contract.js"
 import { merge_browser_reports } from "../dist/browser-report-projection.js"
 
 # Phase A / A7 TDD list:
-# [x] one golden vector fixes global schema 9, browser schema 1, step id/kind/phase
+# [x] one golden vector fixes global schema 9, browser schema 2, step id/kind/phase
 # [x] closed measurement variants cover action/capture/route, observation query, expectation subject/masks, and raw role
 # [x] bounded safe event samples reject unknown/native fields, secrets, and malformed markers
 # [x] pass/fail envelopes carry driver, effective configuration identity, attachments, and collectors
 # [x] collector outcomes are exactly saved/absent/disabled/failed/timed-out and never rewrite verdict
 # [x] missing/unknown browser versions and unknown fields are rejected
-# [x] production writer emits only complete schema-1 envelopes after the Phase C cutover
+# [x] production writer emits only complete schema-2 envelopes after the Phase C cutover
 
 golden := (): any => JSON.parse readFileSync(
-  new URL(".fixtures/browser-phase-a/report-browser-v1.full.golden.json", import.meta.url), "utf8"
+  new URL(".fixtures/browser-phase-a/report-browser-v2.full.golden.json", import.meta.url), "utf8"
 )
 
 changed := (change: (copy: any) => void): any =>
@@ -27,13 +27,13 @@ candidate_draft := (index = 0): any =>
   fixture := golden().examples[index].browser
   { result: structuredClone fixture.result }
 
-describe "browser report v1 golden contract", ->
+describe "browser report v2 golden contract", ->
   it := subject -> golden()
 
-  it "keeps global 9 and gives every example browser schema 1", (fixture) ->
+  it "keeps global 9 and gives every example browser schema 2", (fixture) ->
     fixture.global_schema should eq 9
-    fixture.examples.map((example: any) -> example.browser.browser_schema) should eq [1, 1]
-    fixture.production_writer should eq "schema-1-only"
+    fixture.examples.map((example: any) -> example.browser.browser_schema) should eq [2, 2]
+    fixture.production_writer should eq "schema-2-only"
     steps := fixture.examples.flatMap((example: any) -> example.browser.result.steps)
     steps.map((step: any) -> [step.id, step.kind, step.phase]) should eq [
       ["step_01", "action", "run"]
@@ -45,25 +45,25 @@ describe "browser report v1 golden contract", ->
 
   it "validates both complete browser envelopes", (fixture) ->
     for example of fixture.examples
-      validate_browser_report_envelope_v1 example.browser
+      validate_browser_report_envelope_v2 example.browser
 
   context "through the private candidate seam", ->
     it := subject ->
       fixture := golden().examples[0].browser
-      sealed := finalize_browser_report_v1 candidate_draft()
+      sealed := finalize_browser_report_v2 candidate_draft()
       {
         sealed
         exact: JSON.stringify(sealed) is JSON.stringify(fixture)
-        missing: -> finalize_browser_report_v1 { result: {} } as any
-        unknown: -> finalize_browser_report_v1 {
+        missing: -> finalize_browser_report_v2 { result: {} } as any
+        unknown: -> finalize_browser_report_v2 {
           result: { ...candidate_draft().result, extra: true }
         } as any
       }
 
     it "stamps only complete versionless drafts accepted by the independent validator", (out) ->
-      out.sealed.browser_schema should eq 1
+      out.sealed.browser_schema should eq 2
       out.exact should eq true
-      validate_browser_report_envelope_v1 out.sealed
+      validate_browser_report_envelope_v2 out.sealed
       out.missing should throw_error Error, /missing|needs an array/
       out.unknown should throw_error Error, /unknown field/
 
@@ -107,7 +107,7 @@ describe "browser report v1 golden contract", ->
       "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU"
     ]
     for example of fixture.examples
-      validate_browser_report_envelope_v1 example.browser
+      validate_browser_report_envelope_v2 example.browser
 
   it "retains the written compound hierarchy, boundary, description, and source", (fixture) ->
     groups := fixture.examples[1].browser.result.steps[0].group_path
@@ -121,16 +121,16 @@ describe "browser report v1 golden contract", ->
       line: 43
       text: "within_time 250, all_of checkout_response"
     }
-    validate_browser_report_envelope_v1 fixture.examples[1].browser
+    validate_browser_report_envelope_v2 fixture.examples[1].browser
 
   context "at its closed/versioned boundary", ->
     it := subject -> [
-      -> validate_browser_report_envelope_v1 changed (copy) -> delete copy.browser_schema
-      -> validate_browser_report_envelope_v1 changed (copy) -> copy.browser_schema = 2
-      -> validate_browser_report_envelope_v1 changed (copy) -> copy.extra = true
-      -> validate_browser_report_envelope_v1 changed (copy) -> copy.result.extra = true
-      -> validate_browser_report_envelope_v1 changed (copy) -> copy.result.steps[0].extra = true
-      -> validate_browser_report_envelope_v1 changed (copy) -> copy.result.steps[0].intent.extra = true
+      -> validate_browser_report_envelope_v2 changed (copy) -> delete copy.browser_schema
+      -> validate_browser_report_envelope_v2 changed (copy) -> copy.browser_schema = 99
+      -> validate_browser_report_envelope_v2 changed (copy) -> copy.extra = true
+      -> validate_browser_report_envelope_v2 changed (copy) -> copy.result.extra = true
+      -> validate_browser_report_envelope_v2 changed (copy) -> copy.result.steps[0].extra = true
+      -> validate_browser_report_envelope_v2 changed (copy) -> copy.result.steps[0].intent.extra = true
     ]
 
     it "rejects missing/unknown versions and unknown fields at every owned layer", (attempts) ->
@@ -148,24 +148,24 @@ describe "browser report v1 golden contract", ->
       { failed, passed, unknown }
 
     it "accepts only mask_owner_mismatch on a failed step", ({ failed, passed, unknown }) ->
-      validate_browser_report_envelope_v1 failed
-      (-> validate_browser_report_envelope_v1 passed) should throw_error Error, /failed steps/
-      (-> validate_browser_report_envelope_v1 unknown) should throw_error Error, /one of/
+      validate_browser_report_envelope_v2 failed
+      (-> validate_browser_report_envelope_v2 passed) should throw_error Error, /failed steps/
+      (-> validate_browser_report_envelope_v2 unknown) should throw_error Error, /one of/
 
   context "with event samples that were not safely projected", ->
     it := subject -> [
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.steps[1].observed.samples[0].headers = { authorization: "secret" }
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.steps[1].observed.samples[0].native_request = { method: -> "POST" }
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.steps[1].observed.samples[0].url = "https://alice:secret@example.test/orders"
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.steps[1].observed.samples = Array.from { length: 21 }, ->
           { kind: "page-error", message: {
             text: "bounded", truncated: false, original_utf8_bytes: 7
           } }
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.steps[1].observed.samples = [{ kind: "page-error", message: {
           text: "x".repeat(4_097), truncated: false, original_utf8_bytes: 4_097
         } }]
@@ -178,19 +178,19 @@ describe "browser report v1 golden contract", ->
 
   context "when discriminated variants or paired values disagree", ->
     it := subject -> [
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         intent := copy.result.steps[0].intent
         intent.action = "command"
         intent.command = "click"
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.steps[0].intent.capture.kind = "popup"
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.steps[3].intent.owner = { kind: "scenario-primary" }
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.collectors[0].collector = "trace"
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.configuration.effective.browser = "firefox"
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.identity.logical_case =
           "lcid1_ggMq8x5QORjlJK2Pzt24goUEPZQAxRVcxeuUKI9BZro"
     ]
@@ -204,21 +204,21 @@ describe "browser report v1 golden contract", ->
     it := subject ->
       failed := (): any => structuredClone golden().examples[1].browser
       [
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           copy.result.steps[0].phase = "settle"
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           copy.result.steps[0].description = "writer supplied prose"
         ->
           copy := failed()
           copy.result.steps[0].comparison.diff[0].text.text = "501"
-          validate_browser_report_envelope_v1 copy
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+          validate_browser_report_envelope_v2 copy
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           copy.result.steps[0].comparison = failed().result.steps[0].comparison
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           duplicate := structuredClone copy.result.collectors[0]
           duplicate.collector_id = "screenshot-duplicate"
           copy.result.collectors.push duplicate
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           copy.result.collectors.push structuredClone copy.result.collectors[1]
         ->
           copy := failed()
@@ -226,8 +226,8 @@ describe "browser report v1 golden contract", ->
           duplicate.id = "step_06"
           duplicate.group_path[0].description = "same id, different group"
           copy.result.steps.push duplicate
-          validate_browser_report_envelope_v1 copy
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+          validate_browser_report_envelope_v2 copy
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           copy.result.steps[1].status = "armed"
       ]
 
@@ -238,14 +238,14 @@ describe "browser report v1 golden contract", ->
 
   context "with a broken compound group path", ->
     it := subject -> [
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.steps[0].group_path = []
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.steps[0].group_path = golden().examples[1].browser.result.steps[0].group_path
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.steps = structuredClone golden().examples[1].browser.result.steps
         copy.result.steps[0].group_path[1].parent = "unrelated"
-      -> validate_browser_report_envelope_v1 changed (copy) ->
+      -> validate_browser_report_envelope_v2 changed (copy) ->
         copy.result.steps = structuredClone golden().examples[1].browser.result.steps
         copy.result.steps[0].group_path[1].timeout_ms = 0
     ]
@@ -263,7 +263,7 @@ describe "browser report v1 golden contract", ->
       Object.defineProperty Object.prototype, "headless", { value: false, configurable: true }
       normalized .= undefined as any
       try
-        normalized = validate_browser_report_envelope_v1 input
+        normalized = validate_browser_report_envelope_v2 input
       finally
         if previous
           Object.defineProperty Object.prototype, "headless", previous
@@ -291,19 +291,19 @@ describe "browser report v1 golden contract", ->
 
     context "with data that JSON cannot preserve as the same contract", ->
       it := subject -> [
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           copy.result.configuration.effective.headless = undefined
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           Object.defineProperty copy.result, "verdict", { enumerable: true, get: -> "passed" }
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           copy.result[Symbol("hidden")] = true
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           Object.defineProperty copy.result, "hidden", { value: true, enumerable: false }
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           copy.result.configuration.effective.loop = copy.result
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           delete copy.result.steps[0]
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           copy.result.steps[0].intent.outcome = NaN
       ]
 
@@ -320,16 +320,16 @@ describe "browser report v1 golden contract", ->
           cursor.next = {}
           cursor = cursor.next
         [
-          -> validate_browser_report_envelope_v1 changed (copy) ->
+          -> validate_browser_report_envelope_v2 changed (copy) ->
             copy.result.steps = new Array 10_001
-          -> validate_browser_report_envelope_v1 changed (copy) ->
+          -> validate_browser_report_envelope_v2 changed (copy) ->
             copy.result.attachments = new Array 1_001
-          -> validate_browser_report_envelope_v1 changed (copy) ->
+          -> validate_browser_report_envelope_v2 changed (copy) ->
             copy.result.collectors = new Array 65
-          -> validate_browser_report_envelope_v1 changed (copy) -> copy.extra = deep
-          -> validate_browser_report_envelope_v1 changed (copy) ->
+          -> validate_browser_report_envelope_v2 changed (copy) -> copy.extra = deep
+          -> validate_browser_report_envelope_v2 changed (copy) ->
             copy.extra = "x".repeat(8 * 1024 * 1024 + 1)
-          -> validate_browser_report_envelope_v1 changed (copy) ->
+          -> validate_browser_report_envelope_v2 changed (copy) ->
             copy.extra = Array.from({ length: 100_001 }, -> null)
         ]
 
@@ -362,12 +362,53 @@ describe "browser report v1 golden contract", ->
 
     context "with an invalid outcome", ->
       it := subject -> [
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           copy.result.collectors[0].outcome = "written"
-        -> validate_browser_report_envelope_v1 changed (copy) ->
+        -> validate_browser_report_envelope_v2 changed (copy) ->
           copy.result.collectors[0].attachment = 99
       ]
 
       it "rejects an unknown outcome and an invalid saved attachment reference", (attempts) ->
         for attempt of attempts
           attempt should throw_error Error, /unknown field|one of|outside attachments/
+
+
+describe "schema 2 assertion evidence", ->
+  envelope := (status: "passed" | "failed", evidence?: any, actual: any = "https://example.test/page"): any ->
+    report := structuredClone golden().examples[0].browser
+    criterion := { kind: "url", expected: { kind: "exact", value: "https://example.test/page" }, polarity: "complement" }
+    intent: any := {
+      kind: "observation", scope: { kind: "resource", resource_kind: "page", label: "page" }, window: { kind: "after-scenario" }
+      quantifier: "current", polarity: "complement", query: { kind: "url" }, criterion
+    }
+    report.result.verdict = status
+    report.result.lifecycle.provisional_verdict = status
+    report.result.steps = [{
+      id: "assertion", kind: "expectation", phase: "settle", status, label: "URL check"
+      description: describe_browser_measurement_v1(intent)
+      source: { file: "spec/url.spec.civet", line: 1, text: "URL check" }, intent
+      ...(evidence?.kind is "unavailable" ? {} : { actual })
+      ...(evidence is undefined ? {} : { actual_evidence: evidence })
+    }]
+    report
+
+  it := subject -> [
+    envelope "passed", { kind: "redacted", matches: true }
+    envelope "failed", { kind: "diagnostic" }
+    envelope "failed", { kind: "unavailable" }
+  ]
+  it "accepts redacted runtime proof, diagnostic values, and missing acquisitions distinctly", (reports) ->
+    for report of reports
+      validate_browser_report_envelope_v2(report).result.verdict should eq report.result.verdict
+
+  context "contradictory evidence", ->
+    it := subject -> [
+      envelope "passed"
+      envelope "passed", { kind: "diagnostic" }
+      envelope "passed", { kind: "unavailable" }
+      envelope "passed", { kind: "redacted", matches: false }
+      envelope "failed", { kind: "diagnostic", matches: true }
+    ]
+    it "does not let diagnostics bypass the verdict or complete-operand checks", (reports) ->
+      for report of reports
+        (-> validate_browser_report_envelope_v2 report) should throw_error Error

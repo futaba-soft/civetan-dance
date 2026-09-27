@@ -87,6 +87,14 @@ describe "civetan --init", ->
           "civetan-dance/globals", "civetan-dance/browser/globals"
         ]
 
+  context "when both globals are added to an existing configuration", ->
+    made := ran '{"parseOptions":{"operators":["should","should_not"]},"other":true}',
+      ["--globals", "--browser-globals"], undefined, undefined, 2
+    it := subject -> JSON.parse made().read()
+    it "retains both switches and unrelated settings on repeated initialization", (c) ->
+      c.civetan should eq { globals: true, browserGlobals: true }
+      c.other should eq true
+
   context "when --globals follows an earlier --init", ->
     config := '{"parseOptions":{"operators":["should","should_not"]},"other":true}'
     tsconfig := '''

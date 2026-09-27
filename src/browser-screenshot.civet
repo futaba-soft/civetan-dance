@@ -431,12 +431,16 @@ export baseline_path := (identity: BaselineIdentity): string =>
   path_key := `${safe joined_path}-${baseline_hash JSON.stringify identity.path}`
   join dirname(identity.file), "__screenshots__", basename(identity.file), path_key, file
 
+export interface BaselineCoverage
+  readonly platform: string
+  readonly projects: readonly (string | undefined)[]
+
 export interface BaselineStore
   read(identity: BaselineIdentity): Uint8Array | undefined
   write(identity: BaselineIdentity, bytes: Uint8Array): string
   /** Records the run reached, so the ones it did not can be found. */
   used(identity: BaselineIdentity): void
-  obsolete(files: readonly string[]): string[]
+  obsolete(files: readonly string[], coverage?: BaselineCoverage): string[]
   /** Starts a run with no inherited usage observations. */
   reset(): void
 
@@ -460,7 +464,7 @@ export create_baseline_store := (): BaselineStore =>
   used := (identity: BaselineIdentity): void =>
     seen.add resolve baseline_path identity
     return
-  obsolete := (files: readonly string[]): string[] =>
+  obsolete := (files: readonly string[], coverage?: BaselineCoverage): string[] =>
     left: string[] := []
     for file of files
       root := join dirname(file), "__screenshots__", basename(file)
@@ -468,6 +472,15 @@ export create_baseline_store := (): BaselineStore =>
       for name of readdirSync root
         directory := join root, name
         for picture of readdirSync directory
+          if coverage
+            suffix := `-${coverage.platform}.png`
+            continue unless picture.endsWith suffix
+            stem := picture.slice 0, -suffix.length
+            covered := coverage.projects.some (project) =>
+              return stem.endsWith(`-${keyed project}`) if project is not undefined
+              # A second hash component may belong to an unknown named project. Preserve it.
+              /^[^\n]+-[0-9a-f]{8}$/.test(stem) and not /-[0-9a-f]{8}-/.test(stem)
+            continue unless covered
           path := join directory, picture
           left.push path unless seen.has resolve path
     left

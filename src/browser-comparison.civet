@@ -1,0 +1,42 @@
+/** Pure scalar comparison shared by runtime verification and complete report evidence. */
+import type { BrowserCriterionV1, BrowserCriterionActualV1, BrowserPatternV1 } from "./browser-report-contract.civet"
+
+export normalize_browser_text_v1 := (raw: string): string =>
+  raw.replace(/[\u200B\u00AD]/g, "").trim().replace(/\s+/g, " ")
+
+export browser_criterion_matches_v1 := (
+  criterion: BrowserCriterionV1, actual: BrowserCriterionActualV1
+): boolean =>
+  pattern_matches := (expected: BrowserPatternV1, value: string): boolean =>
+    if expected.kind is "exact"
+      return value is expected.value
+    return value.includes(expected.value) if expected.kind is "contains"
+    if expected.kind is "glob"
+      escaped := expected.value.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")
+      return new RegExp(`^${escaped}$`).test value
+    return new RegExp(expected.source, expected.flags).test value if expected.kind is "regex"
+    false
+  matched := if criterion.kind is "visible"
+    actual is true
+  else if criterion.kind is "hidden"
+    actual is false
+  else if criterion.kind is "text"
+    if typeof actual is not "string" then false
+    else if criterion.expected.kind is "exact" or criterion.expected.kind is "contains"
+      pattern_matches { ...criterion.expected, value: normalize_browser_text_v1(criterion.expected.value) },
+        normalize_browser_text_v1 actual
+    else pattern_matches criterion.expected, actual
+  else if criterion.kind is "url"
+    typeof actual is "string" and pattern_matches(criterion.expected, actual)
+  else if criterion.kind is "value" or criterion.kind is "title"
+    typeof actual is "string" and (typeof criterion.expected is "string"
+      ? (criterion.kind is "title"
+          ? normalize_browser_text_v1(actual) is normalize_browser_text_v1(criterion.expected)
+          : actual is criterion.expected)
+      : pattern_matches(criterion.expected, actual))
+  else if criterion.kind is "count" or criterion.kind is "checked" or
+      criterion.kind is "enabled" or criterion.kind is "aria-snapshot"
+    actual is criterion.expected
+  else false
+  criterion.polarity is "positive" ? matched : not matched
+

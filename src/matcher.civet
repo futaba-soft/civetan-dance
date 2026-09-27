@@ -6,7 +6,7 @@ import {
 # execution capsule's types name AbortSignal, which a consumer without @types/node cannot
 # resolve. What crosses this boundary is described structurally instead, and the browser side
 # — which reaches Node and Playwright types anyway — narrows it back.
-import type { BrowserReportEnvelopeV1 } from "./browser-report-contract.civet"
+import type { BrowserReportEnvelopeV2 } from "./browser-report-contract.civet"
 
 export type Awaitable<T> = T | Promise<T>
 
@@ -33,7 +33,7 @@ export interface MatchResult
   /** Attempt cleanup failures are secondary and never replace the primary detail. */
   readonly cleanup_failures?: readonly { readonly label: string, readonly error: unknown }[]
   /** A complete validated browser result, recorded whether this matcher passes or fails. */
-  readonly browser?: BrowserReportEnvelopeV1
+  readonly browser?: BrowserReportEnvelopeV2
 
 export interface ValueMatcher<in T>
   readonly [MATCHER]: "value"
@@ -97,6 +97,7 @@ export is_soft := (x: unknown): boolean =>
  * Use it to see several mismatches from a single case at once
  */
 export soft := <M extends Matcher<any>>(m: M): M =>
+  return m if is_soft m
   copy := Object.create Object.getPrototypeOf m
   Object.defineProperties copy, Object.getOwnPropertyDescriptors m
   Object.defineProperty copy, SOFT, {

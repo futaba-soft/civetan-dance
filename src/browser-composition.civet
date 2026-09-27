@@ -1,6 +1,6 @@
 import type { AttemptIdentity, CaseExecution, CleanupFailure } from "./execution.civet"
 import type { ActionMatchContext, Awaitable, MatchResult } from "./matcher.civet"
-import type { BrowserReportEnvelopeV1 } from "./browser-report-contract.civet"
+import type { BrowserReportEnvelopeV2 } from "./browser-report-contract.civet"
 import {
   BrowserAttemptStageError, execute_browser_matcher,
   type BrowserExpectationMatcher, type BrowserSettleResult,
@@ -46,9 +46,9 @@ with_cleanup_failures := (
     cleanup_failures: Object.freeze [...cleanup_failures]
   }
 
-/** @internal Attach the already-finalized v1 envelope; no legacy payload is produced here. */
+/** @internal Attach the already-finalized v2 envelope; no legacy payload is produced here. */
 export project_browser_failure := (
-  result: BrowserSettleResult, browser: BrowserReportEnvelopeV1
+  result: BrowserSettleResult, browser: BrowserReportEnvelopeV2
 ): MatchResult =>
   Object.freeze {
     ...result

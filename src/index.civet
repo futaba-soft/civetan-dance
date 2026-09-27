@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { relative } from "node:path"
+import { declaration_root } from "./declaration-root.civet"
 import {
   condense, read_decl, read_override, source_lines, statement_head, type Src,
 } from "./source.civet"
@@ -861,7 +862,8 @@ export interface Summary extends Totals
 
 run_body := (options: RunOptions): Promise<Summary> =>
   # Partial runs update reached snapshots without deleting untouched entries.
-  whole_run := not options.grep and not options.only and not options.failed_only and not has_only
+  whole_run := not options.grep and not options.only and not options.failed_only and
+    not has_only and options.browser_project is undefined
   set_update_mode !!options.update_snapshots, whole_run
   set_new_snapshots options.new_snapshots !== "fail"
   style: Style := {
@@ -879,6 +881,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
   retries := options.retries ?? 0
   run_scope := create_run_scope cleanup_limit, true
   run_instance := randomUUID()
+  identity_root := declaration_root process.cwd()
   case_attempt_ordinal .= 0
   totals := blank()
   timed_out .= false
@@ -1110,21 +1113,25 @@ run_body := (options: RunOptions): Promise<Summary> =>
           soft_failures = []
           set_phase "case"
           started := performance.now()
-          declaration_path := where_from or relative(process.cwd(), home)
-          logical_case := logical_case_identity {
-            declaration_path
-            structural_ordinals: ch.filter((entry) -> entry is not root and not entry.file)
-              .map((entry) -> entry.structural_ordinal!)
-            case_ordinal: c.structural_ordinal
+          # Reserve the attempt ordinal before browser work starts, but do not impose browser
+          # artifact path rules on ordinary unit cases. Getters are consumed by run_attempt.
+          attempt_ordinal := case_attempt_ordinal++
+          logical: ReturnType<typeof logical_case_identity> | undefined .= undefined
+          logical_for := =>
+            logical ??= logical_case_identity {
+              declaration_path: relative(identity_root, home)
+              structural_ordinals: ch.filter((entry) -> entry is not root and not entry.file)
+                .map((entry) -> entry.structural_ordinal!)
+              case_ordinal: c.structural_ordinal
+            }
+          canonical := { retry, ...(selected_project is undefined ? {} : { project: selected_project }) }
+          Object.defineProperties canonical, {
+            logical_case: { enumerable: true, get: logical_for }
+            execution_attempt: { enumerable: true, get: => execution_attempt_identity {
+              run_instance, logical_case: logical_for(), attempt_ordinal
+            } }
           }
-          execution_attempt := execution_attempt_identity {
-            run_instance, logical_case, attempt_ordinal: case_attempt_ordinal++
-          }
-          canonical := { retry, logical_case, execution_attempt }
-          attempt_identity := selected_project is undefined
-            ? canonical
-            : { ...canonical, project: selected_project }
-          execution := create_case_execution limit, run_scope, cleanup_limit, attempt_identity
+          execution := create_case_execution limit, run_scope, cleanup_limit, canonical
           errors: PhaseError[] := []
           fail := (phase: Phase, error: unknown) => errors.push { phase, error }
           execution_stopped .= false
@@ -1400,7 +1407,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
       `${snaps.obsolete.length} snapshots are no longer used (-u tidies them up)` }
   # Whatever else the run records follows the same rules; nothing answers when nothing owns any.
   swept := run_gate("baseline_sweep") and whole_run
-    ? sweep(ran, !!options.update_snapshots)
+    ? sweep(ran, !!options.update_snapshots, browser_projects)
     : { obsolete: 0, dropped: 0 }
   if swept.dropped
     emit { type: "note", level: "info", text:

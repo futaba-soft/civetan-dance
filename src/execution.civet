@@ -3,7 +3,7 @@ import type { Awaitable } from "./matcher.civet"
 import type { Src } from "./source.civet"
 import type { ExecutionAttemptIdentity, LogicalCaseIdentity } from "./browser-artifact-identity.civet"
 import {
-  validate_browser_report_envelope_v1, type BrowserReportEnvelopeV1,
+  validate_browser_report_envelope_v2, type BrowserReportEnvelopeV2,
 } from "./browser-report-contract.civet"
 
 export type Cleanup = () => Awaitable<void>
@@ -668,8 +668,8 @@ export interface CaseExecution
   with_stage<T>(stage: ExecutionStage, body: () => Awaitable<T>): Promise<T>
   require_stage(operation: string, allowed: readonly ExecutionStage[], source?: Src): void
   exclusive<T>(label: string, body: () => Awaitable<T>): Promise<T>
-  record_browser_result(result: BrowserReportEnvelopeV1): void
-  readonly browser_results: readonly BrowserReportEnvelopeV1[]
+  record_browser_result(result: BrowserReportEnvelopeV2): void
+  readonly browser_results: readonly BrowserReportEnvelopeV2[]
   run_attempt<T>(identity: AttemptIdentity,
                  body: (attempt: AttemptScope) => Awaitable<T>): Promise<AttemptCompletion<T>>
 
@@ -1135,7 +1135,7 @@ export create_case_execution := (
   attempts_left_running .= 0
   stage: ExecutionStage .= "case"
   exclusive_tail: Promise<void> .= Promise.resolve()
-  browser_results: BrowserReportEnvelopeV1[] := []
+  browser_results: BrowserReportEnvelopeV2[] := []
 
   with_stage := async <T>(next: ExecutionStage, body: () => Awaitable<T>): Promise<T> =>
     previous := stage
@@ -1153,8 +1153,8 @@ export create_case_execution := (
     result := exclusive_tail.then => body()
     exclusive_tail = result.then (=> undefined), (=> undefined)
     result
-  record_browser_result := (result: BrowserReportEnvelopeV1): void =>
-    browser_results.push validate_browser_report_envelope_v1 result
+  record_browser_result := (result: BrowserReportEnvelopeV2): void =>
+    browser_results.push validate_browser_report_envelope_v2 result
     return
   run_attempt := async <T>(identity: AttemptIdentity,
                             body: (attempt: AttemptScope) => Awaitable<T>): Promise<AttemptCompletion<T>> =>

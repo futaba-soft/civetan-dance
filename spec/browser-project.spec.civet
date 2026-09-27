@@ -1,5 +1,6 @@
 import { describe, context, given, subject, should, eq, be, include, include_properties, throw_error,
          have_length } from "#civetan"
+import { join } from "node:path"
 import { workspace, once } from "./support.civet"
 import { visitor_plan } from "../dist/browser-ir.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
@@ -27,14 +28,24 @@ matrix_run := once ->
     replay := await w.there "-j", "1", "--failed", "--setup", "setup.mjs"
     selected := await w.there "-j", "1", "--browser-project", "mobile",
       "--setup", "setup.mjs"
+    await w.there "-j", "1", "-u", "--browser-project", "mobile", "--setup", "setup.mjs"
+    after_selected_update := w.read "__snapshots__/cases.spec.civet.snap"
     unknown := await w.there "-j", "1", "--browser-project", "missing",
       "--setup", "setup.mjs"
-    { first, snapshot, replay, selected, unknown }
+    root_run := await w.run "-j", "1", "--setup", join(w.dir, "setup.mjs")
+    { first, snapshot, replay, selected, unknown, after_selected_update, root_run }
   finally
     w.dispose()
 
 describe "browser project matrix", ->
   out := given -> await matrix_run()
+  preserved := subject -> out()
+  preserved "preserves other projects' text snapshots during a selected update", (result) ->
+    result.after_selected_update should eq result.snapshot
+  preserved "keeps browser identities stable across working directories", (result) ->
+    identities := (run: any) -> run.lines.filter((event: any) -> event.type is "case" and event.browser)
+      .map((event: any) -> event.browser.result.identity.logical_case)
+    identities(result.root_run) should eq identities(result.first)
   cases := (run: any, name: string) ->
     run.lines.filter (event: any) => event.type is "case" and event.name is name
 

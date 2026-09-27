@@ -9,12 +9,12 @@ import type {
   DriverAssertion,
 } from "./browser-driver.civet"
 import {
-  bound_browser_text, describe_browser_measurement_v1, finalize_browser_report_v1,
-  type BrowserActionDetailsV1, type BrowserActionSummaryV1, type BrowserCaseResultV1,
+  bound_browser_text, describe_browser_measurement_v1, finalize_browser_report_v2,
+  type BrowserActionDetailsV1, type BrowserActionSummaryV1, type BrowserCaseResultV2,
   type BrowserComparisonV1, type BrowserMeasurementV1,
   type BrowserCriterionV1, type BrowserPatternV1, type BrowserReportAttachmentV1,
-  type BrowserReportEnvelopeV1,
-  type BrowserReportStepV1, type BrowserScopeV1, type BrowserSubjectV1, type BrowserWindowV1,
+  type BrowserReportEnvelopeV2,
+  type BrowserReportStepV2, type BrowserScopeV1, type BrowserSubjectV1, type BrowserWindowV1,
 } from "./browser-report-contract.civet"
 import type { AttemptIdentity, FinalAttemptSafety } from "./execution.civet"
 
@@ -35,7 +35,7 @@ target_subject := (target: Target): BrowserSubjectV1 => Object.freeze {
 observation_subject := (scope: ObservationScope): BrowserSubjectV1 =>
   scope.kind is "resource" ? resource_scope(scope.ref) : target_subject(scope.target)
 
-pattern := (value: TextPattern | BrowserURLPattern | RoutePattern): BrowserPatternV1 =>
+pattern := (value: TextPattern | BrowserURLPattern | RoutePattern, is_url = true): BrowserPatternV1 =>
   if value.kind is "regex" or value.kind is "matching-regex"
     expression := value.value
     return Object.freeze { kind: "regex" as const, source: expression.source, flags: expression.flags }
@@ -45,7 +45,7 @@ pattern := (value: TextPattern | BrowserURLPattern | RoutePattern): BrowserPatte
     return Object.freeze { kind: "glob" as const, value: value.value }
   raw := value.value
   text := typeof raw is "string" ? raw : raw.value
-  Object.freeze { kind: "exact" as const, value: url_for_description(text) }
+  Object.freeze { kind: "exact" as const, value: is_url ? url_for_description(text) : text }
 
 criterion_intent := (
   assertion: DriverAssertion, polarity: "positive" | "complement"
@@ -53,7 +53,7 @@ criterion_intent := (
   if assertion.kind is "visible" or assertion.kind is "hidden"
     return Object.freeze { kind: assertion.kind, polarity }
   if assertion.kind is "text" or assertion.kind is "url"
-    return Object.freeze { kind: assertion.kind, expected: pattern(assertion.expected), polarity }
+    return Object.freeze { kind: assertion.kind, expected: pattern(assertion.expected, assertion.kind is "url"), polarity }
   if assertion.kind is "value" or assertion.kind is "title"
     expected := assertion.expected instanceof RegExp
       ? Object.freeze {
@@ -82,8 +82,8 @@ query_intent := (query: Observation<unknown>["query"]): any =>
   if "status" in query and query.status is not undefined then out.status = query.status
   if "level" in query and query.level is not undefined then out.level = query.level
   if "url" in query and query.url then out.url = pattern query.url
-  if "message" in query and query.message then out.message = pattern query.message
-  if "filename" in query and query.filename then out.filename = pattern query.filename
+  if "message" in query and query.message then out.message = pattern query.message, false
+  if "filename" in query and query.filename then out.filename = pattern query.filename, false
   Object.freeze out
 
 window_intent := (window: ObservationWindow): BrowserWindowV1 =>
@@ -183,7 +183,7 @@ export browser_action_intent := (action: Action): BrowserMeasurementV1 =>
       filter.status = action.options.status
     if "url" in action.options and action.options.url then filter.url = pattern action.options.url
     if "filename" in action.options and action.options.filename
-      filter.filename = pattern action.options.filename
+      filter.filename = pattern action.options.filename, false
     return Object.freeze {
       kind: "action" as const
       action: "capture" as const
@@ -232,7 +232,7 @@ export browser_action_intent := (action: Action): BrowserMeasurementV1 =>
   }
 
 export browser_expectation_intent := (
-  expected: BrowserLeafExpectation, polarity: "positive" | "complement"
+  expected: BrowserLeafExpectation, polarity: "positive" | "complement", resolved_assertion?: DriverAssertion
 ): BrowserMeasurementV1 =>
   if expected.expectation_kind is "raw"
     return Object.freeze {
@@ -246,7 +246,7 @@ export browser_expectation_intent := (
       window: window_intent(observation.window), quantifier: observation.quantifier, polarity,
       query: query_intent(observation.query)
       ...(effective.assertion ? {
-        criterion: criterion_intent(effective.assertion, effective.polarity)
+        criterion: criterion_intent(resolved_assertion ?? effective.assertion, effective.polarity)
       } : {})
     }
   selected := computed_report_subject expected
@@ -301,9 +301,10 @@ export interface BrowserReportableStep
   readonly timeout?: number
   readonly failure_reason?: "mask_owner_mismatch"
   readonly intent: BrowserMeasurementV1
-  readonly observed?: BrowserReportStepV1["observed"]
+  readonly observed?: BrowserReportStepV2["observed"]
   readonly comparison?: BrowserComparisonV1
   readonly actual?: string | number | boolean | null
+  readonly actual_evidence?: BrowserReportStepV2["actual_evidence"]
   readonly attachments?: readonly BrowserAttachment[]
   readonly detail?: string
   readonly group_path?: readonly {
@@ -325,7 +326,7 @@ export project_browser_report := (input: {
     readonly stage: "plan" | "allocate" | "prepare" | "run" | "settle" | "attempt"
     readonly message: string
   }
-}): BrowserReportEnvelopeV1 =>
+}): BrowserReportEnvelopeV2 =>
   logical_case := input.attempt_identity.logical_case
   execution_attempt := input.attempt_identity.execution_attempt
   unless logical_case and execution_attempt
@@ -354,7 +355,7 @@ export project_browser_report := (input: {
         outcome: "saved" as const, attachment: index
       }
     Object.freeze { ...collector }
-  steps: BrowserReportStepV1[] := input.steps.map (step) =>
+  steps: BrowserReportStepV2[] := input.steps.map (step) =>
     kind := step.kind is "raw" ? (step.role is "action" ? "action" as const : "expectation" as const) : step.kind
     phase := kind is "action" ? "run" as const : kind is "observation" ? "prepare" as const : "settle" as const
     group_path := step.group_path?.map (group) => Object.freeze {
@@ -374,6 +375,7 @@ export project_browser_report := (input: {
       ...(step.observed is undefined ? {} : { observed: step.observed }),
       ...(step.comparison is undefined ? {} : { comparison: step.comparison }),
       ...(step.actual is undefined ? {} : { actual: step.actual }),
+      ...(step.actual_evidence is undefined ? {} : { actual_evidence: step.actual_evidence }),
       ...(step.attachments?.length ? {
         attachments: Object.freeze step.attachments.map (attachment) =>
           index := attachment_index.get attachment
@@ -392,7 +394,7 @@ export project_browser_report := (input: {
       owns_live_resource: ownership.owns_live_resource
       ...(ownership.owns_live_resource ? { stop: ownership.stop.kind } : {})
     }
-  result: BrowserCaseResultV1 := Object.freeze {
+  result: BrowserCaseResultV2 := Object.freeze {
     identity: Object.freeze { logical_case, execution_attempt }
     verdict: input.safety.final_verdict
     lifecycle: Object.freeze {
@@ -414,12 +416,12 @@ export project_browser_report := (input: {
     attachments: Object.freeze attachments
     collectors: Object.freeze collectors
   }
-  finalize_browser_report_v1 { result }
+  finalize_browser_report_v2 { result }
 
 /** Collapse a case's sequential browser matchers without discarding a successful matcher. */
 export merge_browser_reports := (
-  reports: readonly BrowserReportEnvelopeV1[]
-): BrowserReportEnvelopeV1 | undefined =>
+  reports: readonly BrowserReportEnvelopeV2[]
+): BrowserReportEnvelopeV2 | undefined =>
   return undefined unless reports.length
   return reports[0] if reports.length is 1
   first := reports[0].result
@@ -433,7 +435,7 @@ export merge_browser_reports := (
       throw new Error "cannot merge browser reports with different effective backends"
   attachments: BrowserReportAttachmentV1[] := []
   collectors: any[] := []
-  steps: BrowserReportStepV1[] := []
+  steps: BrowserReportStepV2[] := []
   for [report_index, report] of reports.entries()
     offset := attachments.length
     attachments.push ...report.result.attachments
@@ -461,7 +463,7 @@ export merge_browser_reports := (
     Object.freeze { ...entry, cleanup_id: `matcher-${report_index + 1}/${entry.cleanup_id}` }
   attempt_failure := reports.find((report) => report.result.attempt_failure)?.result.attempt_failure
   verdict := reports.some((report) => report.result.verdict is "failed") ? "failed" as const : "passed" as const
-  finalize_browser_report_v1 { result: {
+  finalize_browser_report_v2 { result: {
     identity: first.identity, verdict,
     lifecycle: { provisional_verdict, poisoned, quiescent, cleanup },
     ...(attempt_failure is undefined ? {} : { attempt_failure }),

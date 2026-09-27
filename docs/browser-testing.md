@@ -447,11 +447,11 @@ dialogs, artifact collection, and bounded cleanup. A resource whose stop cannot 
 the run unsafe and suppresses retries, later cases, and finalization.
 
 Artifact collection records a closed outcome for each collector (`absent`, `saved`, `failed`, or
-`timed-out`) before the browser-schema-1 result is finalized. Final attachment transport preserves
+`timed-out`) before the browser-schema-2 result is finalized. Final attachment transport preserves
 that result's attachment order and semantic `expected`, `actual`, `diff`, and `failure` roles; it
 does not turn a raw callback's path into civetan-owned evidence.
 
-<!-- phase-d-s3-contracts {"popup":["context page discovers","opener popup delivers","ordinary context.newPage excluded","captured direct child once"],"mask":["same live page tree","browser-mask-owner-mismatch","zero-match collection no-op"],"deadline":["allocation","action","delegated assertion","capture","dialog","artifact collection","bounded cleanup","unsafe suppresses retry later-case finalization"],"artifact":["closed outcome absent saved failed timed-out","browser-schema-1","final attachment order","roles expected actual diff failure"]} -->
+<!-- phase-d-s3-contracts {"popup":["context page discovers","opener popup delivers","ordinary context.newPage excluded","captured direct child once"],"mask":["same live page tree","browser-mask-owner-mismatch","zero-match collection no-op"],"deadline":["allocation","action","delegated assertion","capture","dialog","artifact collection","bounded cleanup","unsafe suppresses retry later-case finalization"],"artifact":["closed outcome absent saved failed timed-out","browser-schema-2","final attachment order","roles expected actual diff failure"]} -->
 
 Captured response status/body and download filename are immutable, one-shot resource reads.
 Civetan sends the driver a closed typed query and reads each `(resource reference, query kind)`
@@ -579,6 +579,10 @@ so it says nothing. Reaching a screenshot identity marks its baseline in use bef
 update whose page is still changing, or whose capture fails, does not delete the existing
 version-controlled baseline. Usage belongs only to the current run and is cleared after sweeping
 or an explicit programmatic `reset()`.
+
+A `--browser-project` selection is a partial run: it updates reached snapshots without removing
+other projects' text or image baselines. A complete run prunes images only for its registered
+projects and current platform. Baselines whose project cannot be determined safely are retained.
 
 Two consecutive screenshots must have identical decoded pixels before either is compared against
 the baseline, so a page still drawing is not recorded as settled. PNG compression or ancillary
