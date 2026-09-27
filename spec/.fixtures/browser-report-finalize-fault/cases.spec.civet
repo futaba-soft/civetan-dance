@@ -7,14 +7,16 @@ import { writeFileSync } from "node:fs"
 import { current_execution, start_owned_call } from "../../dist/execution.js"
 
 finalizer_failure := process.env.CIVETAN_REPORT_FINALIZER is "yes"
-passing := process.env.CIVETAN_REPORT_PRIMARY is "yes" or finalizer_failure or
-  process.env.CIVETAN_REPORT_PASS is "yes"
+passing := process.env.CIVETAN_REPORT_PASS is "no" ? false : (
+  process.env.CIVETAN_REPORT_PRIMARY is "yes" or finalizer_failure or
+    process.env.CIVETAN_REPORT_PASS is "yes"
+)
 continuation := process.env.CIVETAN_REPORT_CONTINUE is "yes"
 events: string[] := []
-large := "x".repeat(8 * 1024 * 1024 + 1)
+actual := process.env.CIVETAN_REPORT_SHORT is "yes" ? "short report" : "x".repeat(8 * 1024 * 1024 + 1)
 registration := register_browser_driver create_fake_browser_driver({
   assertions: {
-    text: [{ pass: passing, actual: large, detail: "original browser assertion" }]
+    text: [{ pass: passing, actual, detail: "original browser assertion" }]
     visible: [{ pass: true, actual: true }]
   }
 }), {}
@@ -40,7 +42,7 @@ describe "a report finalization failure", ->
     events.push "case"
     if process.env.CIVETAN_REPORT_PRIMARY is "yes"
       "earlier assertion" should soft eq "expected"
-    (-> browse().does()) should have_text (passing ? large : "expected"), in: button "Save"
+    (-> browse().does()) should have_text (passing ? actual : "expected"), in: button "Save"
     if continuation
       (->
         events.push "later matcher"

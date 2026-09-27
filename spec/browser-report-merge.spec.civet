@@ -59,6 +59,32 @@ describe "browser report merge references", ->
     sealed.result.attachments.length should eq 1_001
 
 
+describe "browser report finalizer failures", ->
+  it := subject -> undefined
+  for passing of [true, false]
+    it `reports a finalizer diagnostic exactly once when report construction succeeds, assertion pass ${passing}`, async ->
+      w := workspace "browser-report-finalize-fault"
+      try
+        out := await cli_with {
+          CIVETAN_REPORT_FINALIZER: "yes", CIVETAN_REPORT_SHORT: "yes"
+          CIVETAN_REPORT_PASS: passing ? "yes" : "no"
+        }, w.dir, "-r", "json", "-j", "1"
+        out.code should eq 1
+        out.summary?.type should eq "run-end"
+        cases := out.lines.filter (line) -> line.type is "case"
+        cases.map((item) -> item.status) should eq ["failed", "passed"]
+        # A real, short report must survive; its step records the assertion's own verdict.
+        cases[0].browser.result.steps.map((step: any) -> step.status) should eq [passing ? "passed" : "failed"]
+        failure := cases[0].failure
+        failure.kind should eq "assertion"
+        failure.message.includes(passing ? "browser attempt cleanup failed" : "original browser assertion") should eq true
+        failure.extras.filter((item: any) -> item.phase is "after" and
+          item.message.includes "artifact finalizer diagnostic").length should eq 1
+        failure.extras.map((item: any) -> item.phase) should eq ["after"]
+      finally
+        w.dispose()
+
+
 describe "browser report construction failures", ->
   it := subject -> undefined
   for mode of ["backend", "bytes", "nodes"]
