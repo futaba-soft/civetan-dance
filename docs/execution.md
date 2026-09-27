@@ -70,9 +70,29 @@ In both serial runs and workers, browser registrations belong to the spec being 
 A spec with local registrations uses that collection; a spec without them inherits the
 setup/CLI collection. Serial execution imports all files before running cases, but a later
 file's registration does not replace an earlier file's browser configuration.
-With `--browser-project`, workers first collect all target files' project sets before starting
-cases, so an unknown project is rejected consistently. The imported workers remain alive
-through this discovery phase; at most `-j` workers execute cases concurrently.
+With `--browser-project`, parallel runs first collect all target files' project sets in
+discovery-only workers. Each worker closes its module runtime, calls setup disposers, and
+exits before its slot is reused. Once discovery finishes, an unknown project produces a
+setup diagnostic and no cases run. For a known project, fresh workers execute the files
+that collected successfully. Both phases keep at most `-j` worker processes alive,
+including during setup, imports, and cleanup; discovery also uses `--file-timeout`.
+
+This trades repeated imports for bounded resources while validating the project across
+all files before any case runs. In a successful parallel run with a selector, each file's
+setup modules (including default setup functions) and spec are imported twice, in separate
+processes. Their top-level side effects happen twice, and setup disposers run once per
+phase. Discovery runs no cases or suite hooks and writes no snapshots; registrations made
+by imports must be consistent between phases. Setup should release resources through its
+returned disposer and tolerate repeated invocation, including external side effects.
+Import/setup output from both phases is reported. Files that fail discovery are not imported
+again; an unknown project stops after discovery. Serial runs (`-j 1`) and runs without a
+selector do not add this discovery pass.
+
+The CLI `--web-server` remains parent-owned: it starts once before discovery, stays available
+through execution and all setup disposers, and stops once afterward. Browser registration
+setup modules can cancel their process-local registrations in each disposer; registering a
+Playwright driver does not itself launch a browser. Custom setup that starts its own server
+must close it in its disposer, just as for ordinary per-file workers.
 
 Browser specs need the optional `playwright` peer dependency and its browsers:
 

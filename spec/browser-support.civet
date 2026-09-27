@@ -5,8 +5,9 @@ serial .= 0
 
 # Composition probes have their own case execution. Give each a collected file scope so
 # their fake backends cannot replace one another or become the enclosing spec's matrix.
-export browser_fixture := (driver: any, configuration: any = {}) =>
-  file := `spec/.tmp-browser-probe-${process.pid}-${serial++}.civet`
+# Pass an existing fixture's file to test multiple registrations in the same collection.
+export browser_fixture := (driver: any, configuration: any = {},
+  file = `spec/.tmp-browser-probe-${process.pid}-${serial++}.civet`) =>
   end := begin_browser_file file
   try
     registration := register_browser_driver driver, configuration

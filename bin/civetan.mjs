@@ -668,7 +668,9 @@ const replay = failed_only && MEMO && process.env.CIVETAN_WORKER !== "1"
 
 /** Detect an IPC-connected worker, then stop the marker from reaching child processes. */
 const AM_WORKER = process.env.CIVETAN_WORKER === "1" && process.connected === true
+const COLLECT_WORKER = AM_WORKER && process.env.CIVETAN_COLLECT === "1"
 delete process.env.CIVETAN_WORKER
+delete process.env.CIVETAN_COLLECT
 
 // ── worker: run one file and stream its events back ──────────────────
 if (AM_WORKER) {
@@ -676,9 +678,14 @@ if (AM_WORKER) {
   const { run, mark, cases_registered, begin_file } = await import("../dist/index.js")
   const file = targets[0]
   let runtime
+  const { SCHEMA, blank } = await import("../dist/reporter.js")
+  const collection_totals = blank()
+  const collection_began = performance.now()
   // Serialize IPC and await it before exit without retaining one promise per event.
   let sent = Promise.resolve()
   const send = (event) => {
+    if (COLLECT_WORKER && event.type === "file-error") collection_totals.file_errors++
+    if (COLLECT_WORKER && event.type === "runtime-error") collection_totals.runtime_errors++
     if (!process.send) return
     sent = sent.then(() =>
       new Promise((done) => process.send({ event }, undefined, undefined, done)))
@@ -687,6 +694,7 @@ if (AM_WORKER) {
     await sent
     process.exit(0)
   }
+  if (COLLECT_WORKER) send({ type: "run-start", schema: SCHEMA })
   try {
     // A spec whose interception could not be prepared is not read at all: reading it would
     // run the code it meant to hold back.
@@ -716,6 +724,16 @@ if (AM_WORKER) {
       if (cases_registered() === 0) {
         undo()
         send({ type: "file-error", path: relative(process.cwd(), file), message: NO_CASES })
+      } else if (COLLECT_WORKER) {
+        try {
+          const { browser_project_names } = await import("../dist/browser-registry.js")
+          const projects = browser_project_names(undefined, file).filter((name) => name !== undefined)
+          sent = sent.then(() => new Promise((done) =>
+            process.send({ browser_projects: projects }, undefined, undefined, done)))
+        } catch (error) {
+          send({ type: "runtime-error", phase: "setup",
+            message: await explain(String(error?.message ?? error)) })
+        }
       } else {
         const browser_project_collection = browser_project === undefined ? undefined : (projects) =>
           new Promise((resolve) => {
@@ -750,6 +768,8 @@ if (AM_WORKER) {
           message: await explain(String(e?.stack ?? e)) })
       }
     }
+    if (COLLECT_WORKER) send({ type: "run-end", schema: SCHEMA, totals: collection_totals,
+      failures: [], timed_out: false, duration: performance.now() - collection_began })
     await leave()
   }
 }
@@ -1357,20 +1377,7 @@ const run_in_parallel = async (files, lanes, server) => {
 
   const available_browser_projects = new Set()
   const collected = new Set()
-  const waiting = []
-  const executing = new Set()
-  // A selector must be validated across all file-local collections before even unit cases
-  // start. Keep the imported workers alive, then admit at most `lanes` case runs at a time.
-  const release_collected = () => {
-    if (collected.size !== files.length) return
-    while (waiting.length && executing.size < lanes) {
-      const { child, watch } = waiting.shift()
-      if (!child.connected) continue
-      executing.add(child)
-      watch()
-      child.send({ browser_project_collection: [...available_browser_projects].sort() })
-    }
-  }
+  const discovery_output = files.map(() => null)
   const done = files.map(() => null)
   const shown = files.map(() => false)
   let cursor = 0
@@ -1380,6 +1387,8 @@ const run_in_parallel = async (files, lanes, server) => {
     // The `file` event is the worker's own, at the head of its events: one place says it
     // for both ways of running. What this file printed comes first, as it always has.
     for (const stream of ["stdout", "stderr"]) {
+      if (discovery_output[i]?.[stream]) report.on({ type: "output", path, stream,
+        text: discovery_output[i][stream] })
       if (said[stream]) report.on({ type: "output", path, stream, text: said[stream] })
     }
     for (const e of events) report.on(e)
@@ -1396,9 +1405,11 @@ const run_in_parallel = async (files, lanes, server) => {
   }
 
   let next = 0
-  const lane = async () => {
+  const lane = async (discover = false) => {
     while (next < files.length) {
       const index = next++
+      // Failed discovery already owns its diagnostic and must not import the file again.
+      if (!discover && done[index]) continue
       const file = files[index]
       const said = { stdout: [], stderr: [] }
       const held = { stdout: 0, stderr: 0 }
@@ -1434,18 +1445,11 @@ const run_in_parallel = async (files, lanes, server) => {
       }
       const child = fork(SELF, [file, ...flags_for_child(file)], {
         stdio: ["ignore", "pipe", "pipe", "ipc"],
-        env: { ...process.env, CIVETAN_WORKER: "1" },
+        env: { ...process.env, CIVETAN_WORKER: "1", CIVETAN_COLLECT: discover ? "1" : "0" },
         detached: true,
       })
       alive.add(child)
-      child.on("exit", () => {
-        alive.delete(child)
-        if (browser_project !== undefined) {
-          collected.add(index)
-          executing.delete(child)
-          release_collected()
-        }
-      })
+      child.on("exit", () => alive.delete(child))
       // --file-timeout covers a file that has stopped answering — a hang outside any single
       // case, such as an import that never finishes. A file that keeps producing results is
       // working, however long the whole of it takes, so every result starts the clock again.
@@ -1466,12 +1470,14 @@ const run_in_parallel = async (files, lanes, server) => {
         if (!m || typeof m !== "object") return
         if (Array.isArray(m.browser_projects)
             && m.browser_projects.every((name) => typeof name === "string" && name.trim())) {
-          if (browser_project === undefined || collected.has(index)) return
-          for (const name of m.browser_projects) available_browser_projects.add(name)
-          collected.add(index)
-          clearTimeout(limit)
-          waiting.push({ child, watch })
-          release_collected()
+          if (browser_project === undefined) return
+          if (discover) {
+            if (collected.has(index)) return
+            for (const name of m.browser_projects) available_browser_projects.add(name)
+            collected.add(index)
+          } else if (child.connected) {
+            child.send({ browser_project_collection: [...available_browser_projects].sort() })
+          }
           return
         }
         const e = m.event
@@ -1501,11 +1507,6 @@ const run_in_parallel = async (files, lanes, server) => {
       })
 
       clearTimeout(limit)
-      // A worker that could not start has no exit event, but cannot hold discovery open.
-      if (browser_project !== undefined && !collected.has(index)) {
-        collected.add(index)
-        release_collected()
-      }
       // Validate the worker transcript before appending parent-generated events.
       const seen = inspect(events, SCHEMA, over === 0)
       if (over) {
@@ -1534,7 +1535,7 @@ const run_in_parallel = async (files, lanes, server) => {
             message: `the worker ${code}` })
         }
       }
-      if (events.some((e) => e.type === "file-error")) totals.file_errors++
+      if (events.some((e) => e.type === "file-error") && !end?.totals.file_errors) totals.file_errors++
       done[index] = {
         events: events.filter((e) => e.type !== "run-start" && e.type !== "run-end"),
         said: {
@@ -1547,11 +1548,30 @@ const run_in_parallel = async (files, lanes, server) => {
             + (lost.stderr ? `[civetan] ${lost.stderr} more bytes were dropped\n` : ""),
         },
       }
-      flush()
+      if (!discover) flush()
     }
   }
   report.on({ type: "run-start", schema: SCHEMA })
-  await Promise.all(Array.from({ length: browser_project === undefined ? lanes : files.length }, lane))
+  let project_valid = true
+  if (browser_project !== undefined) {
+    // Discovery owns no cases: close each runtime and process before reusing its slot.
+    await Promise.all(Array.from({ length: lanes }, () => lane(true)))
+    project_valid = available_browser_projects.has(browser_project)
+    if (!project_valid) {
+      const { unknown_browser_project } = await import("../dist/browser-registry.js")
+      totals.runtime_errors++
+      report.on({ type: "runtime-error", phase: "setup",
+        message: unknown_browser_project(browser_project, [...available_browser_projects].sort()) })
+    } else {
+      for (let index = 0; index < files.length; index++) {
+        if (done[index].events.some((e) => e.type === "file-error" || e.type === "runtime-error")) continue
+        discovery_output[index] = done[index].said
+        done[index] = null
+      }
+    }
+    next = 0
+  }
+  if (project_valid) await Promise.all(Array.from({ length: lanes }, () => lane()))
   flush()
   try {
     await server?.stop()

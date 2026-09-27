@@ -21,7 +21,8 @@ import {
   create_playwright_driver_token, playwright_driver_for,
 } from "../dist/browser-playwright-token.js"
 
-playwright_fixture := (token: any, configuration: any = {}) -> browser_fixture playwright_driver_for(token), configuration
+playwright_fixture := (token: any, configuration: any = {}, file?: string) ->
+  browser_fixture playwright_driver_for(token), configuration, file
 
 matrix_run := once ->
   w := workspace "browser-project"
@@ -420,16 +421,14 @@ describe "the run's browser flags against a setup's matrix", ->
     it "rejects the override instead of passing through an unknown key", (select) ->
       select should throw_error Error, /does not support browser CLI overrides/
 
-  handles := [
-    playwright_fixture create_playwright_driver(),
-      { project: "desktop", browser: "chromium", headless: true }
-    playwright_fixture create_playwright_driver(),
-      { project: "mobile", browser: "chromium", headless: true }
-  ]
+  desktop := playwright_fixture create_playwright_driver(),
+    { project: "desktop", browser: "chromium", headless: true }
+  mobile := playwright_fixture create_playwright_driver(),
+    { project: "mobile", browser: "chromium", headless: true }, desktop.file
   it := subject ->
     try
       set_browser_overrides { headless: false, browser: "firefox" }
-      chosen := handles[1].get()
+      chosen := mobile.get()
       configuration := chosen!.configuration as PlaywrightConfiguration
       { headless: configuration.headless, browser: configuration.browser,
         project: chosen!.project }

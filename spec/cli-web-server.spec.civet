@@ -30,6 +30,47 @@ configuration := (port: number, reuse_existing = false) -> JSON.stringify {
 }
 
 describe "--web-server", ->
+  context "project discovery followed by worker execution", ->
+    it := subject async ->
+      w := workspace "web-server"
+      try
+        port := await free_port()
+        w.write "a.spec.civet", w.read "cases.spec.civet"
+        w.write "b.spec.civet", w.read "cases.spec.civet"
+        w.write "setup.mjs", '''
+          import { appendFileSync, readFileSync } from "node:fs";
+          import { register_browser_driver } from "../../dist/browser-registry.js";
+          import { create_fake_browser_driver } from "../../dist/browser-fake.js";
+          export default async () => {
+            const registration = register_browser_driver(create_fake_browser_driver(), { project: "mobile" });
+            const url = JSON.parse(readFileSync("url.json", "utf8"));
+            if (await (await fetch(url)).text() !== "ready") throw new Error("setup could not reach server");
+            appendFileSync("lifecycle.log", "setup\\n");
+            return async () => {
+              if (await (await fetch(url)).text() !== "ready") throw new Error("disposer lost server");
+              registration.cancel();
+              appendFileSync("lifecycle.log", "dispose\\n");
+            };
+          };
+        '''
+        w.write "url.json", JSON.stringify `http://127.0.0.1:${port}`
+        run := await cli_in w.dir, "-r", "json", "-j", "2", "--browser-project", "mobile",
+          "--setup", "setup.mjs", "--web-server", configuration(port),
+          "cases.spec.civet", "a.spec.civet", "b.spec.civet"
+        { run, log: w.read("lifecycle.log").trim().split("\n") }
+      finally
+        w.dispose()
+
+    it "owns one server across both phases and keeps it available through all setup disposers", ({ run, log }) ->
+      run.code should eq 0
+      run.summary.totals.passed should eq 3
+      log.filter((line: string) -> line.startsWith "spawn ") should have_length 1
+      for kind of ["setup", "dispose"]
+        log.filter((line: string) -> line is kind) should have_length 6
+      log.filter((line: string) -> line is "spec") should have_length 3
+      log.filter((line: string) -> line is "stop") should have_length 1
+      log.-1 should eq "stop"
+
   context "a server owned by the run", ->
     it := subject async ->
       w := workspace "web-server"

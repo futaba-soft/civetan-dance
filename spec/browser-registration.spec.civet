@@ -1,5 +1,5 @@
-import { describe, subject, should, eq, include, include_properties } from "#civetan"
-import { workspace, successful_node_script } from "./support.civet"
+import { describe, subject, should, eq, include, include_properties, be_at_most } from "#civetan"
+import { workspace, successful_node_script, once } from "./support.civet"
 
 CASE := '''
 import { describe, subject, should } from "#civetan"
@@ -260,6 +260,67 @@ describe "late registration cannot survive reset", ->
     result should eq { names: ["setup"], rejected: true }
 
 describe "worker project discovery across more files than execution slots", ->
+  bounded_run := once async ->
+    w := workspace "browser-registration"
+    try
+      w.write "setup.mjs", '''
+        import { appendFileSync, readdirSync, writeFileSync } from "node:fs";
+        export default async () => {
+          writeFileSync(`worker-${process.pid}.pid`, "");
+          appendFileSync("lifecycle.log", "setup\\n");
+          const observe = () => {
+            const live = readdirSync(".").filter(name => /^worker-[0-9]+[.]pid$/.test(name))
+              .filter(name => { try { process.kill(Number(name.split("-")[1].split(".")[0]), 0); return true; }
+                catch { return false; } }).length;
+            appendFileSync("workers.log", JSON.stringify({ pid: process.pid, live }) + "\\n");
+          };
+          observe();
+          const timer = setInterval(observe, 10);
+          process.on("exit", () => clearInterval(timer));
+          await new Promise(resolve => setTimeout(resolve, 100));
+          return () => appendFileSync("lifecycle.log", "dispose\\n");
+        };
+      '''
+      for name of ["a", "b", "c", "d"]
+        w.write `${name}.spec.civet`, register("mobile") + '''
+          import { appendFileSync } from "node:fs"
+          import { before_all } from "#civetan"
+          appendFileSync "lifecycle.log", "import\\n"
+          before_all -> appendFileSync "lifecycle.log", "case\\n"
+        ''' + "\n" + CASE
+      run := await w.there "-j", "2", "--browser-project", "mobile", "--setup", "setup.mjs"
+      observations := w.read("workers.log").trim().split("\n").map (line) -> JSON.parse line
+      lifecycle := w.read("lifecycle.log").trim().split("\n")
+      w.write "lifecycle.log", ""
+      unknown := await w.there "-j", "2", "--browser-project", "missing", "--setup", "setup.mjs"
+      { run, maximum: Math.max(...observations.map((entry) -> entry.live)), lifecycle,
+        unknown, rejected_lifecycle: w.read("lifecycle.log").trim().split("\n") }
+    finally
+      w.dispose()
+  bounded := subject -> await bounded_run()
+  bounded "keeps live worker processes within -j during setup, collection, and execution", ({ run, maximum }) ->
+    run.code should eq 0
+    run.summary.totals.passed should eq 4
+    maximum should be_at_most 2
+
+  bounded "disposes discovery setup before cases and repeats imports only for execution", ({ lifecycle }) ->
+    for kind of ["setup", "import", "dispose"]
+      lifecycle.filter((event: string) -> event is kind).length should eq 8
+    lifecycle.filter((event: string) -> event is "case").length should eq 4
+    lifecycle.slice(0, lifecycle.indexOf("case")).filter((event: string) -> event is "dispose").length should eq 4
+
+  bounded "closes every discovery runtime and never executes an unknown project", ({ unknown, rejected_lifecycle }) ->
+    unknown.code should eq 2
+    unknown.summary.totals should include_properties passed: 0, failed: 0, runtime_errors: 1
+    unknown.lines.filter((event: any) -> event.type is "case").length should eq 0
+    diagnostic := unknown.lines.find (event: any) -> event.type is "runtime-error"
+    diagnostic.phase should eq "setup"
+    diagnostic.message should include "missing"
+    diagnostic.message should include "mobile"
+    for kind of ["setup", "import", "dispose"]
+      rejected_lifecycle.filter((event: string) -> event is kind).length should eq 4
+    rejected_lifecycle.includes("case") should eq false
+
   it := subject async -> await registration_run {
     "a.spec.civet": register("discarded") + 'throw new Error "broken import"\n'
     "b.spec.civet": register("desktop") + CASE
