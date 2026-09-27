@@ -107,8 +107,8 @@ attempt gets a fresh context and page, so
 nothing one attempt does is visible to the next. See [Browser testing](browser-testing.md).
 
 Browser allocation, actions, and expectations share the absolute case deadline. A step limit
-can shorten it. Native operations with timeout support receive the time remaining when they start, including time
-already spent resolving frames, drag operands, or screenshot masks. An expired or aborted
+can shorten it. Native operations with timeout support receive the time remaining when they start,
+after the time already spent resolving frames, drag operands, or screenshot masks. An expired or aborted
 budget prevents new native work; expiry never becomes Playwright's unlimited `timeout: 0`.
 
 Failure artifacts use separate, bounded cleanup budgets. Screenshot and ARIA calls receive

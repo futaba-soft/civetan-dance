@@ -1,7 +1,7 @@
 import { describe, subject, should, eq } from "#civetan"
 import { create_playwright_run_driver } from "../dist/browser-playwright.js"
-import { create_resource_registry } from "../dist/browser-driver.js"
-import { target, visitor_plan } from "../dist/browser-ir.js"
+import { create_resource_registry, identify_browser_resource } from "../dist/browser-driver.js"
+import { resource_ref, target, text_pattern, visitor_plan } from "../dist/browser-ir.js"
 import { create_case_execution, start_owned_call } from "../dist/execution.js"
 import { mkdtempSync, rmSync } from "node:fs"
 import { join } from "node:path"
@@ -15,12 +15,18 @@ probe := async <T>(body: (fixture: any) => Promise<T>, cleanup_limit_ms = 2_000)
   controller := new AbortController()
   budget := { timeout_ms: 900, deadline_at: 1000, now: -> clock.now, signal: controller.signal }
   record := (kind: string, options: any) -> calls.push { kind, timeout: options?.timeout }; return
+  # Playwright's web-first assertion: record the wait it was given.
+  expect := (_subject: unknown) -> {
+    toHaveText: async (_value: unknown, options: any) -> record "expect", options
+  }
   locator: any := {
     count: async -> clock.counts++; clock.now += clock.cost; 1
     evaluate: async -> "IFRAME"
     click: async (options: any) -> record "click", options
     fill: async (_value: any, options: any) -> record "fill", options
     dragTo: async (_other: any, options: any) -> record "drag", options
+    first: -> locator
+    waitFor: async (options: any) -> record "wait-for", options
     textContent: async (options: any) -> record "text", options; "value"
     ariaSnapshot: async (options: any) -> record "aria", options; "tree"
     screenshot: async (options: any) -> record "screenshot", options; Uint8Array.from [1]
@@ -32,16 +38,18 @@ probe := async <T>(body: (fixture: any) => Promise<T>, cleanup_limit_ms = 2_000)
     close: async -> return
     screenshot: locator.screenshot
     ariaSnapshot: locator.ariaSnapshot
+    title: async -> record "title", undefined; "title"
   }
   context_ := { newPage: async -> page, close: async -> return }
   browser := { isConnected: -> true, newContext: async -> context_, close: async -> return }
-  run := create_playwright_run_driver browser, {}, { trace: "off", artifacts: root }
+  run := create_playwright_run_driver browser, expect, { trace: "off", artifacts: root }
   execution := create_case_execution 5_000, undefined, cleanup_limit_ms
   visitor := visitor_plan "budget fixture"
   try
     completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
-      driver := await run.start_attempt [visitor], visitor.page, scope, create_resource_registry(), scope.deadline.budget()
-      value := await body { driver, budget, clock, calls, controller, locator, page, scope, execution }
+      registry := create_resource_registry()
+      driver := await run.start_attempt [visitor], visitor.page, scope, registry, scope.deadline.budget()
+      value := await body { driver, budget, clock, calls, controller, locator, page, scope, execution, registry, visitor }
       scope.confirm_quiescent()
       value
     throw completion.outcome.reason if completion.outcome.status is "rejected"
@@ -203,3 +211,92 @@ describe "S4 native artifact work ignoring its timeout", ->
   it "keeps poison after a late native stop", (safety) ->
     safety.kind should eq "poisoned"
     safety.liveness should eq "all_owned_work_stopped_after_poison"
+
+# Settle a driver call into what the case would see: its value, or the rejection's code.
+settle := async (call: () => Promise<unknown>) ->
+  try
+    { value: await call() }
+  catch error
+    { code: (error as any)?.code, name: (error as any)?.name, message: (error as any)?.message }
+
+describe "S4 delegated assertion after time has passed", ->
+  it := subject -> probe async ({ driver, budget, clock, calls }) ->
+    selected := await driver.resolve target({ kind: "css", selector: "#target" }), budget
+    clock.now = 400
+    await driver.assert { kind: "text", expected: text_pattern("Saved") }, selected, "positive", budget
+    calls
+  it "gives Playwright's expect the time left at the call, not the budget's original length", (calls) ->
+    calls should eq [{ kind: "expect", timeout: 600 }]
+
+describe "S4 expired delegated assertion", ->
+  it := subject -> probe async ({ driver, budget, clock, calls }) ->
+    selected := await driver.resolve target({ kind: "css", selector: "#target" }), budget
+    clock.now = 1000
+    result := await settle -> driver.assert { kind: "text", expected: text_pattern("Saved") }, selected, "positive", budget
+    { calls, result }
+  it "rejects as an operation timeout instead of reporting a backend verdict", (out) ->
+    out should eq { calls: [], result: {
+      code: "browser-operation-timeout", name: "BrowserDriverDiagnostic",
+      message: "browser operation budget expired"
+    } }
+
+describe "S4 frame that appears while its budget runs out", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
+    # The frame is absent at first; waiting for it spends the rest of the budget.
+    locator.count = async -> clock.counts++; clock.now += 30; clock.counts is 1 ? 0 : 1
+    locator.waitFor = async (options: any) -> calls.push { kind: "wait-for", timeout: options?.timeout }; clock.now = 1000
+    result := await settle -> driver.resolve framed(), budget
+    { calls, counts: clock.counts, code: result.code }
+  it "does not count the frame again after the wait", (out) ->
+    out should eq { calls: [{ kind: "wait-for", timeout: 870 }], counts: 1, code: "browser-operation-timeout" }
+
+describe "S4 absent frame whose count spends the budget", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
+    locator.count = async -> clock.counts++; clock.now = 1000; 0
+    result := await settle -> driver.resolve framed(), budget
+    { calls, counts: clock.counts, code: result.code }
+  it "reports the expiry, not a frame cardinality of zero", (out) ->
+    out should eq { calls: [], counts: 1, code: "browser-operation-timeout" }
+
+describe "S4 expired captured resource read", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, registry }) ->
+    response := resource_ref<unknown, "response"> "response", "stored response"
+    registry.bind response, identify_browser_resource({
+      json: async -> calls.push { kind: "json" }; {}
+    }, "response")
+    clock.now = 1000
+    result := await settle -> driver.read_resource { kind: "response-json", ref: response }, budget
+    { calls, code: result.code }
+  it "does not start the native read", (out) ->
+    out should eq { calls: [], code: "browser-operation-timeout" }
+
+describe "S4 expired page read", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, visitor }) ->
+    clock.now = 1000
+    result := await settle -> driver.read { scope: { kind: "resource", ref: visitor.page }, query: { kind: "title" } }, budget
+    { calls, code: result.code }
+  it "does not ask the page for its title", (out) ->
+    out should eq { calls: [], code: "browser-operation-timeout" }
+
+describe "S4 expired cleanup budget outcomes", ->
+  it := subject -> probe async ({ driver, budget, clock }) ->
+    clock.now = 1000
+    result := await driver.collect_artifacts "failed", -> budget
+    result.outcomes.filter((item: any) -> item.collector is not "trace").map (item: any) ->
+      { collector: item.collector, outcome: item.outcome }
+  it "records each collector as timed out rather than failed", (outcomes) ->
+    outcomes should eq [
+      { collector: "screenshot", outcome: "timed-out" }
+      { collector: "aria-snapshot", outcome: "timed-out" }
+    ]
+
+describe "S4 frame inspection after a slow count", ->
+  it := subject -> probe async ({ driver, budget, clock, locator }) ->
+    # The count leaves 50ms of the 900ms budget. The inspection answers after 300ms of wall
+    # time: inside the original length, well outside what was left.
+    clock.cost = 850
+    locator.evaluate = -> new Promise (done) -> setTimeout (-> done "IFRAME"), 300
+    result := await settle -> driver.resolve framed(), budget
+    result.code
+  it "races the inspection against the remaining time, not a fresh full budget", (code) ->
+    code should eq "browser-target-timeout"

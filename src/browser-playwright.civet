@@ -233,9 +233,15 @@ own_native_call := <T>(producer: () => Promise<T>, callback_group?: OwnedCallGro
       throw safe_playwright_error error
   callback_group ? callback_group.start(safe_producer) : start_owned_child_call(safe_producer)
 
+/** Time left on a budget now: its absolute deadline when it has one, else its relative length. */
+time_left := (budget: OperationBudget): number | undefined =>
+  budget.deadline_at is undefined ? budget.timeout_ms
+    : budget.deadline_at - (budget.now?.() ?? performance.now())
+
+# Race the time left at the call. Awaits between calls on one budget already spent part of it.
 with_budget_timeout := <T>(promise: Promise<T>, budget: OperationBudget,
                             failure: () => Error): Promise<T> =>
-  timeout := budget.timeout_ms
+  timeout := time_left budget
   signal := budget.signal
   new Promise<T> (resolve, reject) =>
     done .= false
@@ -366,13 +372,15 @@ assert_with := async (
   check := positive ? expect(locator) : expect(locator).not
   await check.toMatchAriaSnapshot assertion.expected, wait
 
+operation_budget_expired := (): Error =>
+  new BrowserDriverDiagnostic "browser-operation-timeout", "browser operation budget expired"
+
 # Recompute from the absolute deadline; reusing timeout_ms would grant a second full wait.
 # Playwright spells unlimited as zero. Reject expiry first and preserve positive fractions.
-remaining_timeout := (budget: OperationBudget): number =>
-  remaining := budget.deadline_at is undefined ? budget.timeout_ms
-    : budget.deadline_at - (budget.now?.() ?? performance.now())
-  if budget.signal.aborted or (remaining is not undefined and remaining <= 0)
-    throw new BrowserDriverDiagnostic "browser-assertion-timeout", "browser operation budget expired"
+# The rejection is about the budget, whichever operation was about to start.
+remaining_timeout := (budget: OperationBudget, expired: () => Error = operation_budget_expired): number =>
+  remaining := time_left budget
+  throw expired() if budget.signal.aborted or (remaining is not undefined and remaining <= 0)
   remaining ?? 0
 
 # ═══ The driver ══════════════════════════════════════════════════════════
@@ -702,8 +710,10 @@ attempt_driver := (
     count .= await with_budget_timeout own_native_call((=> boundary.count())), budget, => new BrowserDriverDiagnostic(
       "browser-target-timeout", `frame boundary ${description} could not be measured in time`)
     if count is 0 and wait_for_frame
+      # Outside the try: an expired budget is not a frame that never appeared.
+      timeout := remaining_timeout budget
       try
-        await own_native_call => boundary.first().waitFor { state: "attached", timeout: remaining_timeout(budget) }
+        await own_native_call => boundary.first().waitFor { state: "attached", timeout }
       catch
         ensure_strict_one_cardinality description, 0, true
       remaining_timeout budget
@@ -791,14 +801,15 @@ attempt_driver := (
       return { pass, actual, verdict_basis: { kind: "canonical" }, actual_evidence: { kind: "operand" }, ...(pass ? {} : {
         detail: `expected ARIA snapshot ${JSON.stringify assertion.expected}, got ${JSON.stringify actual}`
       }) }
+    # Outside the try: an expired budget is not a verdict the backend gave.
+    timeout := remaining_timeout budget
     try
       assertion_base := if assertion.kind is "url" and not ("native" in subject)
         base_for_ref subject as ResourceRef<unknown>
       else if assertion.kind is "url"
         base_for_page primary
       else undefined
-      await assert_with expect, assertion, native, polarity,
-        remaining_timeout(budget), assertion_base
+      await assert_with expect, assertion, native, polarity, timeout, assertion_base
       { pass: true, verdict_basis: { kind: "backend-assertion" },
         actual_evidence: { kind: "unavailable" } }
     catch error
@@ -1321,9 +1332,10 @@ attempt_driver := (
         absent_reason: "not selected by the provisional artifact policy"
         collect: async (budget) ->
           return undefined unless failed
+          expired := => new BrowserArtifactCollectionTimeout("screenshot", budget.timeout_ms ?? 0)
+          timeout := remaining_timeout budget, expired
           bytes := await with_budget_timeout(
-            own_native_call(=> primary.screenshot { fullPage: true, timeout: remaining_timeout(budget) }), budget,
-            => new BrowserArtifactCollectionTimeout("screenshot", budget.timeout_ms ?? 0))
+            own_native_call(=> primary.screenshot { fullPage: true, timeout }), budget, expired)
           await start_owned_child_call => artifact_sink.write {
             kind: "screenshot", role: "failure", name: "primary page"
             file: "page.png", bytes, mime: "image/png"
@@ -1337,9 +1349,10 @@ attempt_driver := (
         collect: async (budget) ->
           return undefined unless failed
           # Role + accessible-name vocabulary is the same coordinate system as a target failure.
+          expired := => new BrowserArtifactCollectionTimeout("aria-snapshot", budget.timeout_ms ?? 0)
+          timeout := remaining_timeout budget, expired
           snapshot := await with_budget_timeout(
-            own_native_call(=> primary.ariaSnapshot { timeout: remaining_timeout(budget) }),
-            budget, => new BrowserArtifactCollectionTimeout("aria-snapshot", budget.timeout_ms ?? 0))
+            own_native_call(=> primary.ariaSnapshot { timeout }), budget, expired)
           await start_owned_child_call => artifact_sink.write {
             kind: "aria-snapshot", file: "aria-snapshot.txt"
             bytes: Buffer.from(snapshot, "utf8"), mime: "text/plain"

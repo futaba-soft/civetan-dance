@@ -8,8 +8,11 @@ import { create_resource_registry } from "../dist/browser-driver.js"
 import { visitor_plan } from "../dist/browser-ir.js"
 import { create_case_execution, start_owned_call } from "../dist/execution.js"
 
-# Delay a real frame count by much more than the owned-call stop grace. The verdict
-# depends on stopped ownership and a later case, never on a few ms of elapsed time.
+# Delay a real frame count by 200ms of a 700ms step, so an action given the original timeout
+# would outlive the step deadline. With the remainder, Playwright's own timeout fires at that
+# deadline, and the owned await then waits only OWNED_STOP_GRACE_MS (25ms, src/execution.civet)
+# for the native call to settle. The unpoisoned verdict relies on Playwright rejecting within
+# that grace.
 run_frame := async (kind: string) ->
   root := mkdtempSync resolve("spec/.tmp-native-budget-")
   try
