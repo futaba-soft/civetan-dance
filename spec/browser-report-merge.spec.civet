@@ -68,18 +68,19 @@ describe "browser report construction failures", ->
         try
           out := await cli_with {
             CIVETAN_REPORT_FAULT: mode, CIVETAN_REPORT_PRIMARY: primary ? "yes" : "no"
-          }, w.dir, "-r", "json", "-j", "1"
+          }, w.dir, "-r", "json", "-j", "1", "--retries", "2"
           out.code should eq 1
           out.summary?.type should eq "run-end"
           cases := out.lines.filter (line) -> line.type is "case"
           cases.map((item) -> item.status) should eq ["failed", "passed"]
           (cases[0].browser is undefined) should eq true
+          (cases[0].attempts?.length ?? 1) should eq 1
           failure := cases[0].failure
           diagnostic := mode is "backend" ? "different effective backends" : `normalization ${mode is "bytes" ? "byte" : "node"} budget`
           if primary
             failure.kind should eq "assertion"
             failure.message.includes("original assertion") should eq true
-            failure.extras.some((item: any) -> item.message.includes diagnostic) should eq true
+            failure.extras.some((item: any) -> item.phase is "report" and item.message.includes diagnostic) should eq true
           else
             failure.kind should eq "error"
             failure.message.includes(diagnostic) should eq true
@@ -89,32 +90,89 @@ describe "browser report construction failures", ->
   it "keeps a browser assertion as the primary cause when its own envelope cannot finalize", async ->
     w := workspace "browser-report-finalize-fault"
     try
-      out := await w.run "-j", "1"
+      out := await w.run "-j", "1", "--retries", "2"
       out.code should eq 1
       out.summary?.type should eq "run-end"
       cases := out.lines.filter (line) -> line.type is "case"
       cases.map((item) -> item.status) should eq ["failed", "passed"]
+      (cases[0].attempts?.length ?? 1) should eq 1
       (cases[0].browser is undefined) should eq true
       cases[0].failure.kind should eq "assertion"
       cases[0].failure.message.includes("original browser assertion") should eq true
-      cases[0].failure.extras.some((item: any) -> item.message.includes "normalization byte budget") should eq true
+      cases[0].failure.extras.some((item: any) -> item.phase is "report" and item.message.includes "normalization byte budget") should eq true
     finally
       w.dispose()
 
   it "keeps an earlier soft assertion primary when a successful matcher cannot finalize", async ->
     w := workspace "browser-report-finalize-fault"
     try
-      out := await cli_with { CIVETAN_REPORT_PRIMARY: "yes" }, w.dir, "-r", "json", "-j", "1"
+      out := await cli_with { CIVETAN_REPORT_PRIMARY: "yes" }, w.dir, "-r", "json", "-j", "1", "--retries", "2"
       out.code should eq 1
       out.summary?.type should eq "run-end"
       cases := out.lines.filter (line) -> line.type is "case"
       cases.map((item) -> item.status) should eq ["failed", "passed"]
+      (cases[0].attempts?.length ?? 1) should eq 1
       (cases[0].browser is undefined) should eq true
       cases[0].failure.kind should eq "assertion"
       cases[0].failure.message.includes("earlier assertion") should eq true
-      cases[0].failure.extras.some((item: any) -> item.message.includes "normalization byte budget") should eq true
+      cases[0].failure.extras.some((item: any) -> item.phase is "report" and item.message.includes "normalization byte budget") should eq true
     finally
       w.dispose()
+
+  for primary of [false, true]
+    it `retains a finalizer failure alongside report failure, prior assertion ${primary}`, async ->
+      w := workspace "browser-report-finalize-fault"
+      try
+        out := await cli_with {
+          CIVETAN_REPORT_FINALIZER: "yes", CIVETAN_REPORT_PRIMARY: primary ? "yes" : "no"
+        }, w.dir, "-r", "json", "-j", "1", "--retries", "2"
+        out.code should eq 1
+        out.summary?.type should eq "run-end"
+        cases := out.lines.filter (line) -> line.type is "case"
+        cases.map((item) -> item.status) should eq ["failed", "passed"]
+        failure := cases[0].failure
+        if primary
+          failure.kind should eq "assertion"
+          failure.message.includes("earlier assertion") should eq true
+          failure.extras.map((item: any) -> item.phase) should eq ["after", "report"]
+          failure.extras[0].message.includes("artifact finalizer diagnostic") should eq true
+        else
+          failure.kind should eq "error"
+          failure.message.includes("artifact finalizer diagnostic") should eq true
+        failure.extras.some((item: any) -> item.phase is "report" and
+          item.message.includes "normalization byte budget") should eq true
+        (cases[0].attempts?.length ?? 1) should eq 1
+      finally
+        w.dispose()
+
+  for passing of [false, true]
+    it `runs later matchers and after hooks once when report construction fails, pass ${passing}`, async ->
+      w := workspace "browser-report-finalize-fault"
+      try
+        out := await cli_with {
+          CIVETAN_REPORT_CONTINUE: "yes", CIVETAN_REPORT_PASS: passing ? "yes" : "no"
+        }, w.dir, "-r", "json", "-j", "1", "--retries", "2"
+        out.code should eq 1
+        out.summary?.type should eq "run-end"
+        cases := out.lines.filter (line) -> line.type is "case"
+        cases.map((item) -> item.status) should eq ["failed", "passed"]
+        (cases[0].attempts?.length ?? 1) should eq 1
+        JSON.parse(w.read "events.json") should eq [
+          "case", "later matcher", "after", "following case", "after"
+        ]
+        # The later matcher still publishes its own valid evidence.
+        cases[0].browser.result.steps.length should eq 1
+        cases[0].browser.result.steps[0].status should eq "passed"
+        failure := cases[0].failure
+        if passing
+          failure.kind should eq "error"
+          failure.message.includes("normalization byte budget") should eq true
+        else
+          failure.kind should eq "assertion"
+          failure.extras.some((item: any) -> item.phase is "report" and
+            item.message.includes "normalization byte budget") should eq true
+      finally
+        w.dispose()
 
 
 describe "browser merge identity remapping", ->

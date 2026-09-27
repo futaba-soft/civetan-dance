@@ -1,21 +1,51 @@
-import { after_all, describe, subject, should, eq, soft } from "#civetan"
-import { browse, button, have_text } from "civetan-dance/browser"
+import { before, after, after_all, describe, subject, should, eq, soft } from "#civetan"
+import { browse, button, have_text, show } from "civetan-dance/browser"
 import { register_browser_driver } from "../../dist/browser-registry.js"
 import { create_fake_browser_driver } from "../../dist/browser-fake.js"
 
-passing := process.env.CIVETAN_REPORT_PRIMARY is "yes"
+import { writeFileSync } from "node:fs"
+import { current_execution, start_owned_call } from "../../dist/execution.js"
+
+finalizer_failure := process.env.CIVETAN_REPORT_FINALIZER is "yes"
+passing := process.env.CIVETAN_REPORT_PRIMARY is "yes" or finalizer_failure or
+  process.env.CIVETAN_REPORT_PASS is "yes"
+continuation := process.env.CIVETAN_REPORT_CONTINUE is "yes"
+events: string[] := []
 large := "x".repeat(8 * 1024 * 1024 + 1)
 registration := register_browser_driver create_fake_browser_driver({
-  assertions: { text: [{ pass: passing, actual: large, detail: "original browser assertion" }] }
+  assertions: {
+    text: [{ pass: passing, actual: large, detail: "original browser assertion" }]
+    visible: [{ pass: true, actual: true }]
+  }
 }), {}
-after_all -> registration.cancel()
+after_all ->
+  registration.cancel()
+  writeFileSync new URL("events.json", import.meta.url), JSON.stringify events
 
 describe "a report finalization failure", ->
-  it := subject -> browse().does()
-  if passing
-    it "fails reporting after an earlier soft assertion", ->
+  if finalizer_failure
+    before ->
+      execution := current_execution "inject artifact finalizer failure"
+      run_attempt := execution.run_attempt
+      # Replace only the finalizer owned call; run the real matcher and safety sealing.
+      execution.run_attempt = (identity, body) -> run_attempt identity, async (attempt) ->
+        value := await body attempt
+        {
+          ...value
+          finalize_artifacts: -> start_owned_call -> throw new Error "artifact finalizer diagnostic"
+        }
+  after -> events.push "after"; return
+  it := subject -> undefined
+  it "contains a report construction failure", ->
+    events.push "case"
+    if process.env.CIVETAN_REPORT_PRIMARY is "yes"
       "earlier assertion" should soft eq "expected"
-      (-> browse().does()) should have_text large, in: button "Save"
-  else
-    it should have_text "expected", in: button "Save"
-  it "runs the following case", -> true should eq true
+    (-> browse().does()) should have_text (passing ? large : "expected"), in: button "Save"
+    if continuation
+      (->
+        events.push "later matcher"
+        browse().does()
+      ) should show button "Save"
+  it "runs the following case", ->
+    events.push "following case"
+    true should eq true

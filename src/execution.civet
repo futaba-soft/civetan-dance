@@ -1199,7 +1199,10 @@ export create_case_execution := (
           label: "finalize browser artifacts"
           resource_id: `browser-attempt-${effective.ordinal}-artifact-finalizer`
         }
-        cleanup_failures.push ...await post.close()
+        post_failures := await post.close()
+        cleanup_failures.push ...post_failures
+        # Keep finalizer failures available to the runner even if report construction throws.
+        completed_cleanup_failures.push ...post_failures
         post_results := post.cleanup_results
         cleanup_results.push ...post_results
         post_safe := post_results.every (result) =>

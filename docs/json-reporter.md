@@ -122,7 +122,11 @@ still has normalization budgets of 100,000 nodes, 8 MiB of charged string/key da
 The 20-event sample limit and maximum expectation group depth of 16 also remain.
 If constructing or merging a report fails, the case fails and the runner continues to later
 cases and `run-end`. An existing assertion failure remains the primary cause, with the report
-construction error as an additional cause. The failed envelope is omitted; it is neither
+construction error in `failure.extras` with `phase: "report"`. The `report` phase has the
+lowest priority, after setup, around, body, assertion, and cleanup (`after`); cleanup failures,
+including artifact finalizer failures, remain primary or in extras ahead of report errors.
+An attempt containing a report construction or merge failure is never retried, even when an
+assertion also fails and `--retries` is enabled. The failed envelope is omitted and is neither
 retried nor replaced with a partial or reduced envelope.
 
 Playwright error messages are sanitized where native calls and assertions enter the adapter:

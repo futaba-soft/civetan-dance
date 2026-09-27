@@ -1105,6 +1105,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
         # An attempt that gave up on something it could not stop is still touching whatever
         # that was. A second attempt beside it would share its page, its files and its clock.
         left_running .= false
+        report_failed .= false
         execute_attempt := async (retry: number): Promise<CaseEvent> =>
           running = ch
           set_active_spec owner or undefined
@@ -1283,6 +1284,8 @@ run_body := (options: RunOptions): Promise<Summary> =>
             failure := error instanceof ExpectationError ? error.result?.browser_report_failure : undefined
             failure ? [{ phase: "report", message: describe_error(failure.error) }] : []
 
+          report_failed = report_failures.length > 0 or errors.some((entry) => entry.phase is "report")
+
           last := new Map<Slot | undefined, number>
           st.forEach (x, i) =>
             last.set x.slot, i if x.slot
@@ -1353,7 +1356,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
                 ...(final.browser is undefined ? {} : { browser: final.browser })
               }
           records.push record
-          break if final.status is "passed" or not run_gate("retry") or left_running
+          break if final.status is "passed" or report_failed or not run_gate("retry") or left_running
         result .= final as CaseEvent
         if records.length > 1
           duration := records.reduce ((sum, record) => sum + record.duration), 0
