@@ -13,4 +13,4 @@ describe "screenshot ownership through composed matcher wrappers", ->
     for intent of intents
       intent.expectation should eq "screenshot"
       intent.subject should eq { kind: "scenario-primary" }
-      intent.masks.map((mask: any) -> mask.description) should eq ['by_css "#clock"']
+      intent.masks.map((mask: any) -> mask.description.text) should eq ['by_css "#clock"']

@@ -169,7 +169,7 @@ describe "browser matcher composition root", ->
       (result.browser as any).result.steps[0]
 
     it "keeps author source/label, leaf timeout, and measured action duration", (step: any) ->
-      step.label should eq "author action label"
+      step.label.text should eq "author action label"
       step.source.file should include "browser-composition.spec.civet"
       step.timeout_ms should eq 200
       (typeof step.duration_ms is "number" and step.duration_ms >= 0) should eq true

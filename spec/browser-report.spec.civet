@@ -40,11 +40,13 @@ fixture_browser := (legacy: any): any => finalize_browser_report_v2({ result: {
       id: step.id, kind, phase: kind is "action" ? "run" : kind is "observation" ? "prepare" : "settle"
       status: step.status is "armed" ? "passed" : step.status,
       verdict_basis: { kind: "execution", outcome: step.status is "armed" ? "passed" : step.status },
-      label: step.text, description: describe_browser_measurement_v1(intent as any),
-      source: step.source, intent,
+      label: bound_browser_text(step.text), description: bound_browser_text(describe_browser_measurement_v1(intent as any)),
+      source: { ...step.source, text: bound_browser_text(step.source.text) }, intent,
       ...(step.status is "failed" and step.detail ? { diagnostic: bound_browser_text(step.detail) } : {})
     }
-  attachments: legacy.attachments
+  attachments: legacy.attachments.map((attachment: any) -> ({
+    ...attachment, ...(attachment.name is undefined ? {} : { name: bound_browser_text(attachment.name) })
+  }))
   collectors: []
 } } as any)
 
@@ -204,7 +206,7 @@ describe "browser failure documentation", ->
       }, { color: false, detail: "all" }
       reporter.on compared
       attachments := JSON.parse(lines.0).browser.result.attachments
-      attachments.map((attachment: any) -> [attachment.role, attachment.name]) should eq [
+      attachments.map((attachment: any) -> [attachment.role, attachment.name.text]) should eq [
         ["expected", "checkout"], ["actual", "checkout"], ["diff", "checkout"]
       ]
 

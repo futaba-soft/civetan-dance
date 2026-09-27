@@ -19,7 +19,7 @@ import {
 import type { AttemptIdentity, FinalAttemptSafety } from "./execution.civet"
 
 resource_scope := (ref: ResourceRef<unknown>): BrowserScopeV1 => Object.freeze {
-  kind: "resource" as const, resource_kind: ref.kind, label: ref.label
+  kind: "resource" as const, resource_kind: ref.kind, label: bound_browser_text(ref.label)
 }
 
 scope_recipe := (scope: ScopeRecipe): BrowserScopeV1 =>
@@ -29,7 +29,7 @@ scope_recipe := (scope: ScopeRecipe): BrowserScopeV1 =>
 
 target_subject := (target: Target): BrowserSubjectV1 => Object.freeze {
   kind: "target" as const, target_id: target_report_id(target),
-  description: target.description, scope: scope_recipe(target.scope)
+  description: bound_browser_text(target.description), scope: scope_recipe(target.scope)
 }
 
 observation_subject := (scope: ObservationScope): BrowserSubjectV1 =>
@@ -342,9 +342,9 @@ export project_browser_report := (input: {
   effective.headless = settings.headless ?? true if input.driver.name is "playwright"
   effective.base_url = url_for_description(settings.base_url as string) if
     typeof settings.base_url is "string"
-  attachments: BrowserReportAttachmentV1[] := input.attachments.map (attachment) => Object.freeze {
-    ...attachment
-  }
+  attachments: BrowserReportAttachmentV1[] := input.attachments.map (attachment) =>
+    { name, ...fields } := attachment
+    Object.freeze { ...fields, ...(name is undefined ? {} : { name: bound_browser_text(name) }) }
   attachment_index := new Map input.attachments.map((attachment, index) => [attachment, index])
   collectors := input.collectors.map (collector) =>
     if collector.outcome is "saved"
@@ -355,21 +355,25 @@ export project_browser_report := (input: {
         owner: collector.owner, policy: collector.policy,
         outcome: "saved" as const, attachment: index
       }
-    Object.freeze { ...collector }
+    if collector.outcome is "absent"
+      return Object.freeze { ...collector, reason: bound_browser_text(collector.reason) }
+    if collector.outcome is "disabled"
+      return Object.freeze { ...collector }
+    Object.freeze { ...collector, message: bound_browser_text(collector.message) }
   steps: BrowserReportStepV2[] := input.steps.map (step) =>
     kind := step.kind is "raw" ? (step.role is "action" ? "action" as const : "expectation" as const) : step.kind
     phase := kind is "action" ? "run" as const : kind is "observation" ? "prepare" as const : "settle" as const
     group_path := step.group_path?.map (group) => Object.freeze {
       id: group.id, ...(group.parent is undefined ? {} : { parent: group.parent }),
-      description: group.description,
+      description: bound_browser_text(group.description),
       ...(group.timeout is undefined ? {} : { timeout_ms: group.timeout }),
-      source: Object.freeze { ...group.source }
+      source: Object.freeze { ...group.source, text: bound_browser_text(group.source.text) }
     }
     Object.freeze {
       id: step.id, kind, phase, status: step.status is "armed" ? "passed" as const : step.status,
       ...(step.failure_reason is undefined ? {} : { failure_reason: step.failure_reason }),
-      label: step.text, description: describe_browser_intent(step.intent),
-      source: Object.freeze { ...step.source }
+      label: bound_browser_text(step.text), description: bound_browser_text(describe_browser_intent(step.intent)),
+      source: Object.freeze { ...step.source, text: bound_browser_text(step.source.text) }
       ...(step.duration is undefined ? {} : { duration_ms: step.duration })
       ...(step.timeout is undefined ? {} : { timeout_ms: step.timeout })
       intent: step.intent,

@@ -57,7 +57,8 @@ interface BrowserReportStepV2 {
   readonly kind: "action" | "observation" | "expectation"
   readonly phase: "prepare" | "run" | "settle"
   readonly status: "passed" | "failed" | "skipped"
-  readonly description: string
+  readonly label: BrowserBoundedTextV1
+  readonly description: BrowserBoundedTextV1
   readonly intent: BrowserMeasurementV1
   readonly verdict_basis:
     | { readonly kind: "canonical"; readonly matches: boolean }
@@ -86,11 +87,34 @@ interface BrowserBoundedTextV1 {
 Step records preserve source order. Their `kind` and `phase`, rather than an ID prefix, distinguish
 actions, armed observations, and judged or skipped expectations. `intent` is the closed source of
 truth for query, owner/scope, subject/masks, polarity, capture, route, and raw-boundary semantics;
-`description` is generated from it and is not parsed back. Comparison operands and diagnostics use
-the bounded-text wrapper. Event free text is limited to 4096 UTF-8 bytes at projection time, and
+`description` is generated from it, bounded with the same function by producer and validator,
+and is not parsed back. Comparison displays and diagnostics use the bounded-text wrapper.
+Display text is limited to 4096 UTF-8 bytes at projection time, and
 event observations retain the total count plus the first 20 safe samples. Both truncation markers
 are mandatory even when false. Event URLs remove only URL userinfo and retain query values and
-fragments.
+fragments, without a 2048-character limit.
+
+The same bounded-text wrapper applies to step `label` / `description` / `source.text`, group
+`description` / `source.text`, resource scope `label`, target `description`, attachment `name`,
+collector `reason` / `message`, and event sample `method` / `level` / `dialog_type`. Empty display
+text is valid. Truncation ends at a complete UTF-8 character and records the original byte count.
+Terminal step and diagnostic lines also truncate at UTF-8 boundaries (120 bytes including the
+ellipsis, excluding indentation and the status symbol).
+
+Executable values stay complete: pattern strings and regex sources, criterion expectations,
+query filters, action operands, actual operands, project names, IDs, source files, and attachment
+paths are never shortened for display. Empty text/value/title expectations and selection values
+are accepted. Report-only string length limits and the 64-mask limit are removed. Time operands
+accept the same finite, non-negative fractional values as the public API; count expectations
+must be non-negative safe integers and are rejected during declaration otherwise. Route
+continuation URLs preserve their declared absolute or origin-relative spelling; actual and event
+URLs remain absolute. The envelope normalization budgets, sample limit, and group depth limit
+still apply. Oversized envelopes do not yet have a reduced representation.
+
+Playwright error messages are sanitized where native calls and assertions enter the adapter:
+userinfo is removed from every embedded URL before display bounding. Step diagnostics, case
+failure messages that include the backend diagnostic, and cleanup extras receive that same safe
+prose. This is not a blanket replacement in user text or text expectations.
 
 Every schema-2 step has a `verdict_basis`. Its `matches` is the comparison result **after
 polarity**, and must agree with the step status. An execution basis instead records an `outcome`
@@ -144,7 +168,8 @@ Trace and ARIA attachments do not pretend to be comparison operands and therefor
 and hashing, but retain query text. Generated trace filenames use the same rule.
 
 User-authored strings are not URL-redacted. In particular, case `name`, `full`, and `path`, project
-names, screenshot matcher names, and `source.text` are emitted exactly as written. Case identity,
+names retain their complete spelling. Screenshot display names and browser `source.text` use
+bounded text without URL replacement. Case identity,
 `--grep`, and snapshot keys depend on that boundary. Trace content and query tokens are also not
 redacted.
 

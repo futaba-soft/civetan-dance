@@ -1585,6 +1585,9 @@ clone_driver_assertion := (assertion: DriverAssertion | undefined): DriverAssert
     supplied := assertion.expected
     expected := supplied instanceof RegExp ? clone_regex(supplied) : supplied
     return Object.freeze { kind, expected }
+  if assertion.kind is "count"
+    unless Number.isSafeInteger(assertion.expected) and assertion.expected >= 0
+      throw new Error "count assertion needs a non-negative safe integer"
   if assertion.kind is "count" or assertion.kind is "checked" or assertion.kind is "enabled"
     kind := assertion.kind
     expected := assertion.expected

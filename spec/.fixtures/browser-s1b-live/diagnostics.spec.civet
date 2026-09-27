@@ -1,0 +1,6 @@
+import { describe, subject, should } from "#civetan"
+import * as b from "civetan-dance/browser"
+for kind of ["assertion", "action"]
+  describe kind, ->
+    it := subject -> b.browse().does ...(kind is "action" ? [b.visit "https://example.test/"] : [])
+    it should b.have_title "literal https://writer:kept@example.test/"

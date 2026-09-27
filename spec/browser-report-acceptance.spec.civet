@@ -1,0 +1,164 @@
+import { describe, subject, should, eq, throw_error, MATCH_WITH_CONTEXT } from "#civetan"
+import * as b from "../dist/browser-public.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { register_browser_driver } from "../dist/browser-registry.js"
+import { create_case_execution, run_with_execution } from "../dist/execution.js"
+import { bound_browser_text, validate_browser_report_envelope_v2 } from "../dist/browser-report-contract.js"
+
+# S1b TDD: public vocabulary -> real matcher composition -> validated envelope.
+long := "あ😀".repeat 1100
+field := b.by_css "#field"
+run_public := async (expected: any, actions: any[] = [], script: any = {}, configuration: any = {}) ->
+  fake := create_fake_browser_driver {
+    assertions: { text: [{ pass: true }], value: [{ pass: true }], title: [{ pass: true }, { pass: true }] }
+    ...script
+  }
+  if script.collector_message is not undefined
+    original_start := fake.start_run.bind fake
+    fake.start_run = async (...args: any[]) ->
+      run := await (original_start as any) ...args
+      original_attempt := run.start_attempt.bind run
+      run.start_attempt = async (...args: any[]) ->
+        attempt := await original_attempt ...args
+        attempt.collect_artifacts = async -> ({ attachments: [], outcomes: [{
+          collector: "trace", collector_id: "failed-trace", owner: "page", policy: "on",
+          outcome: "failed", message: script.collector_message
+        }] })
+        attempt
+      run
+  registration := register_browser_driver fake, configuration
+  execution := create_case_execution 5_000, undefined, undefined, {
+    retry: 0, project: configuration.project,
+    logical_case: "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU" as any,
+    execution_attempt: "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w" as any
+  }
+  try
+    result := await run_with_execution execution, -> expected[MATCH_WITH_CONTEXT](
+      (-> b.browse().does ...actions), { polarity: "positive", execution })
+    throw new Error result.detail unless result.pass
+    validate_browser_report_envelope_v2 result.browser
+  finally
+    await execution.run.close()
+    registration.cancel()
+
+vectors := [
+  { name: "empty have_text", expected: -> b.have_text "", in: field }
+  { name: "empty have_value", expected: -> b.have_value "", in: field }
+  { name: "empty have_title", expected: -> b.have_title "" }
+  { name: "empty select", actions: -> [b.select "", in: field] }
+  { name: "long text operand and step label", expected: -> b.have_text long, in: field }
+  { name: "long selector", actions: -> [b.click b.by_css("#" + long)] }
+  { name: "long fill value", actions: -> [b.fill long, in: field] }
+  { name: "long visit URL", actions: -> [b.visit "https://example.test/" + "x".repeat(2100)] }
+  { name: "long press key", actions: -> [b.press "x".repeat(129), in: field] }
+  { name: "long upload path", actions: -> [b.upload "x".repeat(2100), to: field] }
+  { name: "fractional wait", actions: -> [b.wait 0.5] }
+  { name: "fractional advance_time", actions: -> [b.advance_time 0.5] }
+  { name: "fractional for_ms", expected: (-> b.remain_hidden field, for_ms: 0.5),
+    script: { reads: { 'visibility of by_css "#field"': [false, false, false] } } }
+  { name: "relative route URL", configuration: { base_url: "https://example.test" }, actions: -> [b.route matching: "**/*", continue: { url: "/next" }] }
+  { name: "long route contentType", actions: -> [b.route matching: "**/*", fulfill: { contentType: long }] }
+  { name: "empty route contentType", actions: -> [b.route matching: "**/*", fulfill: { contentType: "" }] }
+  { name: "long route method", actions: -> [b.route matching: "**/*", continue: { method: "M".repeat(33) }] }
+  { name: "empty route method", actions: -> [b.route matching: "**/*", continue: { method: "" }] }
+  { name: "long project", configuration: { project: "p".repeat(257) } }
+  { name: "long all_of description", expected: -> b.all_of b.have_title(long), b.have_title(long) }
+] as { name: string, expected?: () => any, actions?: () => any[], script?: any, configuration?: any }[]
+
+describe "S1b public report acceptance", ->
+  it := subject -> return
+  for vector of vectors
+    it vector.name, async ->
+      report := await run_public (vector.expected?() ?? b.have_title("Ready")),
+        vector.actions?() ?? [], vector.script, vector.configuration
+      report.result.verdict should eq "passed"
+      if vector.name is "long text operand and step label"
+        step := report.result.steps[0] as any
+        step.intent.criterion.expected.value should eq long
+        step.actual should eq long
+
+  for count of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]
+    it `rejects have_count ${count} at declaration`, ->
+      (-> b.have_count count, in: b.by_role("listitem", many: true)) should throw_error Error, /non-negative safe integer/
+
+  for message of ["", long]
+    it `collector failed message (${message.length} characters)`, async ->
+      report := await run_public b.have_title("Ready"), [], { collector_message: message }
+      (report.result.collectors[0] as any).message should eq bound_browser_text message
+
+  for value of ["", "M".repeat(33)]
+    it `query method (${value.length} characters)`, async ->
+      expected := b.send_request method: value
+      script := { observers: { [expected.observation.description]: {
+        value: { method: value, url: "https://example.test/" }, fire: "wait"
+      } } }
+      report := await run_public expected, [], script
+      (report.result.steps[0].intent as any).query.method should eq value
+    it `query level (${value.length} characters)`, async ->
+      expected := b.log_console level: value
+      script := { observers: { [expected.observation.description]: {
+        value: [{ type: value, text: "message" }], fire: "freeze"
+      } } }
+      report := await run_public expected, [], script
+      (report.result.steps[0].intent as any).query.level should eq value
+
+  it "retains a long event sample URL", async ->
+    url := "https://example.test/" + "x".repeat(2100)
+    expected := b.send_request()
+    report := await run_public expected, [], { observers: {
+      [expected.observation.description]: { value: { method: "GET", url }, fire: "wait" }
+    } }
+    (report.result.steps.find((step) -> step.observed)!.observed!.samples[0] as any).url should eq url
+
+  it "bounds multibyte step display without shortening the operand", async ->
+    report := await run_public b.have_text(long, in: field)
+    step := report.result.steps[0] as any
+    step.label should eq bound_browser_text b.have_text(long, in: field).description
+    step.label.truncated should eq true
+    (Buffer.byteLength(step.label.text, "utf8") <= 4096) should eq true
+    step.label.text.includes("\ufffd") should eq false
+    step.intent.criterion.expected.value should eq long
+    step.actual should eq long
+
+  it "bounds a long all_of description", async ->
+    expected := b.all_of b.have_title(long), b.have_title(long)
+    report := await run_public expected
+    (report.result.steps[0] as any).group_path[0].description should eq bound_browser_text expected.description
+
+  it "bounds a long page_ref label", async ->
+    page := b.page_ref "p".repeat(257)
+    capture := b.capture_popup page, from: b.click(field)
+    { identify_browser_resource } := await import "../dist/browser-driver.js"
+    native := identify_browser_resource { url: -> "https://example.test/" }, "page"
+    report := await run_public b.have_title("Ready", in: page), [capture], {
+      captures: new Map [[capture, { value: native }]]
+    }
+    step := report.result.steps[1] as any
+    step.intent.scope.label should eq bound_browser_text page.label
+
+  it "bounds terminal step lines by UTF-8 bytes", async ->
+    { documentation } := await import "../dist/reporter.js"
+    browser := await run_public b.have_text("😀".repeat(100), in: field)
+    lines: string[] := []
+    writer := documentation { line: (line: string) -> lines.push(line), write: -> return },
+      { color: false, detail: "all" }
+    writer.on {
+      type: "case", name: "display", full: "display", file: "spec/display.spec.civet",
+      path: ["display"], depth: 0, status: "failed", duration: 1,
+      failure: { kind: "assertion", message: "display", extras: [] }, browser
+    } as any
+    line := lines.find((line) -> line.includes "✓")!
+    text := line.slice line.indexOf("✓") + 2
+    (Buffer.byteLength(text, "utf8") <= 120) should eq true
+    Buffer.from(text, "utf8").toString("utf8") should eq text
+    text.endsWith("…") should eq true
+
+  for [name, action, invalidate] of [
+    ["permission name", (-> b.grant_permissions ["geolocation"]), (intent: any) -> intent.details.permissions = [""]]
+    ["freeze time", (-> b.freeze_time "2026-01-01T00:00:00Z"), (intent: any) -> intent.details.time = ""]
+    ["route glob", (-> b.route matching: "**/*", abort: true), (intent: any) -> intent.pattern.value = ""]
+  ] as const
+    it `retains the non-empty contract for ${name}`, async ->
+      report := structuredClone await run_public b.have_title("Ready"), [action()]
+      invalidate report.result.steps[0].intent
+      (-> validate_browser_report_envelope_v2 report) should throw_error Error, /non-empty/

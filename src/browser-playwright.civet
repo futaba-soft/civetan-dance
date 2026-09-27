@@ -218,9 +218,30 @@ query_event_name := (kind: string): string =>
  */
 delegated_timeout := (budget: OperationBudget): number => budget.timeout_ms ?? 0
 
-/** Start and register the native Promise before exposing its answer to adapter sequencing. */
+/** Redact backend prose before it fans out to steps, case failures and cleanup extras. */
+playwright_diagnostic := (value: string): string =>
+  # Authorities can occur back-to-back in a call log without whitespace between URLs.
+  ordinary := value.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/?#\s<>"'`]*@/g, "$1")
+  ordinary.replace(/[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"'`]+/g, (url) => url_for_description url)
+
+safe_playwright_error := (error: unknown): unknown =>
+  return playwright_diagnostic(String(error)) unless error instanceof Error
+  # Keep the native error class and typed matcher payload. Only diagnostic prose changes;
+  # a user's text operand (including URL-looking text) retains its literal meaning.
+  descriptors := Object.getOwnPropertyDescriptors error
+  for key of ["message", "stack"]
+    value := key is "message" ? error.message : error.stack
+    descriptors[key] = { value: playwright_diagnostic(value), configurable: true } if typeof value is "string"
+  Object.create Object.getPrototypeOf(error), descriptors
+
+/** Register the native work including error sanitization before exposing its answer. */
 own_native_call := <T>(producer: () => Promise<T>, callback_group?: OwnedCallGroup): Promise<T> =>
-  callback_group ? callback_group.start(producer) : start_owned_child_call(producer)
+  safe_producer := async (): Promise<T> =>
+    try
+      await producer()
+    catch error
+      throw safe_playwright_error error
+  callback_group ? callback_group.start(safe_producer) : start_owned_child_call(safe_producer)
 
 with_budget_timeout := <T>(promise: Promise<T>, budget: OperationBudget,
                             failure: () => Error): Promise<T> =>
@@ -790,7 +811,7 @@ attempt_driver := (
       # Playwright's own rendering names the locator, what was expected and what it found, and
       # the wait it gave up after. Only the first line of that says which assertion failed, so
       # keeping just that line throws away the answer to the reader's actual question.
-      detail := plain_text(error).trim()
+      detail := playwright_diagnostic(plain_text(error)).trim()
       # Keep a scalar already acquired by Playwright, without parsing its diagnostic prose.
       # Some assertion errors have no operand (notably a missing element).
       captured .= (error as { matcherResult?: { actual?: unknown } })?.matcherResult?.actual

@@ -12,11 +12,23 @@
             "execution_attempt": "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w"
           },
           "verdict": "passed",
-          "lifecycle": { "provisional_verdict": "passed", "poisoned": false, "quiescent": true, "cleanup": [] },
-          "driver": { "name": "playwright", "browser": "chromium" },
+          "lifecycle": {
+            "provisional_verdict": "passed",
+            "poisoned": false,
+            "quiescent": true,
+            "cleanup": []
+          },
+          "driver": {
+            "name": "playwright",
+            "browser": "chromium"
+          },
           "configuration": {
             "identity": "cfg1_checkout_chromium",
-            "effective": { "project": "desktop", "browser": "chromium", "headless": true }
+            "effective": {
+              "project": "desktop",
+              "browser": "chromium",
+              "headless": true
+            }
           },
           "steps": [
             {
@@ -24,24 +36,50 @@
               "kind": "action",
               "phase": "run",
               "status": "passed",
-              "verdict_basis": { "kind": "execution", "outcome": "passed" },
-              "label": "capture checkout response",
-              "description": "capture response while click",
-              "source": { "file": "spec/checkout.spec.civet", "line": 20, "text": "capture response while click" },
+              "verdict_basis": {
+                "kind": "execution",
+                "outcome": "passed"
+              },
+              "label": {
+                "text": "capture checkout response",
+                "truncated": false,
+                "original_utf8_bytes": 25
+              },
+              "description": {
+                "text": "capture response while click",
+                "truncated": false,
+                "original_utf8_bytes": 28
+              },
+              "source": {
+                "file": "spec/checkout.spec.civet",
+                "line": 20,
+                "text": {
+                  "text": "capture response while click",
+                  "truncated": false,
+                  "original_utf8_bytes": 28
+                }
+              },
               "intent": {
                 "kind": "action",
                 "action": "capture",
-                "owner": { "kind": "scenario-primary" },
+                "owner": {
+                  "kind": "scenario-primary"
+                },
                 "capture": {
                   "kind": "response",
                   "filter": {
                     "kind": "response",
                     "method": "POST",
                     "status": 201,
-                    "url": { "kind": "exact", "value": "https://example.test/orders" }
+                    "url": {
+                      "kind": "exact",
+                      "value": "https://example.test/orders"
+                    }
                   }
                 },
-                "trigger": { "command": "click" }
+                "trigger": {
+                  "command": "click"
+                }
               }
             },
             {
@@ -49,26 +87,60 @@
               "kind": "observation",
               "phase": "prepare",
               "status": "passed",
-              "verdict_basis": { "kind": "execution", "outcome": "passed" },
-              "label": "observe checkout requests",
-              "description": "positive all request in scenario window",
-              "source": { "file": "spec/checkout.spec.civet", "line": 24, "text": "observe checkout requests" },
+              "verdict_basis": {
+                "kind": "execution",
+                "outcome": "passed"
+              },
+              "label": {
+                "text": "observe checkout requests",
+                "truncated": false,
+                "original_utf8_bytes": 25
+              },
+              "description": {
+                "text": "positive all request in scenario window",
+                "truncated": false,
+                "original_utf8_bytes": 39
+              },
+              "source": {
+                "file": "spec/checkout.spec.civet",
+                "line": 24,
+                "text": {
+                  "text": "observe checkout requests",
+                  "truncated": false,
+                  "original_utf8_bytes": 25
+                }
+              },
               "intent": {
                 "kind": "observation",
-                "scope": { "kind": "scenario-primary" },
-                "window": { "kind": "scenario" },
+                "scope": {
+                  "kind": "scenario-primary"
+                },
+                "window": {
+                  "kind": "scenario"
+                },
                 "quantifier": "all",
                 "polarity": "positive",
                 "query": {
                   "kind": "request",
                   "method": "POST",
-                  "url": { "kind": "exact", "value": "https://example.test/orders" }
+                  "url": {
+                    "kind": "exact",
+                    "value": "https://example.test/orders"
+                  }
                 }
               },
               "observed": {
                 "matched_count": 1,
                 "samples": [
-                  { "kind": "request", "method": "POST", "url": "https://example.test/orders" }
+                  {
+                    "kind": "request",
+                    "method": {
+                      "text": "POST",
+                      "truncated": false,
+                      "original_utf8_bytes": 4
+                    },
+                    "url": "https://example.test/orders"
+                  }
                 ],
                 "samples_truncated": false
               }
@@ -78,17 +150,46 @@
               "kind": "expectation",
               "phase": "settle",
               "status": "passed",
-              "verdict_basis": { "kind": "execution", "outcome": "passed" },
-              "label": "match checkout screenshot",
-              "description": "positive screenshot expectation",
-              "source": { "file": "spec/checkout.spec.civet", "line": 30, "text": "match checkout screenshot" },
+              "verdict_basis": {
+                "kind": "execution",
+                "outcome": "passed"
+              },
+              "label": {
+                "text": "match checkout screenshot",
+                "truncated": false,
+                "original_utf8_bytes": 25
+              },
+              "description": {
+                "text": "positive screenshot expectation",
+                "truncated": false,
+                "original_utf8_bytes": 31
+              },
+              "source": {
+                "file": "spec/checkout.spec.civet",
+                "line": 30,
+                "text": {
+                  "text": "match checkout screenshot",
+                  "truncated": false,
+                  "original_utf8_bytes": 25
+                }
+              },
               "intent": {
                 "kind": "expectation",
                 "expectation": "screenshot",
-                "subject": { "kind": "scenario-primary" },
+                "subject": {
+                  "kind": "scenario-primary"
+                },
                 "polarity": "positive",
                 "masks": [
-                  { "kind": "resource", "resource_kind": "page", "label": "receipt" }
+                  {
+                    "kind": "resource",
+                    "resource_kind": "page",
+                    "label": {
+                      "text": "receipt",
+                      "truncated": false,
+                      "original_utf8_bytes": 7
+                    }
+                  }
                 ]
               }
             },
@@ -97,15 +198,41 @@
               "kind": "action",
               "phase": "run",
               "status": "passed",
-              "verdict_basis": { "kind": "execution", "outcome": "passed" },
-              "label": "route orders",
-              "description": "route regex and continue",
-              "source": { "file": "spec/checkout.spec.civet", "line": 35, "text": "route orders" },
+              "verdict_basis": {
+                "kind": "execution",
+                "outcome": "passed"
+              },
+              "label": {
+                "text": "route orders",
+                "truncated": false,
+                "original_utf8_bytes": 12
+              },
+              "description": {
+                "text": "route regex and continue",
+                "truncated": false,
+                "original_utf8_bytes": 24
+              },
+              "source": {
+                "file": "spec/checkout.spec.civet",
+                "line": 35,
+                "text": {
+                  "text": "route orders",
+                  "truncated": false,
+                  "original_utf8_bytes": 12
+                }
+              },
               "intent": {
                 "kind": "action",
                 "action": "route",
-                "pattern": { "kind": "regex", "source": "\\/api\\/orders", "flags": "i" },
-                "outcome": { "kind": "continue", "method": "POST" }
+                "pattern": {
+                  "kind": "regex",
+                  "source": "\\/api\\/orders",
+                  "flags": "i"
+                },
+                "outcome": {
+                  "kind": "continue",
+                  "method": "POST"
+                }
               }
             }
           ],
@@ -113,16 +240,55 @@
             {
               "kind": "screenshot",
               "role": "actual",
-              "name": "checkout",
+              "name": {
+                "text": "checkout",
+                "truncated": false,
+                "original_utf8_bytes": 8
+              },
               "path": ".civetan/artifacts/checkout.png",
               "mime": "image/png"
             }
           ],
           "collectors": [
-            { "collector": "screenshot", "collector_id": "screenshot-primary", "owner": "page", "policy": "on-failure", "outcome": "saved", "attachment": 0 },
-            { "collector": "trace", "collector_id": "trace-policy", "owner": "attempt", "policy": "off", "outcome": "disabled" },
-            { "collector": "video", "collector_id": "video-primary", "owner": "page", "policy": "enabled", "outcome": "absent", "reason": "no video was produced" },
-            { "collector": "download", "collector_id": "download-primary", "owner": "page", "policy": "enabled", "outcome": "failed", "message": "download was unavailable" }
+            {
+              "collector": "screenshot",
+              "collector_id": "screenshot-primary",
+              "owner": "page",
+              "policy": "on-failure",
+              "outcome": "saved",
+              "attachment": 0
+            },
+            {
+              "collector": "trace",
+              "collector_id": "trace-policy",
+              "owner": "attempt",
+              "policy": "off",
+              "outcome": "disabled"
+            },
+            {
+              "collector": "video",
+              "collector_id": "video-primary",
+              "owner": "page",
+              "policy": "enabled",
+              "outcome": "absent",
+              "reason": {
+                "text": "no video was produced",
+                "truncated": false,
+                "original_utf8_bytes": 21
+              }
+            },
+            {
+              "collector": "download",
+              "collector_id": "download-primary",
+              "owner": "page",
+              "policy": "enabled",
+              "outcome": "failed",
+              "message": {
+                "text": "download was unavailable",
+                "truncated": false,
+                "original_utf8_bytes": 24
+              }
+            }
           ]
         }
       }
@@ -137,11 +303,23 @@
             "execution_attempt": "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_eIYttNpTPT6mHo7KBrUN1QEde7oWTqT_7tG-KUCbRS0"
           },
           "verdict": "failed",
-          "lifecycle": { "provisional_verdict": "failed", "poisoned": false, "quiescent": true, "cleanup": [] },
-          "driver": { "name": "playwright", "browser": "firefox" },
+          "lifecycle": {
+            "provisional_verdict": "failed",
+            "poisoned": false,
+            "quiescent": true,
+            "cleanup": []
+          },
+          "driver": {
+            "name": "playwright",
+            "browser": "firefox"
+          },
           "configuration": {
             "identity": "cfg1_checkout_firefox",
-            "effective": { "project": "mobile", "browser": "firefox", "headless": false }
+            "effective": {
+              "project": "mobile",
+              "browser": "firefox",
+              "headless": false
+            }
           },
           "steps": [
             {
@@ -149,29 +327,64 @@
               "kind": "expectation",
               "phase": "settle",
               "status": "failed",
-              "verdict_basis": { "kind": "execution", "outcome": "failed" },
-              "label": "checkout response",
-              "description": "run a raw Playwright expectation",
-              "source": { "file": "spec/checkout.spec.civet", "line": 44, "text": "checkout response" },
+              "verdict_basis": {
+                "kind": "execution",
+                "outcome": "failed"
+              },
+              "label": {
+                "text": "checkout response",
+                "truncated": false,
+                "original_utf8_bytes": 17
+              },
+              "description": {
+                "text": "run a raw Playwright expectation",
+                "truncated": false,
+                "original_utf8_bytes": 32
+              },
+              "source": {
+                "file": "spec/checkout.spec.civet",
+                "line": 44,
+                "text": {
+                  "text": "checkout response",
+                  "truncated": false,
+                  "original_utf8_bytes": 17
+                }
+              },
               "group_path": [
                 {
                   "id": "group-1",
-                  "description": "all of (checkout response, no page errors)",
+                  "description": {
+                    "text": "all of (checkout response, no page errors)",
+                    "truncated": false,
+                    "original_utf8_bytes": 42
+                  },
                   "source": {
                     "file": "spec/checkout.spec.civet",
                     "line": 42,
-                    "text": "all_of checkout_response, no_page_errors"
+                    "text": {
+                      "text": "all_of checkout_response, no_page_errors",
+                      "truncated": false,
+                      "original_utf8_bytes": 40
+                    }
                   }
                 },
                 {
                   "id": "group-2",
                   "parent": "group-1",
-                  "description": "within_time 250ms, all of (checkout response)",
+                  "description": {
+                    "text": "within_time 250ms, all of (checkout response)",
+                    "truncated": false,
+                    "original_utf8_bytes": 45
+                  },
                   "timeout_ms": 250,
                   "source": {
                     "file": "spec/checkout.spec.civet",
                     "line": 43,
-                    "text": "within_time 250, all_of checkout_response"
+                    "text": {
+                      "text": "within_time 250, all_of checkout_response",
+                      "truncated": false,
+                      "original_utf8_bytes": 41
+                    }
                   }
                 }
               ],
@@ -182,18 +395,51 @@
                 "polarity": "positive"
               },
               "comparison": {
-                "actual": { "text": "500", "truncated": false, "original_utf8_bytes": 3 },
-                "expected": { "text": "201", "truncated": false, "original_utf8_bytes": 3 },
+                "actual": {
+                  "text": "500",
+                  "truncated": false,
+                  "original_utf8_bytes": 3
+                },
+                "expected": {
+                  "text": "201",
+                  "truncated": false,
+                  "original_utf8_bytes": 3
+                },
                 "diff": [
-                  { "op": "delete", "text": { "text": "500", "truncated": false, "original_utf8_bytes": 3 } },
-                  { "op": "insert", "text": { "text": "201", "truncated": false, "original_utf8_bytes": 3 } }
+                  {
+                    "op": "delete",
+                    "text": {
+                      "text": "500",
+                      "truncated": false,
+                      "original_utf8_bytes": 3
+                    }
+                  },
+                  {
+                    "op": "insert",
+                    "text": {
+                      "text": "201",
+                      "truncated": false,
+                      "original_utf8_bytes": 3
+                    }
+                  }
                 ]
               }
             }
           ],
           "attachments": [],
           "collectors": [
-            { "collector": "trace", "collector_id": "trace-1", "owner": "Alice", "policy": "on-failure", "outcome": "timed-out", "message": "trace stop exceeded its budget" }
+            {
+              "collector": "trace",
+              "collector_id": "trace-1",
+              "owner": "Alice",
+              "policy": "on-failure",
+              "outcome": "timed-out",
+              "message": {
+                "text": "trace stop exceeded its budget",
+                "truncated": false,
+                "original_utf8_bytes": 30
+              }
+            }
           ]
         }
       }

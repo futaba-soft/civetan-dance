@@ -51,8 +51,8 @@ describe "Phase C browser report evidence boundary", ->
         report.result.steps = [{
           id: `action-${index}`, kind: "action", phase: "run", status: "passed",
           verdict_basis: { kind: "execution", outcome: "passed" },
-          label: `action ${index}`, description: describe_browser_intent(intent),
-          source: { file: "spec/action.spec.civet", line: index + 1, text: `action ${index}` },
+          label: bound_browser_text(`action ${index}`), description: bound_browser_text(describe_browser_intent(intent)),
+          source: { file: "spec/action.spec.civet", line: index + 1, text: bound_browser_text(`action ${index}`) },
           intent
         }]
         report.result.attachments = []
@@ -79,7 +79,7 @@ describe "Phase C browser report evidence boundary", ->
       out.intents[8].details.origin should eq "https://example.test"
       out.intents[11].outcome should eq { kind: "fulfill", body: "omitted", headers: "omitted" }
       out.intents[12].opaque should eq true
-      out.intents[12].outputs should eq [{ kind: "resource", resource_kind: "download", label: "receipt" }]
+      out.intents[12].outputs should eq [{ kind: "resource", resource_kind: "download", label: bound_browser_text("receipt") }]
       out.validated.length should eq out.intents.length
 
   context "when evidence is linked across the production writer", ->
@@ -184,7 +184,7 @@ describe "Phase C browser report evidence boundary", ->
       full.samples_truncated should eq true
       full.samples[0] should eq {
         kind: "request"
-        method: "GET"
+        method: bound_browser_text("GET")
         url: "https://example.test/api?token=0#row-0"
       }
       (full.samples[19] as any).url should eq "https://example.test/api?token=19#row-19"
@@ -213,9 +213,9 @@ describe "Phase C browser report evidence boundary", ->
           steps: [{
             id: "expectation-1", kind: "expectation", phase: "settle", status: "failed"
             verdict_basis: { kind: "execution", outcome: "failed" }
-            label: "never request /api?token=abc"
-            description: "positive none request in scenario window"
-            source: { file: "spec/example.spec.civet", line: 1, text: "never request" }
+            label: bound_browser_text("never request /api?token=abc")
+            description: bound_browser_text("positive none request in scenario window")
+            source: { file: "spec/example.spec.civet", line: 1, text: bound_browser_text("never request") }
             intent: {
               kind: "observation", scope: { kind: "scenario-primary" }, window: { kind: "scenario" }
               quantifier: "none"
@@ -270,10 +270,10 @@ describe "Phase C browser report evidence boundary", ->
       never.result.steps[0].status = "failed"
       never.result.steps[0].verdict_basis = { kind: "execution", outcome: "failed" }
       never.result.steps[0].intent.quantifier = "none"
-      never.result.steps[0].description = describe_browser_intent never.result.steps[0].intent
+      never.result.steps[0].description = bound_browser_text describe_browser_intent never.result.steps[0].intent
       never.result.steps[0].observed = sample_browser_event_evidence Array.from(
         { length: 21 }, (_, index) -> ({
-          kind: "request", method: "POST", url: `https://example.test/orders?row=${index}`
+          kind: "request", method: bound_browser_text("POST"), url: `https://example.test/orders?row=${index}`
         }) as any)
       cleanup_only := structuredClone passed
       cleanup_only.result.verdict = "failed"
@@ -281,7 +281,7 @@ describe "Phase C browser report evidence boundary", ->
       artifact_failure := structuredClone primary
       artifact_failure.result.collectors = [{
         collector: "screenshot", collector_id: "screenshot-primary", owner: "page",
-        policy: "on-failure", outcome: "failed", message: "capture failed"
+        policy: "on-failure", outcome: "failed", message: bound_browser_text("capture failed")
       }]
       poisoned := structuredClone cleanup_only
       poisoned.result.lifecycle.poisoned = true

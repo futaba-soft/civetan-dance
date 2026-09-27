@@ -1,7 +1,7 @@
 import { context, describe, subject, should, eq, throw_error } from "#civetan"
 import { readFileSync } from "node:fs"
 import {
-  describe_browser_measurement_v1, finalize_browser_report_v2, validate_browser_report_envelope_v2,
+  bound_browser_text, describe_browser_measurement_v1, finalize_browser_report_v2, validate_browser_report_envelope_v2,
 } from "../dist/browser-report-contract.js"
 import { merge_browser_reports } from "../dist/browser-report-projection.js"
 
@@ -115,11 +115,11 @@ describe "browser report v2 golden contract", ->
       ["group-1", undefined, undefined]
       ["group-2", "group-1", 250]
     ]
-    groups[1].description should eq "within_time 250ms, all of (checkout response)"
+    groups[1].description.text should eq "within_time 250ms, all of (checkout response)"
     groups[1].source should eq {
       file: "spec/checkout.spec.civet"
       line: 43
-      text: "within_time 250, all_of checkout_response"
+      text: bound_browser_text("within_time 250, all_of checkout_response")
     }
     validate_browser_report_envelope_v2 fixture.examples[1].browser
 
@@ -207,7 +207,7 @@ describe "browser report v2 golden contract", ->
         -> validate_browser_report_envelope_v2 changed (copy) ->
           copy.result.steps[0].phase = "settle"
         -> validate_browser_report_envelope_v2 changed (copy) ->
-          copy.result.steps[0].description = "writer supplied prose"
+          copy.result.steps[0].description = bound_browser_text "writer supplied prose"
         ->
           copy := failed()
           copy.result.steps[0].comparison.diff[0].text.text = "501"
@@ -224,7 +224,7 @@ describe "browser report v2 golden contract", ->
           copy := failed()
           duplicate := structuredClone copy.result.steps[0]
           duplicate.id = "step_06"
-          duplicate.group_path[0].description = "same id, different group"
+          duplicate.group_path[0].description = bound_browser_text "same id, different group"
           copy.result.steps.push duplicate
           validate_browser_report_envelope_v2 copy
         -> validate_browser_report_envelope_v2 changed (copy) ->
@@ -378,15 +378,15 @@ describe "schema 2 assertion evidence", ->
     report := structuredClone golden().examples[0].browser
     criterion := { kind: "url", expected: { kind: "exact", value: "https://example.test/page" }, polarity: "complement" }
     intent: any := {
-      kind: "observation", scope: { kind: "resource", resource_kind: "page", label: "page" }, window: { kind: "after-scenario" }
+      kind: "observation", scope: { kind: "resource", resource_kind: "page", label: bound_browser_text("page") }, window: { kind: "after-scenario" }
       quantifier: "current", polarity: "complement", query: { kind: "url" }, criterion
     }
     report.result.verdict = status
     report.result.lifecycle.provisional_verdict = status
     report.result.steps = [{
-      id: "assertion", kind: "expectation", phase: "settle", status, label: "URL check"
-      description: describe_browser_measurement_v1(intent)
-      source: { file: "spec/url.spec.civet", line: 1, text: "URL check" }, intent
+      id: "assertion", kind: "expectation", phase: "settle", status, label: bound_browser_text("URL check")
+      description: bound_browser_text(describe_browser_measurement_v1(intent))
+      source: { file: "spec/url.spec.civet", line: 1, text: bound_browser_text("URL check") }, intent
       ...(evidence?.kind is "unavailable" ? {} : { actual })
       verdict_basis: basis ?? { kind: "canonical", matches: status is "passed" },
       actual_evidence: evidence ?? { kind: "operand" }

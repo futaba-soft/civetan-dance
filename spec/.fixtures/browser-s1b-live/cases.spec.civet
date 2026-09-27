@@ -1,0 +1,13 @@
+import { describe, subject, should } from "#civetan"
+import * as b from "civetan-dance/browser"
+
+for kind of ["long actual URL", "65 masks"]
+  describe kind, ->
+    it := subject -> b.browse().does b.raw_playwright_action "prepare page", async ({ page }) ->
+      await page.setContent '<title>Ready</title><div id="mask">private</div>'
+      await page.evaluate((hash) -> location.hash = hash, "x".repeat(2100)) if kind is "long actual URL"
+    if kind is "long actual URL"
+      # Failure captures the URL already measured by PW as diagnostic evidence.
+      it should b.within_time 100, b.have_url "https://example.test/different"
+    else
+      it should b.match_screenshot "many masks", mask: Array.from({ length: 65 }, -> b.by_css "#mask")

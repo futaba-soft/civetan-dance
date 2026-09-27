@@ -1,0 +1,63 @@
+import { describe, subject, should, eq } from "#civetan"
+import { cli, workspace, once } from "../spec/support.civet"
+import { readdirSync } from "node:fs"
+import { join } from "node:path"
+
+observed := once async ->
+  w := workspace "browser-s1b-live"
+  try
+    out := await cli join(w.dir, "cases.spec.civet"), "-r", "json", "-j", "1", "--setup", join(w.dir, "setup.mjs")
+    images := readdirSync(w.dir, { recursive: true }).filter((path) -> String(path).endsWith ".png")
+    { out, images }
+  finally
+    w.dispose()
+
+describe "S1b real browser report acceptance", ->
+  it := subject -> observed()
+  for kind of ["long actual URL", "65 masks"]
+    it kind, async (pending) ->
+      { out, images } := await pending
+      event := out.lines.find (event: any) -> event.type is "case" and event.path[0] is kind
+      Boolean(event?.browser) should eq true
+      if kind is "long actual URL"
+        throw new Error out.stdout + out.stderr unless event
+        event.status should eq "failed"
+        step := event.browser.result.steps.find (step: any) -> step.kind is "expectation"
+        step.actual.endsWith("x".repeat(2100)) should eq true
+      else
+        event.status should eq "passed"
+        step := event.browser.result.steps.find (step: any) -> step.kind is "expectation"
+        step.intent.masks.length should eq 65
+        images.filter((path) -> String(path).includes "__screenshots__").length should eq 1
+
+diagnostics := async (kind: string) ->
+  w := workspace "browser-s1b-live"
+  try
+    await cli join(w.dir, "diagnostics.spec.civet"), "-r", "json", "-j", "1", "-g", `^${kind} `,
+      "--setup", join(w.dir, "diagnostics-setup.mjs")
+  finally
+    w.dispose()
+
+describe "S1b Playwright diagnostics", ->
+  it := subject -> return
+  for kind of ["assertion", "action"]
+    it `redacts ${kind} errors before every projection`, async ->
+      out := await diagnostics kind
+      event := out.lines.find (event: any) -> event.type is "case" and event.path[0] is kind
+      throw new Error out.stdout + out.stderr unless event
+      event.status should eq "failed"
+      step := event.browser.result.steps.find (step: any) -> step.status is "failed"
+      for message of [step.diagnostic.text, event.failure.message, ...event.failure.extras.map((extra: any) -> extra.message)]
+        message.includes("alice:secret") should eq false
+        message.includes("bob:password") should eq false
+        message.includes("carol:hidden") should eq false
+        message.includes("dave:private") should eq false
+        if kind is "assertion" or message is not event.failure.message
+          message.includes("https://example.test/a") should eq true
+          message.includes("http://example.test/b") should eq true
+          message.includes("https://example.test/c,https://example.test/d") should eq true
+      (event.failure.extras.length > 0) should eq true
+      step.diagnostic.truncated should eq true
+      (Buffer.byteLength(step.diagnostic.text, "utf8") <= 4096) should eq true
+      expected := event.browser.result.steps.find (step: any) -> step.kind is "expectation"
+      expected.intent.criterion.expected should eq "literal https://writer:kept@example.test/"

@@ -52,13 +52,13 @@ export type BrowserScopeV1 =
       readonly resource_kind:
         "visitor" | "browser" | "context" | "page" | "frame" | "download" | "request" |
         "response" | "websocket" | "worker" | "api-response"
-      readonly label: string
+      readonly label: BrowserBoundedTextV1
     }
 
 export type BrowserSubjectV1 = BrowserScopeV1 | {
   readonly kind: "target"
   readonly target_id: string
-  readonly description: string
+  readonly description: BrowserBoundedTextV1
   readonly scope: BrowserScopeV1
 }
 
@@ -201,25 +201,25 @@ export describe_browser_measurement_v1 := (intent: BrowserMeasurementV1): string
     if intent.command is "visit" and intent.url
       written := intent.url.kind is "regex" ? `/${intent.url.source}/${intent.url.flags}` : intent.url.value
       return `visit ${JSON.stringify written}`
-    return `${intent.command}${intent.subject?.kind is "target" ? ` ${intent.subject.description}` : ""}`
+    return `${intent.command}${intent.subject?.kind is "target" ? ` ${intent.subject.description.text}` : ""}`
   if intent.kind is "observation"
     if intent.query.kind is "visible" and intent.scope.kind is "target"
-      return `${intent.polarity is "complement" ? "hide" : "show"} ${intent.scope.description}`
+      return `${intent.polarity is "complement" ? "hide" : "show"} ${intent.scope.description.text}`
     return `${intent.polarity} ${intent.quantifier} ${intent.query.kind} in ${intent.window.kind} window`
   `${intent.polarity} ${intent.expectation} expectation`
 
 export type BrowserEventEvidenceV1 =
-  | { readonly kind: "request", readonly method: string, readonly url: string }
+  | { readonly kind: "request", readonly method: BrowserBoundedTextV1, readonly url: string }
   | {
-      readonly kind: "response", readonly method: string, readonly status: number,
+      readonly kind: "response", readonly method: BrowserBoundedTextV1, readonly status: number,
       readonly url: string
     }
-  | { readonly kind: "console", readonly level: string, readonly message: BrowserBoundedTextV1 }
+  | { readonly kind: "console", readonly level: BrowserBoundedTextV1, readonly message: BrowserBoundedTextV1 }
   | { readonly kind: "page-error", readonly message: BrowserBoundedTextV1 }
   | { readonly kind: "download", readonly filename: BrowserBoundedTextV1 }
   | { readonly kind: "popup" | "websocket" | "worker", readonly url: string }
   | {
-      readonly kind: "dialog", readonly dialog_type: string,
+      readonly kind: "dialog", readonly dialog_type: BrowserBoundedTextV1,
       readonly message: BrowserBoundedTextV1
     }
   | { readonly kind: "websocket-frame", readonly payload: BrowserBoundedTextV1 }
@@ -250,13 +250,13 @@ export interface BrowserComparisonV1
 export interface BrowserExpectationGroupV1
   readonly id: string
   readonly parent?: string
-  readonly description: string
+  readonly description: BrowserBoundedTextV1
   readonly timeout_ms?: number
   readonly source: {
     readonly file: string
     readonly line: number
     readonly column?: number
-    readonly text: string
+    readonly text: BrowserBoundedTextV1
   }
 
 export interface BrowserReportStepV2
@@ -265,13 +265,13 @@ export interface BrowserReportStepV2
   readonly phase: BrowserStepPhaseV1
   readonly status: "passed" | "failed" | "skipped"
   readonly failure_reason?: "mask_owner_mismatch"
-  readonly label: string
-  readonly description: string
+  readonly label: BrowserBoundedTextV1
+  readonly description: BrowserBoundedTextV1
   readonly source: {
     readonly file: string
     readonly line: number
     readonly column?: number
-    readonly text: string
+    readonly text: BrowserBoundedTextV1
   }
   readonly duration_ms?: number
   readonly timeout_ms?: number
@@ -288,7 +288,7 @@ export interface BrowserReportStepV2
 export interface BrowserReportAttachmentV1
   readonly kind: BrowserArtifactKindV1
   readonly role?: "expected" | "actual" | "diff" | "failure"
-  readonly name?: string
+  readonly name?: BrowserBoundedTextV1
   readonly path: string
   readonly mime?: string
 
@@ -298,11 +298,11 @@ export type BrowserCollectorOutcomeV1 = {
   readonly policy: string
 } & (
   | { readonly collector: BrowserArtifactKindV1, readonly outcome: "saved", readonly attachment: number }
-  | { readonly collector: BrowserArtifactKindV1, readonly outcome: "absent", readonly reason: string }
+  | { readonly collector: BrowserArtifactKindV1, readonly outcome: "absent", readonly reason: BrowserBoundedTextV1 }
   | { readonly collector: BrowserArtifactKindV1, readonly outcome: "disabled" }
   | {
       readonly collector: BrowserArtifactKindV1,
-      readonly outcome: "failed" | "timed-out", readonly message: string
+      readonly outcome: "failed" | "timed-out", readonly message: BrowserBoundedTextV1
     })
 
 export interface BrowserCaseResultV2
@@ -372,7 +372,6 @@ array_limit := (label: string): { readonly maximum: number, readonly name: strin
   return { maximum: 64, name: "collectors" } if label is "browser envelope.result.collectors"
   return { maximum: BROWSER_EVENT_SAMPLE_LIMIT, name: "samples" } if label.endsWith ".samples"
   return { maximum: 16, name: "group_path" } if label.endsWith ".group_path"
-  return { maximum: 64, name: "masks" } if label.endsWith ".masks"
   undefined
 
 charge_snapshot := (state: JsonSnapshotState, nodes: number, bytes: number): void =>
@@ -466,24 +465,28 @@ required := (held: Record<string, unknown>, key: string, label: string): unknown
 one_of := (value: unknown, allowed: readonly unknown[], label: string): void =>
   throw new Error `${label} needs one of ${allowed.join ", "}` unless allowed.includes value
 
-bounded_string := (value: unknown, label: string, maximum = 2_048): string =>
-  unless typeof value is "string" and value.length and value.length <= maximum
-    throw new Error `${label} needs 1..${maximum} characters`
+string_value := (value: unknown, label: string): string =>
+  unless typeof value is "string"
+    throw new Error `${label} needs a string`
   value
+
+nonempty_string := (value: unknown, label: string): string =>
+  text := string_value value, label
+  throw new Error `${label} needs a non-empty string` unless text.length
+  text
 
 safe_integer := (value: unknown, label: string, minimum = 0): number =>
   unless typeof value is "number" and Number.isSafeInteger(value) and value >= minimum
     throw new Error `${label} needs a safe integer at least ${minimum}`
   value
 
-# Existing intent time validation is retained here; its acceptance range belongs to S1b.
-finite_integer := (value: unknown, label: string, minimum = 0): number =>
-  unless typeof value is "number" and Number.isInteger(value) and value >= minimum
-    throw new Error `${label} needs an integer at least ${minimum}`
+finite_duration := (value: unknown, label: string, minimum = 0): number =>
+  unless typeof value is "number" and Number.isFinite(value) and value >= minimum
+    throw new Error `${label} needs a finite number at least ${minimum}`
   value
 
 safe_url := (value: unknown, label: string): string =>
-  text := bounded_string value, label
+  text := nonempty_string value, label
   parsed .= undefined as URL | undefined
   try
     parsed = new URL text
@@ -492,6 +495,9 @@ safe_url := (value: unknown, label: string): string =>
   if parsed!.username or parsed.password
     throw new Error `${label} must redact URL userinfo`
   text
+
+same_bounded_text := (a: BrowserBoundedTextV1, b: BrowserBoundedTextV1): boolean =>
+  a.text is b.text and a.truncated is b.truncated and a.original_utf8_bytes is b.original_utf8_bytes
 
 validate_scope := (value: unknown, label: string): void =>
   keys .= ["kind"]
@@ -503,15 +509,15 @@ validate_scope := (value: unknown, label: string): void =>
       ["visitor", "browser", "context", "page", "frame", "download", "request", "response",
         "websocket", "worker", "api-response"],
       `${label}.resource_kind`
-    bounded_string required(held, "label", label), `${label}.label`, 256
+    validate_bounded_text required(held, "label", label), `${label}.label`
 
 validate_subject := (value: unknown, label: string): void =>
   if (value as any)?.kind is not "target"
     validate_scope value, label
     return
   held := record value, label, ["kind", "target_id", "description", "scope"]
-  bounded_string required(held, "target_id", label), `${label}.target_id`, 128
-  bounded_string required(held, "description", label), `${label}.description`
+  nonempty_string required(held, "target_id", label), `${label}.target_id`
+  validate_bounded_text required(held, "description", label), `${label}.description`
   validate_scope required(held, "scope", label), `${label}.scope`
 
 validate_pattern := (value: unknown, label: string): void =>
@@ -519,14 +525,16 @@ validate_pattern := (value: unknown, label: string): void =>
   held := record value, label, kind is "regex" ? ["kind", "source", "flags"] : ["kind", "value"]
   one_of required(held, "kind", label), ["exact", "contains", "glob", "regex"], `${label}.kind`
   if kind is "regex"
-    source := bounded_string required(held, "source", label), `${label}.source`
+    source := string_value required(held, "source", label), `${label}.source`
     flags := required held, "flags", label
-    unless typeof flags is "string" and flags.length <= 16
-      throw new Error `${label}.flags needs at most 16 characters`
+    unless typeof flags is "string"
+      throw new Error `${label}.flags needs a string`
     try new RegExp source, flags
     catch error then throw new Error `${label} needs a valid regular expression: ${(error as Error).message}`
+  else if kind is "glob"
+    nonempty_string required(held, "value", label), `${label}.value`
   else
-    bounded_string required(held, "value", label), `${label}.value`
+    string_value required(held, "value", label), `${label}.value`
 
 validate_query := (value: unknown, label: string): void =>
   kind := (value as any)?.kind
@@ -542,9 +550,9 @@ validate_query := (value: unknown, label: string): void =>
       "aria-snapshot", "request", "response", "console", "download", "popup", "websocket",
       "page-error", "dialog", "worker", "websocket-frame"],
     `${label}.kind`
-  bounded_string held.method, `${label}.method`, 32 if held.method is not undefined
+  string_value held.method, `${label}.method` if held.method is not undefined
   safe_integer held.status, `${label}.status`, 100 if held.status is not undefined
-  bounded_string held.level, `${label}.level`, 32 if held.level is not undefined
+  string_value held.level, `${label}.level` if held.level is not undefined
   validate_pattern held.url, `${label}.url` if held.url is not undefined
   validate_pattern held.message, `${label}.message` if held.message is not undefined
   validate_pattern held.filename, `${label}.filename` if held.filename is not undefined
@@ -564,22 +572,22 @@ validate_criterion := (value: unknown, label: string): void =>
     if typeof held.expected is "object"
       validate_pattern held.expected, `${label}.expected`
     else
-      bounded_string required(held, "expected", label), `${label}.expected`
+      string_value required(held, "expected", label), `${label}.expected`
   else if kind is "count"
     safe_integer required(held, "expected", label), `${label}.expected`
   else if kind is "checked" or kind is "enabled"
     unless typeof held.expected is "boolean"
       throw new Error `${label}.expected needs a boolean`
   else if kind is "aria-snapshot"
-    bounded_string required(held, "expected", label), `${label}.expected`
+    string_value required(held, "expected", label), `${label}.expected`
 
-validate_string_array := (value: unknown, label: string): void =>
+validate_string_array := (value: unknown, label: string, item_string = string_value): void =>
   throw new Error `${label} needs an array` unless Array.isArray value
-  bounded_string item, `${label}[${index}]` for [index, item] of value.entries()
+  item_string item, `${label}[${index}]` for [index, item] of value.entries()
 
 validate_action_summary := (value: unknown, label: string): void =>
   held := record value, label, ["command", "subject", "details"]
-  bounded_string required(held, "command", label), `${label}.command`, 128
+  nonempty_string required(held, "command", label), `${label}.command`
   validate_subject held.subject, `${label}.subject` if held.subject is not undefined
   validate_action_details held.details, `${label}.details` if held.details is not undefined
 
@@ -609,13 +617,13 @@ validate_action_details := (value: unknown, label: string): void =>
   else if kind is "select"
     validate_string_array required(held, "values", label), `${label}.values`
   else if kind is "press"
-    bounded_string required(held, "key", label), `${label}.key`, 128
+    string_value required(held, "key", label), `${label}.key`
   else if kind is "upload"
     validate_string_array required(held, "files", label), `${label}.files`
   else if kind is "drag"
     validate_subject required(held, "destination", label), `${label}.destination`
   else if kind is "wait"
-    finite_integer required(held, "duration_ms", label), `${label}.duration_ms`
+    finite_duration required(held, "duration_ms", label), `${label}.duration_ms`
   else if kind is "dialog"
     response := required held, "response", label
     one_of response, ["accept", "dismiss", "answer"], `${label}.response`
@@ -625,7 +633,7 @@ validate_action_details := (value: unknown, label: string): void =>
     else if held.answer is not undefined
       throw new Error `${label}.answer belongs only to an answer response`
   else if kind is "permissions"
-    validate_string_array required(held, "permissions", label), `${label}.permissions`
+    validate_string_array required(held, "permissions", label), `${label}.permissions`, nonempty_string
     safe_url held.origin, `${label}.origin` if held.origin is not undefined
   else if kind is "connectivity"
     unless typeof held.offline is "boolean" then throw new Error `${label}.offline needs a boolean`
@@ -633,9 +641,9 @@ validate_action_details := (value: unknown, label: string): void =>
     operation := required held, "operation", label
     one_of operation, ["freeze", "advance", "resume"], `${label}.operation`
     if operation is "freeze"
-      bounded_string required(held, "time", label), `${label}.time`
+      nonempty_string required(held, "time", label), `${label}.time`
     else if operation is "advance"
-      finite_integer required(held, "milliseconds", label), `${label}.milliseconds`
+      finite_duration required(held, "milliseconds", label), `${label}.milliseconds`
 
 validate_measurement := (value: unknown, label: string): void =>
   kind := (value as any)?.kind
@@ -681,7 +689,7 @@ validate_measurement := (value: unknown, label: string): void =>
   one_of required(held, "kind", label), ["action"], `${label}.kind`
   one_of required(held, "action", label), ["command", "capture", "route"], `${label}.action`
   if held.action is "command"
-    bounded_string required(held, "command", label), `${label}.command`, 128
+    nonempty_string required(held, "command", label), `${label}.command`
     validate_scope required(held, "owner", label), `${label}.owner`
     validate_subject held.subject, `${label}.subject` if held.subject is not undefined
     validate_pattern held.url, `${label}.url` if held.url is not undefined
@@ -710,10 +718,19 @@ validate_measurement := (value: unknown, label: string): void =>
     one_of required(outcome, "kind", `${label}.outcome`), ["abort", "fulfill", "continue"],
       `${label}.outcome.kind`
     safe_integer outcome.status, `${label}.outcome.status`, 100 if outcome.status is not undefined
-    bounded_string outcome.content_type, `${label}.outcome.content_type`, 128 if
+    string_value outcome.content_type, `${label}.outcome.content_type` if
       outcome.content_type is not undefined
-    safe_url outcome.url, `${label}.outcome.url` if outcome.url is not undefined
-    bounded_string outcome.method, `${label}.outcome.method`, 32 if outcome.method is not undefined
+    if outcome.url is not undefined
+      text := string_value outcome.url, `${label}.outcome.url`
+      # Match the public origin-relative contract, including WHATWG backslash handling.
+      if text.startsWith "/"
+        origin := "https://civetan.invalid"
+        parsed := new URL text, origin
+        unless parsed.origin is origin and not parsed.username and not parsed.password
+          throw new Error `${label}.outcome.url needs an origin-relative URL`
+      else
+        safe_url text, `${label}.outcome.url`
+    string_value outcome.method, `${label}.outcome.method` if outcome.method is not undefined
     one_of outcome.body, ["omitted"], `${label}.outcome.body` if outcome.body is not undefined
     one_of outcome.headers, ["omitted"], `${label}.outcome.headers` if outcome.headers is not undefined
     one_of outcome.post_data, ["omitted"], `${label}.outcome.post_data` if
@@ -734,9 +751,9 @@ validate_window := (value: unknown, label: string): void =>
     one_of required(closes, "kind", `${label}.closes`),
       ["first-match-or-deadline", "scenario-complete", "duration"], `${label}.closes.kind`
     if close_kind is "duration"
-      finite_integer required(closes, "for_ms", `${label}.closes`), `${label}.closes.for_ms`
+      finite_duration required(closes, "for_ms", `${label}.closes`), `${label}.closes.for_ms`
   else if kind is "continuous"
-    finite_integer required(held, "for_ms", label), `${label}.for_ms`
+    finite_duration required(held, "for_ms", label), `${label}.for_ms`
 
 validate_evidence := (value: unknown, label: string): void =>
   kind := (value as any)?.kind
@@ -753,14 +770,14 @@ validate_evidence := (value: unknown, label: string): void =>
     ["request", "response", "console", "page-error", "download", "popup", "websocket",
       "worker", "dialog", "websocket-frame"],
     `${label}.kind`
-  bounded_string required(held, "method", label), `${label}.method`, 32 if
+  validate_bounded_text required(held, "method", label), `${label}.method` if
     kind is "request" or kind is "response"
   safe_integer required(held, "status", label), `${label}.status`, 100 if kind is "response"
   safe_url required(held, "url", label), `${label}.url` if
     kind is "request" or kind is "response" or kind is "popup" or kind is "websocket" or
       kind is "worker"
-  bounded_string required(held, "level", label), `${label}.level`, 32 if kind is "console"
-  bounded_string required(held, "dialog_type", label), `${label}.dialog_type`, 32 if kind is "dialog"
+  validate_bounded_text required(held, "level", label), `${label}.level` if kind is "console"
+  validate_bounded_text required(held, "dialog_type", label), `${label}.dialog_type` if kind is "dialog"
   validate_bounded_text required(held, "message", label), `${label}.message` if
     kind is "console" or kind is "page-error" or kind is "dialog"
   validate_bounded_text required(held, "filename", label), `${label}.filename` if kind is "download"
@@ -825,26 +842,26 @@ validate_group_path := (value: unknown, label: string): void =>
   for [index, entry] of value.entries()
     group_label := `${label}[${index}]`
     group := record entry, group_label, ["id", "parent", "description", "timeout_ms", "source"]
-    id := bounded_string required(group, "id", group_label), `${group_label}.id`, 128
+    id := nonempty_string required(group, "id", group_label), `${group_label}.id`
     throw new Error `${group_label}.id is repeated in its group path` if seen.has id
     seen.add id
     if index is 0
       throw new Error `${group_label}.parent must be omitted for the root group` if
         group.parent is not undefined
     else
-      parent := bounded_string required(group, "parent", group_label), `${group_label}.parent`, 128
+      parent := nonempty_string required(group, "parent", group_label), `${group_label}.parent`
       unless parent is previous
         throw new Error `${group_label}.parent does not match the preceding group`
-    bounded_string required(group, "description", group_label), `${group_label}.description`
+    validate_bounded_text required(group, "description", group_label), `${group_label}.description`
     if group.timeout_ms is not undefined
       unless typeof group.timeout_ms is "number" and Number.isFinite(group.timeout_ms) and group.timeout_ms > 0
         throw new Error `${group_label}.timeout_ms needs a positive finite number`
     source := record required(group, "source", group_label), `${group_label}.source`,
       ["file", "line", "column", "text"]
-    bounded_string required(source, "file", `${group_label}.source`), `${group_label}.source.file`
+    nonempty_string required(source, "file", `${group_label}.source`), `${group_label}.source.file`
     safe_integer required(source, "line", `${group_label}.source`), `${group_label}.source.line`, 1
     safe_integer source.column, `${group_label}.source.column` if source.column is not undefined
-    bounded_string required(source, "text", `${group_label}.source`), `${group_label}.source.text`
+    validate_bounded_text required(source, "text", `${group_label}.source`), `${group_label}.source.text`
     previous = id
   return
 
@@ -853,7 +870,7 @@ validate_step := (value: unknown, label: string, attachments: readonly unknown[]
     ["id", "kind", "phase", "status", "failure_reason", "label", "description", "source",
       "duration_ms", "timeout_ms", "intent", "observed", "comparison", "actual", "actual_evidence", "diagnostic",
       "attachments", "group_path", "verdict_basis"]
-  bounded_string required(held, "id", label), `${label}.id`, 128
+  nonempty_string required(held, "id", label), `${label}.id`
   one_of required(held, "kind", label), ["action", "observation", "expectation"], `${label}.kind`
   one_of required(held, "phase", label), ["prepare", "run", "settle"], `${label}.phase`
   status := required held, "status", label
@@ -862,15 +879,14 @@ validate_step := (value: unknown, label: string, attachments: readonly unknown[]
   if held.failure_reason is not undefined
     throw new Error `${label}.failure_reason belongs only to failed steps` unless held.status is "failed"
     one_of held.failure_reason, ["mask_owner_mismatch"], `${label}.failure_reason`
-  bounded_string required(held, "label", label), `${label}.label`
-  bounded_string required(held, "description", label), `${label}.description`
+  validate_bounded_text required(held, "label", label), `${label}.label`
+  validate_bounded_text required(held, "description", label), `${label}.description`
   source := record required(held, "source", label), `${label}.source`,
     ["file", "line", "column", "text"]
-  bounded_string required(source, "file", `${label}.source`), `${label}.source.file`
+  nonempty_string required(source, "file", `${label}.source`), `${label}.source.file`
   safe_integer required(source, "line", `${label}.source`), `${label}.source.line`, 1
   safe_integer source.column, `${label}.source.column` if source.column is not undefined
-  unless typeof source.text is "string"
-    throw new Error `${label}.source.text needs a string`
+  validate_bounded_text required(source, "text", `${label}.source`), `${label}.source.text`
   if held.duration_ms is not undefined
     unless held.kind is "action" and typeof held.duration_ms is "number" and
         Number.isFinite(held.duration_ms) and held.duration_ms >= 0
@@ -889,7 +905,8 @@ validate_step := (value: unknown, label: string, attachments: readonly unknown[]
   canonical_phase := held.kind is "action" ? "run" : held.kind is "observation" ? "prepare" : "settle"
   unless held.phase is canonical_phase
     throw new Error `${label}.phase does not match kind`
-  unless held.description is describe_browser_measurement_v1(intent as BrowserMeasurementV1)
+  canonical_description := bound_browser_text describe_browser_measurement_v1(intent as BrowserMeasurementV1)
+  unless same_bounded_text held.description as BrowserBoundedTextV1, canonical_description
     throw new Error `${label}.description does not match canonical intent prose`
   if held.group_path is not undefined
     throw new Error `${label}.group_path belongs only to expectation or observation steps` if
@@ -984,9 +1001,9 @@ validate_attachment := (value: unknown, label: string): void =>
   one_of required(held, "kind", label),
     ["screenshot", "trace", "video", "download", "log", "aria-snapshot"], `${label}.kind`
   one_of held.role, ["expected", "actual", "diff", "failure"], `${label}.role` if held.role is not undefined
-  bounded_string held.name, `${label}.name`, 256 if held.name is not undefined
-  bounded_string required(held, "path", label), `${label}.path`
-  bounded_string held.mime, `${label}.mime`, 128 if held.mime is not undefined
+  validate_bounded_text held.name, `${label}.name` if held.name is not undefined
+  nonempty_string required(held, "path", label), `${label}.path`
+  string_value held.mime, `${label}.mime` if held.mime is not undefined
 
 validate_collector := (value: unknown, label: string, attachments: readonly unknown[]): void =>
   outcome := (value as any)?.outcome
@@ -1000,18 +1017,18 @@ validate_collector := (value: unknown, label: string, attachments: readonly unkn
     ["screenshot", "trace", "video", "download", "log", "aria-snapshot"], `${label}.collector`
   one_of required(held, "outcome", label),
     ["saved", "absent", "disabled", "failed", "timed-out"], `${label}.outcome`
-  bounded_string required(held, "collector_id", label), `${label}.collector_id`, 512
-  bounded_string required(held, "owner", label), `${label}.owner`, 512
-  bounded_string required(held, "policy", label), `${label}.policy`, 128
+  nonempty_string required(held, "collector_id", label), `${label}.collector_id`
+  nonempty_string required(held, "owner", label), `${label}.owner`
+  nonempty_string required(held, "policy", label), `${label}.policy`
   if outcome is "saved"
     attachment := safe_integer required(held, "attachment", label), `${label}.attachment`
     throw new Error `${label}.attachment is outside attachments` if attachment >= attachments.length
     unless held.collector is (attachments[attachment] as any).kind
       throw new Error `${label}.collector does not match attachment kind`
   else if outcome is "absent"
-    bounded_string required(held, "reason", label), `${label}.reason`
+    validate_bounded_text required(held, "reason", label), `${label}.reason`
   else if outcome is "failed" or outcome is "timed-out"
-    bounded_string required(held, "message", label), `${label}.message`
+    validate_bounded_text required(held, "message", label), `${label}.message`
 
 export validate_browser_report_envelope_v2 := (
   value: unknown
@@ -1047,7 +1064,7 @@ export validate_browser_report_envelope_v2 := (
     cleanup_label := `browser result.lifecycle.cleanup[${index}]`
     cleanup := record item, cleanup_label,
       ["cleanup_id", "completion", "owns_live_resource", "stop"]
-    bounded_string required(cleanup, "cleanup_id", cleanup_label), `${cleanup_label}.cleanup_id`, 128
+    nonempty_string required(cleanup, "cleanup_id", cleanup_label), `${cleanup_label}.cleanup_id`
     one_of required(cleanup, "completion", cleanup_label), ["completed", "failed"],
       `${cleanup_label}.completion`
     unless typeof cleanup.owns_live_resource is "boolean"
@@ -1076,8 +1093,8 @@ export validate_browser_report_envelope_v2 := (
       "browser result.attempt_failure.message"
   driver := record required(result, "driver", "browser result"), "browser result.driver",
     ["name", "browser"]
-  name := bounded_string required(driver, "name", "browser result.driver"),
-    "browser result.driver.name", 128
+  name := nonempty_string required(driver, "name", "browser result.driver"),
+    "browser result.driver.name"
   if name is "playwright"
     one_of required(driver, "browser", "browser result.driver"),
       ["chromium", "firefox", "webkit"], "browser result.driver.browser"
@@ -1085,11 +1102,11 @@ export validate_browser_report_envelope_v2 := (
     one_of driver.browser, ["chromium", "firefox", "webkit"], "browser result.driver.browser"
   configuration := record required(result, "configuration", "browser result"),
     "browser result.configuration", ["identity", "effective"]
-  bounded_string required(configuration, "identity", "browser result.configuration"),
-    "browser result.configuration.identity", 256
+  nonempty_string required(configuration, "identity", "browser result.configuration"),
+    "browser result.configuration.identity"
   effective := record required(configuration, "effective", "browser result.configuration"),
     "browser result.configuration.effective", ["project", "browser", "headless", "base_url"]
-  bounded_string effective.project as string, "browser result.configuration.effective.project", 256 if
+  nonempty_string effective.project as string, "browser result.configuration.effective.project" if
     effective.project is not undefined
   if effective.browser is not undefined
     one_of effective.browser, ["chromium", "firefox", "webkit"],

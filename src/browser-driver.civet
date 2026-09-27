@@ -170,19 +170,19 @@ export project_browser_event_evidence := (
 ): BrowserEventEvidenceV1 =>
   if query.kind is "request"
     return Object.freeze {
-      kind: "request", method: String(driver_member(value, "method")),
+      kind: "request", method: bound_browser_text(String(driver_member(value, "method"))),
       url: url_for_description String(driver_member(value, "url"))
     }
   if query.kind is "response"
     request := driver_member value, "request"
     return Object.freeze {
-      kind: "response", method: String(driver_member(request, "method")),
+      kind: "response", method: bound_browser_text(String(driver_member(request, "method"))),
       status: Number(driver_member(value, "status")),
       url: url_for_description String(driver_member(value, "url"))
     }
   if query.kind is "console"
     return Object.freeze {
-      kind: "console", level: String(driver_member(value, "type")),
+      kind: "console", level: bound_browser_text(String(driver_member(value, "type"))),
       message: bound_browser_text String(driver_member(value, "text"))
     }
   if query.kind is "page-error"
@@ -199,7 +199,7 @@ export project_browser_event_evidence := (
     } as BrowserEventEvidenceV1
   if query.kind is "dialog"
     return Object.freeze {
-      kind: "dialog", dialog_type: String(driver_member(value, "type")),
+      kind: "dialog", dialog_type: bound_browser_text(String(driver_member(value, "type"))),
       message: bound_browser_text String(driver_member(value, "message"))
     }
   if query.kind is "websocket-frame"

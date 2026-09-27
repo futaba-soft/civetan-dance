@@ -400,10 +400,18 @@ export documentation := (out: Out, style: Style): Reporter =>
           step.status is "passed" ? "✓" : step.status is "failed" ? "✗" :
           "-"
       # A step names one thing the reader wrote. A URL or a selector long enough to wrap
-      # stops being that, so the line is cut here and the whole of it stays in the record.
+      # stops being that, so the terminal line has a smaller byte budget than the report preview.
       STEP_ROOM := 120
       cut := (text: string, room: number): string =>
-        text.length <= room ? text : `${text.slice 0, room - 1}…`
+        if Buffer.byteLength(text, "utf8") <= room then return text
+        used .= 0
+        kept .= ""
+        for scalar of text
+          bytes := Buffer.byteLength scalar, "utf8"
+          break if used + bytes > room - 3
+          kept += scalar
+          used += bytes
+        `${kept}…`
       render_browser_steps := (heading: string, steps: BrowserReportStepV2[]): boolean =>
         return false unless steps.length
         out.line `${p}  ${heading}`
@@ -411,9 +419,9 @@ export documentation := (out: Out, style: Style): Reporter =>
           # Named rather than counted: several skipped expectations printed the same
           # sentence several times, and which ones went unjudged was the part that mattered.
           text := if step.kind is not "action" and step.status is "skipped"
-            `${step.label}  (not judged)`
+            `${step.label.text}  (not judged)`
           else
-            step.label
+            step.label.text
           out.line `${p}    ${symbol step} ${cut text, STEP_ROOM}`
           if step.status is "failed" and step.diagnostic
             said := step.diagnostic.text.split("\n").map((line) => line.trim()).filter (line) => !!line
@@ -430,7 +438,7 @@ export documentation := (out: Out, style: Style): Reporter =>
         for attachment of browser.attachments
           if attachment.role or attachment.name
             meaning := `${attachment.role ? `${attachment.role} ` : ""}${attachment.kind}` +
-              (attachment.name ? ` ${JSON.stringify attachment.name}` : "")
+              (attachment.name ? ` ${JSON.stringify attachment.name.text}` : "")
             out.line `${p}    ${meaning}  ${attachment.path}`
           else
             # Wide enough for the longest kind, so legacy role-less paths line up.

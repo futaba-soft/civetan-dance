@@ -2,7 +2,7 @@ import { describe, subject, should, eq, throw_error } from "#civetan"
 import { merge_browser_reports } from "../dist/browser-report-projection.js"
 import { readFileSync } from "node:fs"
 import {
-  describe_browser_measurement_v1, validate_browser_report_envelope_v2,
+  bound_browser_text, describe_browser_measurement_v1, validate_browser_report_envelope_v2,
 } from "../dist/browser-report-contract.js"
 
 fixture := -> JSON.parse(readFileSync(new URL(
@@ -15,16 +15,16 @@ envelope := (basis: any, evidence: string, actual?: any): any ->
   report := fixture()
   status := basis.kind is "execution" ? basis.outcome : basis.matches ? "passed" : "failed"
   intent := {
-    kind: "observation", scope: { kind: "resource", resource_kind: "page", label: "page" },
+    kind: "observation", scope: { kind: "resource", resource_kind: "page", label: bound_browser_text("page") },
     window: { kind: "after-scenario" }, quantifier: "current", polarity: "positive",
     query: { kind: "text" }, criterion: { kind: "text", expected: { kind: "exact", value: "Ready" }, polarity: "positive" }
   }
   report.result.verdict = status
   report.result.lifecycle.provisional_verdict = status
   report.result.steps = [{
-    id: "assertion", kind: "expectation", phase: "settle", status, label: "text check",
-    description: describe_browser_measurement_v1(intent as any), intent,
-    source: { file: "spec/text.spec.civet", line: 1, text: "text check" },
+    id: "assertion", kind: "expectation", phase: "settle", status, label: bound_browser_text("text check"),
+    description: bound_browser_text(describe_browser_measurement_v1(intent as any)), intent,
+    source: { file: "spec/text.spec.civet", line: 1, text: bound_browser_text("text check") },
     verdict_basis: basis, actual_evidence: { kind: evidence },
     ...(actual is undefined ? {} : { actual })
   }]
@@ -54,19 +54,19 @@ describe "S1a verdict authority", ->
   it "rejects a backend assertion attached to a different query", ->
     report := envelope backend(), "unavailable"
     report.result.steps[0].intent.query = { kind: "title" }
-    report.result.steps[0].description = describe_browser_measurement_v1 report.result.steps[0].intent
+    report.result.steps[0].description = bound_browser_text describe_browser_measurement_v1 report.result.steps[0].intent
     (-> validate_browser_report_envelope_v2 report) should throw_error Error, /query.*criterion/
 
   it "rejects a canonical comparison attached to a different query", ->
     report := envelope { kind: "canonical", matches: true }, "operand", "Ready"
     report.result.steps[0].intent.query = { kind: "title" }
-    report.result.steps[0].description = describe_browser_measurement_v1 report.result.steps[0].intent
+    report.result.steps[0].description = bound_browser_text describe_browser_measurement_v1 report.result.steps[0].intent
     (-> validate_browser_report_envelope_v2 report) should throw_error Error, /query.*criterion/
 
   it "rejects a backend assertion used as a none observation", ->
     report := envelope backend(), "unavailable"
     report.result.steps[0].intent.quantifier = "none"
-    report.result.steps[0].description = describe_browser_measurement_v1 report.result.steps[0].intent
+    report.result.steps[0].description = bound_browser_text describe_browser_measurement_v1 report.result.steps[0].intent
     (-> validate_browser_report_envelope_v2 report) should throw_error Error, /delegated state observation/
 
   for canonical of [false, true]
@@ -76,7 +76,7 @@ describe "S1a verdict authority", ->
       step := report.result.steps[0]
       step.intent.criterion = { kind: "hidden", polarity: "positive" }
       step.intent.query = { kind: "visible" }
-      step.description = describe_browser_measurement_v1 step.intent
+      step.description = bound_browser_text describe_browser_measurement_v1 step.intent
       validate_browser_report_envelope_v2(report).result.verdict should eq "failed"
 
   for [name, change] of [
@@ -113,7 +113,7 @@ describe "S1a verdict authority", ->
       step.intent.criterion = { kind, expected, polarity: "positive" }
       step.intent.query = { kind }
       step.verdict_basis.assertion = kind
-      step.description = describe_browser_measurement_v1 step.intent
+      step.description = bound_browser_text describe_browser_measurement_v1 step.intent
       (-> validate_browser_report_envelope_v2 report) should throw_error Error, /operand type/
 
   it "retains fractional measured duration and timeout values", ->
