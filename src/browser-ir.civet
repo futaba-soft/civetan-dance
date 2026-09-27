@@ -195,23 +195,30 @@ ABSOLUTE_URL := /^[A-Za-z][A-Za-z0-9+.-]*:/
 URL_ORIGIN_SENTINEL := "https://civetan.invalid/"
 URL_ORIGIN_SENTINEL_ORIGIN := new URL(URL_ORIGIN_SENTINEL).origin
 
+/** Remove only written authority credentials, including in route globs and backend prose. */
+export redact_url_authority := (value: string): string =>
+  # Special schemes skip leading slashes/backslashes, then end the authority at either.
+  # Keep path @ signs and the original spelling; non-special authorities allow backslashes.
+  if /^(?:https?|wss?|ftp|file):/i.test value
+    return value.replace(/^([^:/?#]+:\/\/[/\\]*)[^/\\?#]*@/, "$1")
+  value.replace(/^([^:/?#]+:\/\/)[^/?#]*@/, "$1")
+
 /** Keep the user's spelling in prose, but never repeat URL userinfo in generated text. */
 export url_for_description := (value: string): string =>
   # Work on the ordinary written authority first so the rest remains byte-for-byte recognizable.
   # The fallback covers route globs and special-scheme spellings that WHATWG accepts even without
   # `//` (or with backslashes): secrecy wins over preserving those unusual spellings.
-  redact_authority := (): string => value.replace(/^([^:/?#]+:\/\/)[^/?#]*@/, "$1")
-  return redact_authority() unless ABSOLUTE_URL.test value
+  return redact_url_authority(value) unless ABSOLUTE_URL.test value
   try
     parsed := new URL value
     return value unless parsed.username or parsed.password
-    ordinary := redact_authority()
+    ordinary := redact_url_authority value
     return ordinary unless ordinary is value
     parsed.username = ""
     parsed.password = ""
     parsed.href
   catch
-    redact_authority()
+    redact_url_authority value
 
 export url_pattern := (value: string | RegExp, label = "URL"): BrowserURLPattern =>
   if value instanceof RegExp

@@ -1,6 +1,10 @@
 import { describe, subject, should } from "#civetan"
 import * as b from "civetan-dance/browser"
 
+describe "apostrophe userinfo", ->
+  it := subject -> b.browse().does b.visit "http://u:pa'ss@127.0.0.1:1/"
+  it should b.have_title "Ready"
+
 for kind of ["long actual URL", "65 masks"]
   describe kind, ->
     it := subject -> b.browse().does b.raw_playwright_action "prepare page", async ({ page }) ->

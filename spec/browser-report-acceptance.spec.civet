@@ -93,6 +93,23 @@ vectors := [
 
 describe "S1b public report acceptance", ->
   it := subject -> return
+  for scheme of ["http", "https", "ws", "wss", "ftp", "HTTPS"]
+    it `preserves the host and backslash path of a ${scheme} route override`, async ->
+      url := `${scheme}://u:p@example.test\\folder@/`
+      report := await run_public b.have_title("Ready"), [b.route matching: "**/*", continue: { url }]
+      report.result.verdict should eq "passed"
+      (report.result.steps[0].intent as any).outcome.url should eq `${scheme}://example.test\\folder@/`
+
+  it "preserves a special route URL with an extra leading backslash", async ->
+    url := String.raw`https://\u:p@example.test\folder@token/a`
+    report := await run_public b.have_title("Ready"), [b.route matching: "**/*", continue: { url }]
+    (report.result.steps[0].intent as any).outcome.url should eq String.raw`https://\example.test\folder@token/a`
+
+  it "keeps backslashes in non-special authorities eligible for redaction", async ->
+    url := String.raw`custom://u:p@example.test\folder@token/a`
+    report := await run_public b.have_title("Ready"), [b.route matching: "**/*", continue: { url }]
+    (report.result.steps[0].intent as any).outcome.url should eq "custom://token/a"
+
   for vector of vectors
     it vector.name, async ->
       report := await run_public (vector.expected?() ?? b.have_title("Ready")),

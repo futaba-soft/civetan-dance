@@ -112,9 +112,10 @@ URLs remain absolute. The envelope normalization budgets, sample limit, and grou
 still apply. Oversized envelopes do not yet have a reduced representation.
 
 Playwright error messages are sanitized where native calls and assertions enter the adapter:
-userinfo is removed from ordinary embedded URLs delimited by whitespace or quotation marks
-before display bounding; URLs containing whitespace or quotation marks within userinfo are
-outside this scope. Step diagnostics, case failure messages that include the backend diagnostic,
+userinfo is removed from ordinary embedded URLs delimited by whitespace, double quotes,
+angle brackets (`<`, `>`), or backticks before display bounding. Apostrophes within userinfo
+are included in the redaction; userinfo containing any of those delimiters is outside this scope.
+Step diagnostics, case failure messages that include the backend diagnostic,
 and cleanup extras receive that same safe prose. This is not a blanket replacement in user text
 or text expectations.
 

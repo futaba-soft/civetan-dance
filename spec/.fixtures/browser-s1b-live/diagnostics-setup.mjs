@@ -2,8 +2,12 @@ import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { create_playwright_run_driver } from "../../dist/browser-playwright.js";
 import { register_browser_driver } from "../../dist/browser-registry.js";
-const paths = ['http', 'https', 'ws', 'wss', 'ftp', 'file', 'HTTPS'].map(scheme => `${scheme}://example.test\\folder@token/a`).join(' ');
-const message = 'first https://alice:secret@example.test/a second http://bob:password@example.test/b adjacent https://carol:hidden@example.test/c,https://dave:private@example.test/d ' + paths + ' ' + 'あ😀'.repeat(1100);
+const paths = ['http', 'https', 'ws', 'wss', 'ftp', 'file', 'HTTPS'].flatMap(scheme => [
+  `${scheme}://example.test\\folder@token/a`,
+  `${scheme}://path:secret@example.test\\folder@token/a`,
+  `${scheme}://\\leading:secret@example.test\\folder@token/a`,
+]).join(' ');
+const message = 'first https://alice:secret@example.test/a second http://bob:password@example.test/b adjacent https://carol:hidden@example.test/c,https://dave:private@example.test/d ' + `"http://u:pa'ss@example.test/apostrophe" "https:v:se'cret@example.test/fallback" ` + paths + ' ' + 'あ😀'.repeat(1100);
 const browser = await chromium.launch({ headless: true });
 const context = browser.newContext.bind(browser);
 browser.newContext = async (...args) => {

@@ -14,6 +14,17 @@ observed := once async ->
 
 describe "S1b real browser report acceptance", ->
   it := subject -> observed()
+  it "redacts apostrophe userinfo from a native navigation failure", async (pending) ->
+    { out } := await pending
+    out.code should eq 1
+    event := out.lines.find (event: any) -> event.type is "case" and event.path[0] is "apostrophe userinfo"
+    throw new Error out.stdout + out.stderr unless event
+    event.status should eq "failed"
+    step := event.browser.result.steps.find (step: any) -> step.status is "failed"
+    for message of [step.diagnostic.text, event.failure.message, ...event.failure.extras.map((extra: any) -> extra.message)]
+      message.includes("u:pa'ss") should eq false
+    step.diagnostic.text.includes("http://127.0.0.1:1/") should eq true
+
   for kind of ["long actual URL", "65 masks"]
     it kind, async (pending) ->
       { out, images } := await pending
@@ -52,12 +63,20 @@ describe "S1b Playwright diagnostics", ->
         message.includes("bob:password") should eq false
         message.includes("carol:hidden") should eq false
         message.includes("dave:private") should eq false
+        message.includes("u:pa'ss") should eq false
+        message.includes("v:se'cret") should eq false
+        message.includes("path:secret") should eq false
+        message.includes("leading:secret") should eq false
         if kind is "assertion" or message is not event.failure.message
           message.includes("https://example.test/a") should eq true
           message.includes("http://example.test/b") should eq true
           message.includes("https://example.test/c,https://example.test/d") should eq true
+          message.includes('"http://example.test/apostrophe"') should eq true
+          message.includes('"https://example.test/fallback"') should eq true
           for scheme of ["http", "https", "ws", "wss", "ftp", "file", "HTTPS"]
             message.includes(`${scheme}://example.test\\folder@token/a`) should eq true
+            message.split(`${scheme}://example.test\\folder@token/a`).length should eq 3
+            message.includes(`${scheme}://\\example.test\\folder@token/a`) should eq true
       (event.failure.extras.length > 0) should eq true
       step.diagnostic.truncated should eq true
       (Buffer.byteLength(step.diagnostic.text, "utf8") <= 4096) should eq true
