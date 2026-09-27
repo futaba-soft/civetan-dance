@@ -11,6 +11,14 @@ The rules for what counts as a break are in
 - Fix `--init --globals` disabling automatic `@types` loading when `types` was unspecified.
   Initialization now loads globals through a declaration file in that case, preserving
   existing compilation inputs; explicit and inherited `types` lists are still extended.
+  Configuration and references are interpreted by the project's TypeScript, including
+  package `tsconfig` fields and `${configDir}`. Invalid settings, unsupported `noResolve`
+  with automatic types, and new declarations that would shadow `.js`/`.jsx` are rejected
+  before writing. Without TypeScript, runtime globals are configured successfully and
+  type files are untouched; install TypeScript and rerun `--init --globals` to configure
+  types. A resolved TypeScript installation that fails to load remains an error.
+  The `types: ["civetan-dance/globals"]` written by 0.1.0 is still an explicit list:
+  delete the `types` key and rerun to restore automatic loading (`[]` does not restore it).
 
 ## 0.1.0 — 2026-09-03
 

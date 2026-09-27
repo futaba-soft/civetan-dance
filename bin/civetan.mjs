@@ -7,7 +7,7 @@ import { watch, openSync, writeSync, closeSync, statSync, readlinkSync, realpath
 import { availableParallelism } from "node:os"
 import { pathToFileURL, fileURLToPath } from "node:url"
 import { spawn, fork } from "node:child_process"
-import { resolve as resolvePath, join, relative, dirname, basename, isAbsolute } from "node:path"
+import { resolve as resolvePath, join, relative, dirname, basename } from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import { applyEdits, modify, parse } from "jsonc-parser"
 import { browser_global_values } from "./browser-global-surface.mjs"
@@ -793,117 +793,94 @@ const nearest = async (name) => {
   }
 }
 
-const resolve_extends = async (specifier, from) => {
-  const relative_name = specifier.startsWith(".") || isAbsolute(specifier)
-  if (relative_name) {
-    const at = isAbsolute(specifier) ? specifier : resolvePath(dirname(from), specifier)
-    const candidates = at.endsWith(".json") ? [at] : [at, `${at}.json`, join(at, "tsconfig.json")]
-    for (const candidate of candidates) {
-      try { if ((await stat(candidate)).isFile()) return candidate } catch (e) {
-        if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") {
-          bad(`cannot read ${candidate}: ${e.message}`)
-        }
-      }
-    }
-  } else {
-    const require = createRequire(from)
-    for (const name of [specifier, `${specifier}/tsconfig.json`]) {
-      try { return require.resolve(name) } catch {}
-    }
-  }
-  bad(`cannot update ${TSCONFIG}: cannot resolve extends '${specifier}'`)
-}
-
-/** Keep unset types distinct from [], and resolve inherited compilation inputs at their origin. */
-const inherited_settings = async (file, seen = new Set()) => {
-  const at = resolvePath(file)
-  if (seen.has(at)) bad(`cannot update ${TSCONFIG}: circular extends through ${at}`)
-  seen.add(at)
-  const text = await read_text(at)
-  if (text === undefined) bad(`cannot update ${TSCONFIG}: cannot read ${at}`)
-  const config = parsed_jsonc(at, text)
-  if (config.compilerOptions !== undefined
-      && (!config.compilerOptions || typeof config.compilerOptions !== "object"
-          || Array.isArray(config.compilerOptions))) {
-    bad(`cannot update ${TSCONFIG}: compilerOptions in ${at} is not an object`)
-  }
-  const found = {}
-  const parents = config.extends === undefined ? []
-    : Array.isArray(config.extends) ? config.extends : [config.extends]
-  for (const parent of parents) {
-    if (typeof parent !== "string") {
-      bad(`cannot update ${TSCONFIG}: extends in ${at} is not a string or string array`)
-    }
-    const base = await resolve_extends(parent, at)
-    Object.assign(found, await inherited_settings(base, new Set(seen)))
-  }
-  const own = config.compilerOptions?.types
-  if (own !== undefined) {
-    if (!Array.isArray(own) || !own.every((x) => typeof x === "string")) {
-      bad(`cannot update ${TSCONFIG}: compilerOptions.types in ${at} is not a string array`)
-    }
-    found.types = own
-  }
-  for (const key of ["files", "include", "exclude"]) {
-    if (config[key] === undefined) continue
-    if (!Array.isArray(config[key]) || !config[key].every((name) => typeof name === "string")) {
-      bad(`cannot update ${TSCONFIG}: ${key} in ${at} is not a string array`)
-    }
-    found[key] = key === "files" ? config[key].map((name) => resolvePath(dirname(at), name)) : config[key]
-  }
-  return found
-}
-
 // Every name in one update. Two updates would each be computed from the file as it is now,
 // and the second would be written over the first, leaving whichever was asked for last.
 const global_types_update = async (wanted = [GLOBAL_TYPES]) => {
   const file = await nearest(TSCONFIG)
+  const require = createRequire(file)
+  let typescript
+  try { typescript = require.resolve("typescript") }
+  catch (e) {
+    if (e?.code !== "MODULE_NOT_FOUND") bad(`cannot resolve TypeScript from ${file}: ${e.message}`)
+    const flags = (wanted.includes(GLOBAL_TYPES) ? " --globals" : "")
+      + (wanted.includes(BROWSER_GLOBAL_TYPES) ? " --browser-globals" : "")
+    return { updates: [], notice: `TypeScript was not found from ${file}; types were not configured.\n`
+      + `  Install TypeScript and rerun --init${flags}.` }
+  }
+  let ts
+  try { ts = require(typescript) }
+  catch (e) { bad(`cannot load TypeScript from ${typescript}: ${e.message}`) }
   const held = await read_text(file)
   const text = held ?? "{}\n"
-  const config = parsed_jsonc(file, text)
-  const settings = held ? await inherited_settings(file) : {}
-  const types = settings.types
+  parsed_jsonc(file, text)
+  const diagnostic_text = (diagnostic) => `TS${diagnostic.code}: `
+    + ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n")
+  const reject_diagnostic = (diagnostic) => bad(`cannot update ${file}: ${diagnostic_text(diagnostic)}`)
+  const parse_settings = (content) => {
+    const host = {
+      ...ts.sys,
+      readFile: (name) => resolvePath(name) === file ? content : ts.sys.readFile(name),
+      onUnRecoverableConfigFileDiagnostic: reject_diagnostic,
+    }
+    return ts.getParsedCommandLineOfConfigFile(file, {}, host)
+  }
+  const settings = parse_settings(text)
+  for (const diagnostic of settings.errors) {
+    // Initialization can precede source files; other configuration errors still block it.
+    if (diagnostic.code !== 18003 && diagnostic.code !== 18002) reject_diagnostic(diagnostic)
+  }
+  const existing_diagnostics = new Set(settings.errors.map(diagnostic_text))
+  let updated = text
+  const updates = []
+  const types = settings.options.types
   if (types === undefined) {
+    if (settings.options.noResolve === true) {
+      bad(`cannot update ${file}: noResolve prevents loading globals through a declaration`)
+    }
     // A types list opts out of automatic @types discovery. Load our globals through
     // a declaration instead when the project has not opted into an explicit list.
     const declaration = join(dirname(file), GLOBAL_DECLARATION)
     const was = await read_text(declaration)
+    if (was === undefined) {
+      for (const extension of [".js", ".jsx"]) {
+        const source = declaration.replace(/\.d\.ts$/, extension)
+        if (existsSync(source)) bad(`cannot create ${declaration}: it could hide ${source} from compilation`)
+      }
+    }
     const content = was ?? ""
     // TypeScript only recognizes references before statements. Preserve any existing
     // declarations, but do not mistake a reference below them for an active directive.
-    const leading = content.match(/^(?:\s|\/\/[^\r\n]*(?:\r?\n|$))*/)[0]
-      .split(/\r?\n/).map((line) => line.trim())
-    const references = wanted.map((name) => `/// <reference types="${name}" />`)
-      .filter((reference) => !leading.includes(reference))
+    const existing = ts.preProcessFile(content).typeReferenceDirectives.map((ref) => ref.fileName)
+    const references = wanted.filter((name) => !existing.includes(name))
+      .map((name) => `/// <reference types="${name}" />`)
     const eol = content.includes("\r\n") ? "\r\n" : "\n"
     const declaration_text = references.length ? references.join(eol) + eol + content : content
-    let updated = text
     // Explicit files are not filtered by exclude. Preserve an inherited include in
     // place so its paths keep their original base directory. Adding files suppresses
     // only the implicit **/* default, which must therefore be made explicit first.
-    if (settings.files === undefined && settings.include === undefined) {
-      updated = changed_jsonc(updated, ["include"], ["**/*"])
-    }
-    if (!settings.files?.includes(declaration)) {
-      const files = config.files ?? (settings.files ?? []).map((name) =>
-        relative(dirname(file), name).split("\\").join("/"))
+    if (!settings.fileNames.some((name) => resolvePath(name) === declaration)) {
+      if (settings.raw.files == null && settings.raw.include == null) {
+        updated = changed_jsonc(updated, ["include"], ["**/*"])
+      }
+      const files = settings.raw.files ?? []
       updated = changed_jsonc(updated, ["files"], [...files, GLOBAL_DECLARATION])
     }
-    return [
-      updated !== held ? { file, was: held, text: updated,
-        verb: held === undefined ? "wrote" : "updated" } : undefined,
-      declaration_text !== was ? { file: declaration, was, text: declaration_text,
-        verb: was === undefined ? "wrote" : "updated" } : undefined,
-    ].filter(Boolean)
+    if (declaration_text !== was) updates.push({ file: declaration, was, text: declaration_text,
+      verb: was === undefined ? "wrote" : "updated" })
+  } else {
+    const missing = wanted.filter((name) => !types.includes(name))
+    if (missing.length) {
+      updated = changed_jsonc(text, ["compilerOptions", "types"], [...types, ...missing])
+    }
   }
-  const missing = wanted.filter((name) => !types.includes(name))
-  if (!missing.length) return []
-  return [{
-    file,
-    was: held,
-    text: changed_jsonc(text, ["compilerOptions", "types"], [...types, ...missing]),
-    verb: held === undefined ? "wrote" : "updated",
-  }]
+  // Reparse before writing and reject only diagnostics introduced by this update.
+  // An explicit types list can leave an existing empty-input diagnostic unchanged.
+  for (const diagnostic of parse_settings(updated).errors) {
+    if (!existing_diagnostics.has(diagnostic_text(diagnostic))) reject_diagnostic(diagnostic)
+  }
+  if (updated !== held) updates.unshift({ file, was: held, text: updated,
+    verb: held === undefined ? "wrote" : "updated" })
+  return { updates }
 }
 
 const config_globals_update = async ({ at, nested }, keys = ["globals"]) => {
@@ -948,9 +925,8 @@ const writable = async (file) => {
 /**
  * Write every update, or none of them.
  *
- * `--globals` has several files to change, and half the change is a state nothing explains:
- * the settings say globals are on while the types that make them compile are missing. So
- * ask first whether each file can be written, and put back what was written if one still
+ * Once type setup is available, `--globals` plans the runtime and type files together.
+ * Ask first whether each planned file can be written, and put back what was written if one still
  * fails. Neither makes this atomic — nothing here can be — but together they leave the
  * partial write to a disk that fills up between two calls.
  */
@@ -998,9 +974,11 @@ const write_config = async (globals = false, browser_globals = false) => {
         wanted.push(BROWSER_GLOBAL_TYPES)
       }
       updates.push(await config_globals_update({ at, nested }, keys))
-      updates.push(...await global_types_update(wanted))
+      const types = await global_types_update(wanted)
+      updates.push(...types.updates)
       await apply_updates(...updates)
-      if (!updates.some(Boolean)) console.log("globals are already configured")
+      if (types.notice) console.log(types.notice)
+      else if (!updates.some(Boolean)) console.log("globals are already configured")
     } else console.log(`${relative(process.cwd(), at)} already declares the operators`)
     process.exit(0)
   }
@@ -1012,9 +990,11 @@ const write_config = async (globals = false, browser_globals = false) => {
     const wanted = []
     if (globals) wanted.push(GLOBAL_TYPES)
     if (browser_globals) wanted.push(BROWSER_GLOBAL_TYPES)
+    const types = wanted.length ? await global_types_update(wanted) : { updates: [] }
     await apply_updates(
       { file: CONFIG, was: undefined, text: starter(globals, browser_globals), verb: "wrote" },
-      ...(wanted.length ? await global_types_update(wanted) : []))
+      ...types.updates)
+    if (types.notice) console.log(types.notice)
     if (!globals && !browser_globals) {
       console.log("  rerun with --init --globals to write specs without imports")
     }

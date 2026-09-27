@@ -11,7 +11,7 @@
 // CI runs it separately, and so can you: `npm run test:packed`.
 import { execFileSync } from "node:child_process"
 import {
-  existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync, realpathSync,
+  existsSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, symlinkSync,
 } from "node:fs"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { dirname, join } from "node:path"
@@ -432,6 +432,9 @@ try {
     return JSON.parse(readFileSync(join(bare, "civetconfig.json"), "utf8"))
       .parseOptions.operators.includes("should") || "the operators are not in it"
   })
+  // Type setup uses the consumer project's compiler, even before sources exist.
+  mkdirSync(join(bare, "node_modules"))
+  symlinkSync(join(consumer, "node_modules/typescript"), join(bare, "node_modules/typescript"), "dir")
   writeFileSync(join(bare, "tsconfig.json"),
     '{ "compilerOptions": { "types": ["node"], "strict": true } }\n')
   asked("--init --globals updates runtime and types settings", () => {

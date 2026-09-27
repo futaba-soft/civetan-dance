@@ -62,8 +62,15 @@ initialize with `--globals` now or rerun it later:
 npx civetan --init --globals
 ```
 
-This also merges `civetan-dance/globals` into the nearest `tsconfig.json`
-without replacing existing types or other settings.
+With TypeScript installed in the project, this also configures types beside the nearest
+`tsconfig.json`. It extends an explicit `compilerOptions.types` list, or uses
+`civetan-globals.d.ts` to preserve automatic `@types` loading when no list is specified.
+If TypeScript is absent, runtime globals are still enabled and initialization succeeds;
+type files are untouched. Install TypeScript and rerun `--init --globals` to add the types.
+
+If 0.1.0 added `types: ["civetan-dance/globals"]`, remove that `types` key and rerun to
+restore automatic `@types` loading; changing it to `[]` does not restore it. See the
+[CLI reference](docs/cli.md) for inherited settings and configuration checks.
 
 ### 2. Write a spec
 

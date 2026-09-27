@@ -53,9 +53,26 @@ runtime globals and adds their TypeScript types:
 - If `types` is unspecified, it leaves automatic `@types` discovery enabled and creates
   or updates `civetan-globals.d.ts` beside the selected `tsconfig.json`. The declaration
   references `civetan-dance/globals`, `civetan-dance/browser/globals`, or both.
-  It adds the declaration to `files`, preserving existing compilation inputs and inherited
-  include/exclude rules. If adding `files` would disable the implicit `**/*` include,
-  it makes that include explicit. A missing `tsconfig.json` is created.
+  If the declaration is already among the compilation roots, `tsconfig.json` is unchanged.
+  Otherwise it adds the declaration to `files`, preserving existing compilation inputs
+  and inherited include/exclude rules. If adding `files` would disable the implicit
+  `**/*` include, it makes that include explicit. A missing `tsconfig.json` is created.
 
-Repeating initialization does not duplicate entries or references. All updates are
-planned and checked before writing, including the declaration file.
+Type configuration uses the TypeScript installation resolved from the selected
+`tsconfig.json`. If TypeScript cannot be found, initialization still writes the runtime
+settings and exits successfully, leaving `tsconfig.json` and declaration files untouched.
+It prints a notice to install TypeScript and rerun `--init --globals` (also pass
+`--browser-globals` when needed). If TypeScript resolves but fails to load, initialization
+fails without changing any files.
+
+Repeating initialization does not duplicate entries or references. Configuration diagnostics
+are checked before writing; empty-project diagnostics are allowed only if the proposed
+change resolves them. With unspecified `types`, effective `noResolve: true` is rejected
+because it prevents loading the references. Creating the declaration is also rejected if
+`civetan-globals.js` or `civetan-globals.jsx` exists beside it, since the declaration could
+hide that source from compilation. These failures leave all files unchanged.
+
+Version 0.1.0 wrote `types: ["civetan-dance/globals"]`. This remains an explicit list,
+so rerunning initialization does not restore automatic `@types` loading. To restore it,
+remove that `types` key and rerun `--init --globals`; replacing the list with `[]` does
+not restore automatic loading. Check inherited settings for an explicit `types` list too.

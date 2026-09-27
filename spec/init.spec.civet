@@ -2,9 +2,9 @@
 # The cwd determines where config lookup starts, so test it outside the repository.
 import { describe, context, given, subject, should, should_not, eq, include } from "#civetan"
 import { cli, cli_in } from "./support.civet"
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs"
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, mkdirSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { dirname, join } from "node:path"
+import { dirname, join, resolve } from "node:path"
 import { parse } from "jsonc-parser"
 # @ts-expect-error the compile layer is internal JavaScript and has no public declaration
 import { find_config_sync } from "../dist/civet.js"
@@ -22,6 +22,9 @@ ran := (config?: string, args: string[] = [], tsconfig?: string, base?: string, 
   writeFileSync join(dir, "civetconfig.json"), config if config
   writeFileSync join(dir, "tsconfig.json"), tsconfig if tsconfig
   writeFileSync join(dir, "base.json"), base if base
+  if args.includes("--globals") or args.includes("--browser-globals")
+    mkdirSync join(dir, "node_modules"), recursive: true
+    symlinkSync resolve("node_modules/typescript"), join(dir, "node_modules/typescript"), "dir"
   out .= await cli_in dir, "--init", ...args
   for [1...times]
     out = await cli_in dir, "--init", ...args

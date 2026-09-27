@@ -2,6 +2,8 @@ import { describe, given, subject, should, eq, include } from "#civetan"
 import { cli_in } from "./support.civet"
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync, existsSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
+import { tmpdir } from "node:os"
+import { createRequire } from "node:module"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { parse } from "jsonc-parser"
@@ -23,9 +25,12 @@ project := (config: object = {}) => given ->
   write "civetconfig.json", '{"parseOptions":{"coffeeComment":true,"operators":["should","should_not"]}}'
   write "tsconfig.json", JSON.stringify { compilerOptions: options, ...config }
   write "node_modules/@types/s11-ambient/index.d.ts", "declare const s11Ambient: string;\n"
+  symlinkSync join(root, "node_modules/typescript"), join(dir, "node_modules/typescript"), "dir"
   symlinkSync root, join(dir, "node_modules/civetan-dance"), "dir"
   {
     dir, write, read
+    snapshot: => ["civetconfig.json", "tsconfig.json", declaration].map (name) =>
+      if existsSync(join(dir, name)) then read(name) else undefined
     config: => parse read("tsconfig.json")
     init: (...args: string[]) =>
       unless dir.startsWith(join(root, "spec", ".tmp-")) and existsSync(join(dir, "tsconfig.json")) and existsSync(join(dir, "civetconfig.json"))
@@ -34,6 +39,39 @@ project := (config: object = {}) => given ->
     check: =>
       r := await exec(process.execPath, [join(root, "node_modules/typescript/bin/tsc"), "--noEmit", "--listFiles", "-p", "."], { cwd: dir }).catch (e) => e
       { code: (r.code ?? 0) as number, output: (r.stdout ?? "") as string }
+    [Symbol.dispose]: => rmSync dir, recursive: true, force: true
+  }
+
+# These fixtures cannot inherit TypeScript or configuration from this repository.
+external_project := (with_ts = true) => given ->
+  dir := mkdtempSync join(tmpdir(), "civetan-s11-")
+  ancestor .= dirname dir
+  loop
+    for name of ["tsconfig.json", "civetconfig.json", "package.json"]
+      if existsSync(join(ancestor, name))
+        throw new Error `unexpected ancestor configuration: ${join(ancestor, name)}`
+    break if dirname(ancestor) is ancestor
+    ancestor = dirname ancestor
+  require := createRequire join(dir, "tsconfig.json")
+  resolved .= false
+  try
+    require.resolve "typescript"
+    resolved = true
+  catch e
+    throw e unless (e as NodeJS.ErrnoException).code is "MODULE_NOT_FOUND"
+  throw new Error "external fixture unexpectedly resolves TypeScript" if resolved
+  write := (name: string, text: string) =>
+    mkdirSync dirname(join(dir, name)), recursive: true
+    writeFileSync join(dir, name), text
+  read := (name: string) => readFileSync join(dir, name), "utf8"
+  if with_ts
+    mkdirSync join(dir, "node_modules"), recursive: true
+    symlinkSync join(root, "node_modules/typescript"), join(dir, "node_modules/typescript"), "dir"
+  {
+    dir, write, read
+    snapshot: => ["civetconfig.json", "tsconfig.json", declaration].map (name) =>
+      if existsSync(join(dir, name)) then read(name) else undefined
+    init: (...args: string[]) => await cli_in dir, "--init", ...args
     [Symbol.dispose]: => rmSync dir, recursive: true, force: true
   }
 
@@ -47,10 +85,12 @@ describe "--init preserves TypeScript compilation", ->
     out := await p.init "--globals"
     out.code should eq 0
     p.write "app.ts", 's11Ambient.toUpperCase(); describe("globals", () => {});\n'
+    p.write "later.ts", "s11Ambient.toLowerCase();\n"
     after := await p.check()
     after.output.split("\n").filter((line) => line.includes("error TS")) should eq []
     after.code should eq 0
     after.output should include join(p.dir, "app.ts")
+    after.output should include join(p.dir, "later.ts")
     p.config().compilerOptions?.types should eq undefined
 
 describe "--init with explicit files", ->
@@ -159,10 +199,12 @@ describe "--init with an existing declaration", ->
   it := subject -> p()
   it "puts references before existing declarations so TypeScript reads them", (p) ->
     p.write declaration, "declare const alreadyHere: string;\n"
+    before := p.read "tsconfig.json"
     p.write "app.ts", 'alreadyHere.toUpperCase(); s11Ambient.toUpperCase(); describe("globals", () => {});\n'
     out := await p.init "--globals"
     out.code should eq 0
     p.read(declaration) should include "declare const alreadyHere: string;\n"
+    p.read("tsconfig.json") should eq before
     after := await p.check()
     after.output.split("\n").filter((line) => line.includes("error TS")) should eq []
     after.code should eq 0
@@ -190,3 +232,424 @@ describe "--init with a commented reference", ->
     after := await p.check()
     after.output.split("\n").filter((line) => line.includes("error TS")) should eq []
     after.code should eq 0
+
+# A1: TypeScript expands configDir against the consuming configuration.
+describe "--init with configDir in inherited files", ->
+  p := project { extends: "./config/base.json" }
+  it := subject -> p()
+  it "A1 preserves configDir and the selected source", (p) ->
+    p.write "config/base.json", '{"files":["${configDir}/src/app.ts"]}'
+    p.write "src/app.ts", "s11Ambient.toUpperCase();\n"
+    before := await p.check()
+    before.code should eq 0
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.config().files should eq ["${configDir}/src/app.ts", declaration]
+    after := await p.check()
+    after.code should eq 0
+    after.output should include join(p.dir, "src/app.ts")
+
+describe "--init uses the package tsconfig field", ->
+  p := project { extends: "s11-base" }
+  it := subject -> p()
+  it "A2 uses the package tsconfig field", (p) ->
+    p.write "node_modules/s11-base/package.json", '{"main":"wrong.json","tsconfig":"right.json"}'
+    p.write "node_modules/s11-base/wrong.json", '{"files":["wrong.ts"]}'
+    p.write "node_modules/s11-base/right.json", '{"files":["right.ts"]}'
+    p.write "node_modules/s11-base/right.ts", "s11Ambient.toUpperCase();"
+    p.write "node_modules/s11-base/wrong.ts", "const broken: never = 1;"
+    out := await p.init "--globals"
+    out.code should eq 0
+    after := await p.check()
+    after.code should eq 0
+    after.output should include join(p.dir, "node_modules/s11-base/right.ts")
+    after.output.includes(join(p.dir, "node_modules/s11-base/wrong.ts")) should eq false
+
+describe "--init respects the later empty types list", ->
+  p := project { extends: ["./first.json", "./last.json"] }
+  it := subject -> p()
+  it "A3 respects the later empty types list", (p) ->
+    p.write "first.json", '{"compilerOptions":{"types":["s11-ambient"]}}'
+    p.write "last.json", '{"compilerOptions":{"types":[]}}'
+    p.write "app.ts", "describe('ok', () => {});"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.config().compilerOptions.types should eq ["civetan-dance/globals"]
+    existsSync(join(p.dir, declaration)) should eq false
+    after := await p.check()
+    after.code should eq 0
+
+describe "--init leaves explicit include JSONC unchanged", ->
+  p := project { include: ["*.ts"] }
+  it := subject -> p()
+  it "A4 leaves explicit include JSONC unchanged", (p) ->
+    p.write "tsconfig.json", '{\n  // keep this comment\n  "include": ["*.ts"],\n}\n'
+    p.write declaration, "declare const existing: string;"
+    before := p.read "tsconfig.json"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.read("tsconfig.json") should eq before
+    p.read(declaration) should include '/// <reference types="civetan-dance/globals" />'
+
+describe "--init preserves implicit include despite excluded declarations", ->
+  p := project { exclude: ["**/*.d.ts"] }
+  it := subject -> p()
+  it "A5 preserves implicit include despite excluded declarations", (p) ->
+    p.write "app.ts", "s11Ambient.toUpperCase(); describe('ok', () => {});"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.config().include should eq ["**/*"]
+    p.config().files should eq [declaration]
+    after := await p.check()
+    after.code should eq 0
+    after.output should include join(p.dir, "app.ts")
+    after.output should include join(p.dir, declaration)
+
+describe "--init preserves empty files", ->
+  p := project { files: [] }
+  it := subject -> p()
+  it "A6 preserves empty files", (p) ->
+    p.write "unselected.ts", "const broken: never = 1;"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.config().files should eq [declaration]
+    after := await p.check()
+    after.code should eq 0
+    after.output.includes(join(p.dir, "unselected.ts")) should eq false
+
+describe "--init preserves empty include", ->
+  p := project { include: [] }
+  it := subject -> p()
+  it "A7 preserves empty include", (p) ->
+    p.write "unselected.ts", "const broken: never = 1;"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.config().files should eq [declaration]
+    after := await p.check()
+    after.code should eq 0
+    after.output.includes(join(p.dir, "unselected.ts")) should eq false
+
+describe "--init treats null files and include as unspecified", ->
+  p := project { files: null, include: null }
+  it := subject -> p()
+  it "A9 treats null files and include as unspecified", (p) ->
+    p.write "app.ts", "s11Ambient.toUpperCase();"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.write "later.ts", "describe('ok', () => {});"
+    p.config().files should eq [declaration]
+    after := await p.check()
+    after.code should eq 0
+    after.output should include join(p.dir, "app.ts")
+    after.output should include join(p.dir, "later.ts")
+
+describe "--init treats null types as automatic discovery", ->
+  p := project { compilerOptions: { ...options, types: null } }
+  it := subject -> p()
+  it "A10 treats null types as automatic discovery", (p) ->
+    p.write "app.ts", "s11Ambient.toUpperCase(); describe('ok', () => {});"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.config().compilerOptions.types should eq null
+    existsSync(join(p.dir, declaration)) should eq true
+    after := await p.check()
+    after.code should eq 0
+
+describe "--init rejects inherited noResolve before writing", ->
+  p := project { extends: "./base.json" }
+  it := subject -> p()
+  it "A11 rejects inherited noResolve before writing", (p) ->
+    p.write "base.json", '{"compilerOptions":{"noResolve":true}}'
+    p.write "app.ts", "s11Ambient.toUpperCase();"
+    before := p.snapshot()
+    out := await p.init "--globals"
+    out.code should eq 2
+    out.stderr should include "noResolve"
+    p.snapshot() should eq before
+
+describe "--init uses the effective noResolve override", ->
+  p := project { extends: "./base.json", compilerOptions: { ...options, noResolve: false } }
+  it := subject -> p()
+  it "A12 uses the effective noResolve override", (p) ->
+    p.write "base.json", '{"compilerOptions":{"noResolve":true}}'
+    p.write "app.ts", "s11Ambient.toUpperCase(); describe('ok', () => {});"
+    out := await p.init "--globals"
+    out.code should eq 0
+    after := await p.check()
+    after.code should eq 0
+
+describe "--init recognizes references after a license comment", ->
+  p := project {}
+  it := subject -> p()
+  it "A13 recognizes references after a license comment", (p) ->
+    content := "/* license */\n/// <reference types=\"civetan-dance/globals\" />\n"
+    p.write declaration, content
+    p.write "app.ts", "describe('ok', () => {});"
+    before := p.read "tsconfig.json"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.read(declaration) should eq content
+    p.read("tsconfig.json") should eq before
+    after := await p.check()
+    after.code should eq 0
+
+describe "--init recognizes single quoted references", ->
+  p := project {}
+  it := subject -> p()
+  it "A14 recognizes single quoted references", (p) ->
+    content := "/// <reference types='civetan-dance/globals' />\n"
+    p.write declaration, content
+    p.write "app.ts", "describe('ok', () => {});"
+    before := p.read "tsconfig.json"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.read(declaration) should eq content
+    p.read("tsconfig.json") should eq before
+    after := await p.check()
+    after.code should eq 0
+
+describe "--init recognizes reference whitespace", ->
+  p := project {}
+  it := subject -> p()
+  it "A15 recognizes reference whitespace", (p) ->
+    content := "///   <reference   types = \"civetan-dance/globals\"    />\n"
+    p.write declaration, content
+    p.write "app.ts", "describe('ok', () => {});"
+    before := p.read "tsconfig.json"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.read(declaration) should eq content
+    p.read("tsconfig.json") should eq before
+    after := await p.check()
+    after.code should eq 0
+
+describe "--init ignores references after declarations", ->
+  p := project {}
+  it := subject -> p()
+  it "A16 ignores references after declarations", (p) ->
+    p.write declaration, 'declare const existing: string;\n/// <reference types="civetan-dance/globals" />\n'
+    p.write "app.ts", "describe('ok', () => {});"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.read(declaration).startsWith('/// <reference types="civetan-dance/globals" />\n') should eq true
+    after := await p.check()
+    after.code should eq 0
+
+describe "--init rejects a new declaration shadowing js", ->
+  p := project { compilerOptions: { ...options, allowJs: true, checkJs: true, jsx: "preserve" }, files: ["app.ts"] }
+  it := subject -> p()
+  it "A17 rejects a new declaration shadowing js", (p) ->
+    p.write "civetan-globals.js", 'export const value = "ok";'
+    p.write "app.ts", 'import { value } from "./civetan-globals.js"; value.toUpperCase();'
+    original := await p.check()
+    original.code should eq 0
+    original.output should include join(p.dir, "civetan-globals.js")
+    before := p.snapshot()
+    out := await p.init "--globals"
+    out.code should eq 2
+    out.stderr should include "civetan-globals.js"
+    p.snapshot() should eq before
+    after := await p.check()
+    after.code should eq 0
+    after.output should include join(p.dir, "civetan-globals.js")
+
+describe "--init rejects a new declaration shadowing jsx", ->
+  p := project { compilerOptions: { ...options, allowJs: true, checkJs: true, jsx: "preserve" }, files: ["app.ts"] }
+  it := subject -> p()
+  it "A18 rejects a new declaration shadowing jsx", (p) ->
+    p.write "civetan-globals.jsx", 'export const value = "ok";'
+    p.write "app.ts", 'import { value } from "./civetan-globals.jsx"; value.toUpperCase();'
+    original := await p.check()
+    original.code should eq 0
+    original.output should include join(p.dir, "civetan-globals.jsx")
+    before := p.snapshot()
+    out := await p.init "--globals"
+    out.code should eq 2
+    out.stderr should include "civetan-globals.jsx"
+    p.snapshot() should eq before
+    after := await p.check()
+    after.code should eq 0
+    after.output should include join(p.dir, "civetan-globals.jsx")
+
+describe "--init rejects invalid types", ->
+  p := project { compilerOptions: { types: "node" } }
+  it := subject -> p()
+  it "A22 rejects invalid types", (p) ->
+    p.write "app.ts", "export {};"
+    before := p.snapshot()
+    out := await p.init "--globals"
+    out.code should eq 2
+    out.stderr should include "TS5024"
+    p.snapshot() should eq before
+
+describe "--init rejects unresolved extends", ->
+  p := project { extends: "./missing.json" }
+  it := subject -> p()
+  it "A23 rejects unresolved extends", (p) ->
+    p.write "app.ts", "export {};"
+    before := p.snapshot()
+    out := await p.init "--globals"
+    out.code should eq 2
+    out.stderr should include "TS5083"
+    p.snapshot() should eq before
+
+describe "--init rejects circular extends", ->
+  p := project { extends: "./base.json" }
+  it := subject -> p()
+  it "A24 rejects circular extends", (p) ->
+    p.write "base.json", '{"extends":"./tsconfig.json"}'
+    p.write "app.ts", "export {};"
+    before := p.snapshot()
+    out := await p.init "--globals"
+    out.code should eq 2
+    out.stderr should include "TS18000"
+    p.snapshot() should eq before
+
+describe "--init initializes an empty TypeScript project", ->
+  p := external_project(true)
+  it := subject -> p()
+  it "A8 initializes an empty TypeScript project", (p) ->
+    out := await p.init "--globals"
+    out.code should eq 0
+    parse(p.read("tsconfig.json")).files should eq [declaration]
+    p.read(declaration) should include "civetan-dance/globals"
+    parse(p.read("civetconfig.json")).civetan.globals should eq true
+
+describe "--init skips types when TypeScript is absent", ->
+  p := external_project(false)
+  it := subject -> p()
+  it "A19 skips types when TypeScript is absent", (p) ->
+    out := await p.init "--globals", "--browser-globals"
+    out.code should eq 0
+    parse(p.read("civetconfig.json")).civetan should eq { globals: true, browserGlobals: true }
+    existsSync(join(p.dir, "tsconfig.json")) should eq false
+    existsSync(join(p.dir, declaration)) should eq false
+    out.stdout should include "TypeScript was not found"
+    out.stdout should include "types were not configured"
+    out.stdout should include "--init --globals"
+    out.stdout should include "--browser-globals"
+
+describe "--init leaves existing type files untouched without TypeScript", ->
+  p := external_project(false)
+  it := subject -> p()
+  it "A19b leaves existing type files untouched without TypeScript", (p) ->
+    p.write "civetconfig.json", '{"parseOptions":{"operators":["should","should_not"]}}'
+    p.write "tsconfig.json", "invalid JSON deliberately left unread"
+    p.write declaration, "existing declaration"
+    before := [p.read("tsconfig.json"), p.read(declaration)]
+    out := await p.init "--globals"
+    out.code should eq 0
+    parse(p.read("civetconfig.json")).civetan.globals should eq true
+    [p.read("tsconfig.json"), p.read(declaration)] should eq before
+    out.stdout should include "TypeScript was not found"
+
+describe "--init initializes without globals or TypeScript", ->
+  p := external_project(false)
+  it := subject -> p()
+  it "A20 initializes without globals or TypeScript", (p) ->
+    out := await p.init()
+    out.code should eq 0
+    parse(p.read("civetconfig.json")).parseOptions.operators should eq ["should", "should_not"]
+    existsSync(join(p.dir, "tsconfig.json")) should eq false
+    existsSync(join(p.dir, declaration)) should eq false
+    out.stdout.includes("TypeScript was not found") should eq false
+
+describe "--init resolves TypeScript beside the selected tsconfig", ->
+  p := external_project(true)
+  it := subject -> p()
+  it "A21 resolves TypeScript beside the selected tsconfig", (p) ->
+    p.write "tsconfig.json", "{}"
+    p.write "civetconfig.json", '{"parseOptions":{"operators":["should","should_not"]}}'
+    mkdirSync join(p.dir, "child")
+    out := await cli_in join(p.dir, "child"), "--init", "--globals"
+    out.code should eq 0
+    parse(p.read("tsconfig.json")).files should eq [declaration]
+    existsSync(join(p.dir, "child/tsconfig.json")) should eq false
+    existsSync(join(p.dir, "child", declaration)) should eq false
+
+describe "--init rejects TypeScript that resolves but cannot load", ->
+  p := external_project(false)
+  it := subject -> p()
+  it "A25 rejects TypeScript that resolves but cannot load", (p) ->
+    p.write "tsconfig.json", "{}"
+    p.write "civetconfig.json", '{"parseOptions":{"operators":["should","should_not"]}}'
+    p.write "node_modules/typescript/package.json", '{"main":"index.cjs"}'
+    p.write "node_modules/typescript/index.cjs", "require('s11-missing-internal');"
+    before := p.snapshot()
+    out := await p.init "--globals"
+    out.code should eq 2
+    out.stderr should include "cannot load TypeScript"
+    out.stderr should include "s11-missing-internal"
+    p.snapshot() should eq before
+
+describe "--init explicit types with noResolve", ->
+  p := project { compilerOptions: { ...options, types: [], noResolve: true } }
+  it := subject -> p()
+  it "A26 permits noResolve with an explicit types list", (p) ->
+    p.write "app.ts", "describe('ok', () => {});"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.config().compilerOptions.types should eq ["civetan-dance/globals"]
+    existsSync(join(p.dir, declaration)) should eq false
+    after := await p.check()
+    after.code should eq 0
+
+describe "--init with explicit types and no sources", ->
+  p := project { compilerOptions: { ...options, types: ["x"] } }
+  it := subject -> p()
+  it "A27 permits existing TS18003 when adding explicit types", (p) ->
+    before := await p.check()
+    before.output should include "TS18003"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.config().compilerOptions.types should eq ["x", "civetan-dance/globals"]
+    existsSync(join(p.dir, declaration)) should eq false
+
+describe "--init with explicit types and empty files", ->
+  p := project { compilerOptions: { ...options, types: ["x"] }, files: [] }
+  it := subject -> p()
+  it "A28 permits existing TS18002 when adding explicit types", (p) ->
+    before := await p.check()
+    before.output should include "TS18002"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.config().compilerOptions.types should eq ["x", "civetan-dance/globals"]
+    p.config().files should eq []
+    existsSync(join(p.dir, declaration)) should eq false
+
+describe "--init with globals already in empty project types", ->
+  p := project { compilerOptions: { ...options, types: ["civetan-dance/globals"] }, files: [] }
+  it := subject -> p()
+  it "A29 permits existing TS18002 when the types list needs no change", (p) ->
+    before := p.read "tsconfig.json"
+    out := await p.init "--globals"
+    out.code should eq 0
+    p.read("tsconfig.json") should eq before
+    existsSync(join(p.dir, declaration)) should eq false
+
+describe "--init rejects diagnostics introduced by the update", ->
+  p := external_project(false)
+  it := subject -> p()
+  it "A30 rejects a new diagnostic even with an existing diagnostic code", (p) ->
+    p.write "civetconfig.json", '{"parseOptions":{"operators":["should","should_not"]}}'
+    p.write "tsconfig.json", '{"compilerOptions":{"types":["x"]}}'
+    p.write "node_modules/typescript/package.json", '{"main":"index.cjs"}'
+    # Delegate to the real compiler, then simulate a new diagnostic during reparse.
+    # Reusing TS18003 ensures comparing only diagnostic codes would miss the error.
+    compiler := JSON.stringify join(root, "node_modules/typescript")
+    p.write "node_modules/typescript/index.cjs", `
+      const ts = require(${compiler});
+      module.exports = { ...ts, getParsedCommandLineOfConfigFile(...args) {
+        const parsed = ts.getParsedCommandLineOfConfigFile(...args);
+        if (parsed.options.types.includes("civetan-dance/globals")) {
+          parsed.errors.push({ code: 18003, category: ts.DiagnosticCategory.Error,
+            messageText: "new diagnostic introduced by globals update" });
+        }
+        return parsed;
+      }};
+    `
+    before := p.snapshot()
+    out := await p.init "--globals"
+    out.code should eq 2
+    out.stderr should include "new diagnostic introduced by globals update"
+    p.snapshot() should eq before
