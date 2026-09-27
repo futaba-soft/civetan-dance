@@ -474,8 +474,8 @@ behavior”. Popup discovery uses the context `page` event, while delivery uses 
 delivered once. Screenshot masks must resolve in the same live page tree as the screenshot subject;
 a foreign owner fails as `browser-mask-owner-mismatch`, while a zero-match collection mask is a
 valid no-op. One absolute case deadline covers allocation, actions, delegated assertions, captures,
-dialogs, artifact collection, and bounded cleanup. A resource whose stop cannot be confirmed keeps
-the run unsafe and suppresses retries, later cases, and finalization.
+and dialogs. Artifact collection and bounded cleanup have separate cleanup budgets. A resource
+whose stop cannot be confirmed keeps the run unsafe and suppresses retries, later cases, and finalization.
 
 Artifact collection records a closed outcome for each collector (`absent`, `saved`, `failed`, or
 `timed-out`) before the browser-schema-2 result is finalized. Final attachment transport preserves
@@ -721,6 +721,11 @@ register_browser_driver create_playwright_driver(), {
 }
 ```
 
+Failure screenshot and ARIA collection each use their allocated cleanup budget, even after the
+case deadline expires. Their native Playwright calls receive the remaining cleanup time.
+Collection can time out; retry and later cases require confirmation that the underlying work
+has stopped. Passing a native timeout, or ending a JavaScript wait, does not provide that confirmation.
+
 `trace` accepts `"off"`, `"on"`, or `"on-failure"`. `"on-failure"` records while the case runs
 but discards successful traces; `"on"` keeps traces for successful attempts too. Trace files
 remain Playwright `.zip` archives.
@@ -822,6 +827,13 @@ the whole compound one absolute deadline shared by every member. An `all_of` con
 cannot be wrapped: shortening even one such member would call the unmeasured rest of the scenario
 window “absent”. A delegated assertion is given the remaining time and does its own waiting.
 
+For operations with a native timeout, the Playwright driver recalculates the remaining time
+immediately before the call.
+Frame resolution and both ends of a drag spend the action's budget; screenshot mask measurements
+spend the screenshot's budget. None of these steps starts a fresh timeout for the final operation.
+An expired or aborted budget prevents new native work. Only an unlimited budget maps to
+Playwright's `timeout: 0`; an expired finite budget never does.
+
 Arming observations, captures, and dialog handlers; waiting for captures and dialogs; responding
 to dialogs; and verifying dialog cardinality all spend that same step budget. The executor races
 each driver await against the deadline, and the Playwright dialog adapter also bounds the native
@@ -848,7 +860,7 @@ for the permitted basis/evidence combinations and validation rules.
 
 An expectation that is never satisfied therefore answers exactly as the case runs out. When it
 does, the case has the cleanup limit — the same two seconds `after` and `close` get — to stop and
-report. What you read is the answer the backend gave, what it expected and what it found, and the
-cases after it in the file still run. A callback that ignores being told to stop never answers, so
-its case is a timeout and the rest of its file is not run: nothing here can promise that the stray
-work has let go.
+report. What you read is the answer the backend gave, what it expected and what it found. Once
+underlying work is confirmed stopped, the cases after it in the file can run. A callback that
+ignores being told to stop never answers, so its case is a timeout and the rest of its file is
+not run: nothing here can promise that the stray work has let go.

@@ -105,3 +105,14 @@ npx civetan spec --browser chromium
 A browser is reused within each run for the same driver and configuration. Every browser
 attempt gets a fresh context and page, so
 nothing one attempt does is visible to the next. See [Browser testing](browser-testing.md).
+
+Browser allocation, actions, and expectations share the absolute case deadline. A step limit
+can shorten it. Native operations with timeout support receive the time remaining when they start, including time
+already spent resolving frames, drag operands, or screenshot masks. An expired or aborted
+budget prevents new native work; expiry never becomes Playwright's unlimited `timeout: 0`.
+
+Failure artifacts use separate, bounded cleanup budgets. Screenshot and ARIA calls receive
+their collector's remaining cleanup time even if the case has already expired. Native timeouts
+and JavaScript timeout races do not prove that work stopped: owned-work tracking must confirm
+the stop before retries or later cases can proceed. Work that remains unconfirmed keeps the run
+poisoned; cleanup budgets are not extended to accommodate it.

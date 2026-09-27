@@ -1,0 +1,205 @@
+import { describe, subject, should, eq } from "#civetan"
+import { create_playwright_run_driver } from "../dist/browser-playwright.js"
+import { create_resource_registry } from "../dist/browser-driver.js"
+import { target, visitor_plan } from "../dist/browser-ir.js"
+import { create_case_execution, start_owned_call } from "../dist/execution.js"
+import { mkdtempSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+
+# Logical time changes only at the fake native boundaries, independent of wall time.
+probe := async <T>(body: (fixture: any) => Promise<T>, cleanup_limit_ms = 2_000) ->
+  root := mkdtempSync join(tmpdir(), "civetan-native-budget-")
+  clock := { now: 100, cost: 30, counts: 0 }
+  calls: any[] := []
+  controller := new AbortController()
+  budget := { timeout_ms: 900, deadline_at: 1000, now: -> clock.now, signal: controller.signal }
+  record := (kind: string, options: any) -> calls.push { kind, timeout: options?.timeout }; return
+  locator: any := {
+    count: async -> clock.counts++; clock.now += clock.cost; 1
+    evaluate: async -> "IFRAME"
+    click: async (options: any) -> record "click", options
+    fill: async (_value: any, options: any) -> record "fill", options
+    dragTo: async (_other: any, options: any) -> record "drag", options
+    textContent: async (options: any) -> record "text", options; "value"
+    ariaSnapshot: async (options: any) -> record "aria", options; "tree"
+    screenshot: async (options: any) -> record "screenshot", options; Uint8Array.from [1]
+    contentFrame: -> page
+  }
+  page: any := {
+    locator: -> locator
+    context: -> context_
+    close: async -> return
+    screenshot: locator.screenshot
+    ariaSnapshot: locator.ariaSnapshot
+  }
+  context_ := { newPage: async -> page, close: async -> return }
+  browser := { isConnected: -> true, newContext: async -> context_, close: async -> return }
+  run := create_playwright_run_driver browser, {}, { trace: "off", artifacts: root }
+  execution := create_case_execution 5_000, undefined, cleanup_limit_ms
+  visitor := visitor_plan "budget fixture"
+  try
+    completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+      driver := await run.start_attempt [visitor], visitor.page, scope, create_resource_registry(), scope.deadline.budget()
+      value := await body { driver, budget, clock, calls, controller, locator, page, scope, execution }
+      scope.confirm_quiescent()
+      value
+    throw completion.outcome.reason if completion.outcome.status is "rejected"
+    completion.outcome.value
+  finally
+    await execution.run.close()
+    rmSync root, recursive: true, force: true
+
+framed := (selector = "#target") -> target { kind: "css", selector }, {
+  scope: { kind: "frame-element", parent: { kind: "scenario-default" },
+    iframe: { kind: "css", selector: "#frame" }, descriptor: "fixture frame" }
+}
+
+describe "S4 screenshot budget after mask measurements", ->
+  it := subject -> probe async ({ driver, budget, calls }) ->
+    mask := await driver.resolve target({ kind: "css", selector: "#mask" }), budget
+    await driver.screenshot undefined, budget, { mask: [mask, mask, mask] }
+    calls
+  it "passes only the remaining time after all strict-one counts", (calls) ->
+    calls should eq [{ kind: "screenshot", timeout: 810 }]
+
+describe "S4 failure screenshot cleanup budget", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, execution }) ->
+    # The case is already aborted; artifact collection has a separate live budget.
+    execution.abort()
+    clock.now = 650
+    await driver.collect_artifacts "timed-out", -> budget
+    calls.find((call: any) -> call.kind is "screenshot")
+  it "passes the cleanup remainder to the native screenshot", (call) ->
+    call should eq { kind: "screenshot", timeout: 350 }
+
+describe "S4 failure ARIA cleanup budget", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, execution }) ->
+    execution.abort()
+    await driver.collect_artifacts "timed-out", (collector: string) ->
+      clock.now = collector is "screenshot" ? 650 : 800
+      budget
+    calls.find((call: any) -> call.kind is "aria")
+  it "uses the separately allocated ARIA cleanup remainder", (call) ->
+    call should eq { kind: "aria", timeout: 200 }
+
+for kind of ["text", "aria-snapshot"]
+  describe `S4 ${kind} native read after frame resolution`, ->
+    it := subject -> probe async ({ driver, budget, calls }) ->
+      await driver.read { scope: { kind: "target", target: framed() }, query: { kind } }, budget
+      calls
+    it "recomputes the native timeout after resolving the frame", (calls) ->
+      calls should eq [{ kind: kind is "text" ? "text" : "aria", timeout: 870 }]
+
+for state of ["expired", "aborted"]
+  describe `S4 ${state} ARIA assertion`, ->
+    it := subject -> probe async ({ driver, budget, calls, clock, controller }) ->
+      selected := await driver.resolve target({ kind: "css", selector: "#target" }), budget
+      if state is "expired" then clock.now = 1000
+      else controller.abort()
+      error: unknown .= undefined
+      try await driver.assert { kind: "aria-snapshot", expected: "tree" }, selected, "positive", budget
+      catch caught then error = caught
+      { calls, rejected: error instanceof Error }
+    it "does not start native work", (result) ->
+      result.calls should eq []
+      result.rejected should eq true
+
+for operation of ["resolve", "mask", "read"]
+  describe `S4 expired budget before native ${operation}`, ->
+    it := subject -> probe async ({ driver, budget, clock, calls }) ->
+      selected := await driver.resolve target({ kind: "css", selector: "#mask" }), budget
+      clock.now = 1000
+      error: unknown .= undefined
+      try
+        if operation is "resolve"
+          await driver.resolve framed(), budget
+        else if operation is "mask"
+          await driver.screenshot undefined, budget, { mask: [selected] }
+        else
+          await driver.read { scope: { kind: "target", target: framed() }, query: { kind: "count" } }, budget
+      catch caught then error = caught
+      { counts: clock.counts, calls, rejected: error instanceof Error }
+    it "starts neither measurement nor a subsequent native operation", (result) ->
+      result should eq { counts: 0, calls: [], rejected: true }
+
+for kind of ["click", "fill", "drag"]
+  describe `S4 ${kind} after operand resolution`, ->
+    it := subject -> probe async ({ driver, budget, calls }) ->
+      selected := framed()
+      first := await driver.resolve selected, budget
+      operands := [first]
+      if kind is "drag" then operands.push await driver.resolve framed("#destination"), budget
+      await driver.act { kind, target: selected, value: "value" }, operands, budget
+      calls
+    it "passes only the remainder after resolving every operand", (calls) ->
+      calls should eq [{ kind, timeout: kind is "drag" ? 840 : 870 }]
+
+for state of ["expired", "past", "aborted"]
+  describe `S4 ${state} action budget`, ->
+    it := subject -> probe async ({ driver, budget, calls, clock, controller }) ->
+      selected := await driver.resolve target({ kind: "css", selector: "#target" }), budget
+      if state is "aborted" then controller.abort()
+      else clock.now = state is "past" ? 1001 : 1000
+      error: unknown .= undefined
+      try await driver.act { kind: "click" }, [selected], budget
+      catch caught then error = caught
+      { calls, rejected: error instanceof Error }
+    it "rejects without converting expiry into an unlimited or minimal native timeout", (result) ->
+      result should eq { calls: [], rejected: true }
+
+describe "S4 expiry during mask counting", ->
+  it := subject -> probe async ({ driver, budget, calls, clock }) ->
+    selected := await driver.resolve target({ kind: "css", selector: "#mask" }), budget
+    clock.cost = 900
+    error: unknown .= undefined
+    try await driver.screenshot undefined, budget, { mask: [selected, selected] }
+    catch caught then error = caught
+    { calls, counts: clock.counts, rejected: error instanceof Error }
+  it "does not start another mask count or screenshot at the deadline", (result) ->
+    result should eq { calls: [], counts: 1, rejected: true }
+
+for remaining of [0.25, undefined]
+  describe `S4 native timeout for ${remaining ?? "unlimited"} remaining`, ->
+    it := subject -> probe async ({ driver, budget, calls, clock }) ->
+      selected := await driver.resolve target({ kind: "css", selector: "#target" }), budget
+      budget.timeout_ms = remaining
+      budget.deadline_at = remaining is undefined ? undefined : clock.now + remaining
+      await driver.act { kind: "click" }, [selected], budget
+      calls
+    it "preserves a positive fractional remainder and reserves zero for unlimited", (calls) ->
+      calls should eq [{ kind: "click", timeout: remaining ?? 0 }]
+
+for collector of ["screenshot", "aria"]
+  describe `S4 expired ${collector} cleanup budget`, ->
+    it := subject -> probe async ({ driver, budget, clock, calls }) ->
+      clock.now = 1000
+      await driver.collect_artifacts "failed", -> budget
+      calls.filter((call: any) -> call.kind is collector)
+    it "does not start artifact work after cleanup expiry", (calls) ->
+      calls should eq []
+
+describe "S4 native artifact work ignoring its timeout", ->
+  it := subject async ->
+    retained: any .= undefined
+    await probe(async ({ driver, page, scope, execution }) ->
+      release: (() => void) | undefined .= undefined
+      pending := new Promise<Uint8Array> (resolve) -> release = -> resolve Uint8Array.from [1]
+      page.screenshot = -> pending
+      # Page close eventually releases the call, after collection's stop check. Poison
+      # must remain latched even then; passing a native timeout never proves a stop.
+      page.close = async -> release!(); await pending; return
+      scope.defer_owned (-> start_owned_call async ->
+        await driver.collect_artifacts "failed", -> {
+          timeout_ms: 10, deadline_at: performance.now() + 10,
+          signal: new AbortController().signal
+        }
+        return
+      ), { label: "uncooperative screenshot", resource_id: "native screenshot" }
+      retained = execution
+      return
+    , 50)
+    retained.run.safety
+  it "keeps poison after a late native stop", (safety) ->
+    safety.kind should eq "poisoned"
+    safety.liveness should eq "all_owned_work_stopped_after_poison"

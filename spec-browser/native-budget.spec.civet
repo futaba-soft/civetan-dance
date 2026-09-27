@@ -1,0 +1,102 @@
+import { describe, subject, should, eq, include } from "#civetan"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { join, resolve } from "node:path"
+import { cli } from "../spec/support.civet"
+import { chromium } from "playwright"
+import { create_playwright_run_driver } from "../dist/browser-playwright.js"
+import { create_resource_registry } from "../dist/browser-driver.js"
+import { visitor_plan } from "../dist/browser-ir.js"
+import { create_case_execution, start_owned_call } from "../dist/execution.js"
+
+# Delay a real frame count by much more than the owned-call stop grace. The verdict
+# depends on stopped ownership and a later case, never on a few ms of elapsed time.
+run_frame := async (kind: string) ->
+  root := mkdtempSync resolve("spec/.tmp-native-budget-")
+  try
+    writeFileSync join(root, "frame.spec.civet"), `
+      import { describe, subject, should, eq } from "civetan-dance"
+      import { browse, by_css, click, fill, drag, within_frame, within_time, raw_playwright_action, show, create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
+      register_browser_driver create_playwright_driver(), { trace: "off", aria_snapshot: "off", artifacts: ${JSON.stringify(root)} }
+      describe "frame action", ->
+        inside := within_frame by_css("#frame"), by_css("#missing")
+        setup := raw_playwright_action "prepare a real frame", async ({ page }) ->
+          await page.setContent '<iframe id="frame" srcdoc="<input id=present>"></iframe>'
+          locator := page.locator.bind page
+          page.locator = (...args) ->
+            selected := locator ...args
+            if args[0] is "#frame"
+              count := selected.count.bind selected
+              selected.count = async ->
+                await new Promise (done) -> setTimeout done, 200
+                await count()
+            selected
+        action := ${kind is "fill" ? 'fill("value", { in: inside })' : kind is "drag" ? 'drag({ from: inside, to: inside })' : 'click(inside)'}
+        it := subject -> browse("").does setup, within_time(700, action)
+        it should show by_css "#present"
+      describe "later case", ->
+        it := subject -> true
+        it should eq true
+      `
+    await cli join(root, "frame.spec.civet"), "-j", "1", "--reporter", "json", "--retries", "1"
+  finally
+    rmSync root, recursive: true, force: true
+
+for kind of ["click", "fill", "drag"]
+  describe `S4 native ${kind} budget after frame resolution`, ->
+    it := subject -> await run_frame kind
+    it "times out, retries and executes the later case without poison", (run) ->
+      run.code should eq 1
+      run.summary.totals.passed should eq 1
+      run.summary.totals.failed should eq 1
+      run.summary.totals.skipped should eq 0
+      event := run.lines.find((line) -> line.type is "case")
+      event.attempts.length should eq 2
+      for attempt of event.attempts
+        attempt.browser.result.lifecycle.poisoned should eq false
+      event.failure.message should include kind
+
+describe "S4 failure artifacts on a stalled renderer", ->
+  it := subject async ->
+    browser := await chromium.launch { headless: true }
+    root := mkdtempSync resolve("spec/.tmp-native-artifacts-")
+    run := create_playwright_run_driver browser, {}, { trace: "off", artifacts: root }
+    execution := create_case_execution 5_000, undefined, 1_500
+    visitor := visitor_plan "stalled page"
+    outcomes: any[] := []
+    try
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+        registry := create_resource_registry()
+        driver := await run.start_attempt [visitor], visitor.page, scope, registry, scope.deadline.budget()
+        page := driver.raw_runtime(registry).page
+        entered := new Promise<void> (resolve) -> page.once "console", -> resolve()
+        # This is deliberately outside the driver's owned work. Page close releases it.
+        blocked := page.evaluate ->
+          console.log "renderer entered"
+          loop then continue
+        blocked.catch -> return
+        await entered
+        scope.defer_owned (-> start_owned_call async ->
+          result := await driver.collect_artifacts "failed", -> {
+            timeout_ms: 300, deadline_at: performance.now() + 300,
+            signal: new AbortController().signal
+          }
+          outcomes.push ...result.outcomes
+          return
+        ), { label: "stalled page diagnostics", resource_id: "stalled page collectors" }
+        scope.confirm_quiescent()
+      next_execution := create_case_execution 2_000, execution.run
+      next := await next_execution.run_attempt { ordinal: 1, retry: 0 }, async (scope) ->
+        scope.confirm_quiescent()
+        "later case ran"
+      { completion, next, outcomes, safety: execution.run.safety }
+    finally
+      await execution.run.close()
+      await browser.close()
+      rmSync root, recursive: true, force: true
+  it "confirms native collectors stopped and allows a later case", (result) ->
+    result.completion.quiescent should eq true
+    result.safety.kind should eq "healthy"
+    result.next.outcome should eq { status: "fulfilled", value: "later case ran" }
+    result.outcomes.filter((item: any) -> item.collector is not "trace").length should eq 2
+    result.completion.cleanup_results.some((entry: any) ->
+      entry.ownership.owns_live_resource and entry.ownership.stop?.kind is "underlying_work_pending") should eq false

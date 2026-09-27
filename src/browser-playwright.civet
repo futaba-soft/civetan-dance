@@ -208,16 +208,6 @@ query_event_name := (kind: string): string =>
   return "framereceived" if kind is "websocket-frame"
   kind
 
-/**
- * A budget said the way Playwright says it.
- *
- * `undefined` means "no deadline" here and "use your own default" to Playwright — thirty
- * seconds for an action, five for an assertion. A run told to take as long as it needs would
- * otherwise stop at whichever of those came first, and say the page never settled when it was
- * Playwright's clock that ran out. Unlimited is spelled zero on this side.
- */
-delegated_timeout := (budget: OperationBudget): number => budget.timeout_ms ?? 0
-
 /** Redact backend prose before it fans out to steps, case failures and cleanup extras. */
 playwright_diagnostic := (value: string): string =>
   # Authorities can occur back-to-back in a call log without whitespace between URLs.
@@ -377,12 +367,13 @@ assert_with := async (
   await check.toMatchAriaSnapshot assertion.expected, wait
 
 # Recompute from the absolute deadline; reusing timeout_ms would grant a second full wait.
+# Playwright spells unlimited as zero. Reject expiry first and preserve positive fractions.
 remaining_timeout := (budget: OperationBudget): number =>
   remaining := budget.deadline_at is undefined ? budget.timeout_ms
     : budget.deadline_at - (budget.now?.() ?? performance.now())
   if budget.signal.aborted or (remaining is not undefined and remaining <= 0)
-    throw new BrowserDriverDiagnostic "browser-assertion-timeout", "assertion budget expired"
-  remaining is undefined ? 0 : Math.max(1, Math.ceil remaining)
+    throw new BrowserDriverDiagnostic "browser-assertion-timeout", "browser operation budget expired"
+  remaining ?? 0
 
 # ═══ The driver ══════════════════════════════════════════════════════════
 
@@ -698,6 +689,7 @@ attempt_driver := (
     native := registry.get ref
     base_for_native native
   scope_for := async (scope: ScopeRecipe, budget: OperationBudget, wait_for_frame = true): Promise<Scope> =>
+    remaining_timeout budget
     return primary if scope.kind is "scenario-default"
     if scope.kind is "resource"
       held := registry.get scope.ref
@@ -706,6 +698,7 @@ attempt_driver := (
     return locator_of(parent, scope.container) if scope.kind is "within"
     boundary := locator_of parent, scope.iframe
     description := scope_description scope
+    remaining_timeout budget
     count .= await with_budget_timeout own_native_call((=> boundary.count())), budget, => new BrowserDriverDiagnostic(
       "browser-target-timeout", `frame boundary ${description} could not be measured in time`)
     if count is 0 and wait_for_frame
@@ -713,6 +706,7 @@ attempt_driver := (
         await own_native_call => boundary.first().waitFor { state: "attached", timeout: remaining_timeout(budget) }
       catch
         ensure_strict_one_cardinality description, 0, true
+      remaining_timeout budget
       count = await own_native_call => boundary.count()
     ensure_strict_one_cardinality description, count, true
     tag := await with_budget_timeout own_native_call(
@@ -731,7 +725,7 @@ attempt_driver := (
     command: AtomicCommand, operands: readonly ResolvedTarget[], budget: OperationBudget
   ): Promise<void> =>
     open "run an action"
-    timeout := delegated_timeout budget
+    timeout := remaining_timeout budget
     wait := { timeout }
     first := operands.0?.native as Locator | undefined
     if command.kind is "visit"
@@ -788,7 +782,7 @@ attempt_driver := (
         registry.get(subject as ResourceRef<unknown>) as Page
     if assertion.kind is "aria-snapshot"
       snapshot := own_native_call => (native as Locator).ariaSnapshot {
-        timeout: delegated_timeout budget
+        timeout: remaining_timeout budget
       }
       actual := await with_budget_timeout snapshot, budget, => new BrowserDriverDiagnostic(
         "browser-assertion-timeout", "ARIA snapshot could not be measured in time")
@@ -804,7 +798,7 @@ attempt_driver := (
         base_for_page primary
       else undefined
       await assert_with expect, assertion, native, polarity,
-        delegated_timeout(budget), assertion_base
+        remaining_timeout(budget), assertion_base
       { pass: true, verdict_basis: { kind: "backend-assertion" },
         actual_evidence: { kind: "unavailable" } }
     catch error
@@ -837,12 +831,13 @@ attempt_driver := (
         detail: detail or "the browser assertion failed" }
   read := async <T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T> =>
     open "read browser state"
+    remaining_timeout budget
     scope := observation.scope
     query := observation.query
     if scope.kind is "target"
       locator := locator_of await scope_for(scope.target.scope, budget), scope.target.recipe
+      wait := { timeout: remaining_timeout budget }
       return (await own_native_call(=> locator.isVisible())) as unknown as T if query.kind is "visible"
-      wait := { timeout: delegated_timeout budget }
       return (await own_native_call(=> locator.textContent wait)) as unknown as T if query.kind is "text"
       return (await own_native_call(=> locator.inputValue wait)) as unknown as T if query.kind is "value"
       return (await own_native_call(=> locator.count())) as unknown as T if query.kind is "count"
@@ -856,6 +851,7 @@ attempt_driver := (
     query: Q, budget: OperationBudget
   ): Promise<ResourceReadResult<Q>> =>
     open "read a captured resource"
+    remaining_timeout budget
     resource_read_key query
     native := registry.get query.ref
     return (native as Response).status() as ResourceReadResult<Q> if query.kind is "response-status"
@@ -875,7 +871,6 @@ attempt_driver := (
     options: BrowserScreenshotOptions<ResolvedTarget> = {}
   ): Promise<Uint8Array> =>
     open "take a screenshot"
-    timeout := delegated_timeout budget
     subject_owner := selected?.owner ?? owner_for_page(primary)
     masks := Object.freeze [...(options.mask ?? [])]
     validate_snapshot := (): void =>
@@ -884,6 +879,7 @@ attempt_driver := (
     validate_snapshot()
     for masked of masks
       continue if masked.target.cardinality is "many"
+      remaining_timeout budget
       count := await with_budget_timeout own_native_call(
         => (masked.native as Locator).count()), budget, =>
         new BrowserDriverDiagnostic "browser-target-timeout",
@@ -893,7 +889,7 @@ attempt_driver := (
     # with no await before the native screenshot method is synchronously invoked.
     validate_snapshot()
     capture_options := {
-      timeout, animations: options.animations, caret: options.caret, scale: options.scale
+      timeout: remaining_timeout(budget), animations: options.animations, caret: options.caret, scale: options.scale
       mask: masks.map (masked) => masked.native as Locator
     }
     return await own_native_call(
@@ -1326,7 +1322,7 @@ attempt_driver := (
         collect: async (budget) ->
           return undefined unless failed
           bytes := await with_budget_timeout(
-            own_native_call(=> primary.screenshot { fullPage: true }), budget,
+            own_native_call(=> primary.screenshot { fullPage: true, timeout: remaining_timeout(budget) }), budget,
             => new BrowserArtifactCollectionTimeout("screenshot", budget.timeout_ms ?? 0))
           await start_owned_child_call => artifact_sink.write {
             kind: "screenshot", role: "failure", name: "primary page"
@@ -1342,7 +1338,7 @@ attempt_driver := (
           return undefined unless failed
           # Role + accessible-name vocabulary is the same coordinate system as a target failure.
           snapshot := await with_budget_timeout(
-            own_native_call(=> primary.ariaSnapshot()),
+            own_native_call(=> primary.ariaSnapshot { timeout: remaining_timeout(budget) }),
             budget, => new BrowserArtifactCollectionTimeout("aria-snapshot", budget.timeout_ms ?? 0))
           await start_owned_child_call => artifact_sink.write {
             kind: "aria-snapshot", file: "aria-snapshot.txt"

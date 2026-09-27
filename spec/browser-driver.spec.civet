@@ -521,7 +521,10 @@ describe "Playwright resource ownership without launching a browser", ->
       paths.1 should include "/0-8-0-failure-page.png"
 
     it "takes a named full-page diagnostic screenshot", ({ screenshots, evidence }) ->
-      screenshots should eq [{ fullPage: true }, { fullPage: true }]
+      screenshots.map(({ fullPage }) -> fullPage) should eq [true, true]
+      # S4: diagnostic capture now delegates the allocated cleanup budget to Playwright.
+      for options of screenshots
+        (Number.isFinite(options.timeout) and options.timeout > 0 and options.timeout <= 1_000) should eq true
       evidence.filter((entry) -> entry.0 is "screenshot") should eq [
         ["screenshot", "failure", "primary page"]
         ["screenshot", "failure", "primary page"]
