@@ -4,7 +4,7 @@ import {
 } from "../dist/browser-public.js"
 import { browser_capture_matches, browser_query_matches } from "../dist/browser-driver.js"
 
-# S10: filename strings retain every space; observation/capture agree with have_filename.
+# S10: filename strings retain every code point; observation/capture agree with have_filename.
 filename_cases := [
   { name: "identical internal spaces", expected: "a  b.txt", actual: "a  b.txt", matches: true }
   { name: "different internal spaces", expected: "a b.txt", actual: "a  b.txt", matches: false }
@@ -12,6 +12,14 @@ filename_cases := [
   { name: "an extra leading space", expected: "a b.txt", actual: " a b.txt", matches: false }
   { name: "an extra trailing space", expected: "a b.txt", actual: "a b.txt ", matches: false }
   { name: "missing expected surrounding spaces", expected: " a b.txt ", actual: "a b.txt", matches: false }
+  { name: "identical plain filenames", expected: "ab.txt", actual: "ab.txt", matches: true }
+  { name: "identical zero-width spaces (U+200B)", expected: "a\u200Bb.txt", actual: "a\u200Bb.txt", matches: true }
+  { name: "an extra zero-width space (U+200B)", expected: "ab.txt", actual: "a\u200Bb.txt", matches: false }
+  { name: "identical soft hyphens (U+00AD)", expected: "a\u00ADb.txt", actual: "a\u00ADb.txt", matches: true }
+  { name: "an extra soft hyphen (U+00AD)", expected: "ab.txt", actual: "a\u00ADb.txt", matches: false }
+  { name: "identical precomposed accents (U+00E9)", expected: "\u00E9.txt", actual: "\u00E9.txt", matches: true }
+  { name: "identical decomposed accents (U+0065 U+0301)", expected: "e\u0301.txt", actual: "e\u0301.txt", matches: true }
+  { name: "precomposed and decomposed accents differ", expected: "\u00E9.txt", actual: "e\u0301.txt", matches: false }
 ]
 
 describe "download filename string comparison", ->
@@ -38,8 +46,32 @@ describe "capture filename string comparison", ->
         }
         browser_capture_matches capture, { suggestedFilename: -> sample.actual }
 
-      it "compares the original string including every space", (matched) ->
+      it "compares the original string including every code point", (matched) ->
         matched should eq sample.matches
+
+filename_regexp_cases := [
+  { name: "sticky matching starts at the beginning", source: "b", flags: "y", actual: "ab", matches: false }
+  { name: "global matching can start after the beginning", source: "b", flags: "g", actual: "ab", matches: true }
+  { name: "case-insensitive matching ignores case", source: "a", flags: "i", actual: "A", matches: true }
+]
+
+describe "download filename RegExp flags", ->
+  for sample of filename_regexp_cases
+    describe sample.name, ->
+      it := subject ->
+        expression := new RegExp sample.source, sample.flags
+        query := download(filename: expression).observation.query
+        capture := capture_download download_ref("report"), {
+          from: click(button("Download")), filename: expression
+        }
+        native := { suggestedFilename: -> sample.actual }
+        { observed: browser_query_matches(query, native), captured: browser_capture_matches(capture, native) }
+
+      it "preserves the flags in the query", (result) ->
+        result.observed should eq sample.matches
+
+      it "preserves the flags in the capture", (result) ->
+        result.captured should eq sample.matches
 
 describe "download filename RegExp comparison", ->
   for flags of ["g", "y"]
