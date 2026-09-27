@@ -221,7 +221,13 @@ delegated_timeout := (budget: OperationBudget): number => budget.timeout_ms ?? 0
 /** Redact backend prose before it fans out to steps, case failures and cleanup extras. */
 playwright_diagnostic := (value: string): string =>
   # Authorities can occur back-to-back in a call log without whitespace between URLs.
-  ordinary := value.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^/?#\s<>"'`]*@/g, "$1")
+  ordinary := value.replace(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)([^/?#\s<>"'`]*@)/g, (_, prefix, authority) =>
+    # WHATWG special schemes also end their authority at a backslash. An @ in the
+    # following path is ordinary text; preserve it and the host exactly as written.
+    if /^(?:https?|wss?|ftp|file):/i.test prefix
+      return prefix + authority.replace(/^[^\\]*@/, "")
+    prefix
+  )
   ordinary.replace(/[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"'`]+/g, (url) => url_for_description url)
 
 safe_playwright_error := (error: unknown): unknown =>

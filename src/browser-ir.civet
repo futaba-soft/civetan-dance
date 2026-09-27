@@ -224,13 +224,13 @@ export url_pattern := (value: string | RegExp, label = "URL"): BrowserURLPattern
     catch
       throw new Error `${label} is not a valid absolute URL: ${JSON.stringify value}`
     return Object.freeze { kind: "absolute" as const, value }
-  if value.startsWith "/"
-    # The URL parser, rather than a spelling blacklist, decides whether this stays on the
-    # current origin. It catches network paths after ignored controls and special-scheme
-    # backslash handling as well as their obvious spellings.
+  # Network paths are not origin-relative, even when their host happens to equal the
+  # sentinel. WHATWG ignores tabs/newlines and treats a backslash as a slash here.
+  network_path := /^\/[\t\n\r]*[/\\]/.test value
+  if value.startsWith("/") and not network_path
     try
       resolved := new URL value, URL_ORIGIN_SENTINEL
-      if resolved.origin is URL_ORIGIN_SENTINEL_ORIGIN
+      if resolved.origin is URL_ORIGIN_SENTINEL_ORIGIN and not resolved.username and not resolved.password
         return Object.freeze { kind: "origin-relative" as const, value }
     catch
       # The shared diagnostic below owns every rejected relative spelling.

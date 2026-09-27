@@ -56,6 +56,8 @@ describe "S1b Playwright diagnostics", ->
           message.includes("https://example.test/a") should eq true
           message.includes("http://example.test/b") should eq true
           message.includes("https://example.test/c,https://example.test/d") should eq true
+          for scheme of ["http", "https", "ws", "wss", "ftp", "file", "HTTPS"]
+            message.includes(`${scheme}://example.test\\folder@token/a`) should eq true
       (event.failure.extras.length > 0) should eq true
       step.diagnostic.truncated should eq true
       (Buffer.byteLength(step.diagnostic.text, "utf8") <= 4096) should eq true

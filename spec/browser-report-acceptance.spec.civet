@@ -7,6 +7,9 @@ import { bound_browser_text, validate_browser_report_envelope_v2 } from "../dist
 
 # S1b TDD: public vocabulary -> real matcher composition -> validated envelope.
 long := "あ😀".repeat 1100
+long_ascii := "x".repeat 2100
+long_url := "https://example.test/" + long_ascii
+long_method := "M".repeat 2100
 field := b.by_css "#field"
 run_public := async (expected: any, actions: any[] = [], script: any = {}, configuration: any = {}) ->
   fake := create_fake_browser_driver {
@@ -42,28 +45,51 @@ run_public := async (expected: any, actions: any[] = [], script: any = {}, confi
     registration.cancel()
 
 vectors := [
-  { name: "empty have_text", expected: -> b.have_text "", in: field }
-  { name: "empty have_value", expected: -> b.have_value "", in: field }
-  { name: "empty have_title", expected: -> b.have_title "" }
-  { name: "empty select", actions: -> [b.select "", in: field] }
-  { name: "long text operand and step label", expected: -> b.have_text long, in: field }
+  { name: "empty have_text", expected: (-> b.have_text "", in: field),
+    read: (step) -> step.intent.criterion.expected.value, retained: "" }
+  { name: "empty have_value", expected: (-> b.have_value "", in: field),
+    read: (step) -> step.intent.criterion.expected, retained: "" }
+  { name: "empty have_title", expected: (-> b.have_title ""),
+    read: (step) -> step.intent.criterion.expected, retained: "" }
+  { name: "empty select", actions: (-> [b.select "", in: field]),
+    read: (step) -> step.intent.details.values, retained: [""] }
+  { name: "long text operand and step label", expected: (-> b.have_text long, in: field),
+    read: (step) -> [step.intent.criterion.expected.value, step.actual], retained: [long, long] }
+  { name: "long value operand", expected: (-> b.have_value long, in: field),
+    read: (step) -> [step.intent.criterion.expected, step.actual], retained: [long, long] }
+  { name: "long title operand", expected: (-> b.have_title long),
+    read: (step) -> [step.intent.criterion.expected, step.actual], retained: [long, long] }
   { name: "long selector", actions: -> [b.click b.by_css("#" + long)] }
-  { name: "long fill value", actions: -> [b.fill long, in: field] }
-  { name: "long visit URL", actions: -> [b.visit "https://example.test/" + "x".repeat(2100)] }
-  { name: "long press key", actions: -> [b.press "x".repeat(129), in: field] }
-  { name: "long upload path", actions: -> [b.upload "x".repeat(2100), to: field] }
-  { name: "fractional wait", actions: -> [b.wait 0.5] }
-  { name: "fractional advance_time", actions: -> [b.advance_time 0.5] }
+  { name: "long fill value", actions: (-> [b.fill long, in: field]),
+    read: (step) -> step.intent.details.value, retained: long }
+  { name: "long visit URL", actions: (-> [b.visit long_url]),
+    read: (step) -> step.intent.url.value, retained: long_url }
+  { name: "long press key", actions: (-> [b.press long_ascii, in: field]),
+    read: (step) -> step.intent.details.key, retained: long_ascii }
+  { name: "long upload path", actions: (-> [b.upload long_ascii, to: field]),
+    read: (step) -> step.intent.details.files, retained: [long_ascii] }
+  { name: "fractional wait", actions: (-> [b.wait 0.5]),
+    read: (step) -> step.intent.details.duration_ms, retained: 0.5 }
+  { name: "fractional advance_time", actions: (-> [b.advance_time 0.5]),
+    read: (step) -> step.intent.details.milliseconds, retained: 0.5 }
   { name: "fractional for_ms", expected: (-> b.remain_hidden field, for_ms: 0.5),
-    script: { reads: { 'visibility of by_css "#field"': [false, false, false] } } }
-  { name: "relative route URL", configuration: { base_url: "https://example.test" }, actions: -> [b.route matching: "**/*", continue: { url: "/next" }] }
-  { name: "long route contentType", actions: -> [b.route matching: "**/*", fulfill: { contentType: long }] }
-  { name: "empty route contentType", actions: -> [b.route matching: "**/*", fulfill: { contentType: "" }] }
-  { name: "long route method", actions: -> [b.route matching: "**/*", continue: { method: "M".repeat(33) }] }
-  { name: "empty route method", actions: -> [b.route matching: "**/*", continue: { method: "" }] }
+    script: { reads: { 'visibility of by_css "#field"': [false, false, false] } },
+    read: (step) -> step.intent.window.for_ms, retained: 0.5 }
+  { name: "relative route URL", configuration: { base_url: "https://example.test" },
+    actions: (-> [b.route matching: "**/*", continue: { url: "/next" }]),
+    read: (step) -> step.intent.outcome.url, retained: "/next" }
+  { name: "long route contentType", actions: (-> [b.route matching: "**/*", fulfill: { contentType: long }]),
+    read: (step) -> step.intent.outcome.content_type, retained: long }
+  { name: "empty route contentType", actions: (-> [b.route matching: "**/*", fulfill: { contentType: "" }]),
+    read: (step) -> step.intent.outcome.content_type, retained: "" }
+  { name: "long route method", actions: (-> [b.route matching: "**/*", continue: { method: long_method }]),
+    read: (step) -> step.intent.outcome.method, retained: long_method }
+  { name: "empty route method", actions: (-> [b.route matching: "**/*", continue: { method: "" }]),
+    read: (step) -> step.intent.outcome.method, retained: "" }
   { name: "long project", configuration: { project: "p".repeat(257) } }
   { name: "long all_of description", expected: -> b.all_of b.have_title(long), b.have_title(long) }
-] as { name: string, expected?: () => any, actions?: () => any[], script?: any, configuration?: any }[]
+] as { name: string, expected?: () => any, actions?: () => any[], script?: any, configuration?: any,
+       read?: (step: any) => unknown, retained?: unknown }[]
 
 describe "S1b public report acceptance", ->
   it := subject -> return
@@ -72,14 +98,35 @@ describe "S1b public report acceptance", ->
       report := await run_public (vector.expected?() ?? b.have_title("Ready")),
         vector.actions?() ?? [], vector.script, vector.configuration
       report.result.verdict should eq "passed"
-      if vector.name is "long text operand and step label"
-        step := report.result.steps[0] as any
-        step.intent.criterion.expected.value should eq long
-        step.actual should eq long
+      if vector.read
+        vector.read(report.result.steps[0]) should eq vector.retained
 
   for count of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1]
     it `rejects have_count ${count} at declaration`, ->
       (-> b.have_count count, in: b.by_role("listitem", many: true)) should throw_error Error, /non-negative safe integer/
+
+  for [name, declare] of [
+    ["route continue", (url: string) -> b.route matching: "**/*", continue: { url }]
+    ["route exactly", (url: string) -> b.route exactly: url, abort: true]
+    ["visit", (url: string) -> b.visit url]
+    ["have_url", (url: string) -> b.have_url url]
+    ["send_request", (url: string) -> b.send_request { url }]
+    ["receive_response", (url: string) -> b.receive_response { url }]
+    ["open_popup", (url: string) -> b.open_popup { url }]
+    ["capture_popup", (url: string) -> b.capture_popup b.page_ref("popup"), { url, from: b.click(field) }]
+    ["capture_response", (url: string) -> b.capture_response b.response_ref("response"), { url, from: b.click(field) }]
+  ] as const
+    it `rejects same-origin network paths in ${name} at declaration`, ->
+      for prefix of ["//", "/\\", "/\t/", "/\n/", "/\r\\"]
+        for authority of ["civetan.invalid", "u:p@civetan.invalid"]
+          (-> declare `${prefix}${authority}/a`) should throw_error Error, /origin-relative/
+
+  it "still rejects userinfo in a forged relative route report", async ->
+    for url of ["//u:p@civetan.invalid/a", "/\\u:p@civetan.invalid/a"]
+      report := structuredClone await run_public b.have_title("Ready"),
+        [b.route matching: "**/*", continue: { url: "/next" }], {}, { base_url: "https://example.test" }
+      (report.result.steps[0].intent as any).outcome.url = url
+      (-> validate_browser_report_envelope_v2 report) should throw_error Error, /origin-relative/
 
   for message of ["", long]
     it `collector failed message (${message.length} characters)`, async ->
@@ -124,6 +171,8 @@ describe "S1b public report acceptance", ->
     expected := b.all_of b.have_title(long), b.have_title(long)
     report := await run_public expected
     (report.result.steps[0] as any).group_path[0].description should eq bound_browser_text expected.description
+    report.result.steps.map((step: any) -> step.intent.criterion.expected) should eq [long, long]
+    report.result.steps.map((step) -> step.actual) should eq [long, long]
 
   it "bounds a long page_ref label", async ->
     page := b.page_ref "p".repeat(257)

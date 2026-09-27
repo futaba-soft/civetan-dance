@@ -358,10 +358,11 @@ When a native `Frame` itself is required, create a `frame_ref` and bind it throu
 
 A canonical URL argument has one of three forms: an absolute URL with a scheme, an
 origin-relative path beginning with a slash, or a `RegExp`. A slash path is accepted only when
-the WHATWG URL parser confirms that it stays on a fixed origin; this rejects network paths even
-when ignored control characters or backslashes disguise them. The path is resolved against the
-origin of the visitor's browser context, so `/api/save` means the same thing whether `base_url`
-ends in a slash or contains a path. A `RegExp` is tested against the complete URL.
+it is not a network path and the WHATWG URL parser confirms that it stays on a fixed origin.
+Network paths beginning with `//` or `/\` are rejected even when they name that same origin,
+contain userinfo, or have ignored control characters between the leading separators. The path
+is resolved against the origin of the visitor's browser context, so `/api/save` means the same
+thing whether `base_url` ends in a slash or contains a path. A `RegExp` is tested against the complete URL.
 
 Bare relative and network-path spellings are rejected when the descriptor is made: `api`,
 `./api`, `../api`, `?page=2`, `#section`, the empty string, and `//other.example/path`. A slash
@@ -641,6 +642,8 @@ it should raw_playwright_expectation "keep the editor's width", (runtime) ->
 The callback receives the page, context, reference registry, signal and deadline. It runs once
 per attempt at its position in the scenario and appears as `raw` in the report, which is what
 the prefix marks: past this point the guarantees above no longer hold.
+URL userinfo is not removed from error messages thrown by `raw_playwright_action` or
+`raw_playwright_expectation` callbacks.
 Reusable TypeScript callbacks can name this boundary with `RawActionBody`,
 `RawExpectationBody`, or `RawBrowserRuntime`, all exported from `civetan-dance/browser`.
 
