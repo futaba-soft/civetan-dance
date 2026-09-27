@@ -748,6 +748,7 @@ const GLOBAL_TYPES = "civetan-dance/globals"
 // The browser words are a separate entry point, so they are a separate declaration file too.
 const BROWSER_GLOBAL_TYPES = "civetan-dance/browser/globals"
 const TSCONFIG = "tsconfig.json"
+const GLOBAL_DECLARATION = "civetan-globals.d.ts"
 // Asked before the loader is registered. Civet's own config loader lives in node_modules,
 // and reading it once the loader is on means waiting for an interception plan nobody sent.
 const config_state = async () => {
@@ -813,8 +814,8 @@ const resolve_extends = async (specifier, from) => {
   bad(`cannot update ${TSCONFIG}: cannot resolve extends '${specifier}'`)
 }
 
-/** Read the effective inherited types so adding a local list does not replace them. */
-const inherited_types = async (file, seen = new Set()) => {
+/** Keep unset types distinct from [], and resolve inherited compilation inputs at their origin. */
+const inherited_settings = async (file, seen = new Set()) => {
   const at = resolvePath(file)
   if (seen.has(at)) bad(`cannot update ${TSCONFIG}: circular extends through ${at}`)
   seen.add(at)
@@ -826,14 +827,7 @@ const inherited_types = async (file, seen = new Set()) => {
           || Array.isArray(config.compilerOptions))) {
     bad(`cannot update ${TSCONFIG}: compilerOptions in ${at} is not an object`)
   }
-  const own = config.compilerOptions?.types
-  if (own !== undefined) {
-    if (!Array.isArray(own) || !own.every((x) => typeof x === "string")) {
-      bad(`cannot update ${TSCONFIG}: compilerOptions.types in ${at} is not a string array`)
-    }
-    return own
-  }
-  let found
+  const found = {}
   const parents = config.extends === undefined ? []
     : Array.isArray(config.extends) ? config.extends : [config.extends]
   for (const parent of parents) {
@@ -841,8 +835,21 @@ const inherited_types = async (file, seen = new Set()) => {
       bad(`cannot update ${TSCONFIG}: extends in ${at} is not a string or string array`)
     }
     const base = await resolve_extends(parent, at)
-    const types = await inherited_types(base, new Set(seen))
-    if (types !== undefined) found = types
+    Object.assign(found, await inherited_settings(base, new Set(seen)))
+  }
+  const own = config.compilerOptions?.types
+  if (own !== undefined) {
+    if (!Array.isArray(own) || !own.every((x) => typeof x === "string")) {
+      bad(`cannot update ${TSCONFIG}: compilerOptions.types in ${at} is not a string array`)
+    }
+    found.types = own
+  }
+  for (const key of ["files", "include", "exclude"]) {
+    if (config[key] === undefined) continue
+    if (!Array.isArray(config[key]) || !config[key].every((name) => typeof name === "string")) {
+      bad(`cannot update ${TSCONFIG}: ${key} in ${at} is not a string array`)
+    }
+    found[key] = key === "files" ? config[key].map((name) => resolvePath(dirname(at), name)) : config[key]
   }
   return found
 }
@@ -854,24 +861,49 @@ const global_types_update = async (wanted = [GLOBAL_TYPES]) => {
   const held = await read_text(file)
   const text = held ?? "{}\n"
   const config = parsed_jsonc(file, text)
-  if (config.compilerOptions !== undefined
-      && (!config.compilerOptions || typeof config.compilerOptions !== "object"
-          || Array.isArray(config.compilerOptions))) {
-    bad(`cannot update ${TSCONFIG}: compilerOptions is not an object`)
+  const settings = held ? await inherited_settings(file) : {}
+  const types = settings.types
+  if (types === undefined) {
+    // A types list opts out of automatic @types discovery. Load our globals through
+    // a declaration instead when the project has not opted into an explicit list.
+    const declaration = join(dirname(file), GLOBAL_DECLARATION)
+    const was = await read_text(declaration)
+    const content = was ?? ""
+    // TypeScript only recognizes references before statements. Preserve any existing
+    // declarations, but do not mistake a reference below them for an active directive.
+    const leading = content.match(/^(?:\s|\/\/[^\r\n]*(?:\r?\n|$))*/)[0]
+      .split(/\r?\n/).map((line) => line.trim())
+    const references = wanted.map((name) => `/// <reference types="${name}" />`)
+      .filter((reference) => !leading.includes(reference))
+    const eol = content.includes("\r\n") ? "\r\n" : "\n"
+    const declaration_text = references.length ? references.join(eol) + eol + content : content
+    let updated = text
+    // Explicit files are not filtered by exclude. Preserve an inherited include in
+    // place so its paths keep their original base directory. Adding files suppresses
+    // only the implicit **/* default, which must therefore be made explicit first.
+    if (settings.files === undefined && settings.include === undefined) {
+      updated = changed_jsonc(updated, ["include"], ["**/*"])
+    }
+    if (!settings.files?.includes(declaration)) {
+      const files = config.files ?? (settings.files ?? []).map((name) =>
+        relative(dirname(file), name).split("\\").join("/"))
+      updated = changed_jsonc(updated, ["files"], [...files, GLOBAL_DECLARATION])
+    }
+    return [
+      updated !== held ? { file, was: held, text: updated,
+        verb: held === undefined ? "wrote" : "updated" } : undefined,
+      declaration_text !== was ? { file: declaration, was, text: declaration_text,
+        verb: was === undefined ? "wrote" : "updated" } : undefined,
+    ].filter(Boolean)
   }
-  const own = config.compilerOptions?.types
-  if (own !== undefined && (!Array.isArray(own) || !own.every((x) => typeof x === "string"))) {
-    bad(`cannot update ${TSCONFIG}: compilerOptions.types is not a string array`)
-  }
-  const types = own ?? (held ? await inherited_types(file) : undefined) ?? []
   const missing = wanted.filter((name) => !types.includes(name))
-  if (!missing.length) return undefined
-  return {
+  if (!missing.length) return []
+  return [{
     file,
     was: held,
     text: changed_jsonc(text, ["compilerOptions", "types"], [...types, ...missing]),
     verb: held === undefined ? "wrote" : "updated",
-  }
+  }]
 }
 
 const config_globals_update = async ({ at, nested }, keys = ["globals"]) => {
@@ -916,7 +948,7 @@ const writable = async (file) => {
 /**
  * Write every update, or none of them.
  *
- * `--globals` has two files to change, and half the change is a state nothing explains:
+ * `--globals` has several files to change, and half the change is a state nothing explains:
  * the settings say globals are on while the types that make them compile are missing. So
  * ask first whether each file can be written, and put back what was written if one still
  * fails. Neither makes this atomic — nothing here can be — but together they leave the
@@ -966,7 +998,7 @@ const write_config = async (globals = false, browser_globals = false) => {
         wanted.push(BROWSER_GLOBAL_TYPES)
       }
       updates.push(await config_globals_update({ at, nested }, keys))
-      updates.push(await global_types_update(wanted))
+      updates.push(...await global_types_update(wanted))
       await apply_updates(...updates)
       if (!updates.some(Boolean)) console.log("globals are already configured")
     } else console.log(`${relative(process.cwd(), at)} already declares the operators`)
@@ -982,7 +1014,7 @@ const write_config = async (globals = false, browser_globals = false) => {
     if (browser_globals) wanted.push(BROWSER_GLOBAL_TYPES)
     await apply_updates(
       { file: CONFIG, was: undefined, text: starter(globals, browser_globals), verb: "wrote" },
-      wanted.length ? await global_types_update(wanted) : undefined)
+      ...(wanted.length ? await global_types_update(wanted) : []))
     if (!globals && !browser_globals) {
       console.log("  rerun with --init --globals to write specs without imports")
     }

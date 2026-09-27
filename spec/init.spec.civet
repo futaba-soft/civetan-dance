@@ -30,6 +30,7 @@ ran := (config?: string, args: string[] = [], tsconfig?: string, base?: string, 
     out
     read: => readFileSync join(dir, "civetconfig.json"), "utf8"
     read_types: => readFileSync join(dir, "tsconfig.json"), "utf8"
+    read_declaration: => readFileSync join(dir, "civetan-globals.d.ts"), "utf8"
     has_types: => existsSync join(dir, "tsconfig.json")
     [Symbol.dispose]: => rmSync dir, recursive: true, force: true
   }
@@ -65,9 +66,13 @@ describe "civetan --init", ->
       it "enables runtime globals", (c) -> c.civetan.globals should eq true
 
     context "for TypeScript", ->
-      it := subject -> JSON.parse made().read_types()
-      it "creates the global types setting", (c) ->
-        c.compilerOptions.types should eq ["civetan-dance/globals"]
+      it := subject -> made()
+      it "loads a declaration without limiting automatic types", (r) ->
+        c := JSON.parse r.read_types()
+        c.compilerOptions?.types should eq undefined
+        c.include should eq ["**/*"]
+        c.files should eq ["civetan-globals.d.ts"]
+        r.read_declaration() should eq '/// <reference types="civetan-dance/globals" />\n'
 
   context "with --globals and --browser-globals together", ->
     made := ran undefined, ["--globals", "--browser-globals"]
@@ -81,11 +86,13 @@ describe "civetan --init", ->
     # One update carrying both names. Two would each be computed from the file as it stands,
     # and the second would be written over the first.
     context "for TypeScript", ->
-      it := subject -> JSON.parse made().read_types()
-      it "adds both type entries", (c) ->
-        c.compilerOptions.types should eq [
-          "civetan-dance/globals", "civetan-dance/browser/globals"
-        ]
+      it := subject -> made()
+      it "references both types without limiting automatic types", (r) ->
+        c := JSON.parse r.read_types()
+        c.compilerOptions?.types should eq undefined
+        c.files should eq ["civetan-globals.d.ts"]
+        r.read_declaration() should include '/// <reference types="civetan-dance/globals" />'
+        r.read_declaration() should include '/// <reference types="civetan-dance/browser/globals" />'
 
   context "when both globals are added to an existing configuration", ->
     made := ran '{"parseOptions":{"operators":["should","should_not"]},"other":true}',

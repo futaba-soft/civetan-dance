@@ -43,3 +43,19 @@ civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [--retries <count>
   -v, --version              Print the versions that decide how specs compile, and stop
       --                     Treat all remaining arguments as paths
 ```
+
+`--init` creates `civetconfig.json` with the required operators, or checks the existing
+Civet settings. With `--globals` or `--browser-globals`, it also enables the corresponding
+runtime globals and adds their TypeScript types:
+
+- If the effective `compilerOptions.types` is explicit (including an inherited list or
+  `[]`), it preserves that list and adds the requested globals entries.
+- If `types` is unspecified, it leaves automatic `@types` discovery enabled and creates
+  or updates `civetan-globals.d.ts` beside the selected `tsconfig.json`. The declaration
+  references `civetan-dance/globals`, `civetan-dance/browser/globals`, or both.
+  It adds the declaration to `files`, preserving existing compilation inputs and inherited
+  include/exclude rules. If adding `files` would disable the implicit `**/*` include,
+  it makes that include explicit. A missing `tsconfig.json` is created.
+
+Repeating initialization does not duplicate entries or references. All updates are
+planned and checked before writing, including the declaration file.

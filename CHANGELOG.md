@@ -6,6 +6,12 @@ the version was published.
 The rules for what counts as a break are in
 [docs/releasing.md](https://github.com/synpuls/civetan-dance/blob/main/docs/releasing.md).
 
+## 0.2.0 — Unreleased
+
+- Fix `--init --globals` disabling automatic `@types` loading when `types` was unspecified.
+  Initialization now loads globals through a declaration file in that case, preserving
+  existing compilation inputs; explicit and inherited `types` lists are still extended.
+
 ## 0.1.0 — 2026-09-03
 
 First release. Nothing to migrate from.
