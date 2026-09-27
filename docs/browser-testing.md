@@ -55,6 +55,11 @@ Shared settings belong in `--setup`. For file-local settings, call a registratio
 each spec. Importing a shared helper solely for its side effect does not register a browser for
 every importer: the module cache evaluates that helper only once.
 
+Register drivers at setup or spec top-level, during collection. Calling
+`register_browser_driver` from suite hooks, per-case hooks, `around`, or a case body throws:
+project expansion and selection have already finished by then. The returned handle may still
+be cancelled in `after_all`.
+
 `--browser-project X` selects browser rows only in files whose effective set contains `X`.
 Files without `X` do not gain that project or fall back to setup; their ordinary unit cases
 remain independent of the browser selection. If none of the target files has `X`, the run

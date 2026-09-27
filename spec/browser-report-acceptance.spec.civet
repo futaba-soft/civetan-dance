@@ -1,7 +1,7 @@
 import { describe, subject, should, eq, throw_error, MATCH_WITH_CONTEXT } from "#civetan"
 import * as b from "../dist/browser-public.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
-import { register_browser_driver } from "../dist/browser-registry.js"
+import { browser_fixture } from "./browser-support.civet"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
 import { bound_browser_text, validate_browser_report_envelope_v2 } from "../dist/browser-report-contract.js"
 
@@ -11,6 +11,18 @@ long_ascii := "x".repeat 2100
 long_url := "https://example.test/" + long_ascii
 long_method := "M".repeat 2100
 field := b.by_css "#field"
+
+# Register the finite configurations while collecting. Each probe supplies a fresh fake
+# execution script through its already-registered driver, without changing the registry.
+backends := [{}, { base_url: "https://example.test" }, { project: "p".repeat(257) }].map (configuration) ->
+  current := { driver: create_fake_browser_driver() }
+  driver := {
+    ...current.driver
+    start_run: (...args: Parameters<typeof current.driver.start_run>) -> current.driver.start_run ...args
+  }
+  fixture := browser_fixture driver, configuration
+  { configuration, current, fixture }
+
 run_public := async (expected: any, actions: any[] = [], script: any = {}, configuration: any = {}) ->
   fake := create_fake_browser_driver {
     assertions: { text: [{ pass: true }], value: [{ pass: true }], title: [{ pass: true }, { pass: true }] }
@@ -29,12 +41,13 @@ run_public := async (expected: any, actions: any[] = [], script: any = {}, confi
         }] })
         attempt
       run
-  registration := register_browser_driver fake, configuration
+  backend := backends.find((entry) -> JSON.stringify(entry.configuration) is JSON.stringify(configuration))!
+  backend.current.driver = fake
   execution := create_case_execution 5_000, undefined, undefined, {
     retry: 0, project: configuration.project,
     logical_case: "lcid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU" as any,
     execution_attempt: "eaid1_U1r4ObhSyqLwE_lD8EfZ0P0L_lCTdJyBODCss8v5mfU_OpkBBZMarvVOxFRhpkbT_LbTCInIgr9_Tk3CCLMiR1w" as any
-  }
+  }, undefined, backend.fixture.file
   try
     result := await run_with_execution execution, -> expected[MATCH_WITH_CONTEXT](
       (-> b.browse().does ...actions), { polarity: "positive", execution })
@@ -42,7 +55,6 @@ run_public := async (expected: any, actions: any[] = [], script: any = {}, confi
     validate_browser_report_envelope_v2 result.browser
   finally
     await execution.run.close()
-    registration.cancel()
 
 vectors := [
   { name: "empty have_text", expected: (-> b.have_text "", in: field),

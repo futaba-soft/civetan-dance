@@ -151,6 +151,28 @@ unit_describe "unit", ->
   it := unit_subject -> 42
   unit_should it, eq 42
 '''
+
+# S3 review TDD: registration is collection-only, including hooks and teardown.
+for jobs of ["1", "2"]
+  for phase of ["before_all", "before", "case", "around", "after", "after_all"]
+    describe `late browser registration in ${phase} with -j ${jobs}`, ->
+      it := subject async ->
+        late := if phase is "case"
+          'describe "late", ->\n  it := subject -> register()\n  it "runs", -> return\n'
+        else if phase is "around"
+          'around (run) ->\n  register()\n  await run()\n'
+        else
+          `${phase} -> register()\n`
+        await registration_run {
+          "a.spec.civet": 'import { register } from "./helper.mjs"\n' +
+            'import { before_all, before, after, after_all, around, describe, subject } from "#civetan"\n' + late + UNIT
+          "b.spec.civet": register() + CASE
+        }, jobs
+      it "rejects registration and directs the caller to collection", (run) ->
+        run.code should eq 1
+        run.stdout should include "register_browser_driver"
+        run.stdout should include "setup or spec top-level"
+
 for jobs of ["1", "2"]
   describe `unit rows with project selection -j ${jobs}`, ->
     selected := subject async -> await registration_run {
@@ -167,6 +189,75 @@ for jobs of ["1", "2"]
     unknown "rejects an unknown project before any ordinary case executes", (run) ->
       run.code should eq 2
       run.lines.filter((event: any) -> event.type is "case").length should eq 0
+
+  describe `failed file replay with -j ${jobs}`, ->
+    it := subject async ->
+      w := workspace "browser-registration"
+      try
+        w.write "a.spec.civet", register("shared") + CASE
+        w.write "b.spec.civet", register("shared", false) + CASE
+        first := await w.there "-j", jobs
+        w.write "b.spec.civet", register("shared") + CASE
+        replay := await w.there "-j", jobs, "-f"
+        { first, replay }
+      finally
+        w.dispose()
+    it "replays only the failed file with the same case and project names", ({ first, replay }) ->
+      first.code should eq 1
+      first.summary.totals should include_properties passed: 1, failed: 1
+      replay.code should eq 0
+      replay.summary.totals should include_properties passed: 1, failed: 0
+      replay.lines.filter((event: any) -> event.type is "case" and event.status is not "filtered")
+        .map((event: any) -> [event.file, event.project]) should eq [["b.spec.civet", "shared"]]
+
+  describe `unit suite hooks without the selected project -j ${jobs}`, ->
+    it := subject async ->
+      w := workspace "browser-registration"
+      try
+        w.write "hooks.log", ""
+        hooks := '''
+          import { before_all, after_all } from "#civetan"
+          import { appendFileSync } from "node:fs"
+          before_all -> appendFileSync "hooks.log", "before\n"
+          after_all -> appendFileSync "hooks.log", "after\n"
+        '''
+        w.write "a.spec.civet", register("desktop") + hooks + "\n" + CASE + "\n" + UNIT
+        w.write "b.spec.civet", register("mobile") + CASE
+        run := await w.there "-j", jobs, "--browser-project", "mobile"
+        { run, hooks: w.read "hooks.log" }
+      finally
+        w.dispose()
+    it "runs each suite hook once around the remaining unit case", ({ run, hooks }) ->
+      run.code should eq 0
+      run.summary.totals should include_properties passed: 2, hook_errors: 0
+      hooks should eq "before\nafter\n"
+
+describe "late registration cannot survive reset", ->
+  it := subject async ->
+    w := workspace "browser-registration"
+    try
+      w.write "probe.mjs", '''
+        import { begin_file, before_all, subject, run, reset } from "../../dist/index.js";
+        import { browser_project_names } from "../../dist/browser-registry.js";
+        import { register } from "./helper.mjs";
+        register("setup");
+        const end = begin_file("late.spec.civet");
+        before_all(() => register("late"));
+        subject(() => 1)("unit", () => {});
+        end();
+        const events = [];
+        await run({ timeout: 100, cleanup_timeout: 100, reporter: { on: event => events.push(event) } });
+        reset();
+        console.log(JSON.stringify({
+          names: browser_project_names(),
+          rejected: events.some(event => event.type === "hook-error" && event.message.includes("setup or spec top-level"))
+        }));
+      '''
+      JSON.parse((await successful_node_script `${w.dir}/probe.mjs`).stdout)
+    finally
+      w.dispose()
+  it "keeps only the collected setup registration", (result) ->
+    result should eq { names: ["setup"], rejected: true }
 
 describe "worker project discovery across more files than execution slots", ->
   it := subject async -> await registration_run {

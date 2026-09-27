@@ -1,5 +1,5 @@
 import {
-  after, before, context, describe, given, subject, should, should_not, eq, include, throw_error,
+  after_all, before_all, context, describe, given, subject, should, should_not, eq, include, throw_error,
   MATCH_WITH_CONTEXT,
 } from "#civetan"
 import {
@@ -22,16 +22,21 @@ import { create_case_execution, run_with_execution } from "../dist/execution.js"
 import { execution_attempt_identity, logical_case_identity } from "../dist/browser-artifact-identity.js"
 import { documentation, type CaseEvent } from "../dist/reporter.js"
 
-report_case_execution := () =>
+report_case_execution := (browser_file?: string) =>
   logical_case := logical_case_identity {
     declaration_path: "spec/browser-vocabulary.spec.civet", structural_ordinals: [0], case_ordinal: 0
   }
   execution_attempt := execution_attempt_identity {
     run_instance: "browser-vocabulary-spec", logical_case, attempt_ordinal: 0
   }
-  create_case_execution 1_000, undefined, undefined, { retry: 0, logical_case, execution_attempt }
+  create_case_execution 1_000, undefined, undefined, { retry: 0, logical_case, execution_attempt }, undefined, browser_file
 
-register_browser_driver := (driver: any) => register_internal_browser_driver driver, {}
+import { browser_fixture } from "./browser-support.civet"
+canonical_driver := create_fake_browser_driver {
+  assertions: { visible: [{ pass: true }, { pass: true }, { pass: true }], hidden: [{ pass: true }] }
+}
+canonical_registration := register_internal_browser_driver canonical_driver, {}
+after_all -> canonical_registration.cancel()
 
 # S8a TDD list:
 # [x] browse constructs a Visitor descriptor without allocating a browser
@@ -257,14 +262,9 @@ describe "S8a browser vocabulary", ->
         return
 
   context "canonical it should syntax", ->
-    fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
-    registration: { cancel(): void } | undefined .= undefined
-    before ->
-      registration = register_browser_driver fake
-      return
-    after ->
-      registration?.cancel()
-      registration = undefined
+    fake := canonical_driver
+    before_all ->
+      fake.transcript.length = 0
       return
     visitor := given -> browse "https://example.test"
     it := subject ->
@@ -286,14 +286,9 @@ describe "S8a browser vocabulary", ->
         call.polarity should eq "positive"
 
   context "canonical it should_not syntax", ->
-    fake := create_fake_browser_driver { assertions: { hidden: [{ pass: true }] } }
-    registration: { cancel(): void } | undefined .= undefined
-    before ->
-      registration = register_browser_driver fake
-      return
-    after ->
-      registration?.cancel()
-      registration = undefined
+    fake := canonical_driver
+    before_all ->
+      fake.transcript.length = 0
       return
     visitor := browse "https://example.test"
     it := subject -> visitor.does visit "/dashboard"
@@ -311,16 +306,9 @@ describe "S8a browser vocabulary", ->
         call.polarity should eq "positive"
 
   context "canonical it should all_of syntax", ->
-    fake := create_fake_browser_driver {
-      assertions: { visible: [{ pass: true }, { pass: true }] }
-    }
-    registration: { cancel(): void } | undefined .= undefined
-    before ->
-      registration = register_browser_driver fake
-      return
-    after ->
-      registration?.cancel()
-      registration = undefined
+    fake := canonical_driver
+    before_all ->
+      fake.transcript.length = 0
       return
     visitor := browse "https://example.test"
     it := subject ->
@@ -340,12 +328,12 @@ describe "S8a browser vocabulary", ->
         transcript.filter((entry) -> entry.op is "assert").length should eq 2
 
   context "a failed canonical scenario rendered by the reporter", ->
+    fake := create_fake_browser_driver {
+      assertions: { visible: [{ pass: false, detail: "Saved was not visible" }] }
+    }
+    registration := browser_fixture fake
     it := subject async ->
-      fake := create_fake_browser_driver {
-        assertions: { visible: [{ pass: false, detail: "Saved was not visible" }] }
-      }
-      registration := register_browser_driver fake
-      execution := report_case_execution()
+      execution := report_case_execution registration.file
       visitor := browse "https://report-plan-secret.invalid"
       expected := show text exactly: "Saved"
       result := await run_with_execution execution, ->

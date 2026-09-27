@@ -1003,7 +1003,8 @@ export reached_baselines := baselines
 # Baselines follow the same rules as recorded text: a whole update run tidies what nothing
 # takes any more, and any other run only says how many there are.
 register_sweeper (files, update, projects) =>
-  stale := baselines.obsolete files, { platform: platform(), projects: projects ?? [undefined] }
+  return { obsolete: 0, dropped: 0 } if projects is undefined
+  stale := baselines.obsolete files, { platform: platform(), projects }
   return { obsolete: stale.length, dropped: 0 } unless update
   { obsolete: 0, dropped: drop_baselines stale }
 , => baselines.reset()

@@ -1,4 +1,5 @@
 import { resolve } from "node:path"
+import { collecting } from "./collection.civet"
 import {
   BROWSER_DRIVER_CONTRACT_VERSION, type BrowserDriver, type BrowserRunConfiguration,
 } from "./browser-driver.civet"
@@ -150,6 +151,7 @@ overridden := (registration: BrowserDriverRegistration): BrowserDriverRegistrati
 export register_browser_driver := <Configuration extends BrowserRunConfiguration>(
   driver: BrowserDriver<Configuration>, configuration: Configuration
 ): BrowserDriverRegistrationHandle =>
+  collecting "register_browser_driver (register at setup or spec top-level during collection)"
   unless driver.contract_version is BROWSER_DRIVER_CONTRACT_VERSION
     throw new Error `browser driver ${JSON.stringify driver.name} uses contract version `
       + `${driver.contract_version}; civetan requires ${BROWSER_DRIVER_CONTRACT_VERSION}`

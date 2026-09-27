@@ -2,10 +2,11 @@ import { describe, context, given, subject, should, eq, be, include, include_pro
          have_length } from "#civetan"
 import { join } from "node:path"
 import { workspace, once } from "./support.civet"
+import { browser_fixture } from "./browser-support.civet"
 import { visitor_plan } from "../dist/browser-ir.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import {
-  browser_registration, normalize_browser_configuration,
+  normalize_browser_configuration,
   register_browser_driver as register_internal_browser_driver,
   set_browser_overrides,
 } from "../dist/browser-registry.js"
@@ -19,6 +20,8 @@ import type { PlaywrightConfiguration } from "../dist/browser-playwright.js"
 import {
   create_playwright_driver_token, playwright_driver_for,
 } from "../dist/browser-playwright-token.js"
+
+playwright_fixture := (token: any, configuration: any = {}) -> browser_fixture playwright_driver_for(token), configuration
 
 matrix_run := once ->
   w := workspace "browser-project"
@@ -176,7 +179,7 @@ describe "browser configuration snapshots", ->
   # [x] Buffer, Date and RegExp are copied without breaking their mutable operations
   # [x] logger and other opaque instances retain identity
   # [x] Map, Set and class instances are outside the mutation-isolation guarantee
-  it := subject ->
+  context "caller-owned option trees", ->
     args := ["--first"]
     permissions := ["clipboard-read"]
     storage := {
@@ -188,13 +191,13 @@ describe "browser configuration snapshots", ->
       launch_options: { args, proxy: { server: "http://proxy.test:8080" } }
       context_options: { permissions, storageState: storage }
     }
-    registration := register_internal_browser_driver create_fake_browser_driver(), configuration
-    try
+    registration := browser_fixture create_fake_browser_driver(), configuration
+    it := subject ->
       args.push "--mutated"
       permissions.push "geolocation"
       storage.origins.0.localStorage.0.value = "mutated"
       configuration.launch_options.proxy.server = "http://changed.test"
-      held: any := browser_registration("snapshot")!.configuration
+      held: any := registration.get().configuration
       {
         args: held.launch_options.args
         proxy: held.launch_options.proxy
@@ -203,20 +206,18 @@ describe "browser configuration snapshots", ->
         frozen: [held, held.launch_options, held.launch_options.args,
           held.context_options.storageState.origins.0.localStorage.0].every Object.isFrozen
       }
-    finally
-      registration.cancel()
 
-  it "deeply copies and freezes caller-owned option trees", (held: any) ->
-    held should eq {
-      args: ["--first"]
-      proxy: { server: "http://proxy.test:8080" }
-      permissions: ["clipboard-read"]
-      storage: {
-        cookies: []
-        origins: [{ origin: "https://example.test", localStorage: [{ name: "mode", value: "safe" }] }]
+    it "deeply copies and freezes caller-owned option trees", (held: any) ->
+      held should eq {
+        args: ["--first"]
+        proxy: { server: "http://proxy.test:8080" }
+        permissions: ["clipboard-read"]
+        storage: {
+          cookies: []
+          origins: [{ origin: "https://example.test", localStorage: [{ name: "mode", value: "safe" }] }]
+        }
+        frozen: true
       }
-      frozen: true
-    }
 
   context "pure effective normalization", ->
     it := subject ->
@@ -237,18 +238,20 @@ describe "browser configuration snapshots", ->
       override should eq { browser: "webkit", headless: false }
 
   context "an invalid civetan-owned Playwright field", ->
-    it := subject -> [
-      -> register_browser_driver create_playwright_driver(), { brower: "chromium" } as any
-      -> register_browser_driver create_playwright_driver(), { hedless: false } as any
-      -> register_browser_driver create_playwright_driver(), { browser: "opera" } as any
-      -> register_browser_driver create_playwright_driver(), { trace: "sometimes" } as any
+    messages := for configuration of [
+      { brower: "chromium" }, { hedless: false }, { browser: "opera" }, { trace: "sometimes" }
     ]
+      try
+        register_browser_driver create_playwright_driver(), configuration as any
+        "registered"
+      catch error
+        (error as Error).message
+    it := subject -> messages
+    it "rejects typos and unknown finite-union values synchronously", (messages) ->
+      for message of messages
+        message should include "Playwright configuration"
 
-    it "rejects typos and unknown finite-union values synchronously", (registrations) ->
-      for register of registrations
-        register should throw_error Error, /Playwright configuration/
-
-  it "rejects an incompatible contract before publishing the registration", ->
+  context "rejects an incompatible contract before publishing the registration", ->
     driver: any := create_fake_browser_driver()
     driver.contract_version = 1
     message := try
@@ -256,10 +259,12 @@ describe "browser configuration snapshots", ->
       "registered"
     catch error
       (error as Error).message
-    message should include "contract version 1"
-    message should include "requires 5"
+    it := subject -> return
+    it "reports the validation error", ->
+      message should include "contract version 1"
+      message should include "requires 5"
 
-  it "rejects a version-5 driver missing its synchronous validation hook", ->
+  context "rejects a version-5 driver missing its synchronous validation hook", ->
     driver: any := create_fake_browser_driver()
     driver.validate_configuration = undefined
     message := try
@@ -267,10 +272,12 @@ describe "browser configuration snapshots", ->
       "registered"
     catch error
       (error as Error).message
-    message should include "contract version 5"
-    message should include "validate_configuration()"
+    it := subject -> return
+    it "reports the validation error", ->
+      message should include "contract version 5"
+      message should include "validate_configuration()"
 
-  it "requires only the top-level configuration itself to be plain", ->
+  context "requires only the top-level configuration itself to be plain", ->
     class Configuration
     messages := for configuration of [[], new Configuration()]
       try
@@ -278,10 +285,12 @@ describe "browser configuration snapshots", ->
         "registered"
       catch error
         (error as Error).message
-    messages should eq ["browser configuration must be a plain object",
-      "browser configuration must be a plain object"]
+    it := subject -> return
+    it "reports the validation error", ->
+      messages should eq ["browser configuration must be a plain object",
+        "browser configuration must be a plain object"]
 
-  it "rejects Playwright-owned nested keys by presence, even when undefined", ->
+  context "rejects Playwright-owned nested keys by presence, even when undefined", ->
     driver := create_playwright_driver()
     configurations := [
       { launch_options: { headless: undefined } }
@@ -294,60 +303,61 @@ describe "browser configuration snapshots", ->
         "registered"
       catch error
         (error as Error).message
-    messages should eq [
-      "launch_options.headless is owned by civetan; use top-level headless"
-      "launch_options.timeout is owned by the civetan execution capsule"
-      "context_options.baseURL is owned by civetan; use top-level base_url"
-    ]
+    it := subject -> return
+    it "reports the validation error", ->
+      messages should eq [
+        "launch_options.headless is owned by civetan; use top-level headless"
+        "launch_options.timeout is owned by the civetan execution capsule"
+        "context_options.baseURL is owned by civetan; use top-level base_url"
+      ]
 
-  it "preserves symbol and __proto__ data in a null-prototype snapshot while evaluating accessors once", ->
+  context "preserves symbol and __proto__ data in a null-prototype snapshot while evaluating accessors once", ->
     symbol := Symbol "option"
     reads .= 0
     source: any := {}
     Object.defineProperty source, symbol, { enumerable: true, value: { stable: true } }
     Object.defineProperty source, "__proto__", { enumerable: true, value: { literal: true } }
     Object.defineProperty source, "computed", { enumerable: true, get: -> reads++; { value: 7 } }
-    registration := register_internal_browser_driver create_fake_browser_driver(), source
-    try
-      held: any := browser_registration()!.configuration
+    registration := browser_fixture create_fake_browser_driver(), source
+    it := subject -> return
+    it "retains the collected configuration", ->
+      held: any := registration.get().configuration
       reads should eq 1
       held[symbol] should eq { stable: true }
       held["__proto__"] should eq { literal: true }
       held.computed should eq { value: 7 }
       Object.getPrototypeOf(held) should be null
-    finally
-      registration.cancel()
 
-  it "preserves cycles in plain object and array snapshots", ->
+  context "preserves cycles in plain object and array snapshots", ->
     configuration: any := Object.create null
     members: any[] := []
     configuration.members = members
     configuration.self = configuration
     members.push members
-    registration := register_internal_browser_driver create_fake_browser_driver(), configuration
-    try
-      held: any := browser_registration()!.configuration
+    registration := browser_fixture create_fake_browser_driver(), configuration
+    it := subject -> return
+    it "retains the collected configuration", ->
+      held: any := registration.get().configuration
       (held.self is held) should eq true
       (held.members.0 is held.members) should eq true
       Object.getPrototypeOf(held) should be null
       Object.isFrozen(held) should eq true
       Object.isFrozen(held.members) should eq true
-    finally
-      registration.cancel()
 
-  it "copies mutable value types without freezing their internal operations", ->
+  context "copies mutable value types without freezing their internal operations", ->
     date := new Date "2026-01-01T00:00:00Z"
     pattern := /Alice/g
     pattern.lastIndex = 2
     bytes := Buffer.from [1, 2, 3]
-    registration := register_internal_browser_driver create_fake_browser_driver(),
+    registration := browser_fixture create_fake_browser_driver(),
       { project: "values", date, pattern, bytes } as any
-    try
+    it := subject -> return
+    it "retains the collected configuration", ->
       date.setUTCFullYear 2030
       pattern.lastIndex = 0
       pattern.compile "Bob", "g"
       bytes[0] = 9
-      held: any := browser_registration("values")!.configuration
+      held: any := registration.get().configuration
       before := {
         date: held.date.toISOString(), source: held.pattern.source,
         last_index: held.pattern.lastIndex, bytes: [...held.bytes]
@@ -361,29 +371,26 @@ describe "browser configuration snapshots", ->
       matched should eq true
       Object.isFrozen(held.date) should eq false
       Object.isFrozen(held.pattern) should eq false
-    finally
-      registration.cancel()
 
-  it "retains opaque and behavior-bearing identities", ->
+  context "retains opaque and behavior-bearing identities", ->
     logger := { logs: [] as string[], log: (message: string) -> logger.logs.push message; return }
     map := new Map [["mode", "safe"]]
     set := new Set ["read"]
     class Token
     token := new Token()
-    registration := register_browser_driver create_playwright_driver(), {
+    registration := playwright_fixture create_playwright_driver(), {
       project: "opaque", launch_options: { logger } as any,
       context_options: { extra: { map, set, token } } as any
     }
-    try
-      held: any := browser_registration("opaque")!.configuration
+    it := subject -> return
+    it "retains the collected configuration", ->
+      held: any := registration.get().configuration
       held.launch_options.logger.log "kept"
       (held.launch_options.logger is logger) should eq true
       logger.logs should eq ["kept"]
       (held.context_options.extra.map is map) should eq true
       (held.context_options.extra.set is set) should eq true
       (held.context_options.extra.token is token) should eq true
-    finally
-      registration.cancel()
 
 # Which browser answers is the run's to decide, the same way the module adapter is. A named
 # matrix belongs to the setup module, but `--headed` and `--browser` belong to the command, and
@@ -402,54 +409,52 @@ describe "the run's browser flags against a setup's matrix", ->
         override should throw_error Error, /browser CLI overrides/
 
   context "with a backend that does not advertise Playwright forwarding", ->
+    handle := browser_fixture create_fake_browser_driver(), {}
     it := subject -> ->
-      handle := register_internal_browser_driver create_fake_browser_driver(), {}
       try
         set_browser_overrides { browser: "firefox" }
-        browser_registration()
+        handle.get()
       finally
         set_browser_overrides {}
-        handle.cancel()
 
     it "rejects the override instead of passing through an unknown key", (select) ->
       select should throw_error Error, /does not support browser CLI overrides/
 
+  handles := [
+    playwright_fixture create_playwright_driver(),
+      { project: "desktop", browser: "chromium", headless: true }
+    playwright_fixture create_playwright_driver(),
+      { project: "mobile", browser: "chromium", headless: true }
+  ]
   it := subject ->
-    handles := [
-      register_browser_driver create_playwright_driver(),
-        { project: "desktop", browser: "chromium", headless: true }
-      register_browser_driver create_playwright_driver(),
-        { project: "mobile", browser: "chromium", headless: true }
-    ]
     try
       set_browser_overrides { headless: false, browser: "firefox" }
-      chosen := browser_registration "mobile"
+      chosen := handles[1].get()
       configuration := chosen!.configuration as PlaywrightConfiguration
       { headless: configuration.headless, browser: configuration.browser,
         project: chosen!.project }
     finally
       set_browser_overrides {}
-      handle.cancel() for handle of handles
 
   it "reaches the project the run selected", (chosen: any) ->
     chosen should eq { headless: false, browser: "firefox", project: "mobile" }
 
   context "when the effective registration is looked up repeatedly", ->
+    base: any := playwright_driver_for create_playwright_driver()
+    seen: object[] := []
+    driver: any := {
+      ...base
+      validate_configuration: (configuration: object) ->
+        seen.push configuration
+        base.validate_configuration configuration
+    }
+    token := create_playwright_driver_token driver
+    handle := playwright_fixture token, { browser: "chromium", headless: true } as any
     it := subject ->
-      base: any := playwright_driver_for create_playwright_driver()
-      seen: object[] := []
-      driver: any := {
-        ...base
-        validate_configuration: (configuration: object) ->
-          seen.push configuration
-          base.validate_configuration configuration
-      }
-      token := create_playwright_driver_token driver
-      handle := register_browser_driver token, { browser: "chromium", headless: true } as any
       try
         set_browser_overrides { browser: "firefox", headless: false }
-        first := browser_registration()!
-        second := browser_registration()!
+        first := handle.get()
+        second := handle.get()
         {
           validations: seen.length
           validator_saw_effective: seen.-1 is first.configuration
@@ -457,7 +462,6 @@ describe "the run's browser flags against a setup's matrix", ->
         }
       finally
         set_browser_overrides {}
-        handle.cancel()
 
     it "validates once and returns one memoized snapshot identity", (result) ->
       result should eq {
@@ -467,17 +471,16 @@ describe "the run's browser flags against a setup's matrix", ->
       }
 
   context "when a later run installs the same override values", ->
+    handle := playwright_fixture create_playwright_driver(), { browser: "chromium" }
     it := subject ->
-      handle := register_browser_driver create_playwright_driver(), { browser: "chromium" }
       try
         set_browser_overrides { browser: "firefox" }
-        first := browser_registration()!.configuration
+        first := handle.get().configuration
         set_browser_overrides { browser: "firefox" }
-        second := browser_registration()!.configuration
+        second := handle.get().configuration
         first is second
       finally
         set_browser_overrides {}
-        handle.cancel()
 
     it "does not share the effective configuration identity across runs", (shared) ->
       shared should eq false

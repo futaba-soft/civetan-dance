@@ -64,10 +64,10 @@ describe "a Playwright raw action on another driver", ->
     result.outcome.reason.message should include "Playwright driver"
 
 describe "public Playwright registration provenance", ->
+  driver := create_playwright_driver()
+  handle := register_browser_driver driver
+  handle.cancel()
   it := subject ->
-    driver := create_playwright_driver()
-    handle := register_browser_driver driver
-    handle.cancel()
     forged := { ...driver }
     -> register_browser_driver forged as any
 

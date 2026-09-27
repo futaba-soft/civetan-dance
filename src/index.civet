@@ -1,4 +1,4 @@
-import { AsyncLocalStorage } from "node:async_hooks"
+import { collecting, collection_is_running, inside_collection_run, run_collected } from "./collection.civet"
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { relative } from "node:path"
@@ -188,22 +188,6 @@ root: Group := {
 has_only .= false
 current: Group .= root
 running: Group[] .= []
-# run() may not be re-entered, and a tree may not be discarded or added to from under one.
-run_active .= false
-
-/** Tracks async work left behind by a timed-out run. */
-in_run := new AsyncLocalStorage<object>
-
-# The definition tree is immutable while a run or its abandoned async work holds it.
-collecting := (what: string): void =>
-  if run_active
-    throw new Error `${what} only works while a spec is being collected. The run has`
-      + " already started, so anything added now could not be chosen or scheduled with"
-      + " the rest"
-  if in_run.getStore()
-    throw new Error `${what} was called by asynchronous work left behind by a completed run.`
-      + " Its definitions cannot be added to the next run"
-  return
 generation .= 0
 
 # Bundled function names are not stable enough for reporting, grep, or --failed.
@@ -370,7 +354,7 @@ make := <T>(base: (() => Awaitable<T>) | undefined, slot: Slot, turnable = true)
   ) as Param<T>
   # After collection, current no longer identifies the intended context.
   only_while_defining := () =>
-    return unless run_active
+    return unless collection_is_running()
     why := `${slot.name}.is only works while the spec is being defined. From a hook or`
       + " a case it binds to every context at once, so use a plain variable instead"
     throw new Error why
@@ -668,12 +652,12 @@ assert_with := (actual: any, m: Matcher<any>, negated: boolean, at: Site): void 
     # Register matcher misuse as a case failure instead of aborting collection.
     # Everything from here to the end of the misuse and subject branches needs the location
     # now rather than later: it names the case, and `expects_error` keys on its path.
-    return register name, (=> throw new Error complaint), located at unless run_active
+    return register name, (=> throw new Error complaint), located at unless collection_is_running()
     throw new Error complaint
   if is_subject actual
     # This registers a case. Doing that from a hook or a case body would add to the very
     # array the runner is walking, so the value has to be taken out of the subject first.
-    if run_active
+    if collection_is_running()
       throw new Error `${name} on a subject defines a case, so it only works while the`
         + " spec is being defined. Inside a hook or a case, assert on it() instead"
     where := located at
@@ -1434,10 +1418,11 @@ run_body := (options: RunOptions): Promise<Summary> =>
   ran: string[] := []
   for c of root.children
     ran.push c.name if "children" in c and c.file
-  # Do not write snapshots while timed-out work may still mutate values.
+  # Validation failure ran no cases; it cannot establish snapshot or baseline usage.
+  # Do not write snapshots while timed-out work may still mutate values either.
   nothing := { written: 0, obsolete: [] as string[], dropped: [] as string[],
                conflicts: [] as string[] }
-  snaps := run_gate("snapshot_flush") ? flush_snapshots(ran) : nothing
+  snaps := not project_error and run_gate("snapshot_flush") ? flush_snapshots(ran) : nothing
   emit { type: "note", level: "info", text: "Snapshots updated" } if snaps.written
   if snaps.dropped.length
     emit { type: "note", level: "info", text:
@@ -1447,7 +1432,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
       `${snaps.obsolete.length} snapshots are no longer used (-u tidies them up)` }
   # Whatever else the run records follows the same rules; nothing answers when nothing owns any.
   sweep_owners := ran.length ? ran : [""]
-  swept := run_gate("baseline_sweep") and whole_run
+  swept := not project_error and run_gate("baseline_sweep") and whole_run
     ? sweep_scopes(sweep_owners.map((file) => ({
         files: file ? [file] : [], projects: file_projects.get(file)
       })), !!options.update_snapshots)
@@ -1489,12 +1474,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
 /** Run the collected tree. Shared runner state permits only one run at a time. */
 export run := (options: RunOptions = {}): Promise<Summary> =>
   assert_process_run_available()
-  throw new Error "run() is already in progress" if run_active
-  run_active = true
-  try
-    await in_run.run {}, => run_body options
-  finally
-    run_active = false
+  await run_collected => run_body options
 
 /** @internal Return a rollback function for definitions added while loading one spec. */
 export mark := () =>
@@ -1532,9 +1512,9 @@ export mark := () =>
 
 /** Clear collected definitions between programmatic runs. */
 export reset := (): void =>
-  throw new Error "reset() cannot be called while run() is in progress" if run_active
+  throw new Error "reset() cannot be called while run() is in progress" if collection_is_running()
   # Reject resets from asynchronous work left behind by a completed run.
-  if in_run.getStore()
+  if inside_collection_run()
     throw new Error "reset() was called by work a finished run left behind. It would"
       + " discard what the next run is being given"
   reset_sweep_state()

@@ -1,0 +1,26 @@
+import { AsyncLocalStorage } from "node:async_hooks"
+
+active .= false
+in_run := new AsyncLocalStorage<object>
+
+export collection_is_running := (): boolean => active
+export inside_collection_run := (): boolean => !!in_run.getStore()
+
+/** Definitions and browser registrations share the same collection lifetime. */
+export collecting := (what: string): void =>
+  if active
+    throw new Error `${what} only works while a spec is being collected. The run has`
+      + " already started, so anything added now could not be chosen or scheduled with"
+      + " the rest"
+  if in_run.getStore()
+    throw new Error `${what} was called by asynchronous work left behind by a completed run.`
+      + " Its definitions cannot be added to the next run"
+  return
+
+export run_collected := async <T>(body: () => Promise<T>): Promise<T> =>
+  throw new Error "run() is already in progress" if active
+  active = true
+  try
+    await in_run.run {}, body
+  finally
+    active = false

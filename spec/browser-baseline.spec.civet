@@ -11,7 +11,7 @@
 # [x] unused baselines are pruned only within each file's project and platform coverage
 # [x] sweep/reset discard prior-run usage (browser-screenshot.spec.civet)
 import { context, describe, given, subject, should, should_not, eq, include } from "#civetan"
-import { readdirSync, copyFileSync, readFileSync } from "node:fs"
+import { readdirSync, copyFileSync, readFileSync, existsSync } from "node:fs"
 import { join } from "node:path"
 import { workspace, once, note_texts, cli_in_with } from "./support.civet"
 import { create_baseline_store } from "../dist/browser-screenshot.js"
@@ -130,6 +130,42 @@ all_pictures := (dir: string) ->
   (readdirSync(root, { recursive: true }) as string[])
     .filter((name) -> name.endsWith ".png").sort()
     .map (name) -> [name, readFileSync(join(root, name)).toString "hex"]
+
+# S3 review TDD: validation failure cannot establish coverage, even for earlier files.
+for flags of [[], ["-u"]]
+  describe `baselines after project validation fails ${flags.join " "}`, ->
+    it := subject async ->
+      w := workspace "browser-baseline-scope"
+      try
+        text_case := '''
+          import { match_snapshot } from "#civetan"
+          describe "recorded text", ->
+            value := subject -> "keep this text"
+            value should match_snapshot
+        '''
+        w.write "a.spec.civet", scope_registration(["desktop"]) + ONE_PICTURE + "\n" + text_case
+        w.write "b.spec.civet", scope_registration([undefined]) + ONE_PICTURE + "\n" + text_case
+        seeded := [] as number[]
+        for file of ["a.spec.civet", "b.spec.civet"]
+          seed := await cli_in_with w.dir, {}, file, "-r", "json", "-j", "1"
+          seeded.push seed.code
+        before := all_pictures w.dir
+        snapshots := ["a.spec.civet", "b.spec.civet"].map (file) -> join w.dir, "__snapshots__", `${file}.snap`
+        text_before := snapshots.map (file) -> readFileSync file, "utf8"
+        w.write "b.spec.civet", scope_registration(["duplicate", "duplicate"]) + ONE_PICTURE
+        run := await cli_in_with w.dir, { CI: "true" }, ".", "-r", "json", "-j", "1", ...flags
+        text_after := snapshots.map (file) -> existsSync(file) ? readFileSync(file, "utf8") : null
+        { seeded, before, run, after: all_pictures(w.dir), text_before, text_after }
+      finally
+        w.dispose()
+    it "preserves named, unknown-coverage, and text baselines without obsolete notices", (result) ->
+      result.seeded should eq [0, 0]
+      result.before.length should eq 2
+      result.run.code should eq 2
+      result.run.lines.filter((event: any) -> event.type is "case").length should eq 0
+      result.after should eq result.before
+      result.text_after should eq result.text_before
+      note_texts(result.run) should_not include "no longer used"
 
 scope_combinations: { name: string, setup: (string | undefined)[], first: (string | undefined)[], last: (string | undefined)[], passed: number }[] := [
   { name: "named then unnamed", setup: [], first: ["desktop"], last: [undefined], passed: 2 }

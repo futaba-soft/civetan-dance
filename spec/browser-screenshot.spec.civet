@@ -710,17 +710,19 @@ describe "baseline usage across programmatic runs", ->
       const identity = name => ({ file, path: ["run"], name, platform: process.platform });
       reached_baselines.write(identity("first"), Uint8Array.from([1]));
       reached_baselines.write(identity("second"), Uint8Array.from([2]));
+      const unknownSweep = sweep([file], true);
       reached_baselines.used(identity("first"));
-      const firstSweep = sweep([file], false);
-      const nextSweep = sweep([file], false);
+      const firstSweep = sweep([file], false, [undefined]);
+      const nextSweep = sweep([file], false, [undefined]);
       reached_baselines.used(identity("first"));
       reset();
-      const afterReset = sweep([file], false);
-      process.stdout.write(JSON.stringify({ firstSweep, nextSweep, afterReset }));
+      const afterReset = sweep([file], false, [undefined]);
+      process.stdout.write(JSON.stringify({ unknownSweep, firstSweep, nextSweep, afterReset }));
     ''', file], { cwd: process.cwd(), encoding: "utf8", timeout: 5_000 }
     JSON.parse output
 
   it "forgets which baselines only the previous run used", (out: any) ->
+    out.unknownSweep should eq { obsolete: 0, dropped: 0 }
     out.firstSweep.obsolete should eq 1
     out.nextSweep.obsolete should eq 2
     out.afterReset.obsolete should eq 2

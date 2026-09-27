@@ -82,5 +82,6 @@ npx playwright install chromium
 npx civetan spec --browser chromium
 ```
 
-One browser is reused for the run, and every browser attempt gets a fresh context and page, so
+A browser is reused within each run for the same driver and configuration. Every browser
+attempt gets a fresh context and page, so
 nothing one attempt does is visible to the next. See [Browser testing](browser-testing.md).

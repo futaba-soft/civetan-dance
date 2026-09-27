@@ -1,5 +1,5 @@
 import {
-  after, before, context, describe, include, subject, should, should_not, eq, MATCH_WITH_CONTEXT,
+  after_all, context, describe, include, subject, should, should_not, eq, MATCH_WITH_CONTEXT,
 } from "#civetan"
 import {
   expectation, predicate, raw_action, scenario, state_observation, target, text_pattern,
@@ -10,39 +10,39 @@ import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_case_execution, run_with_execution } from "../dist/execution.js"
 import { execution_attempt_identity, logical_case_identity } from "../dist/browser-artifact-identity.js"
 
-register_browser_driver := (driver: any) => register_internal_browser_driver driver, {}
-case_execution := () =>
+import { browser_fixture } from "./browser-support.civet"
+case_execution := (browser_file?: string) =>
   logical_case := logical_case_identity {
     declaration_path: "spec/browser-composition.spec.civet", structural_ordinals: [0], case_ordinal: 0
   }
   execution_attempt := execution_attempt_identity {
     run_instance: "browser-composition-spec", logical_case, attempt_ordinal: 0
   }
-  create_case_execution 1_000, undefined, undefined, { retry: 0, logical_case, execution_attempt }
+  create_case_execution 1_000, undefined, undefined, { retry: 0, logical_case, execution_attempt }, undefined, browser_file
 
 describe "browser matcher composition root", ->
   context "when an attempt poisons an otherwise clean run", ->
+    visitor := visitor_plan "Alice"
+    expected := expectation(
+      state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
+      predicate<boolean>("ready", -> true)
+      driver_assertion: { kind: "visible" }
+    )
+    fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
+    poisoning := {
+      ...fake
+      start_run: async (...run_args: any[]) ->
+        backing := await (fake.start_run as any)(...run_args)
+        {
+          ...backing
+          start_attempt: async (...attempt_args: any[]) ->
+            attempt_args[2].report_left_running()
+            (backing.start_attempt as any)(...attempt_args)
+        }
+    }
+    registration := browser_fixture poisoning as any
     it := subject async ->
-      visitor := visitor_plan "Alice"
-      expected := expectation(
-        state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
-        predicate<boolean>("ready", -> true)
-        driver_assertion: { kind: "visible" }
-      )
-      fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
-      poisoning := {
-        ...fake
-        start_run: async (...run_args: any[]) ->
-          backing := await (fake.start_run as any)(...run_args)
-          {
-            ...backing
-            start_attempt: async (...attempt_args: any[]) ->
-              attempt_args[2].report_left_running()
-              (backing.start_attempt as any)(...attempt_args)
-          }
-      }
-      registration := register_browser_driver poisoning as any
-      execution := case_execution()
+      execution := case_execution registration.file
       result := await run_with_execution execution, ->
         expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
           polarity: "positive", execution
@@ -58,19 +58,19 @@ describe "browser matcher composition root", ->
       result.browser.result.verdict should eq "failed"
 
   context "when a backend claims a passed assertion with contradictory operands", ->
+    visitor := visitor_plan "Alice"
+    rows := target { kind: "role", role: "row", name: text_pattern("cart item") }
+    expected := expectation(
+      state_observation<number>(rows, { kind: "count" }, "cart rows")
+      predicate<number>("equal 3", (value) -> value is 3)
+      driver_assertion: { kind: "count", expected: 3 }
+    )
+    fake := create_fake_browser_driver {
+      assertions: { count: [{ pass: true, actual: 2 }] }
+    }
+    registration := browser_fixture fake
     it := subject async ->
-      visitor := visitor_plan "Alice"
-      rows := target { kind: "role", role: "row", name: text_pattern("cart item") }
-      expected := expectation(
-        state_observation<number>(rows, { kind: "count" }, "cart rows")
-        predicate<number>("equal 3", (value) -> value is 3)
-        driver_assertion: { kind: "count", expected: 3 }
-      )
-      fake := create_fake_browser_driver {
-        assertions: { count: [{ pass: true, actual: 2 }] }
-      }
-      registration := register_browser_driver fake
-      execution := case_execution()
+      execution := case_execution registration.file
       result := await run_with_execution execution, ->
         expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
           polarity: "positive", execution
@@ -90,36 +90,36 @@ describe "browser matcher composition root", ->
       step.actual_evidence should eq { kind: "diagnostic" }
 
   context "for executable pass, fail, complement, and URL criteria", ->
-    it := subject async ->
-      visitor := visitor_plan "Alice"
-      rows := target { kind: "role", role: "row", name: text_pattern("cart item") }
-      count := (wanted: number) -> expectation(
-        state_observation<number>(rows, { kind: "count" }, "cart rows")
-        predicate<number>(`equal ${wanted}`, (value) -> value is wanted)
-        driver_assertion: { kind: "count", expected: wanted }
-      )
-      url := expectation(
-        state_observation<string>(visitor.page, { kind: "url" }, "checkout URL")
-        predicate<string>("checkout", -> true)
-        driver_assertion: {
-          kind: "url", expected: url_pattern("https://alice:pw@example.test/pay?token=abc#row-2")
-        }
-      )
-      fake := create_fake_browser_driver {
-        assertions: {
-          count: [
-            { pass: true, actual: 3 }
-            { pass: false, actual: 3, detail: "not four" }
-            { pass: true, actual: 3 }
-          ]
-          url: [{
-            pass: true
-            actual: "https://alice:pw@example.test/pay?token=abc#row-2"
-          }]
-        }
+    visitor := visitor_plan "Alice"
+    rows := target { kind: "role", role: "row", name: text_pattern("cart item") }
+    count := (wanted: number) -> expectation(
+      state_observation<number>(rows, { kind: "count" }, "cart rows")
+      predicate<number>(`equal ${wanted}`, (value) -> value is wanted)
+      driver_assertion: { kind: "count", expected: wanted }
+    )
+    url := expectation(
+      state_observation<string>(visitor.page, { kind: "url" }, "checkout URL")
+      predicate<string>("checkout", -> true)
+      driver_assertion: {
+        kind: "url", expected: url_pattern("https://alice:pw@example.test/pay?token=abc#row-2")
       }
-      registration := register_browser_driver fake
-      execution := case_execution()
+    )
+    fake := create_fake_browser_driver {
+      assertions: {
+        count: [
+          { pass: true, actual: 3 }
+          { pass: false, actual: 3, detail: "not four" }
+          { pass: true, actual: 3 }
+        ]
+        url: [{
+          pass: true
+          actual: "https://alice:pw@example.test/pay?token=abc#row-2"
+        }]
+      }
+    }
+    registration := browser_fixture fake
+    it := subject async ->
+      execution := case_execution registration.file
       invoke := (matcher: any, polarity: "positive" | "complement") ->
         run_with_execution execution, -> matcher[MATCH_WITH_CONTEXT](
           (-> scenario [visitor], visitor.page, []), { polarity, execution })
@@ -149,17 +149,17 @@ describe "browser matcher composition root", ->
       JSON.stringify(steps) should_not include "alice:pw"
 
   context "for measured action metadata", ->
+    visitor := visitor_plan "Alice"
+    action := raw_action "author action label", (async -> return), timeout_ms: 200
+    expected := expectation(
+      state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
+      predicate<boolean>("ready", -> true)
+      driver_assertion: { kind: "visible" }
+    )
+    fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
+    registration := browser_fixture fake
     it := subject async ->
-      visitor := visitor_plan "Alice"
-      action := raw_action "author action label", (async -> return), timeout_ms: 200
-      expected := expectation(
-        state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
-        predicate<boolean>("ready", -> true)
-        driver_assertion: { kind: "visible" }
-      )
-      fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
-      registration := register_browser_driver fake
-      execution := case_execution()
+      execution := case_execution registration.file
       result := await run_with_execution execution, ->
         expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, [action]), {
           polarity: "positive", execution
@@ -175,19 +175,19 @@ describe "browser matcher composition root", ->
       (typeof step.duration_ms is "number" and step.duration_ms >= 0) should eq true
 
   context "when allocation rejects before a settle result exists", ->
+    visitor := visitor_plan "Alice"
+    expected := expectation(
+      state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
+      predicate<boolean>("ready", -> true)
+      driver_assertion: { kind: "visible" }
+    )
+    fake := create_fake_browser_driver {
+      assertions: { visible: [{ pass: true }] }
+      fail_start_attempt: { attempt: 0, after: "context", error: new Error("context allocation failed") }
+    }
+    registration := browser_fixture fake
     it := subject async ->
-      visitor := visitor_plan "Alice"
-      expected := expectation(
-        state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
-        predicate<boolean>("ready", -> true)
-        driver_assertion: { kind: "visible" }
-      )
-      fake := create_fake_browser_driver {
-        assertions: { visible: [{ pass: true }] }
-        fail_start_attempt: { attempt: 0, after: "context", error: new Error("context allocation failed") }
-      }
-      registration := register_browser_driver fake
-      execution := case_execution()
+      execution := case_execution registration.file
       result := await run_with_execution execution, ->
         expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
           polarity: "positive", execution
@@ -220,20 +220,20 @@ describe "browser matcher composition root", ->
       result.detail should include "register_browser_driver"
 
   context "attempt cleanup failure", ->
+    visitor := visitor_plan "Alice"
+    expected := expectation(
+      state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
+      predicate<boolean>("ready", -> true)
+      driver_assertion: { kind: "visible" }
+    )
+    fake := create_fake_browser_driver {
+      assertions: { visible: [{ pass: false, detail: "primary assertion failed" }] }
+      close_attempts: { 0: { kind: "fail", error: new Error("context close failed") } }
+      artifacts: [{ kind: "screenshot", path: ".civetan/artifacts/failure.png" }]
+    }
+    registration := browser_fixture fake
     it := subject async ->
-      visitor := visitor_plan "Alice"
-      expected := expectation(
-        state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
-        predicate<boolean>("ready", -> true)
-        driver_assertion: { kind: "visible" }
-      )
-      fake := create_fake_browser_driver {
-        assertions: { visible: [{ pass: false, detail: "primary assertion failed" }] }
-        close_attempts: { 0: { kind: "fail", error: new Error("context close failed") } }
-        artifacts: [{ kind: "screenshot", path: ".civetan/artifacts/failure.png" }]
-      }
-      registration := register_browser_driver fake
-      execution := case_execution()
+      execution := case_execution registration.file
       result := await run_with_execution execution, ->
         expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
           polarity: "positive"
@@ -256,19 +256,19 @@ describe "browser matcher composition root", ->
       result.browser.result.attachments.0.path should include "/0-0-0-failure.png"
 
   context "attempt cleanup failure after a passing assertion", ->
+    visitor := visitor_plan "Alice"
+    expected := expectation(
+      state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
+      predicate<boolean>("ready", -> true)
+      driver_assertion: { kind: "visible" }
+    )
+    fake := create_fake_browser_driver {
+      assertions: { visible: [{ pass: true }] }
+      close_attempts: { 0: { kind: "fail", error: new Error("context close failed") } }
+    }
+    registration := browser_fixture fake
     it := subject async ->
-      visitor := visitor_plan "Alice"
-      expected := expectation(
-        state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, "ready")
-        predicate<boolean>("ready", -> true)
-        driver_assertion: { kind: "visible" }
-      )
-      fake := create_fake_browser_driver {
-        assertions: { visible: [{ pass: true }] }
-        close_attempts: { 0: { kind: "fail", error: new Error("context close failed") } }
-      }
-      registration := register_browser_driver fake
-      execution := case_execution()
+      execution := case_execution registration.file
       result := await run_with_execution execution, ->
         expected[MATCH_WITH_CONTEXT]((-> scenario [visitor], visitor.page, []), {
           polarity: "positive"
@@ -290,32 +290,32 @@ describe "browser matcher composition root", ->
         entry.completion is "failed") should eq true
 
   context "two contextual browser matches", ->
+    events: string[] := []
+    started: (() => void) | undefined .= undefined
+    release: (() => void) | undefined .= undefined
+    first_started := new Promise<void> (resolve) -> started = resolve
+    gate := new Promise<void> (resolve) -> release = resolve
+    make_match := (label: string, wait: boolean) ->
+      visitor := visitor_plan label
+      expected := expectation(
+        state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, `${label} ready`)
+        predicate<boolean>("ready", -> true)
+        driver_assertion: { kind: "visible" }
+      )
+      action := raw_action `${label} action`, async ->
+        events.push `${label} start`
+        started!() if wait
+        await gate if wait
+        events.push `${label} end`
+      { visitor, expected, action }
+    first_plan := make_match "first", true
+    second_plan := make_match "second", false
+    fake := create_fake_browser_driver {
+      assertions: { visible: [{ pass: true }, { pass: true }] }
+    }
+    registration := browser_fixture fake
     it := subject async ->
-      events: string[] := []
-      started: (() => void) | undefined .= undefined
-      release: (() => void) | undefined .= undefined
-      first_started := new Promise<void> (resolve) -> started = resolve
-      gate := new Promise<void> (resolve) -> release = resolve
-      make_match := (label: string, wait: boolean) ->
-        visitor := visitor_plan label
-        expected := expectation(
-          state_observation<boolean>(target({ kind: "css", selector: "#ready" }), { kind: "visible" }, `${label} ready`)
-          predicate<boolean>("ready", -> true)
-          driver_assertion: { kind: "visible" }
-        )
-        action := raw_action `${label} action`, async ->
-          events.push `${label} start`
-          started!() if wait
-          await gate if wait
-          events.push `${label} end`
-        { visitor, expected, action }
-      first_plan := make_match "first", true
-      second_plan := make_match "second", false
-      fake := create_fake_browser_driver {
-        assertions: { visible: [{ pass: true }, { pass: true }] }
-      }
-      registration := register_browser_driver fake
-      execution := case_execution()
+      execution := case_execution registration.file
       run_one := (plan: any) -> run_with_execution execution, ->
         plan.expected[MATCH_WITH_CONTEXT]((-> scenario(
           [plan.visitor], plan.visitor.page, [plan.action]
@@ -340,14 +340,8 @@ describe "browser matcher composition root", ->
 
 describe "it should browser expectation", ->
   fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
-  registration: { cancel(): void } | undefined .= undefined
-  before ->
-    registration = register_browser_driver fake
-    return
-  after ->
-    registration?.cancel()
-    registration = undefined
-    return
+  registration := register_internal_browser_driver fake, {}
+  after_all -> registration.cancel()
   visitor := visitor_plan "Alice"
   it := subject -> scenario [visitor], visitor.page, []
   it should expectation(

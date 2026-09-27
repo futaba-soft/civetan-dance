@@ -7,7 +7,7 @@
 #
 # Raw boundary inventory (the conclusion of the S10 study):
 # raw_playwright_action: 0 calls. raw_playwright_expectation: 0 calls.
-import { after_all, before_all, describe, context, subject, should } from "civetan-dance"
+import { after_all, describe, context, subject, should } from "civetan-dance"
 import { createServer } from "node:http"
 import {
   all_of, browse, button, by_role, capture_popup, capture_response, click, fill, filtered,
@@ -77,13 +77,11 @@ server := createServer (request, response) ->
 
 await new Promise<void> (resolve) => server.listen 0, "127.0.0.1", resolve
 ORIGIN := `http://127.0.0.1:${(server.address() as { port: number }).port}`
-registration: { cancel: () => void } | undefined .= undefined
-before_all ->
-  registration = register_browser_driver create_playwright_driver(), {
-    browser: "chromium", headless: true, base_url: ORIGIN
-  }
+registration := register_browser_driver create_playwright_driver(), {
+  browser: "chromium", headless: true, base_url: ORIGIN
+}
 after_all ->
-  registration!.cancel()
+  registration.cancel()
   await new Promise<void> (resolve, reject) ->
     server.close (error) -> error ? reject(error) : resolve()
 
