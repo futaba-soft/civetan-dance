@@ -8,7 +8,7 @@ export const repositoryRoot = resolve(here, "..")
 export const REQUIRED_CONTRACT_VECTORS = Object.freeze({
   sink: Object.freeze(["foreign-receipt", "one-shot", "duplicate-destination"]),
   collector: Object.freeze(["owned-leaf", "closed-outcomes", "final-retention"]),
-  writer: Object.freeze(["poison-snapshot", "passed-reinspection", "rejected-attempt", "closed-coherence"]),
+  writer: Object.freeze(["poison-snapshot", "canonical-coherence", "rejected-attempt", "closed-coherence", "backend-unavailable", "backend-diagnostic", "status-coherence"]),
 })
 
 const registrations = (spec, titles) => Object.freeze(
@@ -45,8 +45,8 @@ const writerContracts = Object.freeze([
     title: "projects the latched run poison into the lifecycle report",
   },
   {
-    vector: "passed-reinspection", spec: "spec/browser-composition.spec.civet",
-    title: "rechecks passed actual against the canonical criterion and reports both",
+    vector: "canonical-coherence", spec: "spec/browser-composition.spec.civet",
+    title: "rejects a contradictory canonical pass and retains diagnostic operands",
   },
   {
     vector: "rejected-attempt", spec: "spec/browser-composition.spec.civet",
@@ -55,6 +55,18 @@ const writerContracts = Object.freeze([
   {
     vector: "closed-coherence", spec: "spec/browser-report-contract.spec.civet",
     title: "rejects phase, prose, diff, action-comparison, collector, group, and armed contradictions",
+  },
+  {
+    vector: "backend-unavailable", spec: "spec/browser-verdict-basis.spec.civet",
+    title: "accepts backend success without an actual operand",
+  },
+  {
+    vector: "backend-diagnostic", spec: "spec/browser-verdict-basis.spec.civet",
+    title: "accepts backend failure whose diagnostic matches canonical text",
+  },
+  {
+    vector: "status-coherence", spec: "spec/browser-verdict-basis.spec.civet",
+    title: "rejects failed steps inside a passed result",
   },
 ].map(Object.freeze))
 

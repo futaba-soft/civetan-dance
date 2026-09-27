@@ -30,7 +30,7 @@ import {
   project_browser_comparison, project_browser_criterion_actual,
 } from "./browser-report-projection.civet"
 import {
-  sample_browser_event_evidence, type BrowserActualEvidence, type BrowserComparisonV1, type BrowserMeasurementV1,
+  sample_browser_event_evidence, type BrowserActualEvidence, type BrowserVerdictBasis, type BrowserComparisonV1, type BrowserMeasurementV1,
   type BrowserObservedEventsV1,
 } from "./browser-report-contract.civet"
 import { project_browser_event_evidence } from "./browser-driver.civet"
@@ -61,9 +61,11 @@ export interface BrowserStepRecord
   readonly comparison?: BrowserComparisonV1
   readonly actual?: string | number | boolean | null
   readonly actual_evidence?: BrowserActualEvidence
+  readonly verdict_basis?: BrowserVerdictBasis
   readonly attachments?: readonly BrowserAttachment[]
 
 export interface PreparedRun
+  readonly driver: BrowserDriver
   readonly scenario: Scenario
   readonly resolved_assertions: ReadonlyMap<BrowserLeafExpectation, DriverAssertion>
   readonly configuration: BrowserRunConfiguration
@@ -988,7 +990,7 @@ export prepare_browser_run := async (
     allocation.settled outcome
     return
   {
-    scenario: planned, configuration, resolved_assertions, attempt: allocation.driver, artifacts: allocation.artifacts,
+    scenario: planned, driver, configuration, resolved_assertions, attempt: allocation.driver, artifacts: allocation.artifacts,
     registry: allocation.registry, observers, frozen, unbound,
     scenario_completed_at, steps, attachments: allocation.attachments,
     collector_outcomes: allocation.collector_outcomes,
@@ -1101,7 +1103,7 @@ export settle_browser_run := async (
       assert_polarity := effective.polarity
       criterion_actual: string | number | boolean | null | undefined .= undefined
       actual_evidence: BrowserActualEvidence | undefined .= undefined
-      criterion_satisfied .= false
+      verdict_basis: BrowserVerdictBasis | undefined .= undefined
       try
         if expected.expectation_kind is "raw"
           primary_visitor := plan.visitors.find (visitor) => visitor.page.id is plan.primary.id
@@ -1211,42 +1213,49 @@ export settle_browser_run := async (
                 assertion, subject, assert_polarity,
                 time_left(expectation_deadline, expected.description))),
               expectation_deadline, expected.description)
-            if result.actual_unavailable and not result.pass and not Object.hasOwn(result, "actual")
+            unless result.verdict_basis and ["canonical", "backend-assertion"].includes result.verdict_basis.kind
+              throw new BrowserExecutorDiagnostic "browser-assertion-protocol", "browser assertion has no valid verdict basis"
+            backend := result.verdict_basis.kind is "backend-assertion"
+            if backend
+              verdict_basis = { kind: "backend-assertion", matches: result.pass,
+                backend: prepared.driver.name, contract_version: prepared.driver.contract_version,
+                assertion: assertion.kind }
               actual_evidence = { kind: "unavailable" }
-              throw new BrowserExecutorDiagnostic "browser-expectation-failed",
-                result.detail ?? `browser assertion did not satisfy ${expected.description}`
-            unless Object.hasOwn result, "actual"
-              throw new BrowserExecutorDiagnostic "browser-assertion-protocol",
-                `browser assertion ${assertion.kind} did not return its actual operand`
-            criterion_actual = project_browser_criterion_actual assertion, result.actual
-            reinspected := driver_assertion_matches assertion, result.actual, assert_polarity
-            criterion_satisfied = reinspected
-            report_criterion := (intent as any).criterion
-            if assertion.kind is "url" and (criterion_actual is not result.actual or
-                (assertion.expected.kind is not "regex" and
-                  report_criterion.expected.value is not assertion.expected.value))
-              actual_evidence = { kind: "redacted", matches: reinspected }
-            actual_evidence = { kind: "diagnostic" } unless result.pass
-            # What the backend said comes first. A delegated assertion waits out the budget it
-            # was given, so the clock is spent exactly when it answers; reading the clock first
-            # would replace "expected face 3, received face 2" with "ran out of time", which is
-            # the one sentence that tells a reader nothing.
-            unless result.pass and reinspected
+              if not result.pass and Object.hasOwn(result, "actual")
+                criterion_actual = project_browser_criterion_actual assertion, result.actual
+                actual_evidence = { kind: "diagnostic" }
+            else
+              unless Object.hasOwn result, "actual"
+                throw new BrowserExecutorDiagnostic "browser-assertion-protocol",
+                  `browser assertion ${assertion.kind} did not return its actual operand`
+              criterion_actual = project_browser_criterion_actual assertion, result.actual
+              reinspected := driver_assertion_matches assertion, result.actual, assert_polarity
+              actual_evidence = { kind: "operand" }
+              unless result.pass is reinspected
+                throw new BrowserExecutorDiagnostic "browser-assertion-protocol",
+                  `browser backend ${result.pass ? "pass" : "failure"} contradicted its ${assertion.kind} operands`
+              verdict_basis = { kind: "canonical", matches: reinspected }
               report_criterion := (intent as any).criterion
-              compared := {
-                actual: criterion_actual
+              if assertion.kind is "url" and (criterion_actual is not result.actual or
+                  (assertion.expected.kind is not "regex" and
+                    report_criterion.expected.value is not assertion.expected.value))
+                actual_evidence = { kind: "redacted" }
+            unless result.pass
+              report_criterion := (intent as any).criterion
+              compared := criterion_actual is undefined ? undefined : {
+                actual: criterion_actual,
                 expected: report_criterion?.expected ?? assertion_expected_value(assertion)
               }
-              mismatch := result.pass and not reinspected
-                ? `browser backend pass contradicted its ${assertion.kind} operands`
-                : undefined
               throw new BrowserExecutorDiagnostic "browser-expectation-failed",
-                mismatch ?? result.detail ?? `browser assertion did not satisfy ${expected.description}`,
+                result.detail ?? `browser assertion did not satisfy ${expected.description}`,
                 undefined, false, compared
             time_left(expectation_deadline, expected.description)
           else
             polled := await poll_state prepared, expected, polarity, expectation_deadline
-            criterion_actual = project_browser_criterion_actual(assertion, polled) if assertion
+            if assertion
+              criterion_actual = project_browser_criterion_actual assertion, polled
+              verdict_basis = { kind: "canonical", matches: true }
+              actual_evidence = { kind: "operand" }
         else if observation.temporal is "event"
           observer := prepared.observers.get observation
           throw new BrowserExecutorDiagnostic("browser-observer-missing",
@@ -1305,12 +1314,15 @@ export settle_browser_run := async (
           status: "passed", source, target, timeout: expected.timeout,
           group_path: prepared.group_paths[index], intent, observed,
           ...(criterion_actual is undefined ? {} : { actual: criterion_actual })
-          ...(actual_evidence is undefined ? {} : { actual_evidence }) }
+          ...(actual_evidence is undefined ? {} : { actual_evidence })
+          ...(verdict_basis is undefined ? {} : { verdict_basis }) }
         return { step, registered_attachments }
       catch error
         # A successful sample followed by a deadline/protocol failure is diagnostic evidence,
         # not proof that the failed step's predicate was false.
-        actual_evidence = { kind: "diagnostic" } if criterion_satisfied and criterion_actual is not undefined
+        if verdict_basis is undefined or verdict_basis.matches
+          verdict_basis = { kind: "execution", outcome: "failed" }
+          actual_evidence = { kind: "diagnostic" } if criterion_actual is not undefined
         detail := plain_text error
         kind := expected.expectation_kind is "raw" ? "raw" as const : "expectation" as const
         failure_reason := is_browser_preflight_failure(error) ? error.reason : undefined
@@ -1321,6 +1333,7 @@ export settle_browser_run := async (
           timeout: expected.timeout, group_path: prepared.group_paths[index], intent, observed, comparison,
           ...(criterion_actual is undefined ? {} : { actual: criterion_actual })
           ...(actual_evidence is undefined ? {} : { actual_evidence })
+          ...(verdict_basis is undefined ? {} : { verdict_basis })
           attachments: Object.freeze([...registered_attachments]) }
         failure: BrowserExpectationFailure := {
           expectation: expected, error, step, group_path: prepared.group_paths[index]

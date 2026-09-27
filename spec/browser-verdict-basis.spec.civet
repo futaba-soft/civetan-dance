@@ -1,0 +1,109 @@
+import { describe, subject, should, eq, throw_error } from "#civetan"
+import { merge_browser_reports } from "../dist/browser-report-projection.js"
+import { readFileSync } from "node:fs"
+import {
+  describe_browser_measurement_v1, validate_browser_report_envelope_v2,
+} from "../dist/browser-report-contract.js"
+
+fixture := -> JSON.parse(readFileSync(new URL(
+  ".fixtures/browser-phase-a/report-browser-v2.full.golden.json", import.meta.url), "utf8")).examples[0].browser
+
+backend := (matches = true) -> {
+  kind: "backend-assertion", backend: "playwright", contract_version: 5, assertion: "text", matches
+}
+envelope := (basis: any, evidence: string, actual?: any): any ->
+  report := fixture()
+  status := basis.kind is "execution" ? basis.outcome : basis.matches ? "passed" : "failed"
+  intent := {
+    kind: "observation", scope: { kind: "resource", resource_kind: "page", label: "page" },
+    window: { kind: "after-scenario" }, quantifier: "current", polarity: "positive",
+    query: { kind: "text" }, criterion: { kind: "text", expected: { kind: "exact", value: "Ready" }, polarity: "positive" }
+  }
+  report.result.verdict = status
+  report.result.lifecycle.provisional_verdict = status
+  report.result.steps = [{
+    id: "assertion", kind: "expectation", phase: "settle", status, label: "text check",
+    description: describe_browser_measurement_v1(intent as any), intent,
+    source: { file: "spec/text.spec.civet", line: 1, text: "text check" },
+    verdict_basis: basis, actual_evidence: { kind: evidence },
+    ...(actual is undefined ? {} : { actual })
+  }]
+  report
+
+describe "S1a verdict authority", ->
+  it := subject -> return
+  it "accepts backend success without an actual operand", ->
+    validate_browser_report_envelope_v2(envelope(backend(), "unavailable")).result.verdict should eq "passed"
+  it "accepts backend failure whose diagnostic matches canonical text", ->
+    validate_browser_report_envelope_v2(envelope(backend(false), "diagnostic", "Ready")).result.verdict should eq "failed"
+  it "rejects canonical operand and status contradictions", ->
+    (-> validate_browser_report_envelope_v2 envelope({ kind: "canonical", matches: true }, "operand", "Waiting")) should throw_error Error, /contradicts criterion/
+  it "rejects failed steps inside a passed result", ->
+    report := fixture()
+    report.result.steps[0].status = "failed"
+    # Existing fixtures have no basis before the schema migration.
+    if report.result.steps[0].verdict_basis
+      report.result.steps[0].verdict_basis = { kind: "execution", outcome: "failed" }
+    (-> validate_browser_report_envelope_v2 report) should throw_error Error, /failed step/
+  it "rejects unsafe attachment indices as unsafe integers", ->
+    report := fixture()
+    report.result.steps[0].attachments = [Number.MAX_SAFE_INTEGER + 1]
+    (-> validate_browser_report_envelope_v2 report) should throw_error Error, /safe integer/
+  it "rejects execution success pretending to settle an executable criterion", ->
+    (-> validate_browser_report_envelope_v2 envelope({ kind: "execution", outcome: "passed" }, "unavailable")) should throw_error Error, /execution.*criterion/
+  it "rejects a backend assertion attached to a different query", ->
+    report := envelope backend(), "unavailable"
+    report.result.steps[0].intent.query = { kind: "title" }
+    report.result.steps[0].description = describe_browser_measurement_v1 report.result.steps[0].intent
+    (-> validate_browser_report_envelope_v2 report) should throw_error Error, /query.*criterion/
+
+  for [name, change] of [
+    ["missing basis", (step: any) -> delete step.verdict_basis]
+    ["unknown basis", (step: any) -> step.verdict_basis.kind = "unknown"]
+    ["wrong backend", (step: any) -> step.verdict_basis.backend = "other"]
+    ["wrong contract", (step: any) -> step.verdict_basis.contract_version = 99]
+    ["wrong assertion", (step: any) -> step.verdict_basis.assertion = "title"]
+    ["inverted verdict", (step: any) -> step.verdict_basis.matches = false]
+    ["missing evidence", (step: any) -> delete step.actual_evidence]
+    ["fabricated operand", (step: any) -> step.actual = "Ready"]
+    ["success with diagnostic", (step: any) ->
+      step.actual_evidence = { kind: "diagnostic" }
+      step.actual = "Ready"]
+    ["unsafe source line", (step: any) -> step.source.line = Number.MAX_SAFE_INTEGER + 1]
+  ] as const
+    it `rejects ${name}`, ->
+      report := envelope backend(), "unavailable"
+      change report.result.steps[0]
+      (-> validate_browser_report_envelope_v2 report) should throw_error Error
+
+  for [name, kind, actual] of [
+    ["URL boolean", "url", true]
+    ["text null", "text", null]
+    ["boolean string", "checked", "true"]
+    ["count fraction", "count", 1.5]
+    ["count unsafe integer", "count", Number.MAX_SAFE_INTEGER + 1]
+  ] as const
+    it `rejects a diagnostic with ${name}`, ->
+      report := envelope backend(false), "diagnostic", actual
+      step := report.result.steps[0]
+      expected := kind is "url" ? { kind: "exact", value: "https://example.test/" } :
+        kind is "count" ? 1 : kind is "checked" ? true : { kind: "exact", value: "Ready" }
+      step.intent.criterion = { kind, expected, polarity: "positive" }
+      step.intent.query = { kind }
+      step.verdict_basis.assertion = kind
+      step.description = describe_browser_measurement_v1 step.intent
+      (-> validate_browser_report_envelope_v2 report) should throw_error Error, /operand type/
+
+  it "retains fractional measured duration and timeout values", ->
+    report := fixture()
+    report.result.steps[0].duration_ms = 0.125
+    report.result.steps[0].timeout_ms = 0.25
+    validate_browser_report_envelope_v2(report).result.steps[0].duration_ms should eq 0.125
+
+  it "preserves backend and canonical authority through report merging", ->
+    canonical := envelope { kind: "canonical", matches: true }, "operand", "Ready"
+    merged := merge_browser_reports [envelope(backend(), "unavailable"), canonical]
+    merged!.result.steps.map((step) -> [step.verdict_basis.kind, step.actual_evidence?.kind]) should eq [
+      ["backend-assertion", "unavailable"], ["canonical", "operand"]
+    ]
+    validate_browser_report_envelope_v2 merged

@@ -7,10 +7,10 @@ import { create_case_execution, run_with_execution } from "../dist/execution.js"
 
 run_delegated := async (
   expected: any, kind: "text" | "url" | "title", actual: string,
-  polarity: "positive" | "complement", backend_pass = true
+  polarity: "positive" | "complement", backend_pass = true, basis = "canonical"
 ) ->
   fake := create_fake_browser_driver {
-    assertions: { [kind]: [{ pass: backend_pass, actual }] }
+    assertions: { [kind]: [{ pass: backend_pass, actual, verdict_basis: { kind: basis } } as any] }
   }
   execution := create_case_execution 1_000
   completion := await run_with_execution execution, ->
@@ -67,14 +67,14 @@ describe "delegated URL and title predicate sentinels", ->
         runs.map((run) -> run.completion.outcome.value.pass) should eq [true, true]
         runs.map((run) -> run.transcript.filter((entry: any) -> entry.op is "assert").length) should eq [1, 1]
 
-    context "when backend pass contradicts the returned operand", ->
+    context "when canonical pass contradicts the returned operand", ->
       it := subject async -> Promise.all [
         run_delegated have_url("https://example.test/ready"), "url",
           "https://example.test/waiting", "positive", true
         run_delegated have_title("Ready"), "title", "Waiting", "positive", true
       ]
 
-      it "rejects a backend pass contradicted by its returned URL/title operand", (runs: any[]) ->
+      it "rejects a canonical pass contradicted by its returned URL/title operand", (runs: any[]) ->
         runs.map((run) -> run.completion.outcome.value.pass) should eq [false, false]
         runs.map((run) -> run.completion.outcome.value.detail.includes("backend pass contradicted")) should eq [true, true]
         runs.map((run) -> run.transcript.filter((entry: any) -> entry.op is "assert").length) should eq [1, 1]
@@ -90,3 +90,27 @@ describe "fake browser text normalization", ->
     call := run.transcript.find((entry: any) -> entry.op is "assert")
     call.assertion should eq 'text "Alice Smith"'
     call.polarity should eq "positive"
+
+describe "backend verdict independent of diagnostic operands", ->
+  it := subject async -> await run_delegated(
+    have_text("Ready", { "in": by_css("#name") }), "text",
+    "Ready<script>ignored</script>", "positive", true, "backend-assertion"
+  )
+  it "preserves backend success when canonical text would disagree", (run: any) ->
+    run.completion.outcome.value.pass should eq true
+    step := run.completion.outcome.value.steps[0]
+    step.verdict_basis.kind should eq "backend-assertion"
+    step.actual_evidence should eq { kind: "unavailable" }
+    Object.hasOwn(step, "actual") should eq false
+
+describe "backend failure with a matching diagnostic", ->
+  it := subject async -> await run_delegated(
+    have_text("Ready", { "in": by_css("#name") }), "text", "Ready", "positive", false, "backend-assertion"
+  )
+  it "retains backend failure and labels the matching text as diagnostic", (run: any) ->
+    run.completion.outcome.value.pass should eq false
+    step := run.completion.outcome.value.steps[0]
+    step.verdict_basis.kind should eq "backend-assertion"
+    step.verdict_basis.matches should eq false
+    step.actual_evidence should eq { kind: "diagnostic" }
+    step.actual should eq "Ready"

@@ -13,7 +13,7 @@ export const PHASE_D_S3_IDS = Object.freeze([
 ])
 export const PHASE_D_S3_PROJECTION_FIELDS = Object.freeze([
   "scenario_id", "input", "public_entries", "execution_profile", "argv", "cwd", "fixture", "expected_exit",
-  "expected_action", "expected_assertion", "expected_value", "live_source",
+  "expected_action", "expected_assertion", "expected_value", "expected_basis", "live_source",
 ])
 const MARKER_FIELDS = new Set([...PHASE_D_S3_PROJECTION_FIELDS, "mode"])
 const PUBLIC_ENTRIES = new Set(["civetan-dance", "civetan-dance/browser"])
@@ -23,20 +23,20 @@ export const PHASE_D_S3_EXECUTION_PROFILES = Object.freeze({
     execution_profile: "browser-doc-capture-download-v1",
     input: "link trigger; ref unbound before trigger; new download report.csv",
     fixture: "embedded-data-url", expected_exit: 0, expected_action: "capture-download",
-    expected_assertion: "have_filename", expected_value: "report.csv",
+    expected_assertion: "have_filename", expected_value: "report.csv", expected_basis: "execution",
     live_source: "spec-browser/examples/capture-download-public.spec.civet",
   }),
   "dismiss-dialog-public": Object.freeze({
     execution_profile: "browser-doc-dismiss-dialog-v1",
     input: "result waiting; click provokes confirm; dismiss yields cancelled",
     fixture: "embedded-data-url", expected_exit: 0, expected_action: "dismiss-dialog",
-    expected_assertion: "have_text at by_css #result", expected_value: "cancelled",
+    expected_assertion: "have_text at by_css #result", expected_value: "cancelled", expected_basis: "backend-assertion",
     live_source: "spec-browser/examples/dismiss-dialog-public.spec.civet",
   }),
   "uncheck-public": Object.freeze({
     execution_profile: "browser-doc-uncheck-v1", input: "checkbox Ready initially checked",
     fixture: "embedded-data-url", expected_exit: 0, expected_action: "uncheck",
-    expected_assertion: "negative be_checked", expected_value: "false",
+    expected_assertion: "negative be_checked", expected_value: "false", expected_basis: "backend-assertion",
     live_source: "spec-browser/examples/uncheck-public.spec.civet",
   }),
 })
@@ -377,15 +377,25 @@ export const validate_browser_doc_result = (fence, result) => {
       action.intent?.trigger?.command === "click"
     : action.intent?.command === profile.expected_action
   if (!action_ok) fail("EXPECTED_ACTION_EVENT", `${fence.scenario_id} lacks its exact action event`, { action: action.intent })
+  const basis = assertion.verdict_basis
+  const evidence = assertion.actual_evidence
+  const basis_ok = basis?.kind === profile.expected_basis && (basis.kind === "execution"
+    ? basis.outcome === "passed"
+    : basis.matches === true && basis.backend === "playwright" && basis.contract_version === 5 &&
+      basis.assertion === assertion.intent?.criterion?.kind && evidence?.kind === "unavailable" &&
+      !Object.hasOwn(assertion, "actual"))
+  if (!basis_ok) fail("EXPECTED_ASSERTION_EVENT", `${fence.scenario_id} lacks its exact verdict authority`, { assertion })
   let assertion_ok
   if (profile.expected_assertion === "have_filename")
     assertion_ok = assertion.label === `have_filename "${profile.expected_value}" in report download`
   else if (profile.expected_assertion === "have_text at by_css #result")
     assertion_ok = assertion.intent?.criterion?.kind === "text" &&
-      assertion.intent?.criterion?.expected?.value === profile.expected_value
+      assertion.intent?.criterion?.expected?.value === profile.expected_value &&
+      assertion.intent?.criterion?.polarity === "positive" && assertion.intent?.polarity === "positive"
   else if (profile.expected_assertion === "negative be_checked")
     assertion_ok = assertion.intent?.criterion?.kind === "checked" && assertion.intent?.polarity === "complement" &&
-      assertion.actual === false && profile.expected_value === "false"
+      assertion.intent?.criterion?.expected === true && assertion.intent?.criterion?.polarity === "complement" &&
+      profile.expected_value === "false"
   else fail("UNKNOWN_ASSERTION_KIND", `unknown assertion kind ${profile.expected_assertion}`)
   if (!assertion_ok)
     fail("EXPECTED_ASSERTION_EVENT", `${fence.scenario_id} lacks its exact structured assertion/value`, { assertion })

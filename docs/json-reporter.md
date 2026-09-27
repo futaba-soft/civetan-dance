@@ -56,9 +56,17 @@ interface BrowserReportStepV2 {
   readonly id: string
   readonly kind: "action" | "observation" | "expectation"
   readonly phase: "prepare" | "run" | "settle"
-  readonly status: "armed" | "passed" | "failed" | "skipped"
+  readonly status: "passed" | "failed" | "skipped"
   readonly description: string
   readonly intent: BrowserMeasurementV1
+  readonly verdict_basis:
+    | { readonly kind: "canonical"; readonly matches: boolean }
+    | { readonly kind: "backend-assertion"; readonly matches: boolean;
+        readonly backend: string; readonly contract_version: number;
+        readonly assertion: BrowserCriterionV1["kind"] }
+    | { readonly kind: "execution"; readonly outcome: "passed" | "failed" | "skipped" }
+  readonly actual?: string | number | boolean | null
+  readonly actual_evidence?: { readonly kind: "operand" | "redacted" | "diagnostic" | "unavailable" }
   readonly observed?: {
     readonly matched_count: number
     readonly samples: readonly BrowserEventEvidenceV1[]
@@ -84,24 +92,34 @@ event observations retain the total count plus the first 20 safe samples. Both t
 are mandatory even when false. Event URLs remove only URL userinfo and retain query values and
 fragments.
 
-Browser schema 2 separates assertion evidence from diagnostics. A step's scalar `actual`
-without `actual_evidence` is complete evidence and is checked against its criterion. URL criteria
-contain the resolved absolute expectation, using the owning visitor/context's base URL.
+Every schema-2 step has a `verdict_basis`. Its `matches` is the comparison result **after
+polarity**, and must agree with the step status. An execution basis instead records an `outcome`
+matching the status. The validator rejects a passed result containing any failed step.
 
-`actual_evidence` has three closed variants:
+| Verdict basis | Allowed actual evidence | Validation |
+| --- | --- | --- |
+| `canonical` | `operand` | Recompute the criterion from the same complete scalar operand; reject a contradiction. |
+| `canonical` | `redacted` | URL userinfo was removed from an operand or expectation; use the saved runtime `matches`. |
+| `backend-assertion` | `unavailable` | Accept passed or failed backend assertions without an `actual`. Never read again after success. |
+| `backend-assertion` | `diagnostic` | Failed assertion only; do not reinterpret the diagnostic with Civetan's comparator. |
+| `execution` | absent or `unavailable`; `diagnostic` on failure | Actions, computed/raw predicates, or failures before a comparison completes; no invented criterion or operand. |
 
-- `{ kind: "redacted", matches: boolean }` records the canonical runtime comparison before URL
-  userinfo was removed. It applies only to URL criteria; `actual` is the safe display value.
-- `{ kind: "diagnostic" }` marks a failed step's available diagnostic value, which must not be
-  used to reconstruct the verdict (it may have been acquired at another instant).
-- `{ kind: "unavailable" }` marks a failed assertion for which no scalar was acquired within
-  its budget. Such a step has no `actual`; `null` is not a substitute for missing evidence.
+`operand`, `redacted`, and `diagnostic` require `actual`; `unavailable` forbids it. A scalar's
+type must match its criterion (count is a non-negative safe integer). `null` cannot stand in for
+missing evidence. Backend identity, driver contract version, assertion kind, and delegated state
+intent must agree. A passed executable criterion cannot bypass comparison by claiming `execution`.
+A later timeout or protocol error uses an execution failure; any already acquired value is diagnostic.
 
-Diagnostic and unavailable evidence cannot justify a passing step. Schema-1 browser envelopes
-are rejected by the schema-2 validator; consumers must switch explicitly. The outer event schema
-remains 9. Literal text criteria are preserved as text, without URL redaction. Text and title
-string comparison normalizes whitespace; regular expressions and value strings retain their
-existing comparison rules.
+URL criteria contain the resolved absolute expectation, using the owning visitor/context's base
+URL. Literal text is preserved without URL redaction. Canonical text and title comparisons normalize
+whitespace; regular expressions and value strings retain their comparison rules. Native Playwright
+assertions retain their own semantics, including shadow DOM and submit input text. ARIA snapshots
+use a canonical comparison of the single acquired snapshot. Backend conformance is tested against
+stable fixtures and positive/negative assertion vectors, rather than a second API's post-verdict read.
+
+Counters, indices, and source positions must be safe integers. Measured durations and timeouts
+remain finite non-negative numbers and may be fractional. Schema-1 browser envelopes are rejected;
+consumers must switch explicitly. The outer event schema remains 9.
 
 Attachment paths are relative to the working directory. `name`, when present, identifies the
 matcher or logical artifact set. `role` describes what the attachment proves:

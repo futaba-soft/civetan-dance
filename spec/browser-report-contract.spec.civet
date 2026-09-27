@@ -374,7 +374,7 @@ describe "browser report v2 golden contract", ->
 
 
 describe "schema 2 assertion evidence", ->
-  envelope := (status: "passed" | "failed", evidence?: any, actual: any = "https://example.test/page"): any ->
+  envelope := (status: "passed" | "failed", evidence?: any, actual: any = "https://example.test/page", basis?: any): any ->
     report := structuredClone golden().examples[0].browser
     criterion := { kind: "url", expected: { kind: "exact", value: "https://example.test/page" }, polarity: "complement" }
     intent: any := {
@@ -388,14 +388,15 @@ describe "schema 2 assertion evidence", ->
       description: describe_browser_measurement_v1(intent)
       source: { file: "spec/url.spec.civet", line: 1, text: "URL check" }, intent
       ...(evidence?.kind is "unavailable" ? {} : { actual })
-      ...(evidence is undefined ? {} : { actual_evidence: evidence })
+      verdict_basis: basis ?? { kind: "canonical", matches: status is "passed" },
+      actual_evidence: evidence ?? { kind: "operand" }
     }]
     report
 
   it := subject -> [
-    envelope "passed", { kind: "redacted", matches: true }
-    envelope "failed", { kind: "diagnostic" }
-    envelope "failed", { kind: "unavailable" }
+    envelope "passed", { kind: "redacted" }
+    envelope "failed", { kind: "diagnostic" }, undefined, { kind: "execution", outcome: "failed" }
+    envelope "failed", { kind: "unavailable" }, undefined, { kind: "execution", outcome: "failed" }
   ]
   it "accepts redacted runtime proof, diagnostic values, and missing acquisitions distinctly", (reports) ->
     for report of reports
@@ -406,7 +407,7 @@ describe "schema 2 assertion evidence", ->
       envelope "passed"
       envelope "passed", { kind: "diagnostic" }
       envelope "passed", { kind: "unavailable" }
-      envelope "passed", { kind: "redacted", matches: false }
+      envelope "passed", { kind: "redacted" }, undefined, { kind: "canonical", matches: false }
       envelope "failed", { kind: "diagnostic", matches: true }
     ]
     it "does not let diagnostics bypass the verdict or complete-operand checks", (reports) ->

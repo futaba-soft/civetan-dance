@@ -238,9 +238,9 @@ listed scenarios. This says only that the listed executable scenarios agree on p
 does not claim that unmarked prose or examples are executable or that documentation and live specs
 are semantically equivalent.
 
-<!-- phase-d-s3 {"scenario_id":"capture-download-public","input":"link trigger; ref unbound before trigger; new download report.csv","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-capture-download-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"capture-download","expected_assertion":"have_filename","expected_value":"report.csv","live_source":"spec-browser/examples/capture-download-public.spec.civet","mode":"complete"} -->
+<!-- phase-d-s3 {"scenario_id":"capture-download-public","input":"link trigger; ref unbound before trigger; new download report.csv","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-capture-download-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"capture-download","expected_assertion":"have_filename","expected_value":"report.csv","expected_basis":"execution","live_source":"spec-browser/examples/capture-download-public.spec.civet","mode":"complete"} -->
 ```coffee
-# phase-d-s3-live {"scenario_id":"capture-download-public","input":"link trigger; ref unbound before trigger; new download report.csv","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-capture-download-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"capture-download","expected_assertion":"have_filename","expected_value":"report.csv","live_source":"spec-browser/examples/capture-download-public.spec.civet"}
+# phase-d-s3-live {"scenario_id":"capture-download-public","input":"link trigger; ref unbound before trigger; new download report.csv","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-capture-download-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"capture-download","expected_assertion":"have_filename","expected_value":"report.csv","expected_basis":"execution","live_source":"spec-browser/examples/capture-download-public.spec.civet"}
 import { after_all, describe, should, subject } from "civetan-dance"
 import {
   browse, capture_download, click, create_playwright_driver, download_ref,
@@ -266,9 +266,9 @@ describe "public capture_download example through chromium", ->
   it should have_filename "report.csv", in: report
 ```
 
-<!-- phase-d-s3 {"scenario_id":"dismiss-dialog-public","input":"result waiting; click provokes confirm; dismiss yields cancelled","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-dismiss-dialog-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"dismiss-dialog","expected_assertion":"have_text at by_css #result","expected_value":"cancelled","live_source":"spec-browser/examples/dismiss-dialog-public.spec.civet","mode":"complete"} -->
+<!-- phase-d-s3 {"scenario_id":"dismiss-dialog-public","input":"result waiting; click provokes confirm; dismiss yields cancelled","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-dismiss-dialog-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"dismiss-dialog","expected_assertion":"have_text at by_css #result","expected_value":"cancelled","expected_basis":"backend-assertion","live_source":"spec-browser/examples/dismiss-dialog-public.spec.civet","mode":"complete"} -->
 ```coffee
-# phase-d-s3-live {"scenario_id":"dismiss-dialog-public","input":"result waiting; click provokes confirm; dismiss yields cancelled","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-dismiss-dialog-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"dismiss-dialog","expected_assertion":"have_text at by_css #result","expected_value":"cancelled","live_source":"spec-browser/examples/dismiss-dialog-public.spec.civet"}
+# phase-d-s3-live {"scenario_id":"dismiss-dialog-public","input":"result waiting; click provokes confirm; dismiss yields cancelled","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-dismiss-dialog-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"dismiss-dialog","expected_assertion":"have_text at by_css #result","expected_value":"cancelled","expected_basis":"backend-assertion","live_source":"spec-browser/examples/dismiss-dialog-public.spec.civet"}
 import { after_all, describe, should, subject } from "civetan-dance"
 import {
   browse, button, by_css, click, create_playwright_driver, dismiss_dialog,
@@ -294,9 +294,9 @@ describe "public dismiss_dialog example through chromium", ->
   it should have_text "cancelled", in: by_css "#result"
 ```
 
-<!-- phase-d-s3 {"scenario_id":"uncheck-public","input":"checkbox Ready initially checked","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-uncheck-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"uncheck","expected_assertion":"negative be_checked","expected_value":"false","live_source":"spec-browser/examples/uncheck-public.spec.civet","mode":"complete"} -->
+<!-- phase-d-s3 {"scenario_id":"uncheck-public","input":"checkbox Ready initially checked","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-uncheck-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"uncheck","expected_assertion":"negative be_checked","expected_value":"false","expected_basis":"backend-assertion","live_source":"spec-browser/examples/uncheck-public.spec.civet","mode":"complete"} -->
 ```coffee
-# phase-d-s3-live {"scenario_id":"uncheck-public","input":"checkbox Ready initially checked","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-uncheck-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"uncheck","expected_assertion":"negative be_checked","expected_value":"false","live_source":"spec-browser/examples/uncheck-public.spec.civet"}
+# phase-d-s3-live {"scenario_id":"uncheck-public","input":"checkbox Ready initially checked","public_entries":["civetan-dance","civetan-dance/browser"],"execution_profile":"browser-doc-uncheck-v1","argv":["node","bin/civetan.mjs","{source}","-j","1","-r","json"],"cwd":".","fixture":"embedded-data-url","expected_exit":0,"expected_action":"uncheck","expected_assertion":"negative be_checked","expected_value":"false","expected_basis":"backend-assertion","live_source":"spec-browser/examples/uncheck-public.spec.civet"}
 import { after_all, describe, should_not, subject } from "civetan-dance"
 import {
   be_checked, browse, by_css, checkbox, create_playwright_driver, register_browser_driver,
@@ -810,6 +810,14 @@ deadline, civetan closes the late resource immediately and waits for that recove
 cleanup. A retry starts only
 after recovery is confirmed; if allocation or cleanup never answers, the attempt is left-running
 and no retry is started beside it.
+
+The browser driver reports whether a verdict came from its native assertion or from a canonical
+comparison of one acquired value. A successful Playwright assertion is final for that observation:
+Civetan does not call `textContent`, `inputValue`, or another measurement API afterwards to reconstruct
+its operand. The report records `verdict_basis: backend-assertion` and `actual_evidence: unavailable`.
+Failure payloads may carry diagnostic values, which do not override the native verdict. ARIA snapshot
+comparison uses the single snapshot as a canonical operand. See [the JSON contract](json-reporter.md)
+for the permitted basis/evidence combinations and validation rules.
 
 An expectation that is never satisfied therefore answers exactly as the case runs out. When it
 does, the case has the cleanup limit — the same two seconds `after` and `close` get — to stop and

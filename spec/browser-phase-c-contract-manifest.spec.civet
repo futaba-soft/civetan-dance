@@ -23,7 +23,7 @@ describe "Phase C production entry contract manifest", ->
     ]
 
   it "registers every current sink, collector, and writer with executable vectors", (result) ->
-    result.audit should eq { entries: 7, contracts: 24 }
+    result.audit should eq { entries: 7, contracts: 33 }
 
   context "when a production entry is added without a manifest adapter", ->
     it := subject -> -> auditBrowserPhaseCContractManifest {

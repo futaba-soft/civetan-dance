@@ -1,4 +1,4 @@
-import { after_all, describe, subject } from "#civetan"
+import { after_all, describe, subject, should, eq } from "#civetan"
 import { chromium, firefox, webkit, type Browser } from "playwright"
 import { expect } from "playwright/test"
 import { createServer } from "node:http"
@@ -32,7 +32,6 @@ type BrowserLiveAcquisition = Readonly<{
   operand: unknown
   backend_verdict?: Readonly<{
     pass: boolean
-    actual: unknown
     assertion: any
     polarity: "positive" | "complement"
     base_url?: string
@@ -205,7 +204,8 @@ assertion_fixture_actual := (vector: BrowserSemanticVector): unknown ->
   values[vector.expected.pass ? success_index : 1 - success_index]
 
 browser_assertion_acquisition := async (
-  engine: SemanticEngine, vector: BrowserSemanticVector, invoke: BrowserSemanticPrivateInvoke
+  engine: SemanticEngine, vector: BrowserSemanticVector, invoke: BrowserSemanticPrivateInvoke,
+  mutation?: string, mutation_applied?: () => void
 ): Promise<BrowserLiveAcquisition> ->
   input := vector.input
   fixture_actual := assertion_fixture_actual vector
@@ -257,24 +257,22 @@ browser_assertion_acquisition := async (
     polarity := vector.family is "delegated-assertion"
       ? input.polarity as "positive" | "complement"
       : "positive"
-    result := await invoke "assert", [assertion, subject_, polarity], -> allocation.driver.assert(
-      assertion, subject_, polarity, scope.deadline.budget())
-    native_operand := await invoke "native-observation", [assertion.kind], async ->
-      return raw.page.url() if assertion.kind is "url"
-      return await raw.page.title() if assertion.kind is "title"
-      native := subject_.native as any
-      return await native.count() if assertion.kind is "count"
-      return await native.inputValue() if assertion.kind is "value"
-      return await native.isChecked() if assertion.kind is "checked"
-      return await native.isEnabled() if assertion.kind is "enabled"
-      return await native.isVisible() if assertion.kind is "visible" or assertion.kind is "hidden"
-      return await native.ariaSnapshot() if assertion.kind is "aria-snapshot"
-      await native.textContent()
-    operand := native_operand
+    invoked_assertion := mutation is "assert-wrong-kind" ? { kind: "count", expected: 1 } : assertion
+    invoked_polarity := if mutation is "assert-invert-polarity"
+      polarity is "positive" ? "complement" : "positive"
+    else
+      polarity
+    if ["assert-always-pass", "assert-invert-polarity", "assert-wrong-kind"].includes(mutation ?? "")
+      mutation_applied?()
+    result := await invoke "assert", [invoked_assertion, subject_, invoked_polarity], async ->
+      held := await allocation.driver.assert invoked_assertion, subject_, invoked_polarity, scope.deadline.budget()
+      mutation is "assert-always-pass" ? { ...held, pass: true } : held
+    # Fixture truth is chosen before assertion execution. No independent API is read afterwards.
+    operand := await invoke "fixture-observation", [assertion.kind], -> fixture_actual
     Object.freeze {
       operand
       backend_verdict: Object.freeze {
-        pass: result.pass, actual: result.actual, assertion, polarity,
+        pass: result.pass, assertion, polarity,
         base_url: typeof input.base_url is "string" ? input.base_url : undefined
       }
     }
@@ -517,7 +515,7 @@ browser_live_harness := (
 ) ->
   assertion_family := ["url", "text-pattern", "delegated-assertion"].includes vector.family
   required := if assertion_family
-    ["assert", "native-observation"]
+    ["assert", "fixture-observation"]
   else if vector.family is "route"
     ["mutate", "native-route-effect"]
   else if vector.family is "popup-owner"
@@ -532,7 +530,7 @@ browser_live_harness := (
     else if vector.family is "artifact-outcome"
       await browser_artifact_acquisition engine, vector, invoke
     else
-      await browser_assertion_acquisition engine, vector, invoke
+      await browser_assertion_acquisition engine, vector, invoke, mutation, mutation_applied
     require_semantic_observation vector.family, acquired.operand
     pass := if assertion_family
       acquired.backend_verdict?.pass
@@ -544,10 +542,18 @@ browser_live_harness := (
     Object.freeze { pass, operand: acquired.operand }
   binds := (calls: readonly any[], verdict: any) ->
     if assertion_family
-      asserted := calls.find((call) -> call.method is "assert")?.result
-      native := calls.find((call) -> call.method is "native-observation")?.result
-      asserted?.pass is verdict.pass and Object.is(native, verdict.operand) and
-        Object.is(asserted?.actual, verdict.operand)
+      call := calls.find((entry) -> entry.method is "assert")
+      asserted := call?.result
+      fixture := calls.find((entry) -> entry.method is "fixture-observation")?.result
+      expected_assertion := assertion_for vector
+      expected_polarity := vector.family is "delegated-assertion" ? vector.input.polarity : "positive"
+      basis := expected_assertion.kind is "aria-snapshot" ? "canonical" : "backend-assertion"
+      asserted?.pass is verdict.pass and Object.is(fixture, verdict.operand) and
+        JSON.stringify(call?.args[0]) is JSON.stringify(expected_assertion) and
+        call?.args[2] is expected_polarity and asserted?.verdict_basis?.kind is basis and
+        (basis is "canonical" ? Object.is(asserted.actual, fixture) :
+          asserted.pass ? asserted.actual_evidence?.kind is "unavailable" and not Object.hasOwn(asserted, "actual") :
+            ["diagnostic", "unavailable"].includes asserted.actual_evidence?.kind)
     else
       observation_method := if vector.family is "route"
         "native-route-effect"
@@ -601,6 +607,21 @@ for engine of selected_engines
     }
     register_browser_semantic_corpus ((name, body) -> it name, body), adapter,
       (vector) -> browser_mask_harness engine, vector
+
+    for mutant of ["assert-always-pass", "assert-invert-polarity", "assert-wrong-kind"]
+      it `rejects ${mutant} using fixture truth and assertion identity`, async ->
+        vector := BROWSER_BROWSER_ONLY_SEMANTIC_VECTORS.find((entry) ->
+          entry.family is "delegated-assertion" and entry.input.assertion_kind is "text" and
+            entry.input.polarity is "positive" and entry.expected.pass is false)!
+        await execute_live_case engine, vector, "baseline"
+        hits .= 0
+        rejected .= false
+        try
+          await execute_live_case engine, vector, mutant, -> hits++
+        catch error
+          rejected = ["browser-semantic-live-mismatch", "browser-semantic-provenance-invalid"].includes((error as any).code)
+        hits should eq 1
+        rejected should eq true
 
     mutation := process.env.CIVETAN_BROWSER_SEMANTIC_MUTATION
     live_vectors := if mutation is "route-effect-inversion"

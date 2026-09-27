@@ -2260,11 +2260,13 @@ describe "what the Playwright boundary hands over", ->
 
   judged := async (
     limit_ms: number, thrown?: Error, expected = text_pattern("Saved"),
-    sample = "Saved", polarity: "positive" | "complement" = "positive"
+    sample: string | Error = "Saved", polarity: "positive" | "complement" = "positive"
   ) ->
     recording := recorder thrown
     locator := {
-      textContent: async -> sample
+      textContent: async ->
+        throw sample if sample instanceof Error
+        sample
     }
     run := create_playwright_run_driver minimal_browser(), recording.expect, { trace: "off" }
     execution := create_case_execution limit_ms
@@ -2279,6 +2281,15 @@ describe "what the Playwright boundary hands over", ->
       result
     await execution.run.close()
     { calls: recording.calls, result: (completion.outcome as any).value }
+
+  context "a successful assertion whose later read would throw", ->
+    it := subject async -> await judged 1_000, undefined, text_pattern("Saved"),
+      new Error("post-verdict read forbidden")
+    it "keeps backend success without reading textContent again", (out: any) ->
+      out.result.pass should eq true
+      out.result.actual_evidence should eq { kind: "unavailable" }
+      out.result.verdict_basis.kind should eq "backend-assertion"
+      Object.hasOwn(out.result, "actual") should eq false
 
   # Playwright reads an absent timeout as its own default — five seconds for an assertion,
   # thirty for an action — so a run told to take as long as it needs would stop at whichever
@@ -2301,7 +2312,7 @@ describe "what the Playwright boundary hands over", ->
       out.calls.0.matcher should eq "contains"
       out.calls.0.value should eq "Ready Now"
       out.result.pass should eq true
-      out.result.actual should eq "All Ready Now"
+      out.result.actual_evidence should eq { kind: "unavailable" }
 
   context "an exact text assertion using the docs whitespace example", ->
     it := subject async -> await judged 1_000, undefined, text_pattern(" Alice   Smith "),
@@ -2310,7 +2321,8 @@ describe "what the Playwright boundary hands over", ->
       out.calls.0.matcher should eq "exact"
       out.calls.0.negated should eq false
       out.calls.0.value should eq "Alice Smith"
-      out.result should eq { pass: true, actual: " Alice   Smith " }
+      out.result should eq { pass: true, verdict_basis: { kind: "backend-assertion" },
+        actual_evidence: { kind: "unavailable" } }
 
   context "a RegExp text assertion", ->
     expected := /Ready\s+Now/
@@ -2359,7 +2371,8 @@ describe "what the Playwright boundary hands over", ->
 
     it "measures directly and preserves complement polarity", (out: any) ->
       out.calls should eq 2
-      out.positive should eq { pass: true, actual: '- textbox "Name": Alice' }
+      out.positive should eq { pass: true, actual: '- textbox "Name": Alice',
+        verdict_basis: { kind: "canonical" }, actual_evidence: { kind: "operand" } }
       out.complement.pass should eq false
       out.complement.actual should eq '- textbox "Name": Alice'
       out.complement.detail should include "expected ARIA snapshot"

@@ -39,6 +39,7 @@ fixture_browser := (legacy: any): any => finalize_browser_report_v2({ result: {
     {
       id: step.id, kind, phase: kind is "action" ? "run" : kind is "observation" ? "prepare" : "settle"
       status: step.status is "armed" ? "passed" : step.status,
+      verdict_basis: { kind: "execution", outcome: step.status is "armed" ? "passed" : step.status },
       label: step.text, description: describe_browser_measurement_v1(intent as any),
       source: step.source, intent,
       ...(step.status is "failed" and step.detail ? { diagnostic: bound_browser_text(step.detail) } : {})

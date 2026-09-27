@@ -112,10 +112,16 @@ export type BrowserCriterionV1 =
       readonly polarity: "positive" | "complement"
     }
 
-/** Schema 2 distinguishes verdict evidence from a later diagnostic or an unavailable read. */
+/** Verdict authority is independent of whether an operand can be published. */
+export type BrowserVerdictBasis =
+  | { readonly kind: "canonical", readonly matches: boolean }
+  | { readonly kind: "backend-assertion", readonly matches: boolean,
+      readonly backend: string, readonly contract_version: number,
+      readonly assertion: BrowserCriterionV1["kind"] }
+  | { readonly kind: "execution", readonly outcome: "passed" | "failed" | "skipped" }
+
 export type BrowserActualEvidence =
-  | { readonly kind: "redacted", readonly matches: boolean }
-  | { readonly kind: "diagnostic" | "unavailable" }
+  | { readonly kind: "operand" | "redacted" | "diagnostic" | "unavailable" }
 
 export type BrowserCriterionActualV1 = string | number | boolean | null
 
@@ -274,6 +280,7 @@ export interface BrowserReportStepV2
   readonly comparison?: BrowserComparisonV1
   readonly actual?: BrowserCriterionActualV1
   readonly actual_evidence?: BrowserActualEvidence
+  readonly verdict_basis: BrowserVerdictBasis
   readonly attachments?: readonly number[]
   readonly diagnostic?: BrowserBoundedTextV1
   readonly group_path?: readonly BrowserExpectationGroupV1[]
@@ -464,6 +471,12 @@ bounded_string := (value: unknown, label: string, maximum = 2_048): string =>
     throw new Error `${label} needs 1..${maximum} characters`
   value
 
+safe_integer := (value: unknown, label: string, minimum = 0): number =>
+  unless typeof value is "number" and Number.isSafeInteger(value) and value >= minimum
+    throw new Error `${label} needs a safe integer at least ${minimum}`
+  value
+
+# Existing intent time validation is retained here; its acceptance range belongs to S1b.
 finite_integer := (value: unknown, label: string, minimum = 0): number =>
   unless typeof value is "number" and Number.isInteger(value) and value >= minimum
     throw new Error `${label} needs an integer at least ${minimum}`
@@ -530,7 +543,7 @@ validate_query := (value: unknown, label: string): void =>
       "page-error", "dialog", "worker", "websocket-frame"],
     `${label}.kind`
   bounded_string held.method, `${label}.method`, 32 if held.method is not undefined
-  finite_integer held.status, `${label}.status`, 100 if held.status is not undefined
+  safe_integer held.status, `${label}.status`, 100 if held.status is not undefined
   bounded_string held.level, `${label}.level`, 32 if held.level is not undefined
   validate_pattern held.url, `${label}.url` if held.url is not undefined
   validate_pattern held.message, `${label}.message` if held.message is not undefined
@@ -553,7 +566,7 @@ validate_criterion := (value: unknown, label: string): void =>
     else
       bounded_string required(held, "expected", label), `${label}.expected`
   else if kind is "count"
-    finite_integer required(held, "expected", label), `${label}.expected`
+    safe_integer required(held, "expected", label), `${label}.expected`
   else if kind is "checked" or kind is "enabled"
     unless typeof held.expected is "boolean"
       throw new Error `${label}.expected needs a boolean`
@@ -696,7 +709,7 @@ validate_measurement := (value: unknown, label: string): void =>
     outcome := record required(held, "outcome", label), `${label}.outcome`, outcome_keys
     one_of required(outcome, "kind", `${label}.outcome`), ["abort", "fulfill", "continue"],
       `${label}.outcome.kind`
-    finite_integer outcome.status, `${label}.outcome.status`, 100 if outcome.status is not undefined
+    safe_integer outcome.status, `${label}.outcome.status`, 100 if outcome.status is not undefined
     bounded_string outcome.content_type, `${label}.outcome.content_type`, 128 if
       outcome.content_type is not undefined
     safe_url outcome.url, `${label}.outcome.url` if outcome.url is not undefined
@@ -742,7 +755,7 @@ validate_evidence := (value: unknown, label: string): void =>
     `${label}.kind`
   bounded_string required(held, "method", label), `${label}.method`, 32 if
     kind is "request" or kind is "response"
-  finite_integer required(held, "status", label), `${label}.status`, 100 if kind is "response"
+  safe_integer required(held, "status", label), `${label}.status`, 100 if kind is "response"
   safe_url required(held, "url", label), `${label}.url` if
     kind is "request" or kind is "response" or kind is "popup" or kind is "websocket" or
       kind is "worker"
@@ -765,14 +778,14 @@ validate_bounded_text := (value: unknown, label: string): void =>
   truncated := required held, "truncated", label
   unless typeof truncated is "boolean"
     throw new Error `${label}.truncated needs a boolean`
-  original := finite_integer required(held, "original_utf8_bytes", label),
+  original := safe_integer required(held, "original_utf8_bytes", label),
     `${label}.original_utf8_bytes`
   unless original >= bytes and truncated is (original > bytes)
     throw new Error `${label}.truncated must equal original_utf8_bytes > text UTF-8 bytes`
 
 validate_observed := (value: unknown, label: string): void =>
   held := record value, label, ["matched_count", "samples", "samples_truncated"]
-  count := finite_integer required(held, "matched_count", label), `${label}.matched_count`
+  count := safe_integer required(held, "matched_count", label), `${label}.matched_count`
   samples := required held, "samples", label
   throw new Error `${label}.samples needs an array` unless Array.isArray samples
   throw new Error `${label}.samples exceeds ${BROWSER_EVENT_SAMPLE_LIMIT} entries` if
@@ -829,17 +842,17 @@ validate_group_path := (value: unknown, label: string): void =>
     source := record required(group, "source", group_label), `${group_label}.source`,
       ["file", "line", "column", "text"]
     bounded_string required(source, "file", `${group_label}.source`), `${group_label}.source.file`
-    finite_integer required(source, "line", `${group_label}.source`), `${group_label}.source.line`, 1
-    finite_integer source.column, `${group_label}.source.column` if source.column is not undefined
+    safe_integer required(source, "line", `${group_label}.source`), `${group_label}.source.line`, 1
+    safe_integer source.column, `${group_label}.source.column` if source.column is not undefined
     bounded_string required(source, "text", `${group_label}.source`), `${group_label}.source.text`
     previous = id
   return
 
-validate_step := (value: unknown, label: string, attachments: readonly unknown[]): void =>
+validate_step := (value: unknown, label: string, attachments: readonly unknown[], backend: string): void =>
   held := record value, label,
     ["id", "kind", "phase", "status", "failure_reason", "label", "description", "source",
       "duration_ms", "timeout_ms", "intent", "observed", "comparison", "actual", "actual_evidence", "diagnostic",
-      "attachments", "group_path"]
+      "attachments", "group_path", "verdict_basis"]
   bounded_string required(held, "id", label), `${label}.id`, 128
   one_of required(held, "kind", label), ["action", "observation", "expectation"], `${label}.kind`
   one_of required(held, "phase", label), ["prepare", "run", "settle"], `${label}.phase`
@@ -854,8 +867,8 @@ validate_step := (value: unknown, label: string, attachments: readonly unknown[]
   source := record required(held, "source", label), `${label}.source`,
     ["file", "line", "column", "text"]
   bounded_string required(source, "file", `${label}.source`), `${label}.source.file`
-  finite_integer required(source, "line", `${label}.source`), `${label}.source.line`, 1
-  finite_integer source.column, `${label}.source.column` if source.column is not undefined
+  safe_integer required(source, "line", `${label}.source`), `${label}.source.line`, 1
+  safe_integer source.column, `${label}.source.column` if source.column is not undefined
   unless typeof source.text is "string"
     throw new Error `${label}.source.text needs a string`
   if held.duration_ms is not undefined
@@ -887,41 +900,72 @@ validate_step := (value: unknown, label: string, attachments: readonly unknown[]
       throw new Error `${label}.observed belongs only to observation intent`
     validate_observed held.observed, `${label}.observed`
   criterion := (intent as any).criterion
+  basis := record required(held, "verdict_basis", label), `${label}.verdict_basis`,
+    ["kind", "matches", "backend", "contract_version", "assertion", "outcome"]
+  one_of basis.kind, ["canonical", "backend-assertion", "execution"], `${label}.verdict_basis.kind`
   evidence := held.actual_evidence is undefined ? undefined : record(
-    held.actual_evidence, `${label}.actual_evidence`, ["kind", "matches"])
+    held.actual_evidence, `${label}.actual_evidence`, ["kind"])
+  has_actual := Object.hasOwn held, "actual"
   if evidence
-    throw new Error `${label}.actual_evidence needs a criterion` unless criterion
-    one_of evidence.kind, ["redacted", "diagnostic", "unavailable"], `${label}.actual_evidence.kind`
-    if evidence.kind is "redacted"
-      unless criterion.kind is "url" and typeof evidence.matches is "boolean"
-        throw new Error `${label}.redacted evidence needs a URL criterion and a boolean matches`
-      unless (held.status is "passed" and evidence.matches) or (held.status is "failed" and not evidence.matches)
-        throw new Error `${label}.status contradicts redacted runtime evidence`
-    else
-      throw new Error `${label}.diagnostic evidence cannot determine a passed verdict` unless held.status is "failed"
-      throw new Error `${label}.diagnostic evidence cannot carry matches` if Object.hasOwn evidence, "matches"
+    one_of evidence.kind, ["operand", "redacted", "diagnostic", "unavailable"], `${label}.actual_evidence.kind`
     if evidence.kind is "unavailable"
-      throw new Error `${label}.unavailable evidence cannot carry actual` if Object.hasOwn held, "actual"
+      throw new Error `${label}.unavailable evidence cannot carry actual` if has_actual
     else
-      throw new Error `${label}.evidence needs actual` unless Object.hasOwn held, "actual"
-  if held.actual is not undefined
+      throw new Error `${label}.evidence needs actual` unless has_actual
+  else if has_actual
+    throw new Error `${label}.actual needs evidence`
+  if basis.kind is "execution"
+    record basis, `${label}.verdict_basis`, ["kind", "outcome"]
+    unless basis.outcome is status
+      throw new Error `${label}.execution outcome contradicts status`
+    if criterion and held.kind is "expectation" and status is "passed"
+      throw new Error `${label}.execution success cannot settle an executable criterion`
+    if evidence and not ["diagnostic", "unavailable"].includes evidence.kind as string
+      throw new Error `${label}.execution cannot claim an operand comparison`
+    if has_actual and status is not "failed"
+      throw new Error `${label}.diagnostic belongs to a failed step`
+  else
+    unless criterion and held.kind is "expectation"
+      throw new Error `${label}.comparison basis needs an expectation criterion`
+    unless typeof basis.matches is "boolean" and status is not "skipped" and
+        basis.matches is (status is "passed")
+      throw new Error `${label}.matches contradicts status`
+    if basis.kind is "canonical"
+      record basis, `${label}.verdict_basis`, ["kind", "matches"]
+      unless evidence and ["operand", "redacted"].includes evidence.kind as string
+        throw new Error `${label}.canonical basis needs operand or redacted evidence`
+      if evidence.kind is "redacted" and criterion.kind is not "url"
+        throw new Error `${label}.redacted evidence needs a URL criterion`
+    else
+      record basis, `${label}.verdict_basis`, ["kind", "matches", "backend", "contract_version", "assertion"]
+      unless basis.backend is backend and basis.contract_version is 5 and basis.assertion is criterion.kind
+        throw new Error `${label}.backend assertion identity does not match driver, contract, or criterion`
+      query_kind := (intent as any).query?.kind
+      unless query_kind is criterion.kind or (criterion.kind is "hidden" and query_kind is "visible")
+        throw new Error `${label}.query does not match backend criterion`
+      unless intent_kind is "observation" and (intent as any).window.kind is "after-scenario"
+        throw new Error `${label}.backend assertion needs a delegated state observation`
+      unless evidence and (evidence.kind is "unavailable" or
+          (evidence.kind is "diagnostic" and status is "failed"))
+        throw new Error `${label}.backend assertion needs unavailable or failed diagnostic evidence`
+  if has_actual
     throw new Error `${label}.actual needs a criterion` unless criterion
-    unless held.actual is null or typeof held.actual is "string" or
-        typeof held.actual is "number" or typeof held.actual is "boolean"
-      throw new Error `${label}.actual needs a scalar JSON operand`
-    if criterion.kind is "url" and typeof held.actual is "string"
-      safe_url held.actual, `${label}.actual`
-    reinspected := browser_criterion_matches_v1 criterion, held.actual as BrowserCriterionActualV1
-    if not evidence and held.status is "passed" and not reinspected
-      throw new Error `${label}.status contradicts criterion and actual`
-    if not evidence and held.status is "failed" and reinspected
-      throw new Error `${label}.status contradicts criterion and actual`
-  if held.status is "passed" and criterion and held.actual is undefined
-    throw new Error `${label}.actual is required for a passed executable criterion`
+    valid_actual := if criterion.kind is "count"
+      typeof held.actual is "number" and Number.isSafeInteger(held.actual) and held.actual >= 0
+    else if ["visible", "hidden", "checked", "enabled"].includes criterion.kind
+      typeof held.actual is "boolean"
+    else
+      typeof held.actual is "string"
+    throw new Error `${label}.actual has the wrong operand type` unless valid_actual
+    safe_url held.actual, `${label}.actual` if criterion.kind is "url"
+    if basis.kind is "canonical" and evidence?.kind is "operand"
+      reinspected := browser_criterion_matches_v1 criterion, held.actual as BrowserCriterionActualV1
+      unless reinspected is basis.matches
+        throw new Error `${label}.status contradicts criterion and actual`
   if held.attachments is not undefined
     throw new Error `${label}.attachments needs an array` unless Array.isArray held.attachments
     indices := held.attachments.map (item, index) =>
-      at := finite_integer item, `${label}.attachments[${index}]`
+      at := safe_integer item, `${label}.attachments[${index}]`
       throw new Error `${label}.attachments[${index}] is outside attachments` if at >= attachments.length
       at
     unless new Set(indices).size is indices.length
@@ -959,7 +1003,7 @@ validate_collector := (value: unknown, label: string, attachments: readonly unkn
   bounded_string required(held, "owner", label), `${label}.owner`, 512
   bounded_string required(held, "policy", label), `${label}.policy`, 128
   if outcome is "saved"
-    attachment := finite_integer required(held, "attachment", label), `${label}.attachment`
+    attachment := safe_integer required(held, "attachment", label), `${label}.attachment`
     throw new Error `${label}.attachment is outside attachments` if attachment >= attachments.length
     unless held.collector is (attachments[attachment] as any).kind
       throw new Error `${label}.collector does not match attachment kind`
@@ -1057,8 +1101,10 @@ export validate_browser_report_envelope_v2 := (
     effective.base_url is not undefined
   for field of ["steps", "attachments", "collectors"]
     throw new Error `browser result.${field} needs an array` unless Array.isArray result[field]
-  validate_step step, `browser result.steps[${index}]`, result.attachments as unknown[] for [index, step] of
+  validate_step step, `browser result.steps[${index}]`, result.attachments as unknown[], name for [index, step] of
     (result.steps as unknown[]).entries()
+  if result.verdict is "passed" and (result.steps as any[]).some((step) => step.status is "failed")
+    throw new Error "browser passed result contains a failed step"
   step_ids := new Set (result.steps as any[]).map (step) => step.id
   unless step_ids.size is (result.steps as unknown[]).length
     throw new Error "browser result step ids must be unique"

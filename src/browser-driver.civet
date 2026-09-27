@@ -318,9 +318,9 @@ export assert_screenshot_mask_owner := (
 
 export interface DriverAssertionResult
   readonly pass: boolean
+  readonly verdict_basis: { readonly kind: "canonical" | "backend-assertion" }
+  readonly actual_evidence: { readonly kind: "operand" | "diagnostic" | "unavailable" }
   readonly actual?: unknown
-  /** Failed web-first assertions may have no acquisition within the exhausted budget. */
-  readonly actual_unavailable?: true
   readonly detail?: string
 
 export interface ArmRecord

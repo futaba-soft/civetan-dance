@@ -363,23 +363,6 @@ remaining_timeout := (budget: OperationBudget): number =>
     throw new BrowserDriverDiagnostic "browser-assertion-timeout", "assertion budget expired"
   remaining is undefined ? 0 : Math.max(1, Math.ceil remaining)
 
-measure_assertion_actual := async (
-  assertion: DriverAssertion, subject: Locator | Page, budget: OperationBudget
-): Promise<string | number | boolean | null> =>
-  timeout := remaining_timeout budget
-  locator := subject as Locator
-  page := subject as Page
-  return await own_native_call(=> locator.isVisible()) if
-    assertion.kind is "visible" or assertion.kind is "hidden"
-  return await own_native_call(=> locator.textContent({ timeout })) if assertion.kind is "text"
-  return await own_native_call(=> locator.inputValue({ timeout })) if assertion.kind is "value"
-  return await own_native_call(=> locator.count()) if assertion.kind is "count"
-  return page.url() if assertion.kind is "url"
-  return await own_native_call(=> page.title()) if assertion.kind is "title"
-  return await own_native_call(=> locator.isChecked({ timeout })) if assertion.kind is "checked"
-  return await own_native_call(=> locator.isEnabled({ timeout })) if assertion.kind is "enabled"
-  await own_native_call => locator.ariaSnapshot { timeout }
-
 # ═══ The driver ══════════════════════════════════════════════════════════
 
 create_unmarked_playwright_driver := (): BrowserDriver<PlaywrightConfiguration> =>
@@ -790,7 +773,7 @@ attempt_driver := (
         "browser-assertion-timeout", "ARIA snapshot could not be measured in time")
       matched := actual is assertion.expected
       pass := polarity is "positive" ? matched : not matched
-      return { pass, actual, ...(pass ? {} : {
+      return { pass, actual, verdict_basis: { kind: "canonical" }, actual_evidence: { kind: "operand" }, ...(pass ? {} : {
         detail: `expected ARIA snapshot ${JSON.stringify assertion.expected}, got ${JSON.stringify actual}`
       }) }
     try
@@ -801,8 +784,8 @@ attempt_driver := (
       else undefined
       await assert_with expect, assertion, native, polarity,
         delegated_timeout(budget), assertion_base
-      actual := await measure_assertion_actual assertion, native, budget
-      { pass: true, actual }
+      { pass: true, verdict_basis: { kind: "backend-assertion" },
+        actual_evidence: { kind: "unavailable" } }
     catch error
       # Playwright's own rendering names the locator, what was expected and what it found, and
       # the wait it gave up after. Only the first line of that says which assertion failed, so
@@ -825,10 +808,12 @@ attempt_driver := (
       else if assertion.kind is "count"
         typeof captured is "number" and Number.isFinite captured
       else typeof captured is "boolean"
-      return { pass: false, actual: captured, detail } if scalar
+      return { pass: false, actual: captured, detail, verdict_basis: { kind: "backend-assertion" },
+        actual_evidence: { kind: "diagnostic" } } if scalar
       # The assertion already spent its budget. A diagnostic read must not start another
       # locator auto-wait, nor pretend an unavailable measurement is the scalar null.
-      { pass: false, actual_unavailable: true, detail: detail or "the browser assertion failed" }
+      { pass: false, verdict_basis: { kind: "backend-assertion" }, actual_evidence: { kind: "unavailable" },
+        detail: detail or "the browser assertion failed" }
   read := async <T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T> =>
     open "read browser state"
     scope := observation.scope

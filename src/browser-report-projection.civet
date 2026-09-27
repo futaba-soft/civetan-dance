@@ -305,6 +305,7 @@ export interface BrowserReportableStep
   readonly comparison?: BrowserComparisonV1
   readonly actual?: string | number | boolean | null
   readonly actual_evidence?: BrowserReportStepV2["actual_evidence"]
+  readonly verdict_basis?: BrowserReportStepV2["verdict_basis"]
   readonly attachments?: readonly BrowserAttachment[]
   readonly detail?: string
   readonly group_path?: readonly {
@@ -372,6 +373,7 @@ export project_browser_report := (input: {
       ...(step.duration is undefined ? {} : { duration_ms: step.duration })
       ...(step.timeout is undefined ? {} : { timeout_ms: step.timeout })
       intent: step.intent,
+      verdict_basis: step.verdict_basis ?? { kind: "execution" as const, outcome: step.status is "armed" ? "passed" : step.status },
       ...(step.observed is undefined ? {} : { observed: step.observed }),
       ...(step.comparison is undefined ? {} : { comparison: step.comparison }),
       ...(step.actual is undefined ? {} : { actual: step.actual }),

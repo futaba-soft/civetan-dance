@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs"
 import {
   audit_browser_documentation, audit_phase_d_s3_content,
   compare_browser_doc_fences_to_live, enumerate_browser_doc_fences,
-  extract_browser_doc_fences, typecheck_browser_doc_fences,
+  extract_browser_doc_fences, typecheck_browser_doc_fences, validate_browser_doc_result,
 } from "../scripts/browser-doc-fences.mjs"
 
 projection := {
@@ -17,6 +17,7 @@ projection := {
   expected_exit: 0
   expected_action: "capture-download"
   expected_assertion: "have_filename"
+  expected_basis: "execution"
   expected_value: "report.csv"
   live_source: "spec-browser/examples/capture-download-public.spec.civet"
 }
@@ -36,7 +37,7 @@ describe "Phase D Section 3 browser documentation fences", ->
       execution_profile: "browser-doc-dismiss-dialog-v1",
       input: "result waiting; click provokes confirm; dismiss yields cancelled",
       expected_action: "dismiss-dialog", expected_assertion: "have_text at by_css #result",
-      expected_value: "cancelled", live_source: "spec-browser/examples/dismiss-dialog-public.spec.civet" }
+      expected_basis: "backend-assertion", expected_value: "cancelled", live_source: "spec-browser/examples/dismiss-dialog-public.spec.civet" }
     fences := extract_browser_doc_fences(
       first + "between\n" + marked(second_projection, second_body)
       { document_path: "fixture.md" }
@@ -163,3 +164,47 @@ describe "Phase D Section 3 browser documentation fences", ->
 
     it "connects browser documentation typechecking to the normal typecheck gate", ({ validity_entries }) ->
       validity_entries should eq 5
+
+
+describe "docs acceptance of backend assertion authority", ->
+  it := subject ->
+    fence := enumerate_browser_doc_fences().find((entry) -> entry.scenario_id is "uncheck-public")!
+    assertion := {
+      kind: "expectation", status: "passed",
+      intent: { polarity: "complement", criterion: { kind: "checked", expected: true, polarity: "complement" } },
+      verdict_basis: { kind: "backend-assertion", backend: "playwright", contract_version: 5, assertion: "checked", matches: true },
+      actual_evidence: { kind: "unavailable" }
+    }
+    result_for := (held: any) -> ({
+      started: true, status: 0,
+      stdout: [
+        { type: "run-start", schema: 9 }
+        { type: "case", status: "passed", browser: { browser_schema: 2, result: {
+          verdict: "passed", steps: [
+            { kind: "action", status: "passed", intent: { command: "visit" } }
+            { kind: "action", status: "passed", intent: { command: "uncheck" } }
+            held
+          ]
+        } } }
+        { type: "run-end", totals: { passed: 1, failed: 0, skipped: 0, todo: 0, filtered: 0,
+          excluded: 0, blocked: 0, file_errors: 0, hook_errors: 0, runtime_errors: 0 } }
+      ].map((event) -> JSON.stringify event).join("\n")
+    })
+    { fence, assertion, result_for }
+
+  it "accepts successful uncheck evidence without inventing actual false", ({ fence, assertion, result_for }) ->
+    validate_browser_doc_result(fence, result_for(assertion)).assertion_status should eq "passed"
+
+  for [name, mutate] of [
+    ["reversed polarity", (step: any) -> step.intent.criterion.polarity = "positive"]
+    ["wrong expected value", (step: any) -> step.intent.criterion.expected = false]
+    ["wrong assertion call", (step: any) -> step.verdict_basis.assertion = "enabled"]
+    ["failed backend", (step: any) -> step.verdict_basis.matches = false]
+    ["wrong backend", (step: any) -> step.verdict_basis.backend = "fake"]
+    ["missing authority", (step: any) -> delete step.verdict_basis]
+    ["fabricated post-read", (step: any) -> step.actual = false]
+  ] as const
+    it `rejects docs evidence with ${name}`, ({ fence, assertion, result_for }) ->
+      changed := structuredClone assertion
+      mutate changed
+      (-> validate_browser_doc_result fence, result_for(changed)) should throw_error Error, /verdict authority|structured assertion/

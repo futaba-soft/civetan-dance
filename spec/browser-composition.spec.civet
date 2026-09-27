@@ -79,13 +79,15 @@ describe "browser matcher composition root", ->
       await execution.run.close()
       result
 
-    it "rechecks passed actual against the canonical criterion and reports both", (result: any) ->
+    it "rejects a contradictory canonical pass and retains diagnostic operands", (result: any) ->
       result.pass should eq false
       step := result.browser.result.steps[0]
       step.intent.criterion should eq {
         kind: "count", expected: 3, polarity: "positive"
       }
       step.actual should eq 2
+      step.verdict_basis should eq { kind: "execution", outcome: "failed" }
+      step.actual_evidence should eq { kind: "diagnostic" }
 
   context "for executable pass, fail, complement, and URL criteria", ->
     it := subject async ->
@@ -142,7 +144,8 @@ describe "browser matcher composition root", ->
         [{ kind: "exact", value: "https://example.test/pay?token=abc#row-2" },
           "positive", "https://example.test/pay?token=abc#row-2"]
       ]
-      steps[3].actual_evidence should eq { kind: "redacted", matches: true }
+      steps[3].actual_evidence should eq { kind: "redacted" }
+      steps[3].verdict_basis should eq { kind: "canonical", matches: true }
       JSON.stringify(steps) should_not include "alice:pw"
 
   context "for measured action metadata", ->

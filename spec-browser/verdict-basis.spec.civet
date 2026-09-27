@@ -1,0 +1,55 @@
+import { after_all, describe, subject, should, eq } from "#civetan"
+import { chromium } from "playwright"
+import { expect } from "playwright/test"
+import { allocate_browser_attempt } from "../dist/browser-driver.js"
+import { create_playwright_run_driver } from "../dist/browser-playwright.js"
+import { target, text_pattern, visitor_plan } from "../dist/browser-ir.js"
+import { create_case_execution } from "../dist/execution.js"
+
+browser := await chromium.launch { headless: true }
+after_all async -> await browser.close()
+
+vectors := [
+  { name: "script style and noscript children", html: "<div id='subject'>Ready<script>ignored</script><style>.ignored{}</style><noscript>ignored</noscript></div>" }
+  { name: "submit input value", html: "<input id='subject' type='submit' value='Ready'>" }
+  { name: "shadow DOM text", html: "<div id='subject'></div>", shadow: true }
+  { name: "element removed immediately after assertion", html: "<div id='subject'>Ready</div>", remove: true }
+]
+for vector of vectors
+  describe `backend verdict for ${vector.name}`, ->
+    it := subject async ->
+      reads .= 0
+      # The wrapper changes the DOM only after the real PW assertion has resolved.
+      backend_expect := (locator: any) -> {
+        toHaveText: async (expected: any, options: any) ->
+          await expect(locator).toHaveText expected, options
+          await locator.evaluate((element: any) -> element.remove()) if vector.remove
+      }
+      run := create_playwright_run_driver browser, backend_expect as any, { trace: "off", aria_snapshot: "off" }
+      execution := create_case_execution 2_000
+      visitor := visitor_plan "verdict fixture"
+      completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+        allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+        raw := allocation.driver.raw_runtime allocation.registry
+        await raw.page.setContent vector.html
+        if vector.shadow
+          await raw.page.locator("#subject").evaluate (element: any) ->
+            element.attachShadow({ mode: "open" }).innerHTML = "<span>Ready</span>"
+        resolved := await allocation.driver.resolve target({ kind: "css", selector: "#subject" }), scope.deadline.budget()
+        # Locator assertions use PW's own injected matcher. Any diagnostic post-read is a bug.
+        (resolved.native as any).textContent = async ->
+          reads++
+          throw new Error "post-verdict textContent read"
+        result := await allocation.driver.assert { kind: "text", expected: text_pattern("Ready") },
+          resolved, "positive", scope.deadline.budget()
+        allocation.settled "passed"
+        { result, reads }
+      await execution.run.close()
+      throw completion.outcome.reason if completion.outcome.status is "rejected"
+      completion.outcome.value as any
+    it "preserves the real assertion result without a later read", ({ result, reads }) ->
+      result.pass should eq true
+      reads should eq 0
+      result.actual_evidence should eq { kind: "unavailable" }
+      result.verdict_basis.kind should eq "backend-assertion"
+      Object.hasOwn(result, "actual") should eq false

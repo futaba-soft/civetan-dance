@@ -147,7 +147,9 @@ export type FakeIdentityScript<I extends object, V> =
   /** @deprecated Compatibility only. Prefer a ReadonlyMap keyed by the descriptor object. */
   | Readonly<Record<string, V>>
 
-export type FakeDriverAssertionResult = Omit<DriverAssertionResult, "actual"> & {
+export type FakeDriverAssertionResult = Omit<DriverAssertionResult, "actual" | "verdict_basis" | "actual_evidence"> & {
+  readonly verdict_basis?: DriverAssertionResult["verdict_basis"]
+  readonly actual_evidence?: DriverAssertionResult["actual_evidence"]
   readonly actual?: unknown
 }
 
@@ -552,14 +554,20 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               await new Promise<void> (resolve) =>
                 setTimeout (=> resolve()), budget.timeout_ms! + 1
                 return
-            return answer as DriverAssertionResult if Object.hasOwn answer as object, "actual"
-            matched := answer.pass is (polarity is "positive")
+            backend := answer.verdict_basis?.kind is "backend-assertion"
             normalized := { ...answer }
-            # Legacy shorthand remains terse when inspected directly, while the executor still
-            # receives an own operand capability and therefore cannot skip reinspection.
-            Object.defineProperty normalized, "actual", {
-              value: fake_assertion_actual(assertion, matched)
-              enumerable: false, configurable: false, writable: false
+            # Unannotated fake scripts describe canonical comparisons. Backend scripts never
+            # acquire or fabricate an operand just to make a successful assertion reportable.
+            unless backend or Object.hasOwn(answer, "actual")
+              matched := answer.pass is (polarity is "positive")
+              Object.defineProperty normalized, "actual", {
+                value: fake_assertion_actual(assertion, matched), enumerable: false
+              }
+            Object.defineProperties normalized, {
+              verdict_basis: { value: answer.verdict_basis ?? { kind: "canonical" }, enumerable: false }
+              actual_evidence: { value: answer.actual_evidence ?? {
+                kind: backend ? (Object.hasOwn(answer, "actual") ? "diagnostic" : "unavailable") : "operand"
+              }, enumerable: false }
             }
             Object.freeze(normalized) as DriverAssertionResult
           read: async <T>(observation: StateObservation<T>, budget: OperationBudget): Promise<T> =>
