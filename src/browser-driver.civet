@@ -227,6 +227,13 @@ matches_text_pattern := (pattern: TextPattern | undefined, actual: string): bool
     return normalized_actual.includes normalized_expected
   new RegExp(pattern.value.source, pattern.value.flags).test actual
 
+# Filenames are opaque strings, unlike DOM text: preserve all whitespace.
+matches_filename_pattern := (pattern: TextPattern | undefined, actual: string): boolean =>
+  return true unless pattern
+  return actual is pattern.value if pattern.kind is "exact"
+  return actual.includes pattern.value if pattern.kind is "contains"
+  new RegExp(pattern.value.source, pattern.value.flags).test actual
+
 /** A backend returns only values already satisfying this closed query. */
 export browser_query_matches := (
   query: EventObservation<unknown>["query"] | StreamObservation<unknown>["query"],
@@ -251,7 +258,7 @@ export browser_query_matches := (
     return not query.url or matches_url(
       query.url, String(driver_member(value, "url")), base_url, "popup URL")
   if query.kind is "download"
-    return matches_text_pattern query.filename, String driver_member(value, "suggestedFilename")
+    return matches_filename_pattern query.filename, String driver_member(value, "suggestedFilename")
   if query.kind is "websocket"
     return not query.url or matches_url(
       query.url, String(driver_member(value, "url")), base_url, "websocket URL")
@@ -277,7 +284,7 @@ export browser_capture_matches := (
       response.url, String(driver_member(value, "url")), base_url, "capture response URL")
   if action.event is "download"
     download := options as CaptureDownloadFilter
-    return matches_text_pattern download.filename,
+    return matches_filename_pattern download.filename,
       String driver_member(value, "suggestedFilename")
   popup := options as CapturePopupFilter
   not popup.url or matches_url(

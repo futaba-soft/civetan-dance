@@ -1,0 +1,72 @@
+import { describe, eq, should, subject } from "#civetan"
+import {
+  button, capture_download, click, download, download_ref, have_filename,
+} from "../dist/browser-public.js"
+import { browser_capture_matches, browser_query_matches } from "../dist/browser-driver.js"
+
+# S10: filename strings retain every space; observation/capture agree with have_filename.
+filename_cases := [
+  { name: "identical internal spaces", expected: "a  b.txt", actual: "a  b.txt", matches: true }
+  { name: "different internal spaces", expected: "a b.txt", actual: "a  b.txt", matches: false }
+  { name: "identical leading and trailing spaces", expected: " a b.txt ", actual: " a b.txt ", matches: true }
+  { name: "an extra leading space", expected: "a b.txt", actual: " a b.txt", matches: false }
+  { name: "an extra trailing space", expected: "a b.txt", actual: "a b.txt ", matches: false }
+  { name: "missing expected surrounding spaces", expected: " a b.txt ", actual: "a b.txt", matches: false }
+]
+
+describe "download filename string comparison", ->
+  for sample of filename_cases
+    describe sample.name, ->
+      it := subject async ->
+        query := download(filename: sample.expected).observation.query
+        native := { suggestedFilename: -> sample.actual }
+        matcher := have_filename sample.expected, in: download_ref("report")
+        runtime := { read_resource: async -> sample.actual } as any
+        verdict := await (matcher as any).run runtime, "positive"
+        { observed: browser_query_matches(query, native), matched: verdict.pass }
+
+      it "compares the original string and agrees with have_filename", (result) ->
+        result.matched should eq sample.matches
+        result.observed should eq result.matched
+
+describe "capture filename string comparison", ->
+  for sample of filename_cases
+    describe sample.name, ->
+      it := subject ->
+        capture := capture_download download_ref("report"), {
+          from: click(button("Download")), filename: sample.expected
+        }
+        browser_capture_matches capture, { suggestedFilename: -> sample.actual }
+
+      it "compares the original string including every space", (matched) ->
+        matched should eq sample.matches
+
+describe "download filename RegExp comparison", ->
+  for flags of ["g", "y"]
+    describe `with the ${flags} flag`, ->
+      it := subject ->
+        expression := new RegExp "^ a  b\\.txt $", flags
+        expression.lastIndex = 3
+        query := download(filename: expression).observation.query
+        capture := capture_download download_ref("report"), {
+          from: click(button("Download")), filename: expression
+        }
+        results: boolean[] := []
+        for actual of [" a  b.txt ", "a b.txt", " a  b.txt ", " a  b.txt "]
+          native := { suggestedFilename: -> actual }
+          results.push browser_query_matches(query, native), browser_capture_matches(capture, native)
+        { results, source_index: expression.lastIndex }
+
+      it "matches raw filenames repeatedly without sharing lastIndex", (result) ->
+        result.results should eq [true, true, false, false, true, true, true, true]
+        result.source_index should eq 3
+
+describe "download without a filename filter", ->
+  it := subject ->
+    query := download().observation.query
+    capture := capture_download download_ref("report"), from: click(button("Download"))
+    native := { suggestedFilename: -> " a  b.txt " }
+    [browser_query_matches(query, native), browser_capture_matches(capture, native)]
+
+  it "accepts any filename in observation and capture", (result) ->
+    result should eq [true, true]

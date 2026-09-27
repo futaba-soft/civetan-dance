@@ -421,6 +421,12 @@ matcher can stand in for a field — `have_json { id: any(Number), name: "Alice"
 single failing body is reported as a diff of the two, unless a matcher stands in somewhere,
 where a diff would call a field different even though the expectation accepted it.
 
+Download filename strings use full-string equality in `download`, `capture_download`, and
+`have_filename`. Unlike DOM text comparison, filenames preserve leading, trailing, and repeated
+whitespace: `"a b.txt"` does not match `"a  b.txt"` or `" a b.txt "`. RegExp filters in
+`download` and `capture_download` run against the original filename, with a fresh `lastIndex`
+for each comparison, including expressions with `g` or `y` flags.
+
 Request and response event observations intentionally expose only stable matching fields: method,
 URL, and response status. A captured response additionally supports status and JSON body reads.
 Response headers and non-JSON response bodies, including text and bytes, remain at the explicit raw
