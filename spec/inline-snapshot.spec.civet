@@ -1,0 +1,348 @@
+# Where -u writes an inline snapshot back, and when it refuses to.
+#
+# The call is found where the stack says it is, by line and column, in the source read the way
+# it was compiled. Only a literal written directly as its argument is rewritten, and only when
+# that literal holds what the call was given. Anything else is named as a snapshot-error, and
+# the run ends with exit 2 rather than as if it had written it.
+#
+# S8 TDD list:
+# [x] two inline calls on one line are each rewritten on their own
+# [x] an unrelated triple-quoted string right after the call is left alone
+# [x] a constant argument that differs is not reported as rewritten
+# [x] a concatenation as the argument is not rewritten
+# [x] an interpolated string is not rewritten
+# [x] a call after an emoji is rewritten in the right range
+# [x] a CRLF source keeps every byte outside the literal
+# [x] a value holding quotes and backslashes reads back equal after the rewrite
+# [x] the same value asked for twice at one literal is written once
+# [x] different values asked for at one literal keep it, name both owners, and end with exit 2
+# [x] the cases of that conflict stay passed, in a transcript that adds up
+# [x] through workers the conflict still ends the parent with exit 2
+# [x] a position the source map did not carry back to a call is not rewritten
+# [x] the native loader and Vite both lead back to the call
+import { describe, subject, should, should_not, eq, include, match } from "#civetan"
+import { mkdirSync, rmSync, symlinkSync } from "node:fs"
+import { join } from "node:path"
+import { workspace, once, successful_node_script } from "./support.civet"
+
+/** Run -u over one spec, then run it again as it was left, to see it reads back what it wrote. */
+updated := (source: string) => once ->
+  w := workspace "inline-snapshot"
+  try
+    w.write "a.spec.civet", source
+    update := await w.there "-j", "1", "-u"
+    after := w.read "a.spec.civet"
+    again := await w.there "-j", "1"
+    { update, after, again }
+  finally
+    w.dispose()
+
+errors_of := (run: any) => run.lines.filter (e: any) => e.type is "snapshot-error"
+
+SAME_LINE := '''
+import { describe, subject, operator should, match_inline_snapshot } from "#civetan"
+
+describe "same line", ->
+  it := subject -> 1
+  it "holds two", ->
+    "a" should match_inline_snapshot "x"; "b" should match_inline_snapshot "y"
+'''
+
+describe "two inline calls on one line", ->
+  it := subject -> await updated(SAME_LINE)()
+
+  it "are each rewritten on their own", ({ after }) ->
+    line := String.raw`    "a" should match_inline_snapshot "\"a\""; "b" should match_inline_snapshot "\"b\""`
+    after should eq SAME_LINE.split("\n").with(-1, line).join "\n"
+  it "read back what was written", ({ again }) ->
+    [again.code, again.summary?.totals.passed] should eq [0, 1]
+
+FOLLOWED := '''
+import { describe, subject, operator should, match_inline_snapshot } from "#civetan"
+
+describe "followed", ->
+  it := subject -> "fresh"
+  it "has a block after it", (value) ->
+    value should match_inline_snapshot '"stale"'
+    unrelated := """
+      not a snapshot
+    """
+    unrelated should match_inline_snapshot '"not a snapshot"'
+'''
+
+describe "an unrelated triple-quoted string right after the call", ->
+  it := subject -> await updated(FOLLOWED)()
+
+  it "is left alone, and only the call's own literal is rewritten", ({ after }) ->
+    after should eq FOLLOWED.replace `'"stale"'`, String.raw`"\"fresh\""`
+  it "reads back what was written", ({ again }) ->
+    [again.code, again.summary?.totals.passed] should eq [0, 1]
+
+/** A spec whose one inline snapshot differs from `"fresh"` and is written as `argument`. */
+refusing := (argument: string, before = "") =>
+  [
+    'import { describe, subject, operator should, match_inline_snapshot } from "#civetan"'
+    ""
+    before
+    'describe "refused", ->'
+    '  it := subject -> "fresh"'
+    `  it should match_inline_snapshot ${argument}`
+    ""
+  ].join "\n"
+
+/** What each refusal is asserted to do: fail the run, leave the source, and say why. */
+refused := (name: string, source: string, why: RegExp) ->
+  describe name, ->
+    it := subject -> await updated(source)()
+
+    it "leaves the case passed and ends the run with exit 2", ({ update }) ->
+      [update.code, update.summary?.totals.passed, update.summary?.totals.failed] should eq [2, 1, 0]
+    it "leaves the source as it was", ({ after }) -> after should eq source
+    it "names the call in a snapshot-error, with why", ({ update }) ->
+      errors := errors_of update
+      errors.map((e: any) => e.path) should eq ["a.spec.civet"]
+      errors[0].message should match why
+    it "does not say it updated anything", ({ update }) ->
+      update.lines.filter((e: any) => e.type is "note").map((e: any) => e.text) should_not include "Snapshots updated"
+
+refused "a constant argument that differs",
+  refusing("STALE", `STALE := '"stale"'`), /line 6, column 13 .*not a string written directly/
+
+refused "a concatenation as the argument",
+  refusing(`'"st' + 'ale"'`), /line 6, column 13 .*not a string written directly/
+
+# Its text alone holds what the call was given, so only its shape tells it from a literal.
+refused "an interpolated string as the argument",
+  refusing("```\"stale\"${empty}```", `empty := ""`), /line 6, column 13 .*not a string written directly/
+
+EMOJI := '''
+import { describe, subject, operator should, match_inline_snapshot, eq } from "#civetan"
+
+describe "emoji", ->
+  it := subject -> 1
+  it "comes first", ->
+    "🎉" should eq "🎉"; "fresh" should match_inline_snapshot '"stale"'
+'''
+
+describe "a call after an emoji on its line", ->
+  it := subject -> await updated(EMOJI)()
+
+  it "is rewritten in the right range", ({ after }) ->
+    after should eq EMOJI.replace `'"stale"'`, String.raw`"\"fresh\""`
+  it "reads back what was written", ({ again }) ->
+    [again.code, again.summary?.totals.passed] should eq [0, 1]
+
+CRLF := [
+  'import { describe, subject, operator should, match_inline_snapshot } from "#civetan"'
+  ""
+  'describe "crlf", ->'
+  '  it := subject -> "fresh"'
+  '  it should match_inline_snapshot """'
+  '    "stale"'
+  '  """'
+  ""
+].join "\r\n"
+
+describe "a CRLF source", ->
+  it := subject -> await updated(CRLF)()
+
+  it "keeps every byte outside the literal, and breaks the literal's lines as the file does", ({ after }) ->
+    after should eq CRLF.replace '"stale"', '"fresh"'
+  it "reads back what was written", ({ again }) ->
+    [again.code, again.summary?.totals.passed] should eq [0, 1]
+
+# Each of these would read back as something else if it were written as it is: a backslash, a
+# quote, a backtick, and what would start an interpolation or close the block.
+QUOTED := '''
+import { describe, subject, operator should, match_inline_snapshot } from "#civetan"
+
+describe "quoted", ->
+  it := subject -> { quote: 'say "hi"', slash: "a\\\\b", tick: "`${x}`", fence: '"""', hash: "#{y}" }
+  it "in a block", (value) ->
+    value should match_inline_snapshot """
+      "stale"
+    """
+  it "on one line", ->
+    'say "hi" \\\\ `${x}` """' should match_inline_snapshot '"stale"'
+'''
+
+describe "a value holding quotes and backslashes", ->
+  it := subject -> await updated(QUOTED)()
+
+  it "is written back", ({ update, after }) ->
+    [update.code, errors_of(update)] should eq [0, []]
+    after should_not include "stale"
+  it "keeps the block a block", ({ after }) ->
+    after should include 'value should match_inline_snapshot """\n      {\n'
+  it "reads back equal to what was recorded", ({ again }) ->
+    [again.code, again.summary?.totals.passed] should eq [0, 2]
+
+/** Two cases that reach one literal through the same helper, asking for `first` and `second`. */
+shared := (first: string, second: string) =>
+  [
+    'import { describe, subject, operator should, match_inline_snapshot } from "#civetan"'
+    ""
+    "check := (value: string) ->"
+    `  value should match_inline_snapshot '"stale"'`
+    ""
+    'describe "first", ->'
+    "  it := subject -> 1"
+    `  it "asks", -> check ${JSON.stringify first}`
+    'describe "second", ->'
+    "  it := subject -> 1"
+    `  it "asks", -> check ${JSON.stringify second}`
+    ""
+  ].join "\n"
+
+SAME := shared "same", "same"
+
+describe "the same value asked for twice at one literal", ->
+  it := subject -> await updated(SAME)()
+
+  it "is written once", ({ update, after }) ->
+    [update.code, errors_of(update)] should eq [0, []]
+    after should eq SAME.replace `'"stale"'`, String.raw`"\"same\""`
+  it "reads back what was written", ({ again }) ->
+    [again.code, again.summary?.totals.passed] should eq [0, 2]
+
+DIFFERENT := shared "one", "two"
+
+describe "different values asked for at one literal", ->
+  it := subject -> await updated(DIFFERENT)()
+
+  it "keep the literal as it was", ({ after }) -> after should eq DIFFERENT
+  it "end the run with exit 2", ({ update }) -> update.code should eq 2
+  it "name both owners in one snapshot-error", ({ update }) ->
+    errors := errors_of update
+    errors.map((e: any) => e.path) should eq ["a.spec.civet"]
+    errors[0].message should match /line 4, column 16 was asked to hold different values, by "first asks" and "second asks"/
+  it "leave both cases passed, and say so in every count", ({ update }) ->
+    update.lines.filter((e: any) => e.type is "case").map((e: any) => e.status) should eq ["passed", "passed"]
+    update.summary.totals should eq { ...update.summary.totals, passed: 2, failed: 0, snapshot_errors: 1 }
+    update.summary.failures should eq []
+  it "come before run-end", ({ update }) ->
+    types := update.lines.map (e: any) => e.type
+    types.indexOf("snapshot-error") should eq types.length - 2
+
+PLAIN_SPEC := '''
+import { describe, subject, should, eq } from "#civetan"
+
+describe "plain", ->
+  it := subject -> 1
+  it should eq 1
+'''
+
+conflict_in_workers := once ->
+  w := workspace "inline-snapshot"
+  try
+    w.write "a.spec.civet", DIFFERENT
+    w.write "b.spec.civet", PLAIN_SPEC
+    run := await w.there "-j", "2", "-u"
+    { run, after: w.read "a.spec.civet" }
+  finally
+    w.dispose()
+
+describe "a conflict in a worker", ->
+  it := subject -> await conflict_in_workers()
+
+  it "ends the parent with exit 2", ({ run }) -> run.code should eq 2
+  it "is counted by the parent, with every case passed", ({ run }) ->
+    [run.summary?.totals.passed, run.summary?.totals.failed, run.summary?.totals.snapshot_errors] should eq [3, 0, 1]
+  it "keeps the literal as it was", ({ after }) -> after should eq DIFFERENT
+
+# A stack whose source map did not apply names a place in the compiled code. The flush is asked
+# directly with such a position: the column the compiled call has, which in the source falls
+# inside the name rather than at its start. The same flush given the source's own column writes.
+UNMAPPED := '''
+import { readFileSync, writeFileSync } from "node:fs"
+import { mkdirSync, rmSync, symlinkSync } from "node:fs"
+import { join } from "node:path"
+import Civet from "@danielx/civet"
+import {
+  adopt_stage, begin_recording, close_stage, flush_snapshots, match_inline_snapshot, open_stage,
+  set_update_mode, within_stage,
+} from "../../dist/snapshot.js"
+
+const file = join(import.meta.dirname, "a.spec.civet")
+const source = "x should match_inline_snapshot '\\"stale\\"'\\n"
+const compiled = Civet.compile(source, { sync: true, js: true, parseOptions: { operators: ["should"] } })
+const generated = compiled.split("\\n")[0].indexOf("match_inline_snapshot") + 1
+const attempt = (column) => {
+  writeFileSync(file, source)
+  set_update_mode(true)
+  begin_recording()
+  const stage = open_stage({ kind: "case", file, path: ["at", String(column)] }, 0)
+  within_stage(stage, file, ["at", String(column)], undefined, undefined, () =>
+    match_inline_snapshot('"stale"', { text: "", at: "", path: file, line: 1, column }).test("fresh"))
+  close_stage(stage)
+  adopt_stage(stage)
+  return flush_snapshots([]).then(({ written, unwritten }) =>
+    ({ column, written, unwritten, kept: readFileSync(file, "utf8") === source }))
+}
+console.log(JSON.stringify({ generated: await attempt(generated), source: await attempt(source.indexOf("match") + 1) }))
+'''
+
+unmapped := once ->
+  w := workspace "inline-snapshot"
+  try
+    w.write "probe.mjs", UNMAPPED
+    JSON.parse (await successful_node_script join(w.dir, "probe.mjs")).stdout
+  finally
+    w.dispose()
+
+describe "a position the source map did not carry back to the call", ->
+  it := subject -> await unmapped()
+
+  it "is not the source's own", ({ generated, source }) -> generated.column should_not eq source.column
+  it "writes nothing", ({ generated }) -> [generated.written, generated.kept] should eq [0, true]
+  it "is named with why", ({ generated }) ->
+    generated.unwritten.length should eq 1
+    generated.unwritten[0].message should match /line 1, column 11 was not written back: no call starts there/
+  it "while the source's own position is written", ({ source }) ->
+    [source.written, source.kept, source.unwritten] should eq [1, false, []]
+
+# The loader civetan registers, and Vite's module runner, each map a stack back through their own
+# chain of source maps. Both have to arrive at the call's own line and column.
+LOCATED := '''
+import { describe, subject, should, match_inline_snapshot } from "civetan-dance"
+
+describe "located", ->
+  it := subject -> "fresh"
+  it "is found by its line and column", (value) ->
+    block := """
+      a block above the calls
+    """
+    value should match_inline_snapshot '"stale"'; value should match_inline_snapshot """
+      "stale"
+    """
+'''
+
+LOCATED_AFTER := LOCATED.replace(`'"stale"'`, String.raw`"\"fresh\""`).replace '\n      "stale"', '\n      "fresh"'
+
+located := (vite: boolean) => once ->
+  w := workspace "vite"
+  adapter := vite ? ["--module-adapter", "vite", "--project", w.dir] : []
+  modules := join w.dir, "node_modules"
+  mkdirSync modules, recursive: true
+  symlinkSync process.cwd(), join(modules, "civetan-dance"), "dir"
+  symlinkSync join(process.cwd(), "node_modules/vite"), join(modules, "vite"), "dir"
+  try
+    rmSync join(w.dir, "b.spec.civet")
+    w.write "a.spec.civet", LOCATED
+    update := await w.run ...adapter, "-j", "1", "-u"
+    after := w.read "a.spec.civet"
+    again := await w.run ...adapter, "-j", "1"
+    { update, after, again }
+  finally
+    w.dispose()
+
+for [name, vite] of [["the native loader", false], ["Vite", true]] as const
+  scenario := located vite
+  describe `${name} leading back to the call`, ->
+    it := subject -> await scenario()
+
+    it "rewrites both literals, and nothing else", ({ update, after }) ->
+      [update.code, errors_of(update)] should eq [0, []]
+      after should eq LOCATED_AFTER
+    it "reads back what was written", ({ again }) ->
+      [again.code, again.summary?.totals.passed] should eq [0, 1]

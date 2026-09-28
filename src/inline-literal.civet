@@ -1,0 +1,302 @@
+/**
+ * Where an inline snapshot's literal is in its source, and what -u may write there instead.
+ *
+ * The call is found where the stack says it is, by line and column, in the tree Civet builds
+ * from the source with the settings it was compiled with. Only a string written directly as its
+ * one argument is taken: a `"""` block without interpolation, or a string on one line. What it
+ * holds is read from the literal itself, never by running anything, and has to be what the call
+ * was given; otherwise the position is not the call that ran, and nothing is written.
+ */
+
+/** A source read into Civet's tree, with the settings it was compiled with. */
+export type Reader = (source: string) => unknown
+
+/** A literal -u may replace: its range in the source, and how it was written. */
+export interface Literal
+  start: number
+  end: number
+  /** Where the name the call is made through starts. */
+  call: number
+  form: "block" | "string"
+
+/** Why a call's literal may not be replaced. */
+export interface Refusal
+  refused: string
+
+interface Token
+  $loc: { pos: number, length: number }
+  token: string
+
+interface Node
+  type?: string
+  subtype?: string
+  name?: string
+  children?: unknown
+  args?: unknown[]
+  expression?: unknown
+  spread?: unknown
+
+FENCE := '"""'
+ONE_LINE := /^(["'])[^\r\n\u2028\u2029]*\1$/
+
+is_node := (v: unknown): v is Node => !!v and typeof v is "object" and not Array.isArray v
+is_token := (v: unknown): v is Token =>
+  is_node(v) and typeof (v as Token).token is "string" and typeof (v as Token).$loc?.pos is "number"
+
+/** The token a node is spelled with, when it is spelled with one. */
+token_of := (v: unknown): Token | undefined =>
+  return v if is_token v
+  return undefined unless is_node v
+  kids := v.children
+  return kids if is_token kids
+  return kids.0 if Array.isArray(kids) and kids.length is 1 and is_token kids.0
+  undefined
+
+/**
+ * Where the name a call is made through starts: the name itself, or the property it reads.
+ * That is where the stack puts a call.
+ */
+name_at := (callee: unknown): number | undefined =>
+  return undefined unless is_node callee
+  if callee.type is "Identifier"
+    return token_of(callee)?.$loc.pos
+  if callee.type is "MemberExpression" and Array.isArray callee.children
+    access := callee.children.-1
+    return undefined unless is_node(access) and access.type is "PropertyAccess"
+    kids := Array.isArray(access.children) ? access.children : [access.children]
+    named := kids.findLast (kid) => is_token(kid) and kid.token is access.name
+    return (named as Token | undefined)?.$loc.pos
+  undefined
+
+/** Every call whose name starts at `at`, however many times the tree holds it. */
+calls_at := (tree: unknown, at: number): Node[] =>
+  found: Node[] := []
+  seen := new Set<unknown>
+  visit := (v: unknown): void =>
+    return unless v and typeof v is "object"
+    return if seen.has v
+    seen.add v
+    if Array.isArray v
+      visit item for item of v
+      return
+    node := v as Node & Record<string, unknown>
+    if node.type is "CallExpression" and Array.isArray node.children
+      kids := node.children
+      for kid, i of kids
+        continue unless i > 0 and is_node(kid) and kid.type is "Call"
+        found.push kid if name_at(kids[i - 1]) is at
+    for key in node
+      # A node points back at its parent, which the walk has already been through.
+      visit node[key] unless key is "parent"
+    return
+  visit tree
+  found
+
+/**
+ * The value a literal's text stands for, read the way JavaScript reads it; undefined for an
+ * escape this does not read, such as a legacy octal one. A template turns each line break into
+ * a newline, which a string on one line has none of.
+ */
+export cook := (raw: string, template: boolean): string | undefined =>
+  out .= ""
+  i .= 0
+  hex := (from: number, to: number): string | undefined =>
+    digits := raw.slice from, to
+    return undefined unless digits.length is to - from and /^[0-9a-fA-F]+$/.test digits
+    point := parseInt digits, 16
+    return undefined if point > 0x10ffff
+    String.fromCodePoint point
+  while i < raw.length
+    c := raw[i]
+    if template and c is "\r"
+      out += "\n"
+      i += raw[i + 1] is "\n" ? 2 : 1
+      continue
+    unless c is "\\"
+      out += c
+      i++
+      continue
+    next := raw[i + 1]
+    return undefined if next is undefined
+    i += 2
+    switch next
+      when "n" then out += "\n"
+      when "t" then out += "\t"
+      when "r" then out += "\r"
+      when "b" then out += "\b"
+      when "f" then out += "\f"
+      when "v" then out += "\v"
+      when "0"
+        return undefined if /[0-9]/.test raw[i] ?? ""
+        out += "\0"
+      when "x"
+        char := hex i, i + 2
+        return undefined unless char?
+        out += char
+        i += 2
+      when "u"
+        if raw[i] is "{"
+          close := raw.indexOf "}", i
+          return undefined if close < 0
+          char := hex i + 1, close
+          return undefined unless char?
+          out += char
+          i = close + 1
+        else
+          char := hex i, i + 4
+          return undefined unless char?
+          out += char
+          i += 4
+      when "\r"
+        # A line continuation stands for nothing.
+        i++ if raw[i] is "\n"
+      when "\n", "\u2028", "\u2029"
+        undefined
+      else
+        return undefined if /[1-9]/.test next
+        out += next
+  out
+
+/** A literal as it is written: its range, its form and the value it holds. */
+type Written = Omit<Literal, "call"> & { value: string }
+
+/** The literal an argument is, with the value it holds, or why it is not one -u rewrites. */
+literal_of := (argument: unknown, source: string): Written | Refusal =>
+  NOT_LITERAL := { refused: "its argument is not a string written directly in the call"
+    + ` (a name, an expression, a concatenation or an interpolation), and -u rewrites only a ${FENCE}`
+    + " block or a string on one line" }
+  return NOT_LITERAL unless is_node argument
+  if argument.type is "Literal" and argument.subtype is "StringLiteral"
+    held := token_of argument
+    return NOT_LITERAL unless held
+    start := held.$loc.pos
+    end := start + held.$loc.length
+    text := source.slice start, end
+    return NOT_LITERAL unless text is held.token and ONE_LINE.test text
+    value := cook text.slice(1, -1), false
+    return { refused: "its string holds an escape this cannot read" } unless value?
+    return { start, end, form: "string", value }
+  if argument.type is "TemplateLiteral" and Array.isArray argument.children
+    parts := argument.children
+    open := parts.0
+    close := parts.-1
+    return NOT_LITERAL unless parts.length is 2 or parts.length is 3
+    return NOT_LITERAL unless is_token(open) and is_token(close)
+    return NOT_LITERAL unless source.slice(open.$loc.pos, open.$loc.pos + 3) is FENCE and open.$loc.length is 3
+    return NOT_LITERAL unless source.slice(close.$loc.pos, close.$loc.pos + 3) is FENCE and close.$loc.length is 3
+    # Anything between the fences but one plain piece of text is an interpolation.
+    body := parts.length is 3 ? parts.1 : undefined
+    return NOT_LITERAL unless body is undefined or is_token body
+    value := cook body?.token ?? "", true
+    return { refused: "its string holds an escape this cannot read" } unless value?
+    return { start: open.$loc.pos, end: close.$loc.pos + 3, form: "block", value }
+  NOT_LITERAL
+
+/** Where a line and column (both from 1, the column in UTF-16 units, as a stack counts) fall. */
+offset_of := (source: string, line: number, column: number): number | undefined =>
+  return undefined unless Number.isInteger(line) and Number.isInteger(column) and line >= 1 and column >= 1
+  at .= 0
+  for n .= 1; n < line; n++
+    next := source.indexOf "\n", at
+    return undefined if next < 0
+    at = next + 1
+  end := source.indexOf "\n", at
+  return undefined if column - 1 > (end < 0 ? source.length : end) - at
+  at + column - 1
+
+/** The literal the call that starts at `offset` was given, if it is one -u may replace. */
+literal_at := (tree: unknown, source: string, offset: number): (Literal & { value: string }) | Refusal =>
+  found := calls_at tree, offset
+  unless found.length
+    return { refused: "no call starts there in the source as it reads now, so the position the"
+      + " stack gave was not carried back to it" }
+  literals := found.map (call) =>
+    args := (call.args ?? []).filter (arg) => is_node(arg) and arg.type is "Argument"
+    return { refused: "it is not called with one argument" } unless args.length is 1
+    argument := args.0 as Node
+    return { refused: "its argument is spread" } if argument.spread
+    literal_of argument.expression, source
+  read: Written[] := []
+  for it of literals
+    return it if "refused" in it
+    read.push it
+  ranges := new Set read.map (it) => `${it.start}:${it.end}`
+  return { refused: "more than one call starts there" } unless ranges.size is 1
+  { ...read.0, call: offset }
+
+/**
+ * @internal The literal an inline snapshot at `line`, `column` was given, if -u may replace it:
+ * the call starts there, its one argument is a string written directly in it, and that string
+ * holds `expected`, what the call was given when it ran.
+ */
+export locate := (read: Reader, source: string, line: number, column: number, expected: string): Literal | Refusal =>
+  offset := offset_of source, line, column
+  return { refused: "the position the stack gave is not in the source as it reads now" } unless offset?
+  found := literal_at read(source), source, offset
+  return found if "refused" in found
+  unless found.value is expected
+    return { refused: "the string written there does not hold what the call was given, so the"
+      + " position the stack gave was not carried back to the call that ran" }
+  { start: found.start, end: found.end, call: found.call, form: found.form }
+
+indent_of := (line: string): string => /^[ \t]*/.exec(line)![0]
+line_of := (source: string, at: number): string =>
+  start := source.lastIndexOf("\n", at - 1) + 1
+  end := source.indexOf "\n", at
+  source.slice start, end < 0 ? source.length : end
+
+/**
+ * `body` as the text of a `"""` block laid out as `was` is. A backslash and the fence are always
+ * escaped; with `all`, so is whatever would start an interpolation under some setting.
+ */
+block_for := (source: string, was: Literal, body: string, all: boolean): string =>
+  escaped := body.split("\n").map (text) =>
+    plain := text.replaceAll("\\", "\\\\").replaceAll(FENCE, '""\\"')
+    all ? plain.replaceAll("${", "\\${").replaceAll("#{", "\\#{") : plain
+  text := source.slice was.start, was.end
+  return FENCE + escaped.0 + FENCE if escaped.length is 1 and not text.includes "\n"
+  # The block breaks its lines as the line it starts on does. A template reads either as a newline.
+  newline := source.slice(was.start).match(/\r?\n/)?.0 is "\r\n" ? "\r\n" : "\n"
+  opened := indent_of line_of(source, was.start)
+  closing := line_of source, was.end - 3
+  closed := closing.slice(0, closing.indexOf FENCE).trim() is "" ? indent_of(closing) : opened
+  inner := text.split(/\r?\n/).slice(1, -1).filter (l) => l.trim()
+  pad := inner.length ? inner.map(indent_of).reduce (a, b) => a.length <= b.length ? a : b
+    : closed + "  "
+  FENCE + newline + escaped.map((l) => l ? pad + l : l).join(newline) + newline + closed + FENCE
+
+/** Whether `text`, written where a literal of a call is, reads back as `body`. */
+reads_back := (read: Reader, text: string, body: string): boolean =>
+  probe := "f " + text
+  try
+    found := literal_at read(probe), probe, 0
+    not ("refused" in found) and found.start is 2 and found.end is probe.length and found.value is body
+  catch
+    false
+
+/**
+ * @internal What to write in place of `was` so that it holds `body`: a `"""` block laid out as it
+ * was, escaped no more than the settings it is read with need, or a string on one line. Whatever
+ * it is has to read back as `body`; a block that would not becomes a string, and undefined means
+ * neither does.
+ */
+export replacement := (read: Reader, source: string, was: Literal, body: string): string | undefined =>
+  blocks := was.form is "block" ? [block_for(source, was, body, false), block_for(source, was, body, true)] : []
+  candidates := [...blocks, JSON.stringify body]
+  candidates.find (text) => reads_back read, text, body
+
+/**
+ * @internal Whether each replaced literal of `after` holds what it was to, read afresh as a whole.
+ * `edits` are in the order they stand in the source, with the text each was replaced by.
+ */
+export verify_rewrite := (
+  read: Reader, after: string, edits: readonly { was: Literal, text: string, body: string }[]
+): boolean =>
+  tree := read after
+  moved .= 0
+  for { was, text, body } of edits
+    found := literal_at tree, after, was.call + moved
+    return false if "refused" in found or found.value is not body
+    return false unless found.start is was.start + moved and found.end is was.start + moved + text.length
+    moved += text.length - (was.end - was.start)
+  true

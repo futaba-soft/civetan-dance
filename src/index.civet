@@ -91,7 +91,7 @@ source_at := (frame: string | undefined): Src | undefined =>
     .replace(/^.*?\((.*)\)$/, "$1")
   m := /^(.*):(\d+):(\d+)$/.exec bare
   return undefined unless m
-  [, file, line] := m
+  [, file, line, column] := m
   path .= file
   try
     path = fileURLToPath path if path.startsWith "file:"
@@ -103,6 +103,7 @@ source_at := (frame: string | undefined): Src | undefined =>
       at: `${path.split("/").pop()}:${line}`
       path
       line: Number line
+      column: Number column
     }
   catch
     return undefined
@@ -136,11 +137,14 @@ head_of := (src: Src | undefined): Src | undefined =>
   return src unless src
   line := statement_head src.path, src.line, ASSERTION
   return src if line is src.line
+  head := source_lines(src.path)[line - 1] ?? ""
   {
-    text: (source_lines(src.path)[line - 1] ?? "").trim()
+    text: head.trim()
     at: `${src.at.replace(/:\d+$/, "")}:${line}`
     path: src.path
     line
+    # Where the statement starts.
+    column: head.length - head.trimStart().length + 1
   }
 
 # ═══ Definition tree ═══════════════════════════════════════════════════
@@ -1654,7 +1658,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
     unrecovered: [], unreadable: [], withheld: []
   }
   flushing := not project_error and run_gate("snapshot_flush")
-  snaps := flushing ? flush_snapshots(ran) : nothing
+  snaps := flushing ? await flush_snapshots(ran) : nothing
   # A run that does not write keeps nothing it recorded, the pictures' bytes included.
   drop_recorded() unless flushing
   emit { type: "note", level: "info", text: "Snapshots updated" } if snaps.written

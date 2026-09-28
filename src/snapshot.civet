@@ -3,6 +3,7 @@ import { accessSync, constants, lstatSync, mkdirSync, readFileSync, writeFileSyn
 import { resolve, dirname, join, basename, relative } from "node:path"
 import { pretty, value_matcher, MATCHER, type ValueMatcher } from "./matcher.civet"
 import { source_lines, type Src } from "./source.civet"
+import { locate, replacement, verify_rewrite, type Literal, type Reader } from "./inline-literal.civet"
 import {
   absent, declaration_key, digest_of, is_complete, observe_file, owner_record, unchanged_since,
   type AttemptStage, type CommittedObservation, type CommittedWrite, type FileObservation,
@@ -429,14 +430,17 @@ export close_stage := (stage: Stage): void =>
 
 text_store := (path: string): Store | undefined => record_files.get path
 
-apply_write := (write: StagedWrite): void =>
+apply_write := (write: StagedWrite, owner: Owner, attempt: number): void =>
   if write.kind is "text"
     store := text_store write.path
     if store
       store.entries.set write.key, write.value
       store.dirty = true
   else if write.kind is "inline"
-    rewrites.push { path: write.path, line: write.line, body: write.value }
+    rewrites.push {
+      path: write.path, line: write.line, column: write.column, expected: write.expected
+      body: write.value, owner, attempt
+    }
   else
     pending_images.set write.path, write.bytes
   return
@@ -478,7 +482,7 @@ export adopt_stage := (stage: Stage, ambiguous = false): CommittedObservation =>
   for write of stage.writes
     if write.kind is "text" and not adopted.includes write
       withheld.push `${shown write.path}: ${write.key}`
-  apply_write write for write of adopted
+  apply_write write, stage.owner, stage.attempt for write of adopted
   targets := [...new Set adopted.map (write) => write.path]
   writes := adopted.map committed_write
   # The pictures are waiting to be written now; the stage need not hold them as well.
@@ -542,7 +546,10 @@ note_write := (found: Recording, write: StagedWrite): void =>
     found.stage.writes.push write
     found.stage.images.set write.path, write.bytes if write.kind is "image"
   else
-    apply_write write
+    # Named with `set_case`, which says which case but not whether it is a suite hook's.
+    owner: Owner := { kind: "case", file: found.file, path: found.path }
+    owner.project = found.project if found.project is not undefined
+    apply_write write, owner, 0
   return
 
 /**
@@ -858,8 +865,8 @@ export interface Flushed
  * Every write and removal is its own: one that fails is named, with why, and the rest go on, so
  * the run still reaches its end.
  */
-export flush_snapshots := (ran: string[] = []): Flushed =>
-  inline := flush_rewrites()
+export flush_snapshots := async (ran: string[] = []): Promise<Flushed> =>
+  inline := await flush_rewrites()
   written .= inline.written
   conflicts := inline.conflicts
   unwritten := inline.unwritten
@@ -1056,10 +1063,24 @@ dedent := (text: string): string =>
   ls.map (l) => l.slice pad
     .join "\n"
 
-rewrites: { path: string, line: number, body: string }[] := []
+/**
+ * A literal an owner that succeeded asked -u to write: the call by its file, line and column, what
+ * the call was given, and what it is to hold now.
+ */
+interface InlineRequest
+  path: string
+  line: number
+  column: number
+  expected: string
+  body: string
+  owner: Owner
+  attempt: number
+
+rewrites: InlineRequest[] := []
 
 /**
- * Inline snapshot matcher; update mode rewrites the triple-quoted source block.
+ * Inline snapshot matcher. Under -u, the string literal the call was given is written back when
+ * the run ends (`flush_rewrites`), if it is one that can be.
  */
 export match_inline_snapshot := (expected: string, where?: Src): ValueMatcher<unknown> =>
   value_matcher "match the inline snapshot", (a) =>
@@ -1079,26 +1100,14 @@ export match_inline_snapshot := (expected: string, where?: Src): ValueMatcher<un
           "an inline snapshot can only be updated from the file it is written in;"
           + ` this one is in ${where.path} and the run is in ${found.file}` }
       # The rewrite waits with the attempt: one that fails in the end never reaches the source.
-      note_write found, { kind: "inline", path: where.path, line: where.line, value: body }
+      # What the spec holds is observed now, so the flush can tell whether it moved since.
+      path := resolve where.path
+      first_observation path
+      note_write found, {
+        kind: "inline", path, line: where.line, column: where.column, expected, value: body
+      }
       return { pass: true, actual: body, detail: "rewrote it" }
     { pass: false, actual: body, expected: want }
-
-apply_rewrite := (ls: string[], line: number, body: string): boolean =>
-  open .= -1
-  for i .= line - 1; i < Math.min(ls.length, line + 3); i++
-    if ls[i]?.includes '"""'
-      open = i
-      break
-  return false if open < 0
-  close .= -1
-  for i .= open + 1; i < ls.length; i++
-    if ls[i]?.trim() is '"""'
-      close = i
-      break
-  return false if close < 0
-  pad := " ".repeat ls[close].length - ls[close].trimStart().length
-  ls.splice open + 1, close - open - 1, ...body.split("\n").map (l) => pad + l
-  true
 
 /**
  * Why a spec may not be rewritten, if anything stops it. The rewrite puts a new file in the
@@ -1117,13 +1126,38 @@ rewrite_refusal := (path: string): string | undefined =>
     return "it is read-only"
   undefined
 
-flush_rewrites := (): { written: number, conflicts: string[], unwritten: { path: string, message: string }[] } =>
-  by_file := new Map<string, typeof rewrites>
-  for r of rewrites
+/** The compiler, loaded only once a run has a literal to write back: it is large. */
+reader_for := async (path: string): Promise<Reader> =>
+  civet := await import(new URL("./civet.js", import.meta.url).href) as
+    { civet_reader: (path: string) => Promise<Reader> }
+  await civet.civet_reader path
+
+/** A call as a message names it. */
+place_of := (request: InlineRequest): string => `line ${request.line}, column ${request.column}`
+
+/** The owners a message names, each once. */
+owners_of := (requests: readonly InlineRequest[]): string =>
+  named := [...new Set requests.map (request) => owner_name request.owner]
+  named.length is 1 ? `${named.0} more than once` : named.join " and "
+
+/**
+ * Write back the literals that owners which succeeded asked for.
+ *
+ * A call is taken where its stack says it is, and only its own literal is replaced: one that
+ * cannot be found there, is not a string written in the call, or does not hold what the call was
+ * given, is named with why and left as it is. So is one that owners asked to hold different
+ * values: none of them is written. Asked for the same value, it is written once. What can be
+ * written is, from the end of the file back, so each range still stands where it was read; a spec
+ * that changed since it was read is left alone, as a record file is.
+ */
+flush_rewrites := async (): Promise<{ written: number, conflicts: string[], unwritten: { path: string, message: string }[] }> =>
+  # Taken now: whatever arrives while the compiler loads is not part of this flush.
+  requests := rewrites.splice 0
+  by_file := new Map<string, InlineRequest[]>
+  for r of requests
     list := by_file.get(r.path) ?? []
     list.push r
     by_file.set r.path, list
-  rewrites.length = 0
   n .= 0
   conflicts: string[] := []
   unwritten: { path: string, message: string }[] := []
@@ -1139,23 +1173,68 @@ flush_rewrites := (): { written: number, conflicts: string[], unwritten: { path:
           `the inline snapshot the run recorded was not written back, since ${refused},`
           + " and the spec was left as it was" }
         continue
-      was := source_lines path
-      # The whole file is written back from what was read when it loaded. If it has moved
-      # since — another civetan updating the same spec, or the author saving mid-run —
-      # writing would take that change out without saying so.
-      if readFileSync(path, "utf8") !== was.join "\n"
+      raw := readFileSync path
+      source := raw.toString "utf8"
+      # The positions are those of the source the spec was loaded from. If it has moved since —
+      # another civetan updating the same spec, or the author saving mid-run — they name other
+      # places, and writing would take that change out without saying so.
+      before := observed.get path
+      if (before and not unchanged_since before) or source !== source_lines(path).join "\n"
         conflicts.push path
         continue
-      ls := was.slice()
-      applied .= 0
-      # Bottom-up edits keep the remaining line numbers stable.
-      for r of list.sort (a, b) => b.line - a.line
-        applied++ if apply_rewrite ls, r.line, r.body
-      writeFileSync tmp, ls.join "\n"
+      unless Buffer.from(source, "utf8").equals raw
+        unwritten.push { path: shown(path), message:
+          "the inline snapshot the run recorded was not written back, since the spec is not UTF-8"
+          + " text, which writing it would change outside the literal. The spec was left as it was" }
+        continue
+      read := await reader_for path
+      # Each literal by its range, with every request that led to it; a call that leads nowhere
+      # is named once, however many owners reached it.
+      ranges := new Map<string, { was: Literal, requests: InlineRequest[] }>
+      refusals := new Map<string, string>
+      for r of list.toSorted (a, b) => a.line - b.line or a.column - b.column
+        found := locate read, source, r.line, r.column, r.expected
+        if "refused" in found
+          refusals.set place_of(r), found.refused unless refusals.has place_of r
+          continue
+        key := `${found.start}:${found.end}`
+        ranges.set key, { was: found, requests: [] } unless ranges.has key
+        ranges.get(key)!.requests.push r
+      for [at, why] of refusals
+        unwritten.push { path: shown(path), message:
+          `the inline snapshot at ${at} was not written back: ${why}. It was left as it was` }
+      edits: { was: Literal, text: string, body: string }[] := []
+      for { was, requests: asked } of ranges.values()
+        bodies := new Set asked.map (r) => r.body
+        if bodies.size > 1
+          unwritten.push { path: shown(path), message:
+            `the inline snapshot at ${place_of asked.0} was asked to hold different values, by`
+            + ` ${owners_of asked}, so none of them was written back and it was left as it was` }
+          continue
+        body := asked.0.body
+        text := replacement read, source, was, body
+        unless text?
+          unwritten.push { path: shown(path), message:
+            `the inline snapshot at ${place_of asked.0} was not written back: no literal this`
+            + " writes reads back as the value. It was left as it was" }
+          continue
+        edits.push { was, text, body }
+      continue unless edits.length
+      edits.sort (a, b) => a.was.start - b.was.start
+      after .= source
+      # From the end back, so each range is still where it was read.
+      for { was, text } of edits.toReversed()
+        after = after.slice(0, was.start) + text + after.slice(was.end)
+      unless verify_rewrite read, after, edits
+        unwritten.push { path: shown(path), message:
+          "the inline snapshots the run recorded were not written back, since the spec they"
+          + " would make does not read back as them. The spec was left as it was" }
+        continue
+      writeFileSync tmp, after
       # The spec keeps its own mode, which a new file would not have.
       chmodSync tmp, statSync(path).mode & 0o7777
       renameSync tmp, path
-      n += applied
+      n += edits.length
     catch error
       try
         rmSync tmp, force: true

@@ -470,7 +470,7 @@ close_stage(stage)
 adopt_stage(stage)
 // Only now, as another process might: what the run observed before was no picture at all.
 mkdirSync(join(blocked, "in the way"), { recursive: true })
-const { unwritten, conflicts } = flush_snapshots([])
+const { unwritten, conflicts } = await flush_snapshots([])
 console.log(JSON.stringify({ unwritten, conflicts, left: readdirSync(dir).sort() }))
 '''
 

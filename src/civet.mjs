@@ -199,6 +199,15 @@ export const compile_civet_sync = ({ path, source, parseOptions, js = false }) =
   return { code, map: sourceMap }
 }
 
+/**
+ * Read a project's source into Civet's tree with the settings it is compiled with, and so with
+ * the positions its compiled code maps back to. The settings are found once; each read is sync.
+ */
+export const civet_reader = async (path) => {
+  const { parseOptions } = await options_for(path, "project")
+  return (source) => compile(source, { filename: path, ast: true, sync: true, parseOptions })
+}
+
 export const compile_civet = async ({ path, source, dialect, js = false }) => {
   const { config, parseOptions } = await options_for(path, dialect)
   // Keep TypeScript and JSX for the next stage. Native mode strips types; Vite transforms

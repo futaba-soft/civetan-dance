@@ -95,6 +95,17 @@ The rules for what counts as a break are in
   as it was. Because that puts a new file in the spec's place, a spec that is a symbolic link,
   has another hard link, or is read-only is not written back: it is named in a
   `snapshot-error` in the same way.
+- **Breaking:** `match_inline_snapshot` under `-u` rewrites only the literal written directly as
+  its argument, at the call the stack names by line and column: a `"""` block without
+  interpolation, or a string on one line. In 0.1.0 it rewrote the first `"""` block within three
+  lines of the call's line, which could be another block entirely, and reported success when it
+  found none. Now an argument it cannot rewrite (a name, a concatenation, an interpolation), or a
+  call it cannot find where the stack says, is left as it was and reported as a `snapshot-error`,
+  with exit code 2, instead of a silent success. When cases ask for different values at one
+  literal, none is written, and the run reports a `snapshot-error` naming both, with exit code
+  2, instead of keeping the last one. The same value asked for twice is written once. The cases
+  keep their verdicts. What is written is escaped so it reads back as the recorded value, and
+  the rest of the spec, its line endings included, is kept byte for byte.
 - Something at a snapshot file's place that cannot be read at all, such as a directory, still
   fails the cases of that spec that take a snapshot, with the reason; a warning now names it as
   well, and nothing is written over it or removed from it. A snapshot file in a `__snapshots__`

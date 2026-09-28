@@ -14,7 +14,7 @@ A run is a sequence of these events:
 | `case` | One result. `file` and `path` identify it; `full` is human-readable. It has `duration` and `location`, plus `failure` when it fails |
 | `hook-error` | A `before_all` / `after_all` failure. It belongs to a suite rather than a case |
 | `runtime-error` | The module runtime failed to start (`setup`) or close (`close`) |
-| `snapshot-error` | The run was to save something it recorded and could not: a snapshot file to write, replace or remove, an inline snapshot to write back, or a screenshot baseline. The cases behind it passed. It has the `path` and a `message` saying why |
+| `snapshot-error` | The run was to save something it recorded and could not: a snapshot file to write, replace or remove, an inline snapshot to write back (including one `-u` cannot rewrite, or one that cases asked to hold different values), or a screenshot baseline. The cases behind it passed. It has the `path` and a `message` saying why |
 | `note` | A warning or similar note. Always before `run-end` |
 | `output` | Output logged by the spec. `stream` is `stdout` / `stderr` |
 | `file-error` | The file yielded no results (load failure, abnormal worker exit, or timeout). It includes its own `path`, so no `file` event precedes it |

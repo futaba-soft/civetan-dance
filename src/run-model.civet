@@ -220,7 +220,8 @@ export unchanged_since := (seen: FileObservation): boolean =>
 /** One thing an attempt meant to record, held until the attempt is known to have succeeded. */
 export type StagedWrite =
   | { kind: "text", path: string, key: string, value: string }
-  | { kind: "inline", path: string, line: number, value: string }
+  # Where the call is (`column` counts as a stack does), what it was given, and what it is to hold.
+  | { kind: "inline", path: string, line: number, column: number, expected: string, value: string }
   | { kind: "image", path: string, bytes: Uint8Array }
 
 /**

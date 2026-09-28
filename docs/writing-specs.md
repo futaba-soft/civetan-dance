@@ -187,6 +187,33 @@ run cannot tell whether a record is there, so it neither compares against one no
 afresh. The run goes on to its end, names it in a warning, and neither writes nor
 removes anything there.
 
+### What `-u` writes back into a spec
+
+`match_inline_snapshot` under `-u` rewrites the string it was given, in the spec, once the run
+ends. It finds the call where the stack says it was made, by line and column, in the spec read
+with the Civet settings it was compiled with, and it replaces only the literal written directly
+as the call's one argument:
+
+- a `"""` block without interpolation, which stays a block laid out as it was;
+- a string on one line, `"..."` or `'...'`, which is written as a double-quoted string.
+
+What it writes is escaped so it reads back as the recorded value: quotes, backslashes, backticks
+and line breaks included. A block that cannot hold the value that way becomes a string on one
+line. The rest of the spec is kept byte for byte, its line endings included.
+
+Anything else is not rewritten: a name bound to a string elsewhere, a concatenation, a template
+with interpolation, a call the stack's position does not lead back to (its source map did not
+carry the position back), or a literal that does not hold what the call was given. The spec is
+left as it was, and the run reports a `snapshot-error` naming the call by line and column, with
+why, and exits with code 2. civetan never runs the argument to find its value, never edits
+where a name was defined, and never guesses at a nearby literal.
+
+Two cases can reach one literal, through a helper they both call. Asking for the same value,
+they have it written once. Asking for different values, they conflict: neither is written, the
+literal keeps what it held, and the run reports a `snapshot-error` naming both owners and exits
+with code 2. The cases keep their verdicts. Give each its own call, or update them one at a
+time with `-g`.
+
 ### When a record cannot be saved
 
 A run that cannot save what it recorded does not pass, even when every case did. A snapshot

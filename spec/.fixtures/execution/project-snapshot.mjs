@@ -11,7 +11,7 @@ try {
   set_case(file, ["same"], undefined, "mobile")
   await match_snapshot.test("mobile")
   const owner = recording_for()
-  flush_snapshots([file])
+  await flush_snapshots([file])
   const text = readFileSync(join(dir, "__snapshots__", "a.spec.civet.snap"), "utf8")
   console.log(JSON.stringify({ keys: text.match(/^=== .*/gm), owner }))
 } finally {

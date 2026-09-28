@@ -858,10 +858,10 @@ set_update_mode(true)
 begin_recording()
 const stage = open_stage({ kind: "case", file: link, path: ["inline"] }, 0)
 within_stage(stage, link, ["inline"], undefined, undefined, () =>
-  match_inline_snapshot('"stale"', { text: "", at: "", path: link, line: 1 }).test("fresh"))
+  match_inline_snapshot('"stale"', { text: "", at: "", path: link, line: 1, column: 10 }).test("fresh"))
 close_stage(stage)
 adopt_stage(stage)
-const { unwritten } = flush_snapshots([])
+const { unwritten } = await flush_snapshots([])
 console.log(JSON.stringify({
   unwritten, link: lstatSync(link).isSymbolicLink(), kept: readFileSync(real, "utf8") === source,
 }))
