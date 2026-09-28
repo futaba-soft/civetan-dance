@@ -118,6 +118,31 @@ sweep := (): void =>
   return
 
 /**
+ * Where the runs this suite starts keep their --failed memos: a directory of its own, so that
+ * running the suite leaves nothing in this package's node_modules.
+ *
+ * Set in process.env itself rather than handed to each run, because every way a spec starts
+ * one passes `{ ...process.env }` along: these helpers, cli_cut, cli_on_terminal, node_script,
+ * and the spawns spec files make for themselves. A run started with it set hands it on, so a
+ * spec loaded under one finds it already set and uses that, leaving it to whoever made it.
+ * The CLI reads it once as it starts, so setting it here moves only the runs started from
+ * now on, never the memo of the run that loaded this file.
+ *
+ * Removed as this process exits. One killed first leaves it behind under a name `sweep()`
+ * recognises, `.tmp-<pid>-`, and the next run clears it.
+ */
+MEMO_DIR := do
+  inherited := process.env.CIVETAN_MEMO_DIR
+  if inherited
+    inherited
+  else
+    sweep()
+    made := mkdtempSync resolve("spec", `.tmp-${process.pid}-memo-`)
+    process.env.CIVETAN_MEMO_DIR = made
+    process.on "exit", => rmSync made, recursive: true, force: true
+    made
+
+/**
  * Copy test specs to a disposable directory and run the CLI there.
  *
  * The copy lives inside the package because that is the only place `#civetan` and
@@ -221,17 +246,26 @@ export cli_on_terminal := (...args: string[]): Promise<string> =>
   (r.stdout ?? "") as string
 
 /**
- * Where the CLI keeps the memo of failed cases for a run made in `dir`.
+ * The name the CLI gives the memo of a run made in `dir`.
  *
  * The formula is src/memo.mjs's, written out again rather than imported: dist/memo.js
  * carries no declarations, and a spec that imports it stops typechecking. Drift shows up
  * as a memo test finding no file, which is what a test of a file's location should do.
  */
-export memo_at := (dir: string): string =>
+memo_name := (dir: string): string =>
   cwd := realpathSync(resolve(dir))
-  key := createHash("sha256").update(cwd).digest("hex").slice(0, 16)
-  # Every workspace is made inside this package, so the nearest node_modules is this one's.
-  join resolve("node_modules"), ".cache", "civetan-failed", `${key}.json`
+  `${createHash("sha256").update(cwd).digest("hex").slice(0, 16)}.json`
+
+/** Where the CLI keeps the memo of failed cases for a run this suite makes in `dir`. */
+export memo_at := (dir: string): string =>
+  join MEMO_DIR, memo_name dir
+
+/**
+ * Where it keeps that memo for a run given no directory of its own: under the nearest
+ * node_modules. Every workspace is made inside this package, so that is this one's.
+ */
+export real_memo_at := (dir: string): string =>
+  join resolve("node_modules"), ".cache", "civetan-failed", memo_name dir
 
 /** The cases the CLI remembered from the last run made in `dir`. */
 export memo_cases := (dir: string): any[] =>

@@ -29,14 +29,22 @@
 # [x] an inline conflict does not let its owners' passed events resolve them
 # [x] a memo write that fails before the replacement leaves the previous memo whole
 # [x] a memo the run cannot read, for a reason other than its absence, is left as it is
-import { describe, context, subject, should, eq } from "#civetan"
+#
+# Where the memo is:
+# [x] under the nearest node_modules holding something other than .cache, named by the working directory
+# [x] given a directory, in it under the same name, with no walk
+# [x] a run told CIVETAN_MEMO_DIR is nothing uses the nearest node_modules
+# [x] a run this suite starts from the package root uses the suite's own directory
+import { describe, context, subject, should, should_not, eq, include } from "#civetan"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
-import { workspace, once, cli_in_with, memo_at } from "./support.civet"
+import { workspace, once, cli, cli_in_with, memo_at, real_memo_at } from "./support.civet"
 # @ts-expect-error the memo is internal JavaScript and has no public declaration
-import { next_memo } from "../dist/memo.js"
+import { memo_path, next_memo } from "../dist/memo.js"
 
 interface Step
   /** Specs to write before the run, by name. */
@@ -590,3 +598,83 @@ unless_root "a memo the run cannot read, though it is there", ->
 
   it "lets the run pass", ({ runs }) -> runs[1].code should eq 0
   it "is left as it was", ({ memo }) -> memo should eq [ref "a.spec.civet", "a", "x"]
+
+# ── Where the memo is. ───────────────────────────────────────────────
+# The trees are built under the system's temporary directory, away from this package's own
+# node_modules, so the walk up finds only what a case put there.
+key_of := (cwd: string) => createHash("sha256").update(cwd).digest("hex").slice(0, 16)
+
+/** A tree under the system's temporary directory; `build` makes it and names the directory to ask from. */
+located := (build: (root: string) => { cwd: string, dir?: string }) => once ->
+  root := mkdtempSync join(tmpdir(), "civetan-memo-path-")
+  try
+    { cwd, dir } := build root
+    { root, cwd, dir, at: memo_path(cwd, dir) }
+  finally
+    rmSync root, recursive: true, force: true
+
+/** A node_modules with a package in it, as an install leaves one. */
+installed := (at: string) => mkdirSync join(at, "node_modules", "some-package"), recursive: true
+
+describe "memo_path from a working directory", ->
+  it := subject -> await located((root) =>
+    installed root
+    cwd := join root, "a", "b"
+    mkdirSync cwd, recursive: true
+    { cwd }
+  )()
+
+  it "is under the nearest node_modules, named by the working directory", ({ root, cwd, at }) ->
+    at should eq join(root, "node_modules", ".cache", "civetan-failed", `${key_of cwd}.json`)
+
+describe "memo_path past a node_modules holding only .cache", ->
+  it := subject -> await located((root) =>
+    installed root
+    mkdirSync join(root, "a", "node_modules", ".cache"), recursive: true
+    cwd := join root, "a", "b"
+    mkdirSync cwd, recursive: true
+    { cwd }
+  )()
+
+  it "walks on up to the one with packages", ({ root, cwd, at }) ->
+    at should eq join(root, "node_modules", ".cache", "civetan-failed", `${key_of cwd}.json`)
+
+describe "memo_path given a directory", ->
+  it := subject -> await located((root) => ({ cwd: join(root, "a"), dir: join(root, "memos") }))()
+
+  it "is in that directory under the same name, with no node_modules anywhere", ({ cwd, dir, at }) ->
+    at should eq join(dir!, `${key_of cwd}.json`)
+
+# This suite's own runs keep their memos in a directory of their own (spec/support.civet), so
+# that running it leaves nothing in this package's node_modules. These two say where a run's
+# memo goes with that directory given and with it set back to nothing.
+failing_run := (run: (w: ReturnType<typeof workspace>) => Promise<unknown>, memo: (w: ReturnType<typeof workspace>) => string) => once ->
+  w := workspace "failed-memo"
+  at := memo w
+  try
+    w.write "a.spec.civet", spec_of("a", x: "fail")
+    await run w
+    { at, cases: read_memo at }
+  finally
+    rmSync at, force: true
+    w.dispose()
+
+describe "a run with CIVETAN_MEMO_DIR set to nothing", ->
+  it := subject -> await failing_run(
+    (w) => cli_in_with w.dir, { CIVETAN_MEMO_DIR: "" }, "-r", "json", "."
+    (w) => real_memo_at w.dir
+  )()
+
+  it "remembers under the nearest node_modules", ({ cases }) ->
+    cases should eq [ref "a.spec.civet", "a", "x"]
+
+describe "a run this suite starts from the package root", ->
+  it := subject -> await failing_run(
+    (w) => cli w.dir, "-r", "json"
+    (_w) => memo_at process.cwd()
+  )()
+
+  it "remembers the failure", ({ cases }) ->
+    cases.map((c: any) => c.path) should include ["a", "x"]
+  it "keeps it in the suite's own directory, not under node_modules", ({ at }) ->
+    at should_not eq real_memo_at process.cwd()

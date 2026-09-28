@@ -239,7 +239,7 @@ replayed := once ->
   w := workspace "same-name"
   try
     # The memo is keyed by the directory the run was made in. Run there so this gets its
-    # own memo rather than reading the one this repository's own runs write.
+    # own memo rather than the one every run this suite makes from the package root shares.
     first := await w.there()
     memo := memo_cases w.dir
     { first, memo, second: await w.there("-f") }

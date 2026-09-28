@@ -22,8 +22,18 @@ import { case_id } from "./reporter.civet"
  * Returns undefined when there is no `node_modules` to write under. `--failed` then says
  * it has nothing to replay and runs everything, which is the same thing it says before the
  * first run.
+ *
+ * Given `dir`, the memo is in it under the same name, and nothing is walked.
  */
-export const memo_path = (cwd) => {
+export const memo_path = (cwd, dir) => {
+  if (dir !== undefined) return join(dir, memo_name(cwd))
+  return walk_to_memo(cwd)
+}
+
+/** The memo's file name: the working directory it belongs to, hashed. */
+const memo_name = (cwd) => `${createHash("sha256").update(cwd).digest("hex").slice(0, 16)}.json`
+
+const walk_to_memo = (cwd) => {
   let dir = cwd
   while (true) {
     const modules = join(dir, "node_modules")
@@ -41,11 +51,10 @@ export const memo_path = (cwd) => {
       if (dir_here) dir_here = readdirSync(modules).some((name) => name !== ".cache")
     } catch { dir_here = false }
     if (dir_here) {
-      const key = createHash("sha256").update(cwd).digest("hex").slice(0, 16)
       // Beside the compiled-spec cache rather than inside it. That one is content-keyed and
       // safe to carry between runs — docs/execution.md tells people to cache it in CI — and
       // a memo restored from another commit would replay the wrong cases.
-      return join(modules, ".cache", "civetan-failed", `${key}.json`)
+      return join(modules, ".cache", "civetan-failed", memo_name(cwd))
     }
     const parent = dirname(dir)
     if (parent === dir) return undefined

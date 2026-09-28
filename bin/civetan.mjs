@@ -62,7 +62,12 @@ const register_loader = async (where = []) => {
 }
 
 const IS_SPEC = /\.spec\.civet$/
-const MEMO = memo_path(process.cwd())
+// Decided once, before any spec loads. spec/support.civet sets CIVETAN_MEMO_DIR for the runs it
+// starts, and a `-j 1` run loads that spec in this very process: read lazily, the parent's own
+// memo would follow it into a temporary directory. Empty counts as unset. Left in the
+// environment, so the workers and runs this one starts keep their memos there too.
+const MEMO = memo_path(process.cwd(),
+  process.env.CIVETAN_MEMO_DIR ? resolvePath(process.env.CIVETAN_MEMO_DIR) : undefined)
 /** Read only when the memo is, so a run that never touches it never opens package.json. */
 let own_version
 const civetan_version = () => (own_version ??=
