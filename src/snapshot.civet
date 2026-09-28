@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks"
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, statSync, chmodSync } from "node:fs"
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, statSync, chmodSync } from "node:fs"
 import { resolve, dirname, join, basename, relative } from "node:path"
 import { pretty, value_matcher, MATCHER, type ValueMatcher } from "./matcher.civet"
 import { source_lines, type Src } from "./source.civet"
 import {
-  declaration_key, digest_of, is_complete, observe_file, owner_record, unchanged_since,
+  absent, declaration_key, digest_of, is_complete, observe_file, owner_record, unchanged_since,
   type AttemptStage, type CommittedObservation, type CommittedWrite, type FileObservation,
   type HookKind, type Owner, type RunModel, type StagedUse, type StagedWrite,
 } from "./run-model.civet"
@@ -696,8 +696,16 @@ load_store := (file: string, path: string): Store =>
     path, spec: shown(file), opened: false, entries: new Map, used: new Set, kept: new Set, dirty: false
     seen: { path: resolve(path), exists: false }
   }
-  return loaded unless existsSync path
   raw: Buffer .= Buffer.alloc 0
+  try
+    statSync path
+  catch error
+    # Only a file known not to be there is one to record afresh. One behind a directory this
+    # process may not enter is there as far as anyone can tell, and holds records to keep.
+    unless absent error
+      loaded.unreadable = reason error
+      loaded.seen = { path: resolve(path), exists: true, unreadable: loaded.unreadable }
+    return loaded
   try
     raw = readFileSync path
   catch error
@@ -755,17 +763,18 @@ export interface Flushed
   dropped: string[]
   /** Files that moved while the run held them, so what it recorded was not written. */
   conflicts: string[]
-  /** Screenshot baselines that could not be written, with why. */
-  unwritten: string[]
-  /** Record files and inline literals that could not be written or removed, with why. */
+  /**
+   * What the run was to record and could not, each with why: a record file it was to write,
+   * replace or remove, an inline literal it was to write back, a screenshot baseline. Every
+   * owner behind it passed, so this is the run failing to do what it set out to, not a case
+   * failing. A damaged file -u was to replace and found changed is here too; any other file
+   * that changed is a conflict.
+   */
+  unwritten: { path: string, message: string }[]
+  /** Record files no case opened that could not be looked at, with why. */
   failed: string[]
   /** Files this cannot read that -u did not replace, with what stopped it. */
   unrecovered: string[]
-  /**
-   * Files this cannot read that -u was to replace from what the run recorded, every owner having
-   * passed, and could not: the file moved, or the write failed. Each with why.
-   */
-  unreplaced: { path: string, message: string }[]
   /** Record files nothing could be read from at all, with why. Neither written nor removed. */
   unreadable: string[]
   /** Records not written because their owner shares its path with another declaration. */
@@ -785,12 +794,12 @@ export flush_snapshots := (ran: string[] = []): Flushed =>
   inline := flush_rewrites()
   written .= inline.written
   conflicts := inline.conflicts
-  failed := inline.failed
+  unwritten := inline.unwritten
+  failed: string[] := []
   obsolete: string[] := []
   removed: string[] := []
   dropped: string[] := []
   unrecovered: string[] := []
-  unreplaced: { path: string, message: string }[] := []
   if model
     for file of ran
       continue if stores.has file
@@ -834,20 +843,21 @@ export flush_snapshots := (ran: string[] = []): Flushed =>
       else
         obsolete.push ...named
     continue unless s.dirty
-    # A damaged file every owner passed for was to be replaced; one that could not be is the
-    # run's own failure, not only a note.
+    # What could not be written or removed is the run's own failure, not only a note: every
+    # owner whose record it holds passed, or had nothing to do with it.
     tmp := `${s.path}.writing-${process.pid}-${serial++}`
+    removing := s.entries.size is 0
     try
       # Written whole from what was read, so a file that moved since is one this would undo.
       unless unchanged_since s.seen
         if s.damage
-          unreplaced.push { path: shown(s.path), message:
+          unwritten.push { path: shown(s.path), message:
             "it changed while this run was reading it, so what the run recorded to replace it was"
             + " not written, and the file was left as it is now. Run -u again to record it" }
         else
           conflicts.push s.path
         continue
-      if s.entries.size is 0
+      if removing
         # Nothing left: the file goes, rather than a stamp with nothing under it, which reads
         # back as damage.
         if s.seen.exists
@@ -868,21 +878,22 @@ export flush_snapshots := (ran: string[] = []): Flushed =>
         rmSync tmp, force: true
       catch
         undefined
-      if s.damage
-        unreplaced.push { path: shown(s.path), message:
-          `what the run recorded to replace it could not be written (${reason error}),`
-          + " and the file was left as it was" }
+      message := if s.damage
+        `what the run recorded to replace it could not be written (${reason error})`
+      else if removing
+        `nothing in it is used any more, and it could not be removed (${reason error})`
       else
-        failed.push `${shown s.path} (${reason error})`
+        `what the run recorded could not be written (${reason error})`
+      unwritten.push { path: shown(s.path), message: message + ", and the file was left as it was" }
   stores.clear()
   record_files.clear()
-  unwritten := flush_images()
+  unwritten.push ...flush_images()
   held_back := withheld.splice 0
   unreadable := [...unreadable_files].map ([path, why]) => `${path} (${why})`
   unreadable_files.clear()
   {
-    written, obsolete, removed, dropped, conflicts, unwritten, failed, unrecovered, unreplaced
-    unreadable, withheld: held_back
+    written, obsolete, removed, dropped, conflicts, unwritten, failed, unrecovered, unreadable
+    withheld: held_back
   }
 
 /**
@@ -892,8 +903,8 @@ export flush_snapshots := (ran: string[] = []): Flushed =>
  * flush, so the text and inline records and the rest of the pictures are still written, and the
  * run still ends. What it wrote of its temp file is removed again.
  */
-flush_images := (): string[] =>
-  unwritten: string[] := []
+flush_images := (): { path: string, message: string }[] =>
+  unwritten: { path: string, message: string }[] := []
   for [path, bytes] of pending_images
     tmp := `${path}.writing-${process.pid}-${serial++}`
     try
@@ -906,7 +917,8 @@ flush_images := (): string[] =>
         rmSync tmp, force: true
       catch
         undefined
-      unwritten.push `${relative process.cwd(), path} (${(error as Error)?.message ?? String error})`
+      unwritten.push { path: shown(path), message:
+        `the screenshot the run recorded could not be written (${reason error})` }
   pending_images.clear()
   unwritten
 
@@ -1015,7 +1027,24 @@ apply_rewrite := (ls: string[], line: number, body: string): boolean =>
   ls.splice open + 1, close - open - 1, ...body.split("\n").map (l) => pad + l
   true
 
-flush_rewrites := (): { written: number, conflicts: string[], failed: string[] } =>
+/**
+ * Why a spec may not be rewritten, if anything stops it. The rewrite puts a new file in the
+ * spec's place, which is not the same as changing the one that is there when the name is a
+ * symbolic link, when the file has other names, or when its author made it read-only.
+ */
+rewrite_refusal := (path: string): string | undefined =>
+  entry := lstatSync path
+  if entry.isSymbolicLink()
+    return "it is a symbolic link, which a new file in its place would stop being"
+  if entry.nlink > 1
+    return "it has another hard link, which would go on holding the old source"
+  try
+    accessSync path, constants.W_OK
+  catch
+    return "it is read-only"
+  undefined
+
+flush_rewrites := (): { written: number, conflicts: string[], unwritten: { path: string, message: string }[] } =>
   by_file := new Map<string, typeof rewrites>
   for r of rewrites
     list := by_file.get(r.path) ?? []
@@ -1024,13 +1053,19 @@ flush_rewrites := (): { written: number, conflicts: string[], failed: string[] }
   rewrites.length = 0
   n .= 0
   conflicts: string[] := []
-  failed: string[] := []
+  unwritten: { path: string, message: string }[] := []
   for [path, list] of by_file
     # Each file on its own: one that cannot be read or written is named, with why, and the
     # rest are still written. A write that fails part way has touched only its temp file, which
     # is removed again, never the spec.
     tmp := `${path}.writing-${process.pid}-${serial++}`
     try
+      refused := rewrite_refusal path
+      if refused
+        unwritten.push { path: shown(path), message:
+          `the inline snapshot the run recorded was not written back, since ${refused},`
+          + " and the spec was left as it was" }
+        continue
       was := source_lines path
       # The whole file is written back from what was read when it loaded. If it has moved
       # since — another civetan updating the same spec, or the author saving mid-run —
@@ -1053,7 +1088,9 @@ flush_rewrites := (): { written: number, conflicts: string[], failed: string[] }
         rmSync tmp, force: true
       catch
         undefined
-      failed.push `${shown path} (${reason error})`
-  { written: n, conflicts, failed }
+      unwritten.push { path: shown(path), message:
+        `the inline snapshot the run recorded could not be written back (${reason error}),`
+        + " and the spec was left as it was" }
+  { written: n, conflicts, unwritten }
 
 void MATCHER

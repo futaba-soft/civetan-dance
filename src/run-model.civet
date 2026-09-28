@@ -17,7 +17,7 @@
  * worker sends the model to its parent in is S9's to decide; nothing sends it yet.
  */
 import { createHash } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { readFileSync, statSync } from "node:fs"
 
 # ═══ Owners ═════════════════════════════════════════════════════════════
 export type HookKind = "before_all" | "after_all"
@@ -183,9 +183,25 @@ export type FileObservation =
 export digest_of := (bytes: Uint8Array): { sha256: string, length: number } =>
   { sha256: createHash("sha256").update(bytes).digest("hex"), length: bytes.length }
 
-/** What the file holds now. A read that fails says why rather than throwing. */
+/**
+ * Whether a failed look at a path says nothing is there: no entry, or a file where a directory
+ * on the way should be. Any other failure, such as a directory this process may not enter, says
+ * something may be there that it cannot see.
+ */
+export absent := (error: unknown): boolean =>
+  code := (error as NodeJS.ErrnoException)?.code
+  code is "ENOENT" or code is "ENOTDIR"
+
+/**
+ * What the file holds now. A read that fails says why rather than throwing. Only a path that is
+ * known not to be there is absent; `existsSync` would say so of one it may not look at, too.
+ */
 export observe_file := (path: string): FileObservation =>
-  return { path, exists: false } unless existsSync path
+  try
+    statSync path
+  catch error
+    return { path, exists: false } if absent error
+    return { path, exists: true, unreadable: (error as Error)?.message ?? String error }
   try
     { path, exists: true, ...digest_of readFileSync path }
   catch error

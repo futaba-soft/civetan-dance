@@ -14,7 +14,7 @@ A run is a sequence of these events:
 | `case` | One result. `file` and `path` identify it; `full` is human-readable. It has `duration` and `location`, plus `failure` when it fails |
 | `hook-error` | A `before_all` / `after_all` failure. It belongs to a suite rather than a case |
 | `runtime-error` | The module runtime failed to start (`setup`) or close (`close`) |
-| `snapshot-error` | `-u` was to record a snapshot file again that this version cannot read, every case and hook of its spec having passed, and could not write it. It has the file's `path` and a `message` |
+| `snapshot-error` | The run was to save something it recorded and could not: a snapshot file to write, replace or remove, an inline snapshot to write back, or a screenshot baseline. The cases behind it passed. It has the `path` and a `message` saying why |
 | `note` | A warning or similar note. Always before `run-end` |
 | `output` | Output logged by the spec. `stream` is `stdout` / `stderr` |
 | `file-error` | The file yielded no results (load failure, abnormal worker exit, or timeout). It includes its own `path`, so no `file` event precedes it |
@@ -306,8 +306,9 @@ a test or lifecycle hook failed. Otherwise the code is 0.
 `snapshot-error` and `totals.snapshot_errors` were added in 0.2.0 without a new `schema`: a new
 event type and a new field are what the table above leaves open. A consumer that skips unknown
 events still reads every case correctly, but only the exit code tells it the run did not pass.
-Code 2 keeps its meaning, that the run did not hold together: every case in such a run passed,
-and the run could not write what it recorded for them.
+Code 2 keeps its meaning, that the run did not hold together: the cases behind a
+`snapshot-error` passed, and the run could not save what it recorded for them. A file the run
+left alone because it changed while the run was reading it is named in a `note` instead.
 
 Spec stdout and stderr are captured as `output` events so they cannot corrupt the
 JSON stream.

@@ -645,8 +645,9 @@ every baseline it referred to from being removed as unused. A run whose owned wo
 confirmed stopped writes no baselines, as it writes no snapshots.
 
 Baselines are written after the text snapshots and inline rewrites, each on its own. One that
-cannot be written, because its directory cannot be made or the file replaced, is named in a
-warning at the end of the run, and the rest are still written. A screenshot taken after its
+cannot be written, because its directory cannot be made or the file replaced, is named with why
+in a `snapshot-error` at the end of the run, which then exits with code 2, as for a snapshot file
+that cannot be written. The rest are still written. A screenshot taken after its
 case's attempt has ended, or whose attempt ends while its pictures are being taken, is not
 recorded or compared, as a late snapshot is not, and the baseline it would have used is kept
 from being removed as unused. A screenshot taken in the callback of a resource a `before_all`

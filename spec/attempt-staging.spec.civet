@@ -437,11 +437,15 @@ unwritable := once ->
 describe "a baseline that cannot be written", ->
   it := subject -> await unwritable()
 
-  it "still ends the run", ({ run }) -> run.summary?.totals.passed should eq 2
+  it "passes the cases and ends the run with exit 2", ({ run }) ->
+    [run.code, run.summary?.totals.passed] should eq [2, 2]
   it "does not stop the text records being written", ({ snap }) ->
     snap should include '"text value"'
-  it "is named before the run ends", ({ run, baseline }) ->
-    note_texts(run) should include `could not be written: ${baseline}`
+  it "is named in a snapshot-error before the run ends", ({ run, baseline }) ->
+    errors := run.lines.filter (e: any) => e.type is "snapshot-error"
+    errors.map((e: any) => e.path) should eq [baseline]
+    errors[0].message should match /could not be written [(]E/
+  it "counts it", ({ run }) -> run.summary?.totals.snapshot_errors should eq 1
 
 # Replacing the picture fails only once its temp file is written: the path is a directory.
 RENAME_FAILS := '''
@@ -481,7 +485,7 @@ describe "a baseline whose replacement fails after its temp file is written", ->
 
   it "is named with why", ({ unwritten }) ->
     unwritten.length should eq 1
-    unwritten[0] should match /blocked[.]png [(]EISDIR/
+    `${unwritten[0].path} ${unwritten[0].message}` should match /blocked[.]png .*[(]EISDIR/
   it "leaves no temp file, and still writes the next picture", ({ left }) ->
     left should eq ["blocked.png", "written.png"]
 

@@ -97,8 +97,8 @@ export interface Totals
   /** module plugin / bootstrap teardown failures */
   runtime_errors: number
   /**
-   * Snapshot files `-u` was to record again, every owner in their spec having passed, and could
-   * not write
+   * What the run was to save and could not, every owner behind it having passed: a snapshot
+   * file written, replaced or removed, an inline literal, a screenshot baseline
    */
   snapshot_errors: number
 
@@ -116,7 +116,7 @@ export type Event =
       depth: number, message: string, location?: Location }
   /** The module runtime never came up, or would not go away again */
   | { type: "runtime-error", phase: "setup" | "close", message: string }
-  /** A snapshot file the run was to record again and could not: `path` is where it is */
+  /** Something the run was to save and could not, such as a snapshot file: `path` is where it is */
   | { type: "snapshot-error", path: string, message: string }
   | { type: "run-end", schema: number, totals: Totals, failures: CaseRef[],
       timed_out: boolean, duration: number }
@@ -515,7 +515,7 @@ export documentation := (out: Out, style: Style): Reporter =>
         out.line `     ${c "31", l}`
     else if e.type is "snapshot-error"
       show_path()
-      out.line c "31", `✗ ${e.path} was not recorded again`
+      out.line c "31", `✗ ${e.path} was not saved`
       for l of e.message.split "\n"
         out.line `     ${c "31", l}`
     else if e.type is "note"
@@ -529,7 +529,7 @@ export documentation := (out: Out, style: Style): Reporter =>
         t.file_errors ? `, ${t.file_errors} could not run` : ""}`
       out.line `  ${c "31", `${t.hook_errors} lifecycle hook errors`}` if t.hook_errors
       out.line `  ${c "31", `${t.runtime_errors} module runtime errors`}` if t.runtime_errors
-      out.line `  ${c "31", `${t.snapshot_errors} snapshot files not recorded again`}` if t.snapshot_errors
+      out.line `  ${c "31", `${t.snapshot_errors} snapshot records not saved`}` if t.snapshot_errors
     return
 
 /**

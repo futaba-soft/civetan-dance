@@ -133,10 +133,12 @@ started it, and the callback of a shared resource belongs to whoever created the
 
 Only a run that reaches every case removes records, or counts them as no longer used. A run
 narrowed with `-g`, `-f`, `.only` or `--browser-project` updates the records it reaches under
-`-u` and leaves every other record as it is. `.only` narrows the run it is loaded into, as it
-did in 0.1.0. Under `-j 1` every file shares one run, so a `.only` anywhere narrows all of them.
-With `-j 2` or more each file runs in a worker of its own, so only the file holding the `.only`
-is narrowed: the others are run whole, and their records are removed and counted as above.
+`-u` and leaves every other record as it is. Which cases run is unchanged from 0.1.0: `.only`
+selects cases only in the file it is written in, and the other files run all their cases. What
+it changes is which run removes records. Under `-j 1` every file shares one run, so a `.only`
+anywhere makes that run a narrowed one, and it removes no record in any file. With `-j 2` or
+more each file runs in a worker of its own, so only the worker of the file holding the `.only`
+is narrowed: the other files' records are removed and counted as above.
 
 A record goes only once the run has seen that nothing owns it. Its owner is the case or suite
 hook the record's key names, under the project it ran with. A run that reaches every case, with
@@ -180,13 +182,28 @@ asked to record it, the run's result does not change.
 
 Something at a snapshot file's place that cannot be read at all, such as a directory, or a file
 this process may not read, fails every case of that spec that takes a snapshot, saying why,
-under `-u` too. The run goes on to its end, names it in a warning, and neither writes nor
+under `-u` too. So does a file in a `__snapshots__` directory this process may not enter: the
+run cannot tell whether a record is there, so it neither compares against one nor records one
+afresh. The run goes on to its end, names it in a warning, and neither writes nor
 removes anything there.
 
-A snapshot file or an inline literal that cannot be written, because a file is where its
-directory should be or it cannot be replaced, is named with why in a warning before the run
-ends, and the rest are still written. Both are written to a temporary file beside them and then
-put in place, so one that fails part way leaves the file as it was.
+### When a record cannot be saved
+
+A run that cannot save what it recorded does not pass, even when every case did. A snapshot
+file it was to write, update or remove, or an inline literal it was to write back, that cannot
+be, because a file is where its directory should be, or its directory may not be written, is
+left as it was. The run reports a `snapshot-error` naming it with why, and exits with code 2, as
+a run that did not hold together does. The case keeps its verdict, and the rest are still
+written. A snapshot file and an inline literal are both written to a temporary file beside them
+and then put in place, so one that fails part way leaves the file as it was.
+
+Putting a new file in the spec's place is not the same as changing the spec when its name is a
+symbolic link, when it has another hard link, or when it is read-only. An inline literal in such
+a spec is not written back, and the run reports a `snapshot-error` saying which.
+
+A file that changed while the run was reading it is different: the run did not fail to write
+it, it chose not to, so it would not undo the change. It is left alone and named in a warning,
+and the exit code stays as the cases make it.
 
 ## Asynchronous prerequisites
 

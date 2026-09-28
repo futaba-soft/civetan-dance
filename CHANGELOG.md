@@ -32,7 +32,8 @@ The rules for what counts as a break are in
   the run found them, not against what a failed attempt recorded. In 0.1.0, a first attempt that
   recorded a new snapshot and then failed made the retry compare against that value. Only the
   attempt that passes saves anything. When a retry passes, a key only the failed attempts used
-  no longer counts as used: the run reports it as unused, and `-u` removes it.
+  no longer counts as used: a run that reaches every case reports it as unused, and `-u`
+  removes it. A narrowed run leaves it as it is.
   A `before_all` or `after_all` saves its snapshots only when every callback of that kind in its
   suite succeeds. Work a case leaves running after it ends can no longer record a snapshot into
   the next case. What it records is neither compared nor saved, `match_inline_snapshot`
@@ -59,9 +60,11 @@ The rules for what counts as a break are in
 
   The same rule decides what a run without `-u` reports as no longer used. A run narrowed with
   `-g`, `-f` or `.only` still removes nothing and reports nothing as unused, as in 0.1.0: under
-  `-u` it updates the records it reaches and leaves the rest. As in 0.1.0, `.only` narrows the
-  run it is loaded into: every file under `-j 1`, and only its own file's worker with `-j 2` or
-  more, where the other files are run whole and tidied. `-u` now says how many records it
+  `-u` it updates the records it reaches and leaves the rest. As in 0.1.0, `.only` selects
+  cases only in the file it is written in. What it narrows here is which run removes records:
+  under `-j 1` all files share one run, so a `.only` anywhere keeps it from removing records in
+  any file; with `-j 2` or more only its own file's worker is narrowed, and the other files are
+  tidied. `-u` now says how many records it
   removed, as it already said how many files. A snapshot file whose last record is removed is
   deleted, rather than left holding only its first line, which the next run would refuse to
   read. A snapshot file no case opened is
@@ -81,13 +84,22 @@ The rules for what counts as a break are in
   together. In 0.1.0 a file that changed was named in a warning and the run exited with code 0,
   and a write that failed ended the run without `run-end`. The promise of
   0.1.0 still holds: only a `-u` run that reaches every case replaces such a file.
-- A snapshot file or a `match_inline_snapshot` source that cannot be written no longer ends the
-  run without `run-end`. Each is named with why in a warning before the run ends, and the rest
-  are still written. A `match_inline_snapshot` source is now written to a temporary file beside
-  it and then put in place, as a snapshot file already was, so a write that fails part way
-  leaves the spec as it was. Something at a snapshot file's place that cannot be read at all,
-  such as a directory, still fails the cases of that spec that take a snapshot, with the reason;
-  a warning now names it as well, and nothing is written over it or removed from it.
+- **Breaking:** a snapshot file or a `match_inline_snapshot` source that the run was to write,
+  update or remove and could not no longer ends the run without `run-end`. The run reports a
+  `snapshot-error` naming it with why, counts it in `totals.snapshot_errors`, and exits with
+  code 2, although the cases that recorded it keep their verdict; the rest are still written.
+  This covers a new snapshot recorded without `-u`, too. A file left alone because it changed
+  while the run was reading it is still only named in a warning, and does not change the exit
+  code. A `match_inline_snapshot` source is now written to a temporary file beside it and then
+  put in place, as a snapshot file already was, so a write that fails part way leaves the spec
+  as it was. Because that puts a new file in the spec's place, a spec that is a symbolic link,
+  has another hard link, or is read-only is not written back: it is named in a
+  `snapshot-error` in the same way.
+- Something at a snapshot file's place that cannot be read at all, such as a directory, still
+  fails the cases of that spec that take a snapshot, with the reason; a warning now names it as
+  well, and nothing is written over it or removed from it. A snapshot file in a `__snapshots__`
+  directory this process may not enter is treated the same way. 0.1.0 took it for no file: the
+  case recorded a new snapshot and passed without comparing against the one there.
 
 ## 0.1.0 — 2026-09-03
 

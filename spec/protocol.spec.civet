@@ -215,6 +215,22 @@ describe "worker transcripts", ->
       all.1 should include "events already show 3"
       all.2 should include "hook_errors"
 
+  # A snapshot-error carries an outcome of its own, as a hook-error does: the parent never drops
+  # it, so a count that does not match its events is a transcript that lies.
+  context "when snapshot_errors and the snapshot-error events disagree", ->
+    lost := { type: "snapshot-error", path: "__snapshots__/a.spec.civet.snap", message: "m" }
+    it := subject -> [
+      why(start, lost, finish())
+      why(start, finish totals: { ...blank(), snapshot_errors: 1 })
+      why(start, lost, finish totals: { ...blank(), snapshot_errors: 1 })
+    ]
+    it "rejects an event run-end does not count, and a count with no event", (all) ->
+      [all.0, all.1] should eq [
+        "run-end says snapshot_errors is 0, but its events add up to 1"
+        "run-end says snapshot_errors is 1, but its events add up to 0"
+      ]
+    it "accepts them when they agree", (all) -> all.2 should eq ""
+
   # The parent may discard events. Missing cases are then expected, so relax only that check.
   # Discarding events cannot create excess cases, so keep that check strict.
   context "when events have been discarded", ->

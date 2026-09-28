@@ -1651,7 +1651,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
   # Do not write snapshots while timed-out work may still mutate values either.
   nothing: Flushed := {
     written: 0, obsolete: [], removed: [], dropped: [], conflicts: [], unwritten: [], failed: []
-    unrecovered: [], unreplaced: [], unreadable: [], withheld: []
+    unrecovered: [], unreadable: [], withheld: []
   }
   flushing := not project_error and run_gate("snapshot_flush")
   snaps := flushing ? flush_snapshots(ran) : nothing
@@ -1689,7 +1689,8 @@ run_body := (options: RunOptions): Promise<Summary> =>
       + ` recorded was not written: ${snaps.conflicts.join ", "}` }
   if snaps.failed.length
     emit { type: "note", level: "warn", text:
-      `${snaps.failed.length} snapshot files or inline snapshot sources could not be written: ${snaps.failed.join ", "}` }
+      `${snaps.failed.length} snapshot files could not be read: ${snaps.failed.join ", "}.`
+      + " Nothing in them was removed" }
   if snaps.unrecovered.length
     emit { type: "note", level: "warn", text:
       `${snaps.unrecovered.length} snapshot files could not be read and were not recorded again:`
@@ -1698,18 +1699,15 @@ run_body := (options: RunOptions): Promise<Summary> =>
     emit { type: "note", level: "warn", text:
       `${snaps.unreadable.length} snapshot files could not be read: ${snaps.unreadable.join ", "}.`
       + " What they hold was neither compared, written nor removed" }
-  # Every owner of the spec passed and -u was to replace the file, so the run may not end as if
-  # it had: this is the run failing to do what it set out to, as a runtime error is.
-  for lost of snaps.unreplaced
+  # Every owner behind these passed, and the run was to record what they took, so it may not end
+  # as if it had: this is the run failing to do what it set out to, as a runtime error is.
+  for lost of snaps.unwritten
     totals.snapshot_errors++
     emit { type: "snapshot-error", path: lost.path, message: lost.message }
   if snaps.withheld.length
     emit { type: "note", level: "warn", text:
       `${snaps.withheld.length} snapshots were not recorded, since their owners share their path`
       + ` with another declaration: ${snaps.withheld.join ", "}` }
-  if snaps.unwritten.length
-    emit { type: "note", level: "warn", text:
-      `${snaps.unwritten.length} screenshot baselines could not be written: ${snaps.unwritten.join ", "}` }
   # Each of these was told it was not recorded, inside a case that had already been reported.
   # The case keeps its verdict; the run says what it refused, since nothing else will.
   refused := late_refusals()
