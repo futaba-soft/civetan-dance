@@ -8,6 +8,7 @@ import {
   absent, declaration_key, digest_of, is_complete, observe_file, owner_record, unchanged_since,
   type AttemptStage, type CommittedObservation, type CommittedWrite, type FileObservation,
   type FileCoverage, type HookKind, type Owner, type RunModel, type StagedUse, type StagedWrite,
+  type Unsaved,
 } from "./run-model.civet"
 
 /**
@@ -59,6 +60,8 @@ stores := new Map<string, Store>
 record_files := new Map<string, Store>
 /** Screenshot baselines taken over from attempts that succeeded, written when the run flushes. */
 pending_images := new Map<string, Uint8Array>
+/** Whose each of those is, so a picture that cannot be written is not saved for them. */
+image_owners := new Map<string, Owner[]>
 /** What each file held when this run first looked at it. */
 observed := new Map<string, FileObservation>
 first_observation := (path: string): FileObservation =>
@@ -168,6 +171,8 @@ export interface SweptScopes
   failed: string[]
   conflicts: string[]
   unremoved: { path: string, message: string }[]
+  /** The spec files of the scopes where something changed or could not be removed. */
+  unsaved: Unsaved[]
 
 /** One scope's sweep, which throws what `sweep_scopes` would have named as failed. */
 export sweep := (files: readonly string[], update: boolean): SweptScopes =>
@@ -186,7 +191,7 @@ export sweep_scopes := (
   scopes: readonly { files: readonly string[] }[]
   update: boolean
 ): SweptScopes =>
-  swept: SweptScopes := { obsolete: 0, dropped: 0, failed: [], conflicts: [], unremoved: [] }
+  swept: SweptScopes := { obsolete: 0, dropped: 0, failed: [], conflicts: [], unremoved: [], unsaved: [] }
   try
     for registered of sweepers
       for { files } of scopes
@@ -196,6 +201,9 @@ export sweep_scopes := (
           swept.dropped += counted.dropped
           swept.conflicts.push ...(counted.conflicts ?? [])
           swept.unremoved.push ...(counted.unremoved ?? [])
+          # A baseline is no owner's any more once it is swept, so only its spec file is named.
+          if counted.conflicts?.length or counted.unremoved?.length
+            swept.unsaved.push ...files.map (file) => ({ kind: "file" as const, file: shown file })
         catch error
           swept.failed.push `${files.map(shown).join ", "} (${reason error})`
   finally
@@ -443,6 +451,7 @@ apply_write := (write: StagedWrite, owner: Owner, attempt: number): void =>
     }
   else
     pending_images.set write.path, write.bytes
+    image_owners.set write.path, [...(image_owners.get(write.path) ?? []), owner]
   return
 
 /** Mark what an owner referred to: as used when it succeeded, as kept when it failed. */
@@ -529,6 +538,7 @@ export drop_recorded := (): void =>
   stores.clear()
   record_files.clear()
   pending_images.clear()
+  image_owners.clear()
   rewrites.length = 0
   return
 
@@ -854,6 +864,12 @@ export interface Flushed
   unreadable: string[]
   /** Records not written because their owner shares its path with another declaration. */
   withheld: string[]
+  /**
+   * Whose saves the unwritten records, the conflicts and the files not recovered were: the owners
+   * behind an inline literal or a picture, and the spec file of a record file, which holds every
+   * owner of it at once.
+   */
+  unsaved: Unsaved[]
 
 /**
  * Write what the run recorded, and tidy what nothing owns any more.
@@ -870,6 +886,8 @@ export flush_snapshots := async (ran: string[] = []): Promise<Flushed> =>
   written .= inline.written
   conflicts := inline.conflicts
   unwritten := inline.unwritten
+  unsaved := inline.unsaved
+  of_spec := (s: Store): Unsaved => ({ kind: "file", file: s.spec })
   failed: string[] := []
   obsolete: string[] := []
   removed: string[] := []
@@ -904,6 +922,7 @@ export flush_snapshots := async (ran: string[] = []): Promise<Flushed> =>
       blocker := replace_blocker s.spec, true
       if blocker
         unrecovered.push `${shown s.path} (${blocker})`
+        unsaved.push of_spec s
         continue
       # Replaced by what the run recorded, which may be nothing at all.
       s.dirty = true
@@ -931,6 +950,7 @@ export flush_snapshots := async (ran: string[] = []): Promise<Flushed> =>
             + " not written, and the file was left as it is now. Run -u again to record it" }
         else
           conflicts.push s.path
+        unsaved.push of_spec s
         continue
       if removing
         # Nothing left: the file goes, rather than a stamp with nothing under it, which reads
@@ -960,15 +980,16 @@ export flush_snapshots := async (ran: string[] = []): Promise<Flushed> =>
       else
         `what the run recorded could not be written (${reason error})`
       unwritten.push { path: shown(s.path), message: message + ", and the file was left as it was" }
+      unsaved.push of_spec s
   stores.clear()
   record_files.clear()
-  unwritten.push ...flush_images conflicts
+  unwritten.push ...flush_images conflicts, unsaved
   held_back := withheld.splice 0
   unreadable := [...unreadable_files].map ([path, why]) => `${path} (${why})`
   unreadable_files.clear()
   {
     written, obsolete, removed, dropped, conflicts, unwritten, failed, unrecovered, unreadable
-    withheld: held_back
+    withheld: held_back, unsaved
   }
 
 /**
@@ -978,13 +999,17 @@ export flush_snapshots := async (ran: string[] = []): Promise<Flushed> =>
  * flush, so the text and inline records and the rest of the pictures are still written, and the
  * run still ends. What it wrote of its temp file is removed again.
  */
-flush_images := (conflicts: string[]): { path: string, message: string }[] =>
+flush_images := (conflicts: string[], unsaved: Unsaved[]): { path: string, message: string }[] =>
   unwritten: { path: string, message: string }[] := []
+  not_saved := (path: string): void =>
+    unsaved.push ...(image_owners.get(path) ?? []).map (owner) => ({ kind: "owner" as const, owner })
+    return
   for [path, bytes] of pending_images
     # Written over what was read, so one that moved since is one this would undo.
     before := observed.get path
     if before and not unchanged_since before
       conflicts.push shown path
+      not_saved path
       continue
     tmp := `${path}.writing-${process.pid}-${serial++}`
     try
@@ -999,7 +1024,9 @@ flush_images := (conflicts: string[]): { path: string, message: string }[] =>
         undefined
       unwritten.push { path: shown(path), message:
         `the screenshot the run recorded could not be written (${reason error})` }
+      not_saved path
   pending_images.clear()
+  image_owners.clear()
   unwritten
 
 /** A snapshot may be long, but a value this big is a mistake rather than a record */
@@ -1150,7 +1177,9 @@ owners_of := (requests: readonly InlineRequest[]): string =>
  * written is, from the end of the file back, so each range still stands where it was read; a spec
  * that changed since it was read is left alone, as a record file is.
  */
-flush_rewrites := async (): Promise<{ written: number, conflicts: string[], unwritten: { path: string, message: string }[] }> =>
+flush_rewrites := async (): Promise<{
+  written: number, conflicts: string[], unwritten: { path: string, message: string }[], unsaved: Unsaved[]
+}> =>
   # Taken now: whatever arrives while the compiler loads is not part of this flush.
   requests := rewrites.splice 0
   by_file := new Map<string, InlineRequest[]>
@@ -1161,6 +1190,11 @@ flush_rewrites := async (): Promise<{ written: number, conflicts: string[], unwr
   n .= 0
   conflicts: string[] := []
   unwritten: { path: string, message: string }[] := []
+  # Whose literal was not written: every owner of a spec left as it was, or of one literal.
+  unsaved: Unsaved[] := []
+  not_saved := (asked: readonly InlineRequest[]): void =>
+    unsaved.push ...asked.map (r) => ({ kind: "owner" as const, owner: r.owner })
+    return
   for [path, list] of by_file
     # Each file on its own: one that cannot be read or written is named, with why, and the
     # rest are still written. A write that fails part way has touched only its temp file, which
@@ -1172,6 +1206,7 @@ flush_rewrites := async (): Promise<{ written: number, conflicts: string[], unwr
         unwritten.push { path: shown(path), message:
           `the inline snapshot the run recorded was not written back, since ${refused},`
           + " and the spec was left as it was" }
+        not_saved list
         continue
       raw := readFileSync path
       source := raw.toString "utf8"
@@ -1181,11 +1216,13 @@ flush_rewrites := async (): Promise<{ written: number, conflicts: string[], unwr
       before := observed.get path
       if (before and not unchanged_since before) or source !== source_lines(path).join "\n"
         conflicts.push path
+        not_saved list
         continue
       unless Buffer.from(source, "utf8").equals raw
         unwritten.push { path: shown(path), message:
           "the inline snapshot the run recorded was not written back, since the spec is not UTF-8"
           + " text, which writing it would change outside the literal. The spec was left as it was" }
+        not_saved list
         continue
       read := await reader_for path
       # Read into a tree once, for every request in it.
@@ -1198,6 +1235,7 @@ flush_rewrites := async (): Promise<{ written: number, conflicts: string[], unwr
         found := locate tree, source, r.line, r.column, r.expected
         if "refused" in found
           refusals.set place_of(r), found.refused unless refusals.has place_of r
+          not_saved [r]
           continue
         key := `${found.start}:${found.end}`
         ranges.set key, { was: found, requests: [] } unless ranges.has key
@@ -1212,6 +1250,7 @@ flush_rewrites := async (): Promise<{ written: number, conflicts: string[], unwr
           unwritten.push { path: shown(path), message:
             `the inline snapshot at ${place_of asked.0} was asked to hold different values, by`
             + ` ${owners_of asked}, so none of them was written back and it was left as it was` }
+          not_saved asked
           continue
         body := asked.0.body
         text := replacement read, source, was, body
@@ -1219,6 +1258,7 @@ flush_rewrites := async (): Promise<{ written: number, conflicts: string[], unwr
           unwritten.push { path: shown(path), message:
             `the inline snapshot at ${place_of asked.0} was not written back: no literal this`
             + " writes reads back as the value. It was left as it was" }
+          not_saved asked
           continue
         edits.push { was, text, body }
       continue unless edits.length
@@ -1231,6 +1271,7 @@ flush_rewrites := async (): Promise<{ written: number, conflicts: string[], unwr
         unwritten.push { path: shown(path), message:
           "the inline snapshots the run recorded were not written back, since the spec they"
           + " would make does not read back as them. The spec was left as it was" }
+        not_saved list
         continue
       writeFileSync tmp, after
       # The spec keeps its own mode, which a new file would not have.
@@ -1245,6 +1286,7 @@ flush_rewrites := async (): Promise<{ written: number, conflicts: string[], unwr
       unwritten.push { path: shown(path), message:
         `the inline snapshot the run recorded could not be written back (${reason error}),`
         + " and the spec was left as it was" }
-  { written: n, conflicts, unwritten }
+      not_saved list
+  { written: n, conflicts, unwritten, unsaved }
 
 void MATCHER

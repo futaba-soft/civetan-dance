@@ -1655,12 +1655,18 @@ run_body := (options: RunOptions): Promise<Summary> =>
   # Do not write snapshots while timed-out work may still mutate values either.
   nothing: Flushed := {
     written: 0, obsolete: [], removed: [], dropped: [], conflicts: [], unwritten: [], failed: []
-    unrecovered: [], unreadable: [], withheld: []
+    unrecovered: [], unreadable: [], withheld: [], unsaved: []
   }
   flushing := not project_error and run_gate("snapshot_flush")
   snaps := flushing ? await flush_snapshots(ran) : nothing
-  # A run that does not write keeps nothing it recorded, the pictures' bytes included.
-  drop_recorded() unless flushing
+  # A run that does not write keeps nothing it recorded, the pictures' bytes included. Whatever an
+  # owner that succeeded had recorded is then not saved for it either.
+  unless flushing
+    drop_recorded()
+    for observation of model.committed
+      continue unless observation.writes.length
+      model.unsaved.push { kind: "owner", owner: observation.owner }
+  model.unsaved.push ...snaps.unsaved
   emit { type: "note", level: "info", text: "Snapshots updated" } if snaps.written
   if snaps.removed.length
     emit { type: "note", level: "info", text:
@@ -1676,7 +1682,8 @@ run_body := (options: RunOptions): Promise<Summary> =>
   sweep_owners := ran.length ? ran : [""]
   swept := not project_error and run_gate("baseline_sweep") and whole_run
     ? sweep_scopes(sweep_owners.map((file) => ({ files: file ? [file] : [] })), !!options.update_snapshots)
-    : { obsolete: 0, dropped: 0, failed: [] as string[], conflicts: [] as string[], unremoved: [] }
+    : { obsolete: 0, dropped: 0, failed: [] as string[], conflicts: [] as string[], unremoved: [], unsaved: [] }
+  model.unsaved.push ...swept.unsaved
   if swept.dropped
     emit { type: "note", level: "info", text:
       `${swept.dropped} screenshot baselines are no longer used and were removed` }
@@ -1716,6 +1723,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
   # Each of these was told it was not recorded, inside a case that had already been reported.
   # The case keeps its verdict; the run says what it refused, since nothing else will.
   refused := late_refusals()
+  model.unsaved.push ...refused.map (refusal) => ({ kind: "owner" as const, owner: refusal.owner })
   if refused.length
     emit { type: "note", level: "warn", text:
       `${refused.length} records arrived after the attempt they belong to had ended,`

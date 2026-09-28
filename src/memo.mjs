@@ -1,9 +1,11 @@
 import { readdirSync, statSync } from "node:fs"
-import { createHash } from "node:crypto"
+import { mkdir, rename, rm, writeFile } from "node:fs/promises"
+import { createHash, randomUUID } from "node:crypto"
 import { join, dirname } from "node:path"
+import { case_id } from "./reporter.civet"
 
 /**
- * Where a run keeps its memo of the cases that failed, for `--failed` to replay.
+ * Where a run keeps its memo of the failures not yet resolved, for `--failed` to replay.
  *
  * Under the project's own `node_modules`, which every project already ignores, so running
  * specs leaves nothing in the working tree for a .gitignore to learn about.
@@ -48,5 +50,110 @@ export const memo_path = (cwd) => {
     const parent = dirname(dir)
     if (parent === dir) return undefined
     dir = parent
+  }
+}
+
+/**
+ * What one run observed that the memo needs: which files it read whole, what they declared and
+ * under which projects, and which cases it saw pass with everything they recorded saved.
+ *
+ * Made where the run happened and handed to whoever writes the memo. A worker sends it over its
+ * IPC channel, which is JSON, so it holds nothing that a round trip changes: a project the run
+ * gave no name is `null` here rather than `undefined`, and every case is a plain `CaseRef`.
+ *
+ * `broken` names the files a caller reported as errors (a file that declared nothing, say). Those
+ * say nothing either way, as a file whose import failed does not.
+ */
+export const memo_evidence = (model, broken = []) => {
+  const refused = new Set(broken)
+  const owner_ids = new Set()
+  for (const unsaved of model.unsaved) {
+    if (unsaved.kind === "file") refused.add(unsaved.file)
+    else if (unsaved.owner.kind === "case") owner_ids.add(case_id(unsaved.owner))
+  }
+  const files = model.inventory.files.map((entry) => {
+    const coverage = model.coverage.files.find((c) => c.file === entry.file)
+    return {
+      file: entry.file,
+      // Only a file read whole, whose projects the run settled, and that lost no save can say a
+      // case is gone. Without one of these, what it no longer mentions may simply be unseen.
+      settled: entry.state === "complete" && !!coverage && !refused.has(entry.file),
+      declared: entry.cases.map((c) => JSON.stringify(c.path)),
+      unit: (coverage?.unit ?? []).map((p) => p ?? null),
+      browser: (coverage?.browser ?? []).map((p) => p ?? null),
+    }
+  })
+  const resolved = []
+  for (const record of model.owners) {
+    const { owner } = record
+    // Passed, and the only declaration answering to its name. Skipped, todo, blocked, and not-run
+    // say nothing about a failure; neither does a pass whose records the run did not save.
+    if (owner.kind !== "case" || record.outcome !== "passed" || record.ambiguous) continue
+    if (refused.has(owner.file) || owner_ids.has(case_id(owner))) continue
+    resolved.push(owner.project === undefined
+      ? { file: owner.file, path: [...owner.path] }
+      : { file: owner.file, path: [...owner.path], project: owner.project })
+  }
+  return { files, resolved }
+}
+
+const names = (v) => Array.isArray(v) && v.every((n) => typeof n === "string")
+const projects = (v) => Array.isArray(v) && v.every((n) => n === null || typeof n === "string")
+const case_ref = (c) => c && typeof c === "object" && typeof c.file === "string" && names(c.path)
+  && (c.project === undefined || typeof c.project === "string")
+
+/** Whether a worker's message is evidence as `memo_evidence` makes it. It crossed a process. */
+export const is_memo_evidence = (v) =>
+  !!v && typeof v === "object" && Array.isArray(v.files) && Array.isArray(v.resolved)
+  && v.resolved.every(case_ref)
+  && v.files.every((f) => f && typeof f === "object" && typeof f.file === "string"
+    && typeof f.settled === "boolean" && names(f.declared) && projects(f.unit) && projects(f.browser))
+
+/**
+ * The memo after a run: what it held, less what the run resolved and what it confirmed is gone,
+ * with what failed this time.
+ *
+ * Nothing leaves without evidence. A remembered case leaves when the run saw it pass, or when a
+ * settled file no longer declares it and the run covered the project it was remembered under for
+ * both kinds of case, since a remembered case does not say which kind it was. A file this run did
+ * not read, whose import failed, or whose worker never reported, keeps everything it had; so does
+ * a spec file that is not there any more, since nothing here looked for it and found it missing.
+ */
+export const next_memo = (previous, evidence, failures) => {
+  const resolved = new Set()
+  const files = new Map()
+  for (const observed of evidence) {
+    for (const c of observed.resolved) resolved.add(case_id(c))
+    for (const f of observed.files) files.set(f.file, f)
+  }
+  const gone = (c) => {
+    const f = files.get(c.file)
+    if (!f?.settled || f.declared.includes(JSON.stringify(c.path))) return false
+    const project = c.project ?? null
+    return f.unit.includes(project) && f.browser.includes(project)
+  }
+  const next = new Map()
+  for (const c of previous) {
+    if (!resolved.has(case_id(c)) && !gone(c)) next.set(case_id(c), c)
+  }
+  for (const c of failures) next.set(case_id(c), c)
+  return [...next.values()]
+}
+
+/**
+ * Replace the memo whole, or leave it as it was.
+ *
+ * Written beside it first and renamed over it, so a write that fails part way, a full disk or a
+ * killed process, leaves the previous memo readable rather than half of a new one. Failing to
+ * write it is not the run's failure: the next --failed replays what the old one says.
+ */
+export const save_memo = async (path, memo) => {
+  const tmp = `${path}.writing-${process.pid}-${randomUUID()}`
+  try {
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(tmp, JSON.stringify(memo, null, 2))
+    await rename(tmp, path)
+  } catch {
+    await rm(tmp, { force: true }).catch(() => {})
   }
 }

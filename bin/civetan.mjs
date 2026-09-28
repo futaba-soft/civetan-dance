@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { createRequire, register, registerHooks } from "node:module"
 import { MessageChannel } from "node:worker_threads"
-import { readdir, stat, readFile, writeFile, mkdir, realpath, rm, access } from "node:fs/promises"
+import { readdir, stat, readFile, writeFile, realpath, rm, access } from "node:fs/promises"
 import { watch, openSync, writeSync, closeSync, statSync, readlinkSync, realpathSync, existsSync,
   readFileSync, constants } from "node:fs"
 import { availableParallelism } from "node:os"
@@ -25,7 +25,7 @@ if (!process.features?.typescript) {
 }
 
 const { install_module_warning } = await import("../dist/warnings.js")
-const { memo_path } = await import("../dist/memo.js")
+const { memo_path, memo_evidence, is_memo_evidence, next_memo, save_memo } = await import("../dist/memo.js")
 const { RESOLVE: RESERVED_RESOLVE, ORIGINAL: RESERVED_ORIGINAL } = await import("../dist/reserved.js")
 
 // Stack traces must point to the original .civet source.
@@ -405,8 +405,9 @@ const argv = process.argv.slice(2)
 const USAGE = `civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [--retries <count>] [-j <count>]
 
   -g, --grep <regex>          Run cases whose full names match the pattern
-  -f, --failed               Run only cases that failed last time
-                              (remembered under node_modules/.cache; combines with -g)
+  -f, --failed               Run only unresolved failures: cases that failed and have not
+                              passed since (remembered under node_modules/.cache;
+                              combines with -g)
   -w, --watch                Rerun when files change
   -u, --update               Update snapshots
       --new-snapshots <mode> Whether a case with no recorded snapshot may record one and
@@ -656,15 +657,25 @@ const spread_globals = async (dirs) => {
   }
 }
 
-/** Read the previous run's file/path/project case IDs once before workers start. */
-const replay = failed_only && MEMO && process.env.CIVETAN_WORKER !== "1"
+/**
+ * The failures earlier runs left unresolved, as file/path/project case IDs, read once before
+ * workers start. Read whether or not -f asked: every run adds to the memo and takes out only
+ * what it resolved, so it has to know what was there. Only what to run depends on -f.
+ */
+const remembered = MEMO && process.env.CIVETAN_WORKER !== "1"
   // One node_modules can outlive the run that wrote under it — a restored CI cache brings
-  // one back — so replay only what this civetan wrote for this working directory.
+  // one back — so keep only what this civetan wrote for this working directory.
   ? await readFile(MEMO, "utf8").then(JSON.parse).then((held) =>
       held?.version === civetan_version() && held?.cwd === process.cwd()
-        && every_case(held.cases) && held.cases.length ? held.cases : undefined)
-    .catch(() => undefined)
-  : undefined
+        && every_case(held.cases) ? held.cases : [])
+    .catch(() => [])
+  : []
+const replay = failed_only && remembered.length ? remembered : undefined
+/**
+ * What each run observed for the memo (`memo_evidence`), one per worker that reported whole.
+ * A file with none, because its worker died or never ran it, keeps what the memo held for it.
+ */
+const evidence = []
 
 /** Detect an IPC-connected worker, then stop the marker from reaching child processes. */
 const AM_WORKER = process.env.CIVETAN_WORKER === "1" && process.connected === true
@@ -745,6 +756,15 @@ if (AM_WORKER) {
           failed_only, new_snapshots,
           reporter: { on: send }, finalize: () => runtime.close() })
         runtime = undefined
+        // Beside the events rather than among them: the parent may drop events it cannot hold,
+        // and what the memo resolves must not depend on which ones it kept.
+        const { run_model } = await import("../dist/index.js")
+        const observed = run_model()
+        if (observed && process.send) {
+          const memo = memo_evidence(observed)
+          sent = sent.then(() => new Promise((done) =>
+            process.send({ memo }, undefined, undefined, done)))
+        }
       }
     }
   } catch (e) {
@@ -1351,6 +1371,9 @@ const run_serially = async (files, server) => {
   // Work that timed out is still running and may still write. Holding the streams keeps
   // it out of the output; giving them back would let it corrupt whatever comes next.
   if (!summary.timed_out) release()
+  const { run_model } = await import("../dist/index.js")
+  const observed = run_model()
+  if (observed) evidence.push(memo_evidence(observed, file_errors.map((e) => e.path)))
   return summary
 }
 
@@ -1453,9 +1476,14 @@ const run_in_parallel = async (files, lanes, server) => {
       watch()
       child.stdout.on("data", take("stdout"))
       child.stderr.on("data", take("stderr"))
+      let observed
       child.on("message", (m) => {
         // Treat worker messages as untrusted input.
         if (!m || typeof m !== "object") return
+        if ("memo" in m) {
+          if (!discover && observed === undefined && is_memo_evidence(m.memo)) observed = m.memo
+          return
+        }
         if (Array.isArray(m.browser_projects)
             && m.browser_projects.every((name) => typeof name === "string" && name.trim())) {
           if (browser_project === undefined) return
@@ -1511,6 +1539,9 @@ const run_in_parallel = async (files, lanes, server) => {
         events.push({ type: "file-error", path: label(file), message: seen.protocol_error })
       }
       const end = seen.end
+      // Only from a worker whose transcript came through whole. One that was killed, broke the
+      // protocol or never ended has not said what it did not reach, and its file keeps its memo.
+      if (observed && end && !overdue && !seen.protocol_error) evidence.push(observed)
       if (end) {
         for (const k of Object.keys(totals)) totals[k] += end.totals[k]
         failures.push(...end.failures)
@@ -1662,7 +1693,7 @@ if (watching) {
   // -g still applies — with a memo, both have to want the case.
   if (failed_only && !replay) {
     console.log("  " + (colored ? "\x1b[2m" : "")
-      + "nothing failed last time. Running everything" + (colored ? "\x1b[0m" : ""))
+      + "no failures are unresolved. Running everything" + (colored ? "\x1b[0m" : ""))
   }
 
   open_sink(files)
@@ -1686,10 +1717,8 @@ if (watching) {
   }
 
   if (MEMO) {
-    await mkdir(dirname(MEMO), { recursive: true }).catch(() => {})
-    await writeFile(MEMO, JSON.stringify(
-      { version: civetan_version(), cwd: process.cwd(), cases: summary.failures }, null, 2))
-      .catch(() => {})
+    await save_memo(MEMO, { version: civetan_version(), cwd: process.cwd(),
+      cases: next_memo(remembered, evidence, summary.failures) })
   }
   // 2 says the run itself did not hold together; 1 says the tests failed.
   const code = summary.file_errors > 0 || summary.runtime_errors > 0 || summary.snapshot_errors > 0 ? 2

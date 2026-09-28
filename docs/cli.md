@@ -6,8 +6,9 @@ Run `npx civetan --help` to print this reference in the terminal.
 civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [--retries <count>] [-j <count>]
 
   -g, --grep <regex>          Run cases whose full names match the pattern
-  -f, --failed               Run only cases that failed last time
-                              (remembered under node_modules/.cache; combines with -g)
+  -f, --failed               Run only unresolved failures: cases that failed and have not
+                              passed since (remembered under node_modules/.cache;
+                              combines with -g)
   -w, --watch                Rerun when files change
   -u, --update               Update snapshots
       --new-snapshots <mode> Whether a case with no recorded snapshot may record one and
@@ -65,6 +66,19 @@ exits with code 2. So does any other snapshot file, inline literal or screenshot
 run was to save and could not, although every case passed; one that changed during the run is
 left alone and named in a warning instead. See
 [When a record is removed](writing-specs.md#when-a-record-is-removed).
+
+`-f` runs the failures that are still unresolved, which the runs made in this directory
+remember under `node_modules/.cache/civetan-failed/`. Every run reads that memo, with or without
+`-f`, adds the cases that failed in it, and takes out only what it saw resolved: a case that
+passed with everything it recorded saved, or a case that a spec which loaded completely no
+longer declares, under a project the run ran. Everything else stays, so a run narrowed by paths,
+`-g`, `--browser-project` or `-f` keeps the failures it did not run. A case that is skipped,
+todo, blocked or filtered keeps its entry, and so does every case of a spec whose import failed
+or whose worker ended before it reported, and of a spec file that is no longer there, since the
+run only did not load it. A case that passed while its snapshot, inline literal or screenshot
+baseline could not be saved (a `snapshot-error`, or a file that changed during the run) keeps
+its entry too. Only what `-f` selects depends on it; the memo is kept the same way either way.
+It is replaced whole, so a write that fails leaves the previous one. Deleting it starts over.
 
 `--init` creates `civetconfig.json` with the required operators, or checks the existing
 Civet settings. With `--globals` or `--browser-globals`, it also enables the corresponding

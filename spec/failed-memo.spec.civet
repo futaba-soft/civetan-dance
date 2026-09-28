@@ -1,0 +1,283 @@
+# What the --failed memo keeps from one run to the next.
+#
+# It holds the failures not yet resolved. A run adds what failed in it and takes out only what it
+# saw resolved: a case that passed with everything it recorded saved, or one a file read whole no
+# longer declares. Whatever the run did not observe stays, whether or not -f narrowed it.
+#
+# S9 TDD list:
+# [x] A fails, then a run of only B keeps A
+# [x] a partial run without -f keeps the unresolved failures it did not run
+# [x] an owner that ends passed is removed, and only that one
+# [x] a past failure that is skipped now stays
+# [x] a past failure in a file whose import fails now stays (through a worker and in one process)
+# [x] a case gone from a file read whole is removed
+# [x] a spec file that is not there any more keeps its failures
+# [x] the failure of the same path under another project stays
+# [x] a display event buffer past its limit does not lose what the memo needs
+# [x] a worker that dies part way keeps the past failures of the owners it did not settle
+# [x] an inline conflict does not let its owners' passed events resolve them
+# [x] a memo write that fails before the replacement leaves the previous memo whole
+import { describe, context, subject, should, eq } from "#civetan"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
+import { readFileSync, rmSync } from "node:fs"
+import { join, resolve } from "node:path"
+import { workspace, once, cli_in_with, memo_at } from "./support.civet"
+
+interface Step
+  /** Specs to write before the run, by name. */
+  write?: Record<string, string>
+  /** Specs to remove before the run. */
+  remove?: string[]
+  env?: Record<string, string>
+  /** What follows `-r json`: the paths and the flags. */
+  args: string[]
+
+/** A memo as the CLI left it: the cases, or why it could not be read. */
+read_memo := (path: string): any =>
+  try
+    JSON.parse(readFileSync(path, "utf8")).cases
+  catch error
+    { unreadable: (error as Error).message }
+
+/**
+ * Runs made one after another in one workspace, each after writing the specs it names. The memo
+ * is keyed by the directory a run is made in, so each workspace has its own, and it goes with it.
+ */
+memo_after := (steps: Step[]) => once ->
+  w := workspace "failed-memo"
+  memo := memo_at w.dir
+  try
+    runs := []
+    for step of steps
+      for name in step.write ?? {}
+        w.write name, step.write![name]
+      for name of step.remove ?? []
+        rmSync join(w.dir, name)
+      runs.push await cli_in_with w.dir, step.env ?? {}, "-r", "json", ...step.args
+    { runs, memo: read_memo memo }
+  finally
+    rmSync memo, force: true
+    w.dispose()
+
+/** One describe whose cases pass, fail or are skipped as told, after any lines of `head`. */
+spec_of := (group: string, cases: Record<string, "pass" | "fail" | "skip">, head = "") =>
+  [
+    'import { describe, subject, should, eq } from "#civetan"'
+    head
+    `describe ${JSON.stringify group}, ->`
+    "  it := subject -> 1"
+    ...Object.entries(cases).map ([name, how]) =>
+      how is "skip" ? `  it.skip ${JSON.stringify name}`
+        : `  it ${JSON.stringify name}, (v) -> v should eq ${how is "pass" ? 1 : 2}`
+    ""
+  ].join "\n"
+
+ref := (file: string, ...path: string[]) => ({ file, path })
+/** Workers report in the order they finish, so a memo is compared as a set. */
+sorted := (cases: any[]) => cases.toSorted (a, b) =>
+  JSON.stringify(a) < JSON.stringify(b) ? -1 : 1
+
+describe "A fails, then a run of only B", ->
+  it := subject -> await memo_after([
+    { write: { "a.spec.civet": spec_of("a", x: "fail"), "b.spec.civet": spec_of("b", y: "pass") }, args: ["."] }
+    { args: ["b.spec.civet"] }
+  ])()
+
+  it "keeps A", ({ memo }) -> memo should eq [ref "a.spec.civet", "a", "x"]
+
+describe "a partial run without -f", ->
+  it := subject -> await memo_after([
+    { write: { "a.spec.civet": spec_of("a", x: "fail", y: "fail") }, args: ["."] }
+    { args: [".", "-g", "y"] }
+  ])()
+
+  it "keeps the unresolved failures it did not run", ({ memo }) ->
+    sorted(memo) should eq [ref("a.spec.civet", "a", "x"), ref("a.spec.civet", "a", "y")]
+
+/** Two failures in a, one in b; then x passes in a run of only a. */
+resolving := (...flags: string[]) => memo_after [
+  {
+    write: { "a.spec.civet": spec_of("a", x: "fail", y: "fail"), "b.spec.civet": spec_of("b", z: "fail") }
+    args: [".", ...flags]
+  }
+  { write: { "a.spec.civet": spec_of("a", x: "pass", y: "fail") }, args: ["a.spec.civet", ...flags] }
+]
+
+describe "an owner that ends passed", ->
+  expected := [ref("a.spec.civet", "a", "y"), ref("b.spec.civet", "b", "z")]
+  context "through a worker", ->
+    it := subject -> await resolving()()
+    it "is removed, and only that one", ({ memo }) -> sorted(memo) should eq expected
+  context "in one process", ->
+    it := subject -> await resolving("-j", "1")()
+    it "is removed, and only that one", ({ memo }) -> sorted(memo) should eq expected
+
+describe "a past failure that is skipped now", ->
+  it := subject -> await memo_after([
+    { write: { "a.spec.civet": spec_of("a", x: "fail") }, args: ["."] }
+    { write: { "a.spec.civet": spec_of("a", x: "skip") }, args: ["."] }
+  ])()
+
+  it "stays", ({ memo }) -> memo should eq [ref "a.spec.civet", "a", "x"]
+
+/** x fails; then the file throws while it is imported, after declaring x again. */
+broken_import := (...flags: string[]) => memo_after [
+  { write: { "a.spec.civet": spec_of("a", x: "fail") }, args: [".", ...flags] }
+  {
+    write: { "a.spec.civet": spec_of("a", x: "pass") + 'throw new Error "the import fails"\n' }
+    args: [".", ...flags]
+  }
+]
+
+describe "a past failure in a file whose import fails now", ->
+  context "through a worker", ->
+    it := subject -> await broken_import()()
+    it "stays", ({ memo, runs }) ->
+      runs[1].summary.totals.file_errors should eq 1
+      memo should eq [ref "a.spec.civet", "a", "x"]
+  context "in one process", ->
+    it := subject -> await broken_import("-j", "1")()
+    it "stays", ({ memo, runs }) ->
+      runs[1].summary.totals.file_errors should eq 1
+      memo should eq [ref "a.spec.civet", "a", "x"]
+
+describe "a case gone from a file read whole", ->
+  it := subject -> await memo_after([
+    { write: { "a.spec.civet": spec_of("a", x: "fail"), "b.spec.civet": spec_of("b", z: "fail") }, args: ["."] }
+    { write: { "a.spec.civet": spec_of("a", w: "pass") }, args: ["a.spec.civet"] }
+  ])()
+
+  it "is removed", ({ memo }) -> memo should eq [ref "b.spec.civet", "b", "z"]
+
+describe "a spec file that is not there any more", ->
+  it := subject -> await memo_after([
+    { write: { "a.spec.civet": spec_of("a", x: "fail"), "b.spec.civet": spec_of("b", z: "pass") }, args: ["."] }
+    { remove: ["a.spec.civet"], args: ["."] }
+  ])()
+
+  # Nothing looked for it and found it missing: the run only did not read it.
+  it "keeps its failures", ({ memo }) -> memo should eq [ref "a.spec.civet", "a", "x"]
+
+BROWSER_SPEC := '''
+import { describe, given, subject, should } from "#civetan"
+import { browse, show, button } from "civetan-dance/browser"
+
+describe "matrix", ->
+  visitor := given -> browse "http://example.test"
+  page := subject -> visitor().does()
+  page should show button "Save"
+'''
+
+describe "the same path under another project", ->
+  it := subject -> await memo_after([
+    { write: { "a.spec.civet": BROWSER_SPEC }, args: [".", "-j", "1", "--setup", "setup.mjs"] }
+    {
+      env: { CHROMIUM_PASSES: "1" }
+      args: [".", "-j", "1", "--setup", "setup.mjs", "--browser-project", "chromium"]
+    }
+  ])()
+
+  it "fails under both projects first", ({ runs }) ->
+    runs[0].summary.failures.map((f: any) => f.project) should eq ["chromium", "mobile"]
+  it "keeps the other project's failure once one project passes", ({ memo }) ->
+    memo should eq [{ file: "a.spec.civet", path: ["matrix", 'should show button "Save"'], project: "mobile" }]
+
+describe "a display event buffer past its limit", ->
+  it := subject -> await memo_after([
+    { write: { "a.spec.civet": spec_of("a", x: "fail"), "b.spec.civet": spec_of("b", z: "fail") }, args: ["."] }
+    {
+      write: { "a.spec.civet": spec_of("a", v: "pass", w: "pass", x: "pass") }
+      env: { CIVETAN_EVENT_LIMIT: "1" }
+      args: ["a.spec.civet"]
+    }
+  ])()
+
+  it "drops events", ({ runs }) ->
+    runs[1].lines.filter((e: any) => e.type is "case").length should eq 0
+  it "still resolves what passed", ({ memo }) -> memo should eq [ref "b.spec.civet", "b", "z"]
+
+DYING := spec_of "a", { x: "pass" }, [
+  'describe "first", ->'
+  "  it := subject -> 1"
+  '  it "ends the worker", (v) ->'
+  "    if process.env.DIE"
+  '      process.kill process.pid, "SIGKILL"'
+  "    v should eq 1"
+].join "\n"
+
+describe "a worker that dies part way", ->
+  it := subject -> await memo_after([
+    { write: { "a.spec.civet": spec_of("a", x: "fail") }, args: ["."] }
+    { write: { "a.spec.civet": DYING }, env: { DIE: "1" }, args: ["."] }
+  ])()
+
+  it "dies", ({ runs }) -> runs[1].summary.totals.file_errors should eq 1
+  it "keeps the past failures of the owners it did not settle", ({ memo }) ->
+    memo should eq [ref "a.spec.civet", "a", "x"]
+
+/** Two cases asking one inline literal for different values: under -u, both pass and neither is written. */
+CONFLICT := '''
+import { describe, subject, operator should, match_inline_snapshot } from "#civetan"
+
+check := (value: string) ->
+  value should match_inline_snapshot '"stale"'
+
+describe "first", ->
+  it := subject -> 1
+  it "asks", -> check "one"
+describe "second", ->
+  it := subject -> 1
+  it "asks", -> check "two"
+'''
+
+describe "an inline conflict", ->
+  it := subject -> await memo_after([
+    { write: { "a.spec.civet": CONFLICT }, args: ["."] }
+    { args: [".", "-u"] }
+  ])()
+
+  it "leaves its owners passed", ({ runs }) ->
+    [runs[1].code, runs[1].summary.totals.passed, runs[1].summary.totals.snapshot_errors] should eq [2, 2, 1]
+    runs[1].summary.failures should eq []
+  it "does not resolve them", ({ memo }) ->
+    sorted(memo) should eq [ref("a.spec.civet", "first", "asks"), ref("a.spec.civet", "second", "asks")]
+
+# A file past RLIMIT_FSIZE takes the first bytes and refuses the rest, which Node reports as
+# EFBIG rather than dying of SIGXFSZ. Writing the memo in place would leave it cut short.
+LIMIT_BLOCKS := 16
+BIN := resolve "bin/civetan.mjs"
+limited := (dir: string, many: number) =>
+  promisify(execFile)("sh", ["-c", `ulimit -f ${LIMIT_BLOCKS}; exec node "$0" "$@"`, BIN, "-r", "json", "."],
+    { cwd: dir, env: { ...process.env, CI: "", MANY: String many } }).catch (e) => e
+
+MANY := [
+  'import { describe, subject, should, eq } from "#civetan"'
+  'describe "many", ->'
+  "  it := subject -> 1"
+  '  for n of [1..Number(process.env.MANY)]'
+  '    it `fails under a name long enough that sixty of them make a memo larger than the limit ${n}`, (v) -> v should eq 2'
+  ""
+].join "\n"
+
+cut_short := once ->
+  w := workspace "failed-memo"
+  memo := memo_at w.dir
+  try
+    w.write "a.spec.civet", MANY
+    await limited w.dir, 1
+    before := readFileSync memo, "utf8"
+    second := await limited w.dir, 60
+    { before, second, after: readFileSync(memo, "utf8") }
+  finally
+    rmSync memo, force: true
+    w.dispose()
+
+describe "a memo write that fails before the replacement", ->
+  it := subject -> await cut_short()
+
+  it "starts from a memo under the limit", ({ before }) ->
+    (before.length < LIMIT_BLOCKS * 512) should eq true
+  it "has sixty failures to remember", ({ second }) ->
+    JSON.parse(second.stdout.trim().split("\n").at(-1)).failures.length should eq 60
+  it "leaves the previous memo whole", ({ before, after }) -> after should eq before

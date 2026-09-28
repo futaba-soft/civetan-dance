@@ -13,8 +13,9 @@
  *
  * The values are data with no behaviour attached, but not all of them survive a JSON
  * round trip. A worker's `fork` channel serializes as JSON by default, which turns an
- * `undefined` inside an array (the project of a case run without one) into `null`. The form a
- * worker sends the model to its parent in is S9's to decide; nothing sends it yet.
+ * `undefined` inside an array (the project of a case run without one) into `null`. A worker
+ * therefore does not send the model itself: it sends what the memo needs of it, in a form made
+ * for the channel (`memo_evidence` in src/memo.mjs).
  */
 import { createHash } from "node:crypto"
 import { readFileSync, statSync } from "node:fs"
@@ -255,6 +256,19 @@ export interface CommittedObservation
   writes: CommittedWrite[]
   before: FileObservation[]
 
+/**
+ * What the run was to save for an owner and did not: a record it could not write or remove, an
+ * inline literal it refused, one that changed while the run held it, or everything, when the run
+ * wrote nothing at all. The owner's outcome stays what it was; what depends on the save, such as
+ * resolving a failure the memo remembers, reads this too.
+ *
+ * Named by owner where the save knows whose it was, and otherwise by the spec file it answers for,
+ * which stands for every owner the file has.
+ */
+export type Unsaved =
+  | { kind: "owner", owner: Owner }
+  | { kind: "file", file: string }
+
 # ═══ The model ══════════════════════════════════════════════════════════
 export interface RunModel
   inventory: DeclarationInventory
@@ -262,9 +276,13 @@ export interface RunModel
   owners: OwnerRecord[]
   stages: AttemptStage[]
   committed: CommittedObservation[]
+  unsaved: Unsaved[]
 
 export create_run_model := (conditions: SelectionConditions): RunModel =>
-  { inventory: { files: [] }, coverage: { conditions, files: [] }, owners: [], stages: [], committed: [] }
+  {
+    inventory: { files: [] }, coverage: { conditions, files: [] }, owners: [], stages: [], committed: []
+    unsaved: []
+  }
 
 /** Declarations that answer to one key more than once are marked, not merged. */
 export mark_ambiguous := (entry: FileDeclarations): void =>
