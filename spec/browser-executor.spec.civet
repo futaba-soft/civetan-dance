@@ -1350,14 +1350,16 @@ describe "browser executor", ->
         fake := create_fake_browser_driver {
           observers: { "pending event predicate": { value: "seen", fire: "wait" } }
         }
-        execution := create_case_execution 0
+        # S6: within_time bounds the event's arrival. Judging the event it caught is not waiting
+        # for it, so the predicate spends the case's time, and the case deadline stops it.
+        execution := create_case_execution 200
         completion := await run_with_execution execution, ->
           execution.run_attempt { ordinal: 46, retry: 0 }, (attempt) ->
             execute_browser_matcher (-> scenario [visitor], visitor.page, []), expected, fake, attempt
         execution.abort()
         (completion.outcome as any).value
 
-      it "stops at its local deadline", (result: any) ->
+      it "stops at the case deadline", (result: any) ->
         result.failures[0].error.code should eq "browser-expectation-timeout"
 
   context "a none-quantified scenario window", ->

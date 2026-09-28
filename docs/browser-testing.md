@@ -537,6 +537,14 @@ Event observers are armed before the first action runs. An event that arrived wh
 scenario was running is therefore caught, rather than missed by an observer installed after
 the fact.
 
+An event is judged by when it arrived. The first match that arrives before the expectation's
+deadline is kept, and it still counts when the scenario runs on past that deadline and settle
+reads it later. A match that arrives after the deadline never counts, even when it was waiting in
+a buffer for its resource to be bound, or a late timer let it through. A resource bound during the
+scenario keeps each buffered event's own arrival time, not the time of the binding. Only an
+event that has not arrived yet is waited for, and only for the time that is left. The case
+deadline still holds: once the case has run out, an event caught earlier does not make it pass.
+
 `never` turns an event or stream query into a positive zero-match assertion over that complete
 scenario window. These are the canonical absence forms:
 
@@ -582,9 +590,12 @@ about everything that did not happen, which no single observation can settle. Sa
 instead — the request you do expect — or quantify its query with `never`. `should_not never …`
 is rejected at runtime as a double negative.
 
-`within_time` cannot wrap `never`. The latter means zero matches across the complete scenario
-window; shortening that window would call the unmeasured remainder “absent”. Keep the scenario
-within its case deadline or choose a positive event expectation with an explicit step bound.
+`within_time` cannot wrap `never`, and `never` cannot wrap a `within_time` expectation. `never`
+means zero matches across the complete scenario window; shortening that window would call the
+unmeasured remainder “absent”, and ignoring the bound would report a limit that was never
+applied. Both orders are refused at runtime, including through a factory or a bounded `all_of`.
+Keep the scenario within its case deadline or choose a positive event expectation with an
+explicit step bound.
 
 `never` and `remain_hidden banner, for_ms: 500` have different windows. `never` watches events
 from before the scenario through its end. `remain_hidden … for_ms:` starts after the scenario
@@ -838,10 +849,39 @@ The step is reported as `within_time 500ms, …`, making this temporal bound vis
 from `within dialog("Settings"), button "Save"`, which selects a location. The duration must be
 a positive finite number no larger than 2,147,483,647ms. A step that already has a local limit
 cannot be wrapped again. If the case deadline is sooner, it remains the one deadline; civetan
-creates a local timer only when the step bound is the earlier instant. Wrapping `all_of` gives
-the whole compound one absolute deadline shared by every member. An `all_of` containing `never`
+creates a local timer only when the step bound is the earlier instant. An `all_of` containing `never`
 cannot be wrapped: shortening even one such member would call the unmeasured rest of the scenario
 window “absent”. A delegated assertion is given the remaining time and does its own waiting.
+
+A step's N starts where that step starts to observe:
+
+| Bounded step | N counts from |
+|---|---|
+| Action | The action's start |
+| Event | Its observer being armed, before the scenario |
+| State | The start of its judgment, after the scenario |
+| Computed or raw expectation | The start of its run, after the scenario |
+| `all_of` | The first of its members to start, as above |
+
+Wrapping `all_of` gives the whole compound one absolute deadline shared by every member. It starts
+when its first member starts, once: members that start later share it and do not get N of their
+own. Browser allocation is not part of any N, though it still spends the case deadline. A nested
+`within_time` group starts with its first member too, and ends at the earliest of its own N, its
+enclosing groups' deadlines, and the case deadline.
+
+An event is armed before the scenario, so a group with an event member starts before the
+scenario, and the scenario's time comes out of its N. Here the request must arrive within 2000ms
+of arming, and the text must show by the same instant, however long the scenario took:
+
+```coffee
+within_time 2000, all_of(send_request(method: "POST"), show(text(exactly: "Saved")))
+```
+
+To give the state its own 2000ms after the scenario, bound the member rather than the group:
+
+```coffee
+all_of(within_time(2000, send_request(method: "POST")), within_time(2000, show(text(exactly: "Saved"))))
+```
 
 For operations with a native timeout, the Playwright driver recalculates the remaining time
 immediately before the call.

@@ -1,0 +1,33 @@
+# Real-browser regression for S6 (R17). The request is sent while `visit` is still settling, and
+# the scenario then outlasts the event's within_time. The event matched in time, so settling
+# after its deadline must not take that back.
+import { context, describe, MATCH_WITH_CONTEXT, should, subject, eq } from "#civetan"
+import { create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
+import { current_execution } from "../dist/execution.js"
+import { browse, send_request, visit, wait, within_time } from "civetan-dance/browser"
+
+register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
+
+page := (body: string): string => `data:text/html,${encodeURIComponent "<!doctype html>" + body}`
+
+settled_late := async (body: string) ->
+  visitor := browse "https://example.test"
+  expected := within_time 300, send_request(method: "POST", url: "/analytics")
+  execution := current_execution "settle a short-lived event after its deadline"
+  await expected[MATCH_WITH_CONTEXT]((-> visitor.does visit(page(body)), wait(600)),
+    { polarity: "positive", execution })
+
+describe "within_time 300 around an event, with a scenario of more than 600ms", ->
+  context "when the page sends the request as it loads", ->
+    html := '<script>fetch("https://example.test/analytics", '
+      + '{method:"POST"}).catch(() => {})</script>'
+    it := subject -> await settled_late html
+
+    it "passes: the request matched in time", (result) ->
+      result.pass should eq true
+
+  context "when the page never sends it", ->
+    it := subject -> await settled_late "<main>quiet</main>"
+
+    it "fails", (result) ->
+      result.pass should eq false

@@ -913,6 +913,10 @@ export never_expectation := (
   input: TemporalExpectation | TemporalExpectationFactory
 ): ObservedExpectation<readonly unknown[]> =>
   observed := typeof input is "function" ? input() : input
+  # The reverse of `within_time … never`, which the IR refuses. The absence is claimed over the
+  # whole scenario window, so a bound here could only be dropped — and still be reported.
+  if (observed as { timeout?: unknown } | undefined)?.timeout is not undefined
+    throw new Error "never cannot wrap within_time because never must measure the complete scenario window"
   unless observed?.expectation_kind is "observation"
     throw new Error "never needs an event or stream expectation"
   source := observed.observation

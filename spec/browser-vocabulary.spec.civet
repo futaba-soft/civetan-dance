@@ -609,6 +609,21 @@ describe "the canonical vocabulary", ->
       it "refuses to shorten the scenario window", (run) ->
         run should throw_error Error, /complete scenario window/
 
+    # S6 (R14): the reverse order used to drop the bound and still report it.
+    context "around an already bounded expectation that the type check was talked out of", ->
+      bounded := (): any => within_time 100, send_request(method: "POST")
+      for [shape, run] of [
+        ["an expectation", -> never_event bounded()]
+        ["a factory", -> never_event (-> bounded())]
+        ["a stream", -> never_event within_time(100, log_console(level: "error")) as any]
+        ["a bounded group", -> never_event within_time(100, all_of(send_request(method: "POST"))) as any]
+      ] as const
+        context `given ${shape}`, ->
+          it := subject -> run
+
+          it "refuses it at runtime instead of dropping the bound", (attempt) ->
+            attempt should throw_error Error, /never cannot wrap within_time.*complete scenario window/
+
   context "reading a captured resource", ->
     it := subject ->
       response := response_ref "saved"

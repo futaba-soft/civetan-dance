@@ -1,0 +1,309 @@
+import { context, describe, subject, should, eq } from "#civetan"
+import { create_case_execution, create_deadline, run_with_execution } from "../dist/execution.js"
+import { execute_browser_matcher, prepare_browser_run, settle_browser_run } from "../dist/browser-executor.js"
+import {
+  allocate_browser_attempt, create_attempt_artifact_sink, create_resource_registry, identify_browser_resource,
+} from "../dist/browser-driver.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { create_playwright_run_driver } from "../dist/browser-playwright.js"
+import {
+  all_of, computed_expectation, event_observation, expectation, predicate, resource_ref, scenario,
+  state_observation, visitor_plan, within_time,
+} from "../dist/browser-ir.js"
+import { mkdtempSync, rmSync } from "node:fs"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import { manual_deadline_clock } from "./browser-driver-conformance.civet"
+
+# S6 TDD list (R17, R18):
+# [x] the fake observer latches an arrival before its arm deadline, with the arrival time
+# [x] the fake observer does not take an arrival after its arm deadline
+# [x] the Playwright observer latches a direct arrival by when it arrived
+# [x] the Playwright observer keeps a buffered arrival's time through binding
+# [x] an event matched in time still passes when settle comes after its deadline
+# [x] an event arriving after its deadline fails even while the deadline timer is late
+# [x] a latched event does not pass once the case itself has run out
+# [x] a group's N counts from its first member's judgment, not from before allocation
+# [x] a group with an event counts from the arm, after allocation
+# [x] a later member does not start the group's N again
+# [x] a nested group cannot outlast its parent
+
+# Only the fake's own seam moves the clock, so an arrival lands on a chosen side of the deadline.
+fake_arrival := async (arrives_at: number) ->
+  { clock, advance_to } := manual_deadline_clock()
+  visitor := visitor_plan "Alice"
+  observation := event_observation<string> visitor.page, { kind: "request" }, "request"
+  fake := create_fake_browser_driver {
+    observers: { request: { value: "sent", fire: "arm", on_emit: -> advance_to arrives_at } }
+  }
+  execution := create_case_execution 2_000
+  run := await fake.start_run {}, execution.run, execution.deadline.budget()
+  completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+    allocation := await allocate_browser_attempt run, [visitor], visitor.page, scope
+    deadline := create_deadline 100, undefined, clock
+    armed := await allocation.driver.arm observation, allocation.registry, deadline.budget()
+    latched := armed.latched()
+    unlimited := { timeout_ms: undefined, deadline_at: undefined, signal: new AbortController().signal }
+    waited := await Promise.race [
+      armed.wait(unlimited).then (value) -> ({ resolved: value })
+      new Promise (resolve) -> setTimeout (-> resolve "still waiting"), 20
+    ]
+    await armed.dispose()
+    allocation.settled "passed"
+    { latched, waited }
+  await execution.run.close()
+  (completion.outcome as any).value
+
+describe "an armed event observer", ->
+  context "on the fake driver", ->
+    context "when the event arrives before the arm deadline", ->
+      it := subject -> fake_arrival 60
+
+      it "latches the value with the time it arrived", (out: any) ->
+        out.latched should eq { value: "sent", observed_at: 60 }
+        out.waited should eq { resolved: "sent" }
+
+    context "when the event arrives after the arm deadline", ->
+      it := subject -> fake_arrival 150
+
+      it "takes nothing, and its wait does not answer with the late event", (out: any) ->
+        out.latched should eq undefined
+        out.waited should eq "still waiting"
+
+# Enough of Playwright's page and context to listen on; logical time moves only when told to.
+emitter := (extra: Record<string, unknown> = {}): any ->
+  handlers := new Map<string, Set<(value: unknown) => void>>
+  self: any := {
+    ...extra
+    on: (event: string, listener: (value: unknown) => void) ->
+      handlers.set event, new Set unless handlers.has event
+      handlers.get(event)!.add listener
+      self
+    off: (event: string, listener: (value: unknown) => void) ->
+      handlers.get(event)?.delete listener
+      self
+    emit: (event: string, value: unknown) ->
+      for listener of [...(handlers.get(event) ?? [])]
+        listener value
+      return
+  }
+  self
+
+playwright_arrival := async (buffered: boolean, arrives_at: number) ->
+  root := mkdtempSync join(tmpdir(), "civetan-event-latch-")
+  clock := { now: 0 }
+  page := emitter { close: (async -> return), mainFrame: (-> ({})) }
+  popup := identify_browser_resource emitter({ close: async -> return }), "page"
+  context_ := emitter { newPage: (async -> page), close: (async -> return), pages: (-> [page]) }
+  page.context = -> context_
+  popup.context = -> context_
+  browser := { isConnected: (-> true), newContext: (async -> context_), close: async -> return }
+  run := create_playwright_run_driver browser, (-> ({})), { trace: "off", artifacts: root }
+  execution := create_case_execution 5_000
+  visitor := visitor_plan "latch fixture"
+  try
+    completion := await execution.run_attempt { ordinal: 0, retry: 0 }, async (scope) ->
+      registry := create_resource_registry()
+      sink := create_attempt_artifact_sink root, scope
+      driver := await run.start_attempt [visitor], visitor.page, scope, registry, scope.deadline.budget(), sink
+      budget := {
+        timeout_ms: 1_000, deadline_at: 1_000, now: (-> clock.now), signal: new AbortController().signal
+      }
+      popup_ref := resource_ref<object, "page"> "page", "popup"
+      observed := event_observation<unknown> (buffered ? popup_ref : visitor.page),
+        { kind: "page-error" }, "page error"
+      armed := await driver.arm observed, registry, budget
+      error := new Error "boom"
+      if buffered
+        # Discovered through the context before the popup is bound: the arrival waits in the buffer.
+        context_.emit "page", popup
+        clock.now = arrives_at
+        popup.emit "pageerror", error
+        before_binding := armed.latched()
+        clock.now = 1_100
+        registry.bind popup_ref, popup
+        result := { mode: armed.arm.mode, before_binding, latched: armed.latched() }
+        await armed.dispose()
+        return result
+      clock.now = arrives_at
+      page.emit "pageerror", error
+      result := { mode: armed.arm.mode, latched: armed.latched() }
+      await armed.dispose()
+      result
+    throw completion.outcome.reason if completion.outcome.status is "rejected"
+    completion.outcome.value
+  finally
+    await execution.run.close()
+    rmSync root, recursive: true, force: true
+
+describe "an armed Playwright event observer", ->
+  context "listening directly", ->
+    for [arrives_at, taken] of [[900, true], [1_100, false]] as const
+      context `when the event arrives at ${arrives_at} against a deadline at 1000`, ->
+        it := subject -> playwright_arrival false, arrives_at
+
+        it (taken ? "latches it with its arrival time" : "does not take it"), (out: any) ->
+          out.mode should eq "direct-before-scenario"
+          if taken
+            out.latched.observed_at should eq arrives_at
+            out.latched.value.message should eq "boom"
+          else
+            out.latched should eq undefined
+
+  context "buffering before its resource is bound", ->
+    for [arrives_at, taken] of [[900, true], [1_050, false]] as const
+      context `when the event arrives at ${arrives_at} and the binding at 1100`, ->
+        it := subject -> playwright_arrival true, arrives_at
+
+        it (taken ? "keeps the arrival time, not the binding time" : "does not take it from the buffer"), (out: any) ->
+          out.mode should eq "ancestor-buffer-before-scenario"
+          out.before_binding should eq undefined
+          if taken
+            out.latched.observed_at should eq arrives_at
+          else
+            out.latched should eq undefined
+
+# The executor, the deadlines it makes, and the fake all read one manual clock. Deadline timers
+# still run on wall time, so a boundary crossed here is a timer that is late, never early.
+on_manual_clock := async <T>(body: (clock: ReturnType<typeof manual_deadline_clock>) => Promise<T>): Promise<T> ->
+  manual := manual_deadline_clock()
+  original_now := Object.getOwnPropertyDescriptor performance, "now"
+  Object.defineProperty performance, "now", { configurable: true, value: manual.clock.now }
+  try
+    await body manual
+  finally
+    if original_now
+      Object.defineProperty performance, "now", original_now
+    else
+      Reflect.deleteProperty performance, "now"
+
+request_event := (visitor: any, limit_ms?: number): any ->
+  sent := expectation(
+    event_observation<string>(visitor.page, { kind: "request" }, "request")
+    predicate<string>("matched", -> true)
+  )
+  limit_ms is undefined ? sent : within_time(limit_ms, sent)
+
+# Prepare arms at 0; `between` runs after the scenario and before settle.
+judge_event := async (options: {
+  fire: "arm" | "wait", emit_at?: number, settle_at: number, case_ms?: number, before?: (advance_to: (at: number) => void) => any
+}) -> on_manual_clock async ({ clock, advance_to }) ->
+  visitor := visitor_plan "Alice"
+  sent := request_event visitor, 50
+  emitted := options.emit_at
+  fake := create_fake_browser_driver {
+    observers: new Map [[sent.observation, {
+      value: "sent", fire: options.fire
+      on_emit: -> advance_to emitted if emitted is not undefined
+    }]]
+  }
+  earlier := options.before?(advance_to)
+  expectations := earlier ? [earlier, sent] : [sent]
+  execution := create_case_execution options.case_ms ?? 2_000, undefined, undefined, undefined, clock
+  completion := await run_with_execution execution, ->
+    execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+      prepared := await prepare_browser_run(
+        (-> scenario [visitor], visitor.page, []), expectations, fake, attempt
+      )
+      advance_to options.settle_at
+      await settle_browser_run prepared, expectations
+  await execution.run.close()
+  result := (completion.outcome as any).value
+  step := result.steps.find (candidate: any) -> candidate.text is sent.description
+  failure := result.failures.find (candidate: any) -> candidate.expectation is sent
+  { step, code: failure?.error.code, detail: failure?.step.detail }
+
+describe "an event expectation under within_time 50", ->
+  context "matched at 0 and settled at 100", ->
+    it := subject -> judge_event fire: "arm", settle_at: 100
+
+    it "passes: it matched in time, and settle's clock does not take that back", (out: any) ->
+      out.step.status should eq "passed"
+
+  context "whose event arrives at 60 while the wait from 10 is still open", ->
+    it := subject -> judge_event fire: "wait", emit_at: 60, settle_at: 10
+
+    it "fails as out of time, although its deadline timer had not fired yet", (out: any) ->
+      out.step.status should eq "failed"
+      out.code should eq "browser-expectation-timeout"
+
+  context "matched at 0, when the case itself runs out during settle", ->
+    it := subject -> judge_event {
+      fire: "arm", settle_at: 10, case_ms: 200
+      # Judged first, it spends the rest of the case before the event is looked at.
+      before: (advance_to) -> computed_expectation "spends the case", ->
+        advance_to 300
+        { pass: true }
+    }
+
+    it "does not let the latched event pass a case that has run out", (out: any) ->
+      out.step.status should eq "failed"
+      out.code should eq "browser-expectation-timeout"
+
+# Allocation takes the case from 0 to 100; every member is otherwise instantaneous.
+judge_group := async (build: (visitor: any, advance_to: (at: number) => void) => any) ->
+  on_manual_clock async ({ clock, advance_to }) ->
+    visitor := visitor_plan "Alice"
+    visible := expectation(
+      state_observation<boolean>(visitor.page, { kind: "url" }, "banner shown")
+      predicate<boolean>("shown", -> true)
+      driver_assertion: { kind: "visible" }
+    )
+    sent := request_event visitor
+    matcher := build { visible, sent }, advance_to
+    fake := create_fake_browser_driver {
+      start_run: { kind: "gate", wait: Promise.resolve(), started: -> advance_to 100 }
+      assertions: { visible: [{ pass: true }] }
+      observers: new Map [[sent.observation, { value: "sent", fire: "arm" }]]
+    }
+    execution := create_case_execution 2_000, undefined, undefined, undefined, clock
+    completion := await run_with_execution execution, ->
+      execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+        execute_browser_matcher (-> scenario [visitor], visitor.page, []), matcher, fake, attempt
+    await execution.run.close()
+    result := (completion.outcome as any).value
+    status := (member: any) -> result.steps.find((step: any) ->
+      step.kind is "expectation" and step.text is member.description)?.status
+    {
+      visible: status(visible), sent: status(sent)
+      codes: result.failures.map (failure: any) -> failure.error.code
+      assert_deadline: fake.budgets.find((entry: any) -> entry.op is "assert")?.budget.deadline_at
+      arm_deadline: fake.budgets.find((entry: any) -> entry.op is "arm")?.budget.deadline_at
+    }
+
+describe "within_time 50 around all_of", ->
+  context "of state members only, after an allocation from 0 to 100", ->
+    it := subject -> judge_group ({ visible }) -> within_time 50, all_of(visible)
+
+    it "counts N from the first judgment at 100, not from before allocation", (out: any) ->
+      out.visible should eq "passed"
+      out.assert_deadline should eq 150
+
+  context "with an event member, after an allocation from 0 to 100", ->
+    it := subject -> judge_group ({ visible, sent }) -> within_time 50, all_of(sent, visible)
+
+    it "counts N from the arm at 100", (out: any) ->
+      out.sent should eq "passed"
+      out.arm_deadline should eq 150
+      out.visible should eq "passed"
+      out.assert_deadline should eq 150
+
+  context "when its state member is judged at 160, after the event armed it at 100", ->
+    it := subject -> judge_group ({ visible, sent }, advance_to) ->
+      # Outside the group and judged first: the scenario's share of time, moved into settle.
+      elapse := computed_expectation "time passes", ->
+        advance_to 160
+        { pass: true }
+      all_of elapse, within_time(50, all_of(sent, visible))
+
+    it "does not start N again for the later member", (out: any) ->
+      out.sent should eq "passed"
+      out.visible should eq "failed"
+      out.codes should eq ["browser-expectation-timeout"]
+
+  context "around a nested within_time 200", ->
+    it := subject -> judge_group ({ visible }) -> within_time 50, all_of(within_time(200, all_of(visible)))
+
+    it "keeps the nested group inside the parent's N", (out: any) ->
+      out.visible should eq "passed"
+      out.assert_deadline should eq 150

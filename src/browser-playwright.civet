@@ -31,7 +31,7 @@ import {
   browser_query_matches,
   ensure_strict_one_cardinality,
   identify_browser_resource, normalize_browser_text_v1, resource_read_key,
-  type ArmedCapture, type ArmedDialog, type ArmedObserver, type AttemptArtifacts,
+  type ArmedCapture, type ArmedDialog, type ArmedObserver, type AttemptArtifacts, type ObserverArrival,
   type BrowserArtifactSink,
   type BrowserAttachment, type BrowserArtifactReceipt, type BrowserAttemptDriver,
   type BrowserCollectorOutcome, type BrowserDriver,
@@ -962,8 +962,11 @@ attempt_driver := (
     observation: EventObservation<T> | StreamObservation<T>, registry_: ResourceRegistry,
     budget: OperationBudget
   ): Promise<ArmedObserver<T>> =>
-    void budget
     open "arm an observation"
+    # An event is judged by when it arrived, on the clock of this budget, however late a buffer
+    # or a timer hands it over.
+    arrival_clock := budget.now ?? (=> performance.now())
+    arrival_deadline := budget.deadline_at
     scope := observation.scope
     unless scope.kind is "resource"
       throw new BrowserDriverDiagnostic "browser-observation-scope-invalid",
@@ -980,16 +983,26 @@ attempt_driver := (
     frozen .= false
     listeners: { source: Emitter, event: string, listener: (...args: any[]) => void }[] := []
     listening := new WeakMap<object, Set<string>>
-    candidates: { value: unknown, owner: unknown }[] := []
+    candidates: { value: unknown, owner: unknown, observed_at: number }[] := []
     values: unknown[] := []
     scope_native: unknown .= direct ? registry_.get(ref) : undefined
     release: ((value: T) => void) | undefined .= undefined
     result := new Promise<T> (resolve) => release = resolve
     settled .= false
+    arrival: ObserverArrival<T> | undefined .= undefined
     finish := (value: unknown): void =>
       return if settled or disposed
       settled = true
       release! value as T
+      return
+    # The first match settles an event observation, taken or not: a later one arrived later still.
+    arrive := (value: unknown, observed_at: number): void =>
+      return if settled or disposed
+      unless arrival_deadline is undefined or observed_at < arrival_deadline
+        settled = true
+        return
+      arrival = Object.freeze { value: value as T, observed_at }
+      finish value
       return
     belongs := (owner: unknown): boolean =>
       return true if scope_native is undefined
@@ -1002,18 +1015,18 @@ attempt_driver := (
         catch
           return false
       false
-    accept := (value: unknown, owner: unknown): void =>
+    accept := (value: unknown, owner: unknown, observed_at = arrival_clock()): void =>
       base := if scope_native is undefined
         base_for_native owner
       else
         base_for_native scope_native
       return if disposed or frozen or not browser_query_matches(query, value, base)
       if scope_native is undefined
-        candidates.push { value, owner }
+        candidates.push { value, owner, observed_at }
         return
       return unless belongs owner
       if observation.temporal is "event"
-        finish value
+        arrive value, observed_at
       else
         values.push value
         if observation.window.kind is "from-binding" and
@@ -1114,7 +1127,7 @@ attempt_driver := (
       buffered := [...candidates]
       candidates.length = 0
       for candidate of buffered
-        accept candidate.value, candidate.owner
+        accept candidate.value, candidate.owner, candidate.observed_at
       return
     # The contract hands `wait` a budget because only the backend knows how to stop waiting.
     # Returning the bare promise let an event that never arrives run out the whole case.
@@ -1164,8 +1177,9 @@ attempt_driver := (
         item.source.off item.event, item.listener
       listeners.length = 0
       return
+    latched := (): ObserverArrival<T> | undefined => arrival
     arm := Object.freeze { observation: observation.description, mode }
-    { arm, wait, freeze, dispose }
+    { arm, latched, wait, freeze, dispose }
   arm_capture := async <T>(action: CaptureAction, budget: OperationBudget): Promise<ArmedCapture<T>> =>
     open "arm a capture"
     event := action.event

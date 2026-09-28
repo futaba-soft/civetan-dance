@@ -330,8 +330,24 @@ export interface ArmRecord
     | "ancestor-buffer-before-scenario"
     | "binding-synchronous"
 
+/** An event's first match, fixed as it arrived. */
+export interface ObserverArrival<T>
+  readonly value: T
+  /** When it arrived, on the clock of the budget the observer was armed with. */
+  readonly observed_at: number
+
 export interface ArmedObserver<T>
   readonly arm: ArmRecord
+  /**
+   * The event observation's first match, once one arrived before the deadline of the budget
+   * the observer was armed with; `undefined` before that, and always for a stream.
+   *
+   * An arrival is judged by when it arrived, not by when someone asks. One before the deadline
+   * stays taken however late settle reads it; one after the deadline is never taken, even if
+   * a buffer or a late timer hands it over while the wait is still open. `wait` answers only
+   * with the arrival latched here.
+   */
+  latched(): ObserverArrival<T> | undefined
   wait(budget: OperationBudget): Promise<T>
   freeze(): Awaitable<T>
   dispose(): Awaitable<void>

@@ -18,7 +18,7 @@ import {
   identify_browser_resource,
   normalize_browser_text_v1,
   resource_read_key,
-  type ArmedCapture, type ArmedDialog, type ArmedObserver, type BrowserArtifactSink,
+  type ArmedCapture, type ArmedDialog, type ArmedObserver, type BrowserArtifactSink, type ObserverArrival,
   type BrowserAttachment, type BrowserAttemptDriver, type BrowserCollectorOutcome, type BrowserDriver,
   type BrowserScreenshotOptions,
   type BrowserRunConfiguration, type BrowserRunDriver, type DriverAssertion,
@@ -211,6 +211,8 @@ export interface FakeObserverScript
   readonly reported_mode?: ArmedObserver<unknown>["arm"]["mode"]
   /** Deterministic seam for work which delays later bind callbacks. */
   readonly on_binding?: () => void
+  /** Deterministic seam: runs as a matching emission arrives, before its arrival time is read. */
+  readonly on_emit?: () => void
 
 export interface FakeCaptureScript
   readonly value?: unknown
@@ -659,6 +661,9 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
             fired .= false
             disposed .= false
             binding_seen .= !!ref and registry.has ref
+            arrival_clock := budget.now ?? (=> performance.now())
+            arrival_deadline := budget.deadline_at
+            arrival: ObserverArrival<T> | undefined .= undefined
             release: ((value: T) => void) | undefined .= undefined
             result := new Promise<T> (resolve) => release = resolve
             fire := (): void =>
@@ -674,10 +679,15 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
                 browser_query_matches observation.query, value, base
               return if observation.temporal is "event" and not matching.length
               fired = true
-              scripted_value := observation.temporal is "event"
-                ? matching.0
-                : Object.freeze [...matching]
-              release! scripted_value as T
+              scripted.on_emit?()
+              if observation.temporal is "stream"
+                release! Object.freeze([...matching]) as T
+                return
+              # Judged by when it arrived, on the clock of the arm budget, once.
+              observed_at := arrival_clock()
+              return unless arrival_deadline is undefined or observed_at < arrival_deadline
+              arrival = Object.freeze { value: matching.0 as T, observed_at }
+              release! arrival.value
               return
             unless ref
               throw new BrowserDriverDiagnostic "browser-observation-scope-invalid",
@@ -741,7 +751,8 @@ export create_fake_browser_driver := (script: FakeBrowserScript = {}): FakeBrows
               disposed = true
               binding.cancel()
               return
-            { arm, wait, freeze, dispose }
+            latched := (): ObserverArrival<T> | undefined => arrival
+            { arm, latched, wait, freeze, dispose }
           arm_capture: async <T>(action: CaptureAction,
                                  budget: OperationBudget): Promise<ArmedCapture<T>> =>
             ensure_attempt_open "arm capture"

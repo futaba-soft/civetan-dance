@@ -180,8 +180,10 @@ describe "S1a accepted assertion verdicts", ->
       observation := stream
         ? stream_observation<unknown>(visitor.page, { kind: "console" }, "messages")
         : event_observation<unknown>(visitor.page, { kind: "console" }, "messages")
+      # S6: an event's predicate judges an arrival already latched, on the case's time, so the
+      # expectation's deadline may run out even while it is judged.
       expected := expectation observation, predicate<unknown>("accepted", ->
-        boundary.arm()
+        if stream then boundary.arm() else boundary.expire()
         true)
       fake := create_fake_browser_driver {
         observers: { messages: { value: stream ? [] : { text: "saved" }, fire: stream ? "freeze" : "wait" } }

@@ -77,7 +77,7 @@ export interface PreparedRun
   /** Event/stream scopes found unbound at the exact end of Run. */
   readonly unbound: ReadonlyMap<Observation<unknown>, unknown>
   readonly deadlines: readonly (Deadline | undefined)[]
-  readonly parents: readonly Deadline[]
+  readonly parents: readonly DeadlineSource[]
   readonly group_paths: readonly (readonly BrowserExpectationGroupRecord[])[]
   readonly scenario_completed_at: number
   readonly steps: readonly BrowserStepRecord[]
@@ -243,8 +243,10 @@ interface BoundedDeadline extends Deadline
 bounded_deadline := (parent: Deadline, local_limit_ms?: number): Deadline | BoundedDeadline =>
   return parent if local_limit_ms is undefined or local_limit_ms <= 0
   started_at := performance.now()
-  initial := parent.budget local_limit_ms
-  deadline_at := initial.deadline_at
+  # A group may start after its parent ran out. The child is then already out of time too: it
+  # says so when asked, rather than throwing the parent's refusal from here.
+  initial := parent.expired() ? undefined : parent.budget local_limit_ms
+  deadline_at := initial ? initial.deadline_at : parent.deadline_at
   controller := new AbortController()
   signal := controller.signal
   parent_aborted := (): void =>
@@ -302,6 +304,34 @@ bounded_deadline := (parent: Deadline, local_limit_ms?: number): Deadline | Boun
 close_bounded_deadline := (deadline: Deadline): void =>
   ;(deadline as Partial<BoundedDeadline>).close?.()
   return
+
+/**
+ * The deadline of a `within_time` group, which its first member starts.
+ *
+ * A group is collected before the browser is allocated, and allocation is not the group's time
+ * to spend. So collection only names the group; the first member to begin — an event at its arm,
+ * anything else as its judgment begins — starts one absolute deadline, and every later member
+ * shares it rather than starting N again. A nested group starts its ancestors with itself, so
+ * it can never outlast them or the case.
+ */
+export interface GroupDeadline
+  /** Start the group now unless a member already did; every call returns the same deadline. */
+  begin(): Deadline
+  close(): void
+
+export type DeadlineSource = Deadline | GroupDeadline
+
+group_deadline := (parent: DeadlineSource, limit_ms: number): GroupDeadline =>
+  started: Deadline | undefined .= undefined
+  begin := (): Deadline =>
+    started ??= bounded_deadline begin_deadline(parent), limit_ms
+  close := (): void =>
+    close_bounded_deadline started if started
+    return
+  { begin, close }
+
+begin_deadline := (source: DeadlineSource): Deadline =>
+  "begin" in source ? source.begin() : source
 
 export class BrowserActionFailure extends Error
   readonly code: "browser-action-failed"
@@ -681,7 +711,7 @@ export prepare_browser_run := async (
   subject: ScenarioThunk, expectation_tops: readonly Expectation[], driver: BrowserDriver,
   attempt: AttemptScope, configuration: BrowserRunConfiguration = DEFAULT_BROWSER_RUN_CONFIGURATION,
   expectation_parent: Deadline = attempt.deadline,
-  expectation_parents?: readonly Deadline[],
+  expectation_parents?: readonly DeadlineSource[],
   expectation_group_paths?: readonly (readonly BrowserExpectationGroupRecord[])[],
   polarity: "positive" | "complement" = "positive"
 ): Promise<PreparedRun> =>
@@ -695,7 +725,7 @@ export prepare_browser_run := async (
     throw new BrowserAttemptStageError "plan", error
   unless planned?.family is "scenario"
     throw new Error "browser subject must return a Scenario"
-  parents := expectation_parents ?? expectations.map => expectation_parent
+  parents: readonly DeadlineSource[] := expectation_parents ?? expectations.map => expectation_parent
   group_paths := (expectation_group_paths ?? expectations.map => []).map (path) =>
     Object.freeze path.map (group) => Object.freeze {
       ...group, source: browser_step_source(group.source, planned)
@@ -767,7 +797,9 @@ export prepare_browser_run := async (
           message := `event and stream observation ${JSON.stringify text} needs a resource scope`
           throw new BrowserExecutorDiagnostic "browser-observation-scope-invalid", message
         bound_before_arm := allocation.registry.has scope.ref
-        arm_deadline := bounded_deadline parents[expected_index] ?? expectation_parent, expected.timeout
+        # Arming is where an event starts watching, so it starts its group's time too.
+        arm_deadline := bounded_deadline begin_deadline(parents[expected_index] ?? expectation_parent),
+          expected.timeout
         expectation_deadlines[expected_index] = arm_deadline
         armed: ArmedObserver<unknown> | undefined .= undefined
         armed = await await_owned(
@@ -1023,7 +1055,8 @@ export prepare_browser_run := async (
     if closes_at_scenario
       observer := observers.get observation
       if observer
-        freeze_deadline := expectation_deadlines[expected_index] ?? parents[expected_index] ?? expectation_parent
+        freeze_deadline := expectation_deadlines[expected_index] ??
+          begin_deadline(parents[expected_index] ?? expectation_parent)
         freeze := await_owned((=> observer.freeze()), freeze_deadline, expected.description)
         freeze.catch => undefined
         frozen.set observation, freeze
@@ -1139,7 +1172,8 @@ export settle_browser_run := async (
           subject?.description ?? expected.targets[0]?.description ?? expected.resources[0]?.label ?? plan.primary.label
       else
         observation_target expected.observation
-      expectation_parent := prepared.parents[index] ?? parent
+      # Judgment begins here, so a group that no member has started yet starts now.
+      expectation_parent := begin_deadline prepared.parents[index] ?? parent
       expectation_deadline := prepared.deadlines[index] ?? bounded_deadline(expectation_parent, expected.timeout)
       intent := browser_expectation_intent expected, polarity, prepared.resolved_assertions.get(expected)
       observed: BrowserObservedEventsV1 | undefined .= undefined
@@ -1313,19 +1347,30 @@ export settle_browser_run := async (
           observer := prepared.observers.get observation
           throw new BrowserExecutorDiagnostic("browser-observer-missing",
             `event observation ${JSON.stringify observation.description} was not armed`) unless observer
-          # Bounded here as well as in the backend: a driver that forgets its budget would
-          # otherwise hold the case open until the case deadline, which is the one failure
-          # that tells a reader nothing about what it was waiting for.
-          value := await await_owned(
-            => observer.wait time_left(expectation_deadline, expected.description)
-            expectation_deadline, expected.description
-          )
+          # An event that arrived in time was caught in time, however late settle comes to it.
+          # Only an observer with nothing latched yet waits, and only for the time that is left.
+          arrival .= observer.latched()
+          unless arrival
+            # Bounded here as well as in the backend: a driver that forgets its budget would
+            # otherwise hold the case open until the case deadline, which is the one failure
+            # that tells a reader nothing about what it was waiting for.
+            await await_owned(
+              => observer.wait time_left(expectation_deadline, expected.description)
+              expectation_deadline, expected.description
+            )
+            arrival = observer.latched()
+            unless arrival
+              throw new BrowserExecutorDiagnostic "browser-observer-protocol",
+                `event observation ${JSON.stringify observation.description} answered its wait without latching an arrival`
+          value := arrival.value
           observed = sample_browser_event_evidence [
             project_browser_event_evidence observation.query, value
           ]
+          # Judging the latched value is not waiting for the event, so it spends the case's time,
+          # not the expectation's: that could make an event caught in time out-of-time after all.
+          # The case's own deadline still holds, and a latch cannot revive a case that ran out.
           # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
-          pass := await await_owned (=> expected.predicate.test value), expectation_deadline,
-            expected.description
+          pass := await await_owned (=> expected.predicate.test value), parent, expected.description
           unless pass
             throw new BrowserExecutorDiagnostic "browser-expectation-failed",
               `observed event did not satisfy ${expected.description}`
@@ -1464,12 +1509,12 @@ export execute_browser_matcher := async (
   body := async (): Promise<BrowserSettleResult> =>
     executable := matcher as unknown as BrowserExpectation
     expectations: BrowserLeafExpectation[] := []
-    expectation_parents: Deadline[] := []
+    expectation_parents: DeadlineSource[] := []
     expectation_group_paths: (readonly BrowserExpectationGroupRecord[])[] := []
-    group_deadlines: Deadline[] := []
+    group_deadlines: GroupDeadline[] := []
     group_ordinal .= 0
     collect := (
-      expected: BrowserExpectation, parent: Deadline,
+      expected: BrowserExpectation, parent: DeadlineSource,
       path: readonly BrowserExpectationGroupRecord[], parent_id?: string
     ): void =>
       unless expected.family is "all-of"
@@ -1487,8 +1532,9 @@ export execute_browser_matcher := async (
       next_path := Object.freeze [...path, group]
       group_parent .= parent
       if expected.timeout is not undefined
-        group_parent = bounded_deadline parent, expected.timeout
-        group_deadlines.push group_parent
+        group := group_deadline parent, expected.timeout
+        group_deadlines.push group
+        group_parent = group
       for member of expected.expectations
         collect member, group_parent, next_path, id
       return
@@ -1522,7 +1568,7 @@ export execute_browser_matcher := async (
         attempt.confirm_quiescent()
       throw error
     finally
-      for group_deadline of group_deadlines
-        close_bounded_deadline group_deadline
+      for group of group_deadlines
+        group.close()
   return await body() if coordination is "caller"
   execution.exclusive "browser matcher", body
