@@ -17,6 +17,8 @@
 # [x] a gone case leaves when the run covered its own kind's project, unit or browser
 # [x] a narrowed --browser-project run keeps the other project's failure of a gone case
 # [x] a declared case leaves the memo under a project it can no longer run under
+# [x] ... only when the spec itself registers its browser projects, not a setup
+# [x] ... and stays, as the kind it is now, while its path is declared as another kind
 # [x] an entry without a kind leaves an undeclared case only when both kinds covered its project
 # [x] a memo another run wrote while this one ran keeps what that run added
 # [x] a spec cannot resolve another file's failure by sending a memo message itself
@@ -25,10 +27,11 @@
 # [x] a worker that dies part way keeps the past failures of the owners it did not settle
 # [x] an inline conflict does not let its owners' passed events resolve them
 # [x] a memo write that fails before the replacement leaves the previous memo whole
+# [x] a memo the run cannot read, for a reason other than its absence, is left as it is
 import { describe, context, subject, should, eq } from "#civetan"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
-import { mkdirSync, readFileSync, rmSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { workspace, once, cli_in_with, memo_at } from "./support.civet"
 # @ts-expect-error the memo is internal JavaScript and has no public declaration
@@ -40,6 +43,8 @@ interface Step
   /** Specs to remove before the run. */
   remove?: string[]
   env?: Record<string, string>
+  /** The mode to give the memo before the run. The memo gets its usual one back before it is read. */
+  memo_mode?: number
   /** What follows `-r json`: the paths and the flags. */
   args: string[]
 
@@ -65,7 +70,9 @@ memo_after := (steps: Step[]) => once ->
         w.write name, step.write![name]
       for name of step.remove ?? []
         rmSync join(w.dir, name)
+      chmodSync memo, step.memo_mode if step.memo_mode is not undefined
       runs.push await cli_in_with w.dir, { MEMO_FILE: memo, ...step.env }, "-r", "json", ...step.args
+    chmodSync memo, 0o644 if existsSync memo
     { runs, memo: read_memo memo }
   finally
     rmSync memo, force: true
@@ -274,10 +281,16 @@ describe "cases of both kinds gone from a file read whole", ->
     it := subject -> await kinds_gone("--browser-project", "chromium")()
     it "keep the other project's failure", ({ memo }) -> memo should eq [browser_ref "mobile"]
 
-/** A browser case failing without a project; then with projects registered, and `second`. */
+/** BROWSER_SPEC registering its own browser projects, those PROJECTS names, rather than a setup's. */
+LOCAL_SPEC := BROWSER_SPEC.replace('from "civetan-dance/browser"\n', 'from "civetan-dance/browser"\nimport "./matrix.mjs"\n')
+
+/**
+ * A browser case failing without a project; then with projects registered, and `second`. The spec
+ * registers them itself, so what it registers is the spec's to say.
+ */
 reprojected := (second: Record<string, string>, ...flags: string[]) => memo_after [
-  { write: { "a.spec.civet": BROWSER_SPEC }, args: [".", "--setup", "matrix.mjs"] }
-  { env: { PROJECTS: "chromium,mobile", ...second }, args: [".", "--setup", "matrix.mjs", ...flags] }
+  { write: { "a.spec.civet": LOCAL_SPEC }, args: ["."] }
+  { env: { PROJECTS: "chromium,mobile", ...second }, args: [".", ...flags] }
 ]
 
 describe "a declared case remembered under a project it can no longer run under", ->
@@ -299,6 +312,33 @@ describe "a declared case remembered under a project it can no longer run under"
       }
     ])()
     it "keeps the other project's failure", ({ memo }) -> memo should eq [browser_ref "mobile"]
+
+# Which projects a setup registers is the run's configuration, not the spec's: a run made without
+# it says nothing about the projects the case runs under when it is there.
+describe "a browser case whose projects a setup registered", ->
+  it := subject -> await memo_after([
+    { write: { "a.spec.civet": BROWSER_SPEC }, env: { PROJECTS: "chromium,mobile" }, args: [".", "--setup", "matrix.mjs"] }
+    { args: ["."] }
+    { env: { PROJECTS: "chromium,mobile" }, args: [".", "--setup", "matrix.mjs", "-f"] }
+  ])()
+
+  it "fails under both projects first", ({ runs }) ->
+    runs[0].summary.failures.map((f: any) => f.project) should eq ["chromium", "mobile"]
+  it "keeps both failures through a run without the setup", ({ runs }) ->
+    runs[2].summary.failures.map((f: any) => f.project).toSorted() should eq ["chromium", "mobile"]
+    runs[2].code should eq 1
+
+# A browser case failing without a project; then a unit case at its path, in a run of another case.
+describe "a remembered browser case whose path is now a unit case's", ->
+  it := subject -> await memo_after([
+    { write: { "a.spec.civet": BROWSER_SPEC }, args: [".", "--setup", "matrix.mjs"] }
+    { write: { "a.spec.civet": spec_of("matrix", { [SHOWS_SAVE[1]]: "pass", other: "pass" }) }, args: [".", "-g", "other"] }
+  ])()
+
+  it "failed as a browser case first", ({ runs }) ->
+    runs[0].summary.failures should eq [{ file: "a.spec.civet", path: SHOWS_SAVE }]
+  it "stays, as a unit case", ({ memo }) ->
+    memo should eq [{ file: "a.spec.civet", path: SHOWS_SAVE, kind: "unit" }]
 
 /** What a settled a.spec.civet says: one browser case, `b`, under chromium, which the run covered. */
 CHROMIUM_ONLY := {
@@ -463,3 +503,15 @@ describe "a memo write that fails before the replacement", ->
   it "has sixty failures to remember", ({ second }) ->
     JSON.parse(second.stdout.trim().split("\n").at(-1)).failures.length should eq 60
   it "leaves the previous memo whole", ({ before, after }) -> after should eq before
+
+unless_root := process.getuid?.() is 0 ? describe.skip : describe
+
+# x fails; then, with the memo unreadable, x passes. Only a memo that is not there is an empty one.
+unless_root "a memo the run cannot read, though it is there", ->
+  it := subject -> await memo_after([
+    { write: { "a.spec.civet": spec_of("a", x: "fail", y: "pass") }, args: ["."] }
+    { write: { "a.spec.civet": spec_of("a", x: "pass", y: "pass") }, memo_mode: 0o000, args: ["."] }
+  ])()
+
+  it "lets the run pass", ({ runs }) -> runs[1].code should eq 0
+  it "is left as it was", ({ memo }) -> memo should eq [ref "a.spec.civet", "a", "x"]

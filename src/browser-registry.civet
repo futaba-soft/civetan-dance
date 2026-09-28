@@ -211,6 +211,14 @@ validated := (file?: string): BrowserDriverRegistration[] =>
   last := found.-1
   last ? [overridden last] : []
 
+/**
+ * @internal Whether a file's browser projects are its own: registered while it was read, rather
+ * than inherited from the setup, whose registrations are the run's configuration.
+ */
+export browser_projects_local := (file: string): boolean =>
+  scope := resolve file
+  registrations.some (registration) => registration.active and registration.scope is scope
+
 /** @internal Project identities in registration order, after applying a CLI selector. */
 export browser_project_names := (selected?: string, file?: string): (string | undefined)[] =>
   found := validated file

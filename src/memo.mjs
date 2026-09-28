@@ -69,7 +69,10 @@ export const memo_path = (cwd) => {
  * each kind can run under at all, whatever the run selected: a browser case runs under each
  * project the file registers, or under none when it registers no named one, and a unit case
  * under none. It is `null` when a runner project stood in for all of them, since another run
- * may give the same cases another one.
+ * may give the same cases another one. Its `browser` is `null` when the file registered no
+ * browser project itself: the projects it runs under are then the setup's, which belong to the
+ * run's configuration (a `--setup` file, the environment it reads) rather than to the spec, and
+ * a run made without them says nothing about a run made with them.
  */
 export const memo_evidence = (model, broken = []) => {
   const refused = new Set(broken)
@@ -82,6 +85,7 @@ export const memo_evidence = (model, broken = []) => {
   const files = model.inventory.files.map((entry) => {
     const coverage = model.coverage.files.find((c) => c.file === entry.file)
     const registered = (coverage?.registered ?? []).map((p) => p ?? null)
+    const own = coverage?.registered_locally ? (registered.length ? registered : [null]) : null
     return {
       file: entry.file,
       // Only a file read whole, whose projects the run settled, and that lost no save can say a
@@ -90,7 +94,7 @@ export const memo_evidence = (model, broken = []) => {
       declared: entry.cases.map((c) => ({ path: JSON.stringify(c.path), kind: c.browser ? "browser" : "unit" })),
       unit: (coverage?.unit ?? []).map((p) => p ?? null),
       browser: (coverage?.browser ?? []).map((p) => p ?? null),
-      runnable: named ? { unit: [null], browser: registered.length ? registered : [null] } : null,
+      runnable: named ? { unit: [null], browser: own } : null,
     }
   })
   const resolved = []
@@ -113,7 +117,8 @@ const projects = (v) => Array.isArray(v) && v.every((n) => n === null || typeof 
 const case_ref = (c) => c && typeof c === "object" && typeof c.file === "string" && names(c.path)
   && (c.project === undefined || typeof c.project === "string")
 const declaration = (d) => d && typeof d === "object" && typeof d.path === "string" && KINDS.includes(d.kind)
-const runnable = (r) => r === null || (!!r && typeof r === "object" && projects(r.unit) && projects(r.browser))
+const runnable = (r) => r === null
+  || (!!r && typeof r === "object" && projects(r.unit) && (r.browser === null || projects(r.browser)))
 
 /** Whether a worker's message is evidence as `memo_evidence` makes it. It crossed a process. */
 export const is_memo_evidence = (v) =>
@@ -134,13 +139,18 @@ export const is_memo_evidence = (v) =>
  * - a settled file no longer declares it, and the run covered the project it was remembered under
  *   for the kind it was, or for both kinds when the entry does not say which (one an earlier
  *   version wrote);
- * - a settled file still declares it, but never under that project any more: a browser case
- *   whose file registers other projects now, or a case that changed kind.
+ * - a settled file still declares it, but no declaration at its path, of either kind, can run
+ *   under that project any more: a browser case whose file now registers other projects itself,
+ *   or a unit case that became a browser case with named projects. When the file's browser
+ *   projects are not its own (`runnable.browser` is `null`), a browser declaration is not known
+ *   to be unable to, so the entry stays.
  *
  * A file this run did not read, whose import failed, or whose worker never reported, keeps
  * everything it had; so does a spec file that is not there any more where discovery did not look.
  *
- * A failure is remembered with the kind its declaration has, when the run's evidence says so.
+ * A failure is remembered with the kind its declaration has, when the run's evidence says so,
+ * and so is a remembered case that stays in a settled file whose declarations at its path are all
+ * of one kind: one kept while its path changed kind is remembered as the kind it is now.
  */
 export const next_memo = (previous, evidence, failures, vanished = new Set()) => {
   const resolved = new Set()
@@ -161,19 +171,22 @@ export const next_memo = (previous, evidence, failures, vanished = new Set()) =>
     const kind = KINDS.includes(c.kind) ? c.kind : undefined
     const declared = declarations(c)
     if (declared.length) {
-      return !!f.runnable && !declared.some((d) =>
-        (kind === undefined || kind === d.kind) && f.runnable[d.kind].includes(project))
+      // Whatever kind the entry was, since the case at its path may have changed kind; and only
+      // on what the run knows of every project each declaration can run under.
+      return declared.every((d) => !!f.runnable?.[d.kind] && !f.runnable[d.kind].includes(project))
     }
     return kind ? f[kind].includes(project) : f.unit.includes(project) && f.browser.includes(project)
   }
+  const as_declared = (c) => {
+    const kinds = new Set(declarations(c).map((d) => d.kind))
+    return kinds.size === 1 ? { ...c, kind: [...kinds][0] } : c
+  }
   const next = new Map()
   for (const c of previous) {
-    if (!resolved.has(case_id(c)) && !gone(c)) next.set(case_id(c), c)
+    if (resolved.has(case_id(c)) || gone(c)) continue
+    next.set(case_id(c), files.get(c.file)?.settled ? as_declared(c) : c)
   }
-  for (const c of failures) {
-    const kinds = new Set(declarations(c).map((d) => d.kind))
-    next.set(case_id(c), kinds.size === 1 ? { ...c, kind: [...kinds][0] } : c)
-  }
+  for (const c of failures) next.set(case_id(c), as_declared(c))
   return [...next.values()]
 }
 

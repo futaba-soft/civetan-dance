@@ -74,8 +74,11 @@ cases that failed in it to that memo, and takes out only what it saw resolved or
 - a case that passed with everything it recorded saved;
 - a case that a spec which loaded completely no longer declares, when the run ran that spec's
   cases of the same kind (unit or browser) under the project the case is remembered under;
-- a case that such a spec still declares, but can no longer run under that project: a browser
-  case whose spec now registers other browser projects, or a case that changed kind;
+- a case that such a spec still declares, but no longer as a case of either kind that can run
+  under that project: a browser case whose spec now registers other browser projects itself, or
+  a unit case that became a browser case run only under named projects. The browser projects a
+  `--setup` file registers are the run's configuration rather than the spec's, so a run made
+  without them takes out none of the browser failures remembered under them;
 - every case of a spec file that is no longer there, in a directory the run searched for specs
   (a path given to it, or one below that, not a dot directory or `node_modules`).
 
@@ -86,10 +89,15 @@ of a spec file that is gone from a directory the run did not search, since the r
 load it. A case that passed while its snapshot, inline literal or screenshot baseline could not
 be saved (a `snapshot-error`, or a file that changed during the run) keeps its entry too. Only
 what `-f` selects depends on it; the memo is kept the same way either way. When none of the
-remembered failures is in a spec the run collected, `-f` says so and runs everything.
-What a run writes back is worked out from the memo as it is when the run ends, so failures
-another run added meanwhile stay. It is replaced whole, so a write that fails leaves the
-previous one. Deleting it starts over.
+remembered failures is in a spec the run collected, `-f` says so and runs everything. That is
+decided by spec file, not by case: when a remembered case's spec is collected but no case in it
+answers to the name any more (it was renamed, say), or `-g` does not match it, `-f` runs nothing
+and passes, until a run without `-f` resolves the entry or the memo is deleted.
+What a run writes back is worked out from the memo as it is when the run ends, which keeps most
+of what another run in the same directory added meanwhile, but not all: nothing locks the memo,
+so of two runs that end at once, the one that writes last may leave out what the other added.
+A memo that is there and cannot be read, for a reason other than its absence, is left as it is.
+It is replaced whole, so a write that fails leaves the previous one. Deleting it starts over.
 
 `--init` creates `civetconfig.json` with the required operators, or checks the existing
 Civet settings. With `--globals` or `--browser-globals`, it also enables the corresponding

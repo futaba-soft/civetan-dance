@@ -661,16 +661,24 @@ const spread_globals = async (dirs) => {
  * The failures earlier runs left unresolved, as file/path/project case IDs. Only what this civetan
  * wrote for this working directory counts: one node_modules can outlive the run that wrote under
  * it — a restored CI cache brings one back.
+ *
+ * `undefined` when it is there and could not be read (EACCES, EIO, EMFILE): it may hold every
+ * failure still unresolved, so it is not an empty memo to be written over. Only one that is not
+ * there, or that holds nothing this run can use, is empty.
  */
-const read_memo = () => readFile(MEMO, "utf8").then(JSON.parse).then((held) =>
-  held?.version === civetan_version() && held?.cwd === process.cwd()
-    && every_case(held.cases) ? held.cases : [])
-  .catch(() => [])
+const read_memo = () => readFile(MEMO, "utf8").then(
+  (text) => {
+    let held
+    try { held = JSON.parse(text) } catch { return [] }
+    return held?.version === civetan_version() && held?.cwd === process.cwd()
+      && every_case(held.cases) ? held.cases : []
+  },
+  (e) => e?.code === "ENOENT" ? [] : undefined)
 /**
  * The memo as the run began, for -f to replay, read once before workers start. What the run
  * writes back is worked out from the memo as it is when the run ends (`read_memo` again).
  */
-const remembered = failed_only && MEMO && process.env.CIVETAN_WORKER !== "1" ? await read_memo() : []
+const remembered = failed_only && MEMO && process.env.CIVETAN_WORKER !== "1" ? await read_memo() ?? [] : []
 /**
  * What -f replays: the remembered failures in the specs this run collected, once it has
  * collected them. With none there, -f runs everything, as it does with nothing remembered.
@@ -1764,10 +1772,13 @@ if (watching) {
   if (MEMO) {
     // Read again rather than reusing what the run began with: another run in this directory may
     // have written it since, and what this one learned applies to that as well as to its own.
+    // One that is there and cannot be read is left as it is, not replaced by what this run knows.
     const held = await read_memo()
-    const gone = new Set(held.map((c) => c.file).filter(vanished))
-    await save_memo(MEMO, { version: civetan_version(), cwd: process.cwd(),
-      cases: next_memo(held, evidence, summary.failures, gone) })
+    if (held) {
+      const gone = new Set(held.map((c) => c.file).filter(vanished))
+      await save_memo(MEMO, { version: civetan_version(), cwd: process.cwd(),
+        cases: next_memo(held, evidence, summary.failures, gone) })
+    }
   }
   // 2 says the run itself did not hold together; 1 says the tests failed.
   const code = summary.file_errors > 0 || summary.runtime_errors > 0 || summary.snapshot_errors > 0 ? 2
