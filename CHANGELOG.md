@@ -23,6 +23,20 @@ The rules for what counts as a break are in
   `-j 2` or more even when a `--setup` module registers cases. Workers used to count the
   setup's cases toward the file and run it as if it had some; they now count only what the
   file registered, as `-j 1` already did.
+- **Breaking:** a case keeps the snapshots it recorded only when it passes, with its `after`
+  cleanup and every assertion it started. In 0.1.0 a snapshot was kept as soon as the matcher
+  ran. Now a case that fails creates no new snapshot or snapshot file, even where new ones may
+  be recorded. Under `-u`, it rewrites neither an existing record nor its
+  `match_inline_snapshot` literal. What it referred to is kept as it was.
+  With `--retries`, each attempt records on its own. A retry compares against the records as
+  the run found them, not against what a failed attempt recorded. In 0.1.0, a first attempt that
+  recorded a new snapshot and then failed made the retry compare against that value. Only the
+  attempt that passes saves anything. When a retry passes, a key only the failed attempts used
+  no longer counts as used: a run that reaches every case reports it as unused, and `-u`
+  removes it.
+  A `before_all` or `after_all` saves its snapshots only when every callback of that kind in its
+  suite succeeds. Work a case leaves running after it ends can no longer record a snapshot into
+  the next case: the matcher throws instead.
 
 ## 0.1.0 — 2026-09-03
 

@@ -19,8 +19,10 @@ import {
   create_deadline, create_run_scope, current_execution, observe_owned_await, run_with_execution,
   start_owned_call, start_owned_child_call, start_owned_resource_cleanup, type Deadline,
 } from "./execution.civet"
-import { flush_snapshots, reset_sweep_state, set_case, set_new_snapshots, set_update_mode, sweep_scopes }
-  from "./snapshot.civet"
+import {
+  adopt_stage, begin_recording, close_stage, discard_stage, flush_snapshots, open_stage,
+  reset_sweep_state, set_new_snapshots, set_update_mode, sweep_scopes, within_stage, type Stage,
+} from "./snapshot.civet"
 import {
   reporters, blank, case_id, SCHEMA, stdout, type CaseRef, type Event, type Out,
   type AttemptRecord, type CaseEvent, type Reporter, type ReporterName, type Status, type Style,
@@ -970,6 +972,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
   ambiguous_keys := new Set model.inventory.files.flatMap (entry) => entry.ambiguous
   set_update_mode !!options.update_snapshots, whole_run
   set_new_snapshots options.new_snapshots !== "fail"
+  begin_recording()
   style: Style := {
     color: options.color ?? false, detail: options.detail ?? "all", slow: options.slow
   }
@@ -1125,24 +1128,48 @@ run_body := (options: RunOptions): Promise<Summary> =>
       hook_rows.set g, rows
     any
 
+  # A stage is closed as soon as its attempt ends, and settled once its owner has: taken over
+  # when the owner succeeded, dropped when it failed, keeping what it referred to.
+  forget_stage := (stage: Stage): void =>
+    close_stage stage
+    at := model.stages.indexOf stage
+    model.stages.splice at, 1 if at >= 0
+    return
+  settle_stage := (stage: Stage, succeeded: boolean): void =>
+    forget_stage stage
+    if succeeded
+      model.committed.push adopt_stage stage
+    else
+      discard_stage stage, true
+    return
+
   suite_hooks := async (
     kind: "before_all" | "after_all", hooks: SuiteHook[], scope: string, trail: string[],
-    owner: string, depth: number, hook_limit: number,
+    owner: string, depth: number, hook_limit: number, group: Group,
   ): Promise<boolean> =>
+    return false unless hooks.length
     failed .= false
+    # Every callback of this kind in the suite records for one owner, which keeps what they
+    # recorded only when all of them succeed.
+    unrowed := { kind: "suite-hook" as const, file: relative(process.cwd(), owner), path: trail, hook: kind }
+    hook_owner := hook_rows.get(group)?.get(kind)?.owner ??
+      (options.project is undefined ? unrowed : { ...unrowed, project: options.project })
+    stage := open_stage hook_owner, 0
+    model.stages.push stage
     for hook of hooks
       errors: unknown[] := []
       pending = []
       soft_failures = []
       # Suite hooks use separate async state; snapshots belong to the spec running the hook.
       running = []
-      set_case owner or (hook.where?.path ?? ""), trail, kind, options.project
       set_phase "suite-hook"
       expired .= false
       try
         try
+          recorded_in := owner or (hook.where?.path ?? "")
           # architecture: opaque-owned-producer the user-defined suite hook is the owned leaf
-          hook_call := start_owned_call => Promise.resolve(hook.body()).then => undefined
+          hook_call := within_stage stage, recorded_in, trail, kind, options.project, =>
+            start_owned_call => Promise.resolve(hook.body()).then => undefined
           hook_result := await await_owned_call create_deadline(hook_limit), => hook_call
           observe_owned_await run_scope, `${kind} ${scope}`, hook_result, hook_call
           verdict := hook_result.verdict
@@ -1182,6 +1209,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
           location: place where
         }
       spill hook.where ? relative(process.cwd(), hook.where.path) : ""
+    settle_stage stage, not failed
     failed
 
   walk := (
@@ -1220,7 +1248,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
     emit { type: "file", path: where_from } if g.file
     [[, all_before], [, all_after]] := hooks_of g
     blocked := stopped or (active and
-      await suite_hooks "before_all", all_before, scope, trail, owner, depth, limit)
+      await suite_hooks "before_all", all_before, scope, trail, owner, depth, limit, g)
     # A suite that never became active leaves its hooks not-run; one under a failed
     # before_all is blocked, whichever kind it is.
     settle_hook := (hook: HookKind, failed: boolean): void =>
@@ -1286,8 +1314,6 @@ run_body := (options: RunOptions): Promise<Summary> =>
         execute_attempt := async (retry: number): Promise<CaseEvent> =>
           running = ch
           set_active_spec owner or undefined
-          # A retry owns the same snapshot keys, but its first snapshot is ordinal 1 again.
-          set_case home, path, undefined, selected_project, retry > 0
           generation++
           pending = []
           soft_failures = []
@@ -1521,8 +1547,23 @@ run_body := (options: RunOptions): Promise<Summary> =>
 
         records: AttemptRecord[] := []
         final: CaseEvent? .= undefined
+        # Each attempt records into a stage of its own. A retry owns the same snapshot keys, but
+        # its first snapshot is ordinal 1 again, and it compares against what the run found
+        # rather than anything an earlier attempt recorded.
+        case_owner := case_row?.owner ?? (selected_project is undefined
+          ? { kind: "case" as const, file: where_from, path }
+          : { kind: "case" as const, file: where_from, path, project: selected_project })
+        stages: Stage[] := []
         for retry .= 0; retry <= retries; retry++
-          final = await execute_attempt retry
+          stage := open_stage case_owner, retry
+          model.stages.push stage
+          stages.push stage
+          try
+            final = await within_stage stage, home, path, undefined, selected_project, =>
+              execute_attempt retry
+          finally
+            # Whatever the attempt left running can no longer record for it.
+            forget_stage stage
           record := final.failure
             ? {
                 retry, status: final.status, duration: final.duration, failure: final.failure,
@@ -1540,7 +1581,15 @@ run_body := (options: RunOptions): Promise<Summary> =>
           result = result.status is "passed"
             ? { ...result, duration, attempts: records, flaky: true }
             : { ...result, duration, attempts: records }
-        # The last attempt decides: a case that passed on retry passed.
+        # The last attempt decides: a case that passed on retry passed. Only an attempt that
+        # passed with its cleanup, its assertions and its report keeps what it recorded; the
+        # attempts before it keep nothing, and a case that failed in the end keeps what was there.
+        passed_stage := result.status is "passed" ? stages.-1 : undefined
+        for stage of stages
+          if stage is passed_stage
+            model.committed.push adopt_stage stage
+          else
+            discard_stage stage, not passed_stage
         if case_row
           case_row.outcome = result.status is "passed" ? "passed" : "failed"
         if result.status is "passed"
@@ -1556,7 +1605,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
     # latched, and suite_hooks reports any cleanup failure without resuming normal work.
     after_failed .= false
     if active
-      after_failed = await suite_hooks "after_all", all_after, scope, trail, owner, depth, cleanup_limit
+      after_failed = await suite_hooks "after_all", all_after, scope, trail, owner, depth, cleanup_limit, g
     settle_hook "after_all", after_failed
     return
 

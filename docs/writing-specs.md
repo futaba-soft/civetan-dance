@@ -88,6 +88,27 @@ The repository's
 [`spec/examples/matchers.spec.civet`](https://github.com/synpuls/civetan-dance/blob/main/spec/examples/matchers.spec.civet)
 contains executable examples of every matcher.
 
+### When a snapshot is saved
+
+A case keeps the snapshots it recorded only if it passes. Its body, its `after` cleanup and
+every assertion it started have to succeed first. Until then, what the case recorded is held
+apart from the files, so a case that fails:
+
+- records no new snapshot, and creates no snapshot file, even when the run may record new ones;
+- leaves an existing record as it was under `-u`, and keeps it from being tidied away as unused;
+- does not rewrite its `match_inline_snapshot` literal under `-u`.
+
+With `--retries`, each attempt records on its own. A retry compares against the records the run
+found, never against what an earlier attempt recorded. When a retry passes, only what that
+attempt recorded is saved, and a key only the failed attempts used does not count as used.
+When every attempt fails, nothing any of them recorded is saved.
+
+A `before_all` or `after_all` records for its suite. Every callback of that kind in the suite
+has to succeed before any of them saves its snapshots; the other kind is settled separately.
+
+Work that a case leaves running after it ends cannot record a snapshot. The matcher throws
+instead, so a late value never lands in the next case's records.
+
 ## Asynchronous prerequisites
 
 `param`, `given`, and `subject` may return promises. Their accessors return the

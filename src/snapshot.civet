@@ -1,7 +1,12 @@
+import { AsyncLocalStorage } from "node:async_hooks"
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from "node:fs"
 import { resolve, dirname, join, basename } from "node:path"
 import { pretty, value_matcher, MATCHER, type ValueMatcher } from "./matcher.civet"
 import { source_lines, type Src } from "./source.civet"
+import {
+  observe_file, type AttemptStage, type CommittedObservation, type FileObservation, type HookKind,
+  type Owner, type StagedUse, type StagedWrite,
+} from "./run-model.civet"
 
 /**
  * Snapshots stored beside the spec in `__snapshots__`, with delimiter collisions escaped.
@@ -21,10 +26,27 @@ interface Store
   entries: Map<string, string>
   used: Set<string>
   dirty: boolean
+  /**
+   * Keys an owner that failed in the end referred to. They are not in use, since nothing
+   * that succeeded asked for them, but the owner's failure is no reason to remove them.
+   */
+  kept: Set<string>
   /** Exactly what was read, so a file that moved underneath can be told apart from one that did not. */
   read: string?
 
 stores := new Map<string, Store>
+/** The same stores, by the record file they hold, which is what a staged write names. */
+record_files := new Map<string, Store>
+/** Screenshot baselines taken over from attempts that succeeded, written when the run flushes. */
+pending_images := new Map<string, Uint8Array>
+/** What each file held when this run first looked at it. */
+observed := new Map<string, FileObservation>
+first_observation := (path: string): FileObservation =>
+  seen := observed.get path
+  return seen if seen
+  made := observe_file path
+  observed.set path, made
+  made
 /** Part of the temp name, so two civetan processes cannot take each other's file */
 serial .= 0
 update_mode .= false
@@ -40,10 +62,22 @@ whole_run .= true
 export interface Sweeper
   (files: readonly string[], update: boolean, projects?: readonly (string | undefined)[]): { readonly obsolete: number, readonly dropped: number }
 
-sweepers: { sweep: Sweeper, reset: () => void }[] := []
+/**
+ * Told which baselines an owner referred to once its stages are settled: the ones an owner
+ * that succeeded used, and the ones an owner that failed in the end keeps.
+ */
+export interface Claim
+  (paths: readonly string[]): void
 
-export register_sweeper := (sweeper: Sweeper, reset: () => void = ->): void =>
-  sweepers.push { sweep: sweeper, reset }
+sweepers: { sweep: Sweeper, reset: () => void, claim: Claim }[] := []
+
+export register_sweeper := (sweeper: Sweeper, reset: () => void = ->, claim: Claim = ->): void =>
+  sweepers.push { sweep: sweeper, reset, claim }
+  return
+
+claim_images := (paths: readonly string[]): void =>
+  return unless paths.length
+  registered.claim paths for registered of sweepers
   return
 
 /** Clear observations owned by the run without unregistering the optional subsystem. */
@@ -90,10 +124,71 @@ export set_new_snapshots := (allow: boolean): void =>
   record_new = allow
   return
 
-# `case` is a reserved word, so the running one is held under another name
-running .= { file: "", id: "" }
-seq .= new Map<string, number>
-/** Select the case or suite hook that owns subsequent snapshots. */
+# ═══ Who a record belongs to ═════════════════════════════════════════════
+/**
+ * An attempt's records, held apart until its owner is known to have succeeded.
+ *
+ * The runner opens one for each attempt of a case, and one for each kind of suite hook in a
+ * suite. What the attempt records goes here, not into the files or the run's usage: an owner
+ * that succeeds has its last attempt's stage taken over, and one that fails has every stage
+ * dropped, so the records it would have changed stay as they were. Once closed, a stage takes
+ * nothing more, which is what stops work an attempt left behind from recording afterwards.
+ */
+export interface Stage extends AttemptStage
+  closed: boolean
+  /** Pictures this attempt recorded, so a second screenshot of the same name reads it back. */
+  images: Map<string, Uint8Array>
+
+/**
+ * Who a record taken now belongs to, and the numbering of its records.
+ *
+ * A caller outside a run names the case itself with `set_case`. What that records has no
+ * attempt to wait for, and is kept at once.
+ */
+export interface Recording
+  file: string
+  id: string
+  /** What `recording_for` reports: the case's path, or [] for a suite hook. */
+  path: string[]
+  project?: string
+  seq: Map<string, number>
+  stage?: Stage
+  /** When it was made, so a case named directly inside an attempt speaks for itself. */
+  made: number
+
+made_count .= 0
+recording_of := (
+  file: string, path: string[], hook?: string, project?: string, stage?: Stage
+): Recording =>
+  id := if hook
+    project is undefined ? JSON.stringify({ suite: path, hook })
+      : JSON.stringify({ project, suite: path, hook })
+  else
+    project is undefined ? JSON.stringify(path) : JSON.stringify({ project, path })
+  # A suite hook reports neither a path of its own nor a project.
+  made: Recording := { file, id, path: hook ? [] : path, seq: new Map, made: made_count++ }
+  made.project = project if project is not undefined and not hook
+  made.stage = stage if stage
+  made
+
+current .= recording_of "", []
+# Work an attempt starts carries the attempt with it, however late it runs.
+attempt_scope := new AsyncLocalStorage<Recording>
+
+recording := (): Recording =>
+  held := attempt_scope.getStore()
+  return current unless held
+  # civetan's own specs name a case from inside one of theirs to exercise the matchers.
+  return current if not current.stage and current.made > held.made
+  held
+
+/** Refuse a record for an attempt that has ended. */
+assert_open := (found: Recording): void =>
+  if found.stage?.closed
+    throw new Error "this record was taken after the attempt it belongs to had ended,"
+      + " so it was not recorded"
+  return
+
 /**
  * What the run is recording for, and under which rules.
  *
@@ -101,40 +196,161 @@ seq .= new Map<string, number>
  * case, whether this run may replace what is there, and whether it may write one that was
  * never there. Asking here keeps one answer rather than two that can disagree.
  */
-export recording_for := (): {
+export recording_for := (found: Recording = recording()): {
   file: string, path: string[], project?: string,
   update: boolean, whole: boolean, allow_new: boolean
 } =>
-  parsed: string[] .= []
-  project: string? .= undefined
-  try
-    held := JSON.parse running.id
-    if Array.isArray held
-      parsed = held as string[]
-    else if held and typeof held is "object"
-      identity := held as { path?: unknown, project?: unknown }
-      if (Array.isArray identity.path) and typeof identity.project is "string"
-        parsed = identity.path as string[]
-        project = identity.project
-  catch
-    parsed = []
-  base := { file: running.file, path: parsed, update: update_mode,
+  base := { file: found.file, path: [...found.path], update: update_mode,
             whole: whole_run, allow_new: record_new }
-  project is undefined ? base : { ...base, project }
+  found.project is undefined ? base : { ...base, project: found.project }
 
+/**
+ * Name the case or suite hook that owns subsequent snapshots, outside any attempt.
+ *
+ * What it records is kept at once. The runner does not use this: it opens a stage per attempt.
+ */
 export set_case := (
   file: string, path: string[], hook?: string, project?: string, restart = false
 ): void =>
-  id := if hook
-    project is undefined ? JSON.stringify({ suite: path, hook })
-      : JSON.stringify({ project, suite: path, hook })
-  else
-    project is undefined ? JSON.stringify(path) : JSON.stringify({ project, path })
+  named := recording_of file, path, hook, project
   # Preserve the sequence when the same hook records more than one snapshot.
-  return if not restart and running.file is file and running.id is id
-  running = { file, id }
-  seq = new Map
+  return if not restart and not current.stage and current.file is file and current.id is named.id
+  current = named
   return
+
+/** @internal A stage for one attempt of an owner. It takes records once entered. */
+export open_stage := (owner: Owner, attempt: number): Stage =>
+  { owner, attempt, used: [], writes: [], closed: false, images: new Map }
+
+/**
+ * @internal Run `body` for the stage's owner: a case's file and path, or a suite and hook kind.
+ *
+ * Entering the same stage again for the same owner keeps its numbering, so the second
+ * callback of a suite hook kind records after the first rather than over it.
+ */
+export within_stage := <T>(
+  stage: Stage, file: string, path: string[], hook: HookKind | undefined,
+  project: string | undefined, body: () => T
+): T =>
+  throw new Error "a stage that has closed cannot be entered again" if stage.closed
+  named := recording_of file, path, hook, project, stage
+  unless current.stage is stage and current.file is file and current.id is named.id
+    current = named
+  attempt_scope.run current, body
+
+/** @internal Close a stage: it takes nothing more, whatever still runs on its behalf. */
+export close_stage := (stage: Stage): void =>
+  stage.closed = true
+  return
+
+text_store := (path: string): Store | undefined => record_files.get path
+
+apply_write := (write: StagedWrite): void =>
+  if write.kind is "text"
+    store := text_store write.path
+    if store
+      store.entries.set write.key, write.value
+      store.dirty = true
+  else if write.kind is "inline"
+    rewrites.push { path: write.path, line: write.line, body: write.value }
+  else
+    pending_images.set write.path, write.bytes
+  return
+
+/** Mark what an owner referred to: as used when it succeeded, as kept when it failed. */
+mark_uses := (uses: readonly StagedUse[], as: "used" | "kept"): void =>
+  images: string[] := []
+  for use of uses
+    if use.kind is "image"
+      images.push use.path
+    else
+      store := text_store use.path
+      continue unless store
+      if as is "used"
+        store.used.add use.key
+      else
+        store.kept.add use.key
+  claim_images images
+  return
+
+/** @internal Take over a closed stage whose owner succeeded: its records and its usage. */
+export adopt_stage := (stage: Stage): CommittedObservation =>
+  stage.closed = true
+  mark_uses stage.used, "used"
+  apply_write write for write of stage.writes
+  targets := [...new Set stage.writes.map (write) => write.path]
+  stage.images.clear()
+  {
+    owner: stage.owner, attempt: stage.attempt, used: [...stage.used], writes: [...stage.writes]
+    before: targets.map (path) => first_observation path
+  }
+
+/**
+ * @internal Drop a closed stage. With `keep`, its owner failed in the end: the records it
+ * referred to stay as they are, rather than being left for a whole run to tidy away.
+ */
+export discard_stage := (stage: Stage, keep: boolean): void =>
+  stage.closed = true
+  mark_uses stage.used, "kept" if keep
+  stage.writes = []
+  stage.images.clear()
+  return
+
+/** @internal Start a run with nothing recorded, staged or waiting to be written. */
+export begin_recording := (): void =>
+  stores.clear()
+  record_files.clear()
+  pending_images.clear()
+  observed.clear()
+  rewrites.length = 0
+  current = recording_of "", []
+  return
+
+/** An attempt's use goes to its stage; one named directly counts at once. */
+note_use := (found: Recording, use: StagedUse): void =>
+  if found.stage
+    found.stage.used.push use
+  else
+    mark_uses [use], "used"
+  return
+
+/** An attempt's record goes to its stage; one named directly is kept at once. */
+note_write := (found: Recording, write: StagedWrite): void =>
+  if found.stage
+    found.stage.writes.push write
+    found.stage.images.set write.path, write.bytes if write.kind is "image"
+  else
+    apply_write write
+  return
+
+/**
+ * @internal Who a screenshot taken now belongs to. Asked before the first await, so a picture
+ * that arrives after its attempt ended is refused rather than recorded for the next one.
+ */
+export screenshot_recording := (): Recording =>
+  found := recording()
+  assert_open found
+  found
+
+/** @internal The picture this attempt already recorded at `path`, if it recorded one. */
+export staged_image := (found: Recording, path: string): Uint8Array | undefined =>
+  return undefined unless found.stage
+  first_observation resolve path
+  found.stage.images.get resolve path
+
+/** @internal Note that an attempt referred to a baseline; false when no attempt owns it. */
+export stage_image_use := (found: Recording, path: string): boolean =>
+  assert_open found
+  return false unless found.stage
+  note_use found, { kind: "image", path: resolve path }
+  true
+
+/** @internal Record a picture for an attempt; false when no attempt owns it. */
+export stage_image := (found: Recording, path: string, bytes: Uint8Array): boolean =>
+  assert_open found
+  return false unless found.stage
+  note_write found, { kind: "image", path: resolve(path), bytes }
+  true
 
 /** The one run allowed to replace a record this cannot read, and how to ask for it. */
 replace_advice := (): string =>
@@ -243,9 +459,11 @@ store_for := (file: string): Store =>
       else
         entries = read.entries
 
-  s := { path, entries, used: new Set<string>, dirty: false,
+  s := { path, entries, used: new Set<string>, kept: new Set<string>, dirty: false,
          read: existsSync(path) ? readFileSync(path, "utf8") : undefined }
+  first_observation path
   stores.set file, s
+  record_files.set path, s
   s
 
 /**
@@ -257,6 +475,13 @@ store_for := (file: string): Store =>
  */
 export flush_snapshots := (ran: string[] = []):
     { written: number, obsolete: string[], dropped: string[], conflicts: string[] } =>
+  # Baselines come from attempts that succeeded, and only now are they written.
+  for [path, bytes] of pending_images
+    mkdirSync dirname(path), recursive: true
+    tmp := `${path}.writing-${process.pid}-${serial++}`
+    writeFileSync tmp, bytes
+    renameSync tmp, path
+  pending_images.clear()
   inline := flush_rewrites()
   written .= inline.written
   conflicts := inline.conflicts
@@ -274,7 +499,7 @@ export flush_snapshots := (ran: string[] = []):
     # Stale keys are tracked per snapshot file.
     stale: string[] := []
     for key of s.entries.keys()
-      stale.push key unless s.used.has key
+      stale.push key unless s.used.has(key) or s.kept.has(key)
     # Partial runs cannot classify untouched entries as obsolete.
     obsolete.push ...stale if whole_run
     if update_mode and whole_run
@@ -297,6 +522,7 @@ export flush_snapshots := (ran: string[] = []):
     renameSync tmp, s.path
     written++
   stores.clear()
+  record_files.clear()
   # Not a ternary: `? [` reads as an optional element access, so these open as statements.
   left: string[] .= []
   removed: string[] .= []
@@ -321,16 +547,19 @@ render := (v: unknown) =>
 compare := (actual: unknown) =>
   # Without a source location the file would be `__snapshots__/.snap` in the working
   # directory, which belongs to no spec and would collide with every other such case
-  unless running.file
+  found := recording()
+  assert_open found
+  unless found.file
     throw new Error "a snapshot needs to know which file its case is in,"
       + " and this one has no source location"
   body := render actual
-  n := (seq.get(running.id) ?? 0) + 1
-  seq.set running.id, n
-  key := `${running.id} ${n}`
-  store := store_for running.file
-  store.used.add key
+  n := (found.seq.get(found.id) ?? 0) + 1
+  found.seq.set found.id, n
+  key := `${found.id} ${n}`
+  store := store_for found.file
+  note_use found, { kind: "text", path: store.path, key }
 
+  # What the run found, never what an earlier attempt of this case wrote.
   saved := store.entries.get key
   if saved is undefined and not update_mode and not record_new
     return { pass: false, actual, detail:
@@ -338,8 +567,7 @@ compare := (actual: unknown) =>
       + " Run it with -u to record this one" }
   if saved is undefined or update_mode
     if saved !== body
-      store.entries.set key, body
-      store.dirty = true
+      note_write found, { kind: "text", path: store.path, key, value: body }
     return { pass: true, actual, detail: saved is undefined ? "recorded a new snapshot" : undefined }
   { pass: body is saved, actual: body, expected: saved }
 
@@ -372,11 +600,14 @@ export match_inline_snapshot := (expected: string, where?: Src): ValueMatcher<un
     if update_mode and where
       # A hook written in one file but run for another — a root before_all is a template
       # every spec file runs through — would have all of them rewriting the same literal.
-      if running.file and resolve(where.path) !== resolve(running.file)
+      found := recording()
+      assert_open found
+      if found.file and resolve(where.path) !== resolve(found.file)
         return { pass: false, actual: body, expected: want, detail:
           "an inline snapshot can only be updated from the file it is written in;"
-          + ` this one is in ${where.path} and the run is in ${running.file}` }
-      rewrites.push { path: where.path, line: where.line, body }
+          + ` this one is in ${where.path} and the run is in ${found.file}` }
+      # The rewrite waits with the attempt: one that fails in the end never reaches the source.
+      note_write found, { kind: "inline", path: where.path, line: where.line, value: body }
       return { pass: true, actual: body, detail: "rewrote it" }
     { pass: false, actual: body, expected: want }
 

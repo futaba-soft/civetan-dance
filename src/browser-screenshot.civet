@@ -440,6 +440,8 @@ export interface BaselineStore
   write(identity: BaselineIdentity, bytes: Uint8Array): string
   /** Records the run reached, so the ones it did not can be found. */
   used(identity: BaselineIdentity): void
+  /** The same, for a baseline already named by its path. */
+  claim(path: string): void
   obsolete(files: readonly string[], coverage?: BaselineCoverage): string[]
   /** Starts a run with no inherited usage observations. */
   reset(): void
@@ -464,6 +466,9 @@ export create_baseline_store := (): BaselineStore =>
   used := (identity: BaselineIdentity): void =>
     seen.add resolve baseline_path identity
     return
+  claim := (path: string): void =>
+    seen.add resolve path
+    return
   obsolete := (files: readonly string[], coverage?: BaselineCoverage): string[] =>
     left: string[] := []
     for file of files
@@ -487,7 +492,7 @@ export create_baseline_store := (): BaselineStore =>
   reset := (): void =>
     seen.clear()
     return
-  { read, write, used, obsolete, reset }
+  { read, write, used, claim, obsolete, reset }
 
 /** Remove the baselines a whole run no longer takes. */
 export drop_baselines := (paths: readonly string[]): number =>

@@ -185,18 +185,26 @@ export type StagedWrite =
   | { kind: "inline", path: string, line: number, value: string }
   | { kind: "image", path: string, bytes: Uint8Array }
 
+/**
+ * A record an attempt referred to, whether or not it wrote one: a text record by its file and
+ * key, or a screenshot baseline by its path.
+ */
+export type StagedUse =
+  | { kind: "text", path: string, key: string }
+  | { kind: "image", path: string }
+
 /** One attempt's records and the keys it used, apart from every other attempt's. */
 export interface AttemptStage
   owner: Owner
   attempt: number
-  used: { path: string, key: string }[]
+  used: StagedUse[]
   writes: StagedWrite[]
 
 /** A stage taken over once its owner finished successfully; what was there before is kept. */
 export interface CommittedObservation
   owner: Owner
   attempt: number
-  used: { path: string, key: string }[]
+  used: StagedUse[]
   writes: StagedWrite[]
   before: FileObservation[]
 

@@ -1,0 +1,333 @@
+# What an attempt records is its own until the owner is known to have succeeded. A retry that
+# passes keeps what it recorded and nothing its failed attempts did; an owner that fails in the
+# end leaves what was there before, and never makes something that was not.
+#
+# S7b TDD list:
+# [x] a retry that passes keeps only what it recorded itself, compared afresh
+# [x] a key only the failed attempt used is not counted as used by the owner that passed
+# [x] a failed update under -u leaves the recorded value as it was
+# [x] a case that fails after taking a new snapshot makes no snapshot file
+# [x] a case whose cleanup fails does not keep its snapshot
+# [x] a failed attempt's inline rewrite never reaches the source
+# [x] a later suite hook failing drops what the earlier hooks of that kind recorded, not the other kind's
+# [x] work left behind by a finished case cannot record into the case running after it
+# [x] the run model holds the passing attempt as committed, and no stage left open
+# [x] a failed screenshot update leaves the baseline as it was, and a failed case records none
+import { describe, context, subject, should, should_not, eq, include } from "#civetan"
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { workspace, once, note_texts } from "./support.civet"
+
+SNAP := "__snapshots__/a.spec.civet.snap"
+keys := (text: string): string[] => text.match(/^=== .*/gm) ?? []
+record := (entries: [string, string][]): string =>
+  "civetan-dance snapshot v1\n\n" + entries.map(([key, body]) => `=== ${key}\n${body}\n`).join ""
+
+/** A case that snapshots two values on its first attempt and fails, then one on its second. */
+flaky := (first: string, second: string) => '''
+import { describe, subject, operator should, match_snapshot } from "#civetan"
+
+tries .= 0
+describe "flaky", ->
+  it := subject -> ++tries
+  it "records on its second attempt", (attempt) ->
+    if attempt is 1
+''' + "\n" + `      ${JSON.stringify first} should match_snapshot\n`
+  + '      "only the first" should match_snapshot\n'
+  + '      throw new Error "the first attempt fails"\n'
+  + `    ${JSON.stringify second} should match_snapshot\n`
+
+FLAKY_KEY := '["flaky","records on its second attempt"]'
+
+retried_fresh := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", flaky("first", "second")
+    run := await w.there "-j", "1", "--retries", "1"
+    { run, snap: w.read SNAP }
+  finally
+    w.dispose()
+
+describe "a retry that passes", ->
+  it := subject -> await retried_fresh()
+
+  it "passes, compared against what was there before the run", ({ run }) ->
+    run.lines.find((e: any) -> e.type is "case")?.status should eq "passed"
+  it "keeps only the key the passing attempt recorded", ({ snap }) ->
+    keys(snap) should eq [`=== ${FLAKY_KEY} 1`]
+  it "keeps the value the passing attempt recorded", ({ snap }) ->
+    snap should include '"second"'
+    snap should_not include '"first"'
+
+retried_existing := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", flaky("same", "same")
+    seeded := record [[`${FLAKY_KEY} 1`, '"same"'], [`${FLAKY_KEY} 2`, '"only the first"']]
+    mkdirSync join(w.dir, "__snapshots__"), recursive: true
+    w.write SNAP, seeded
+    counted := await w.there "-j", "1", "--retries", "1"
+    updated := await w.there "-j", "1", "--retries", "1", "-u"
+    { counted, updated, snap: w.read SNAP }
+  finally
+    w.dispose()
+
+describe "a key only a failed attempt used", ->
+  it := subject -> await retried_existing()
+
+  it "is not counted as used by the owner that passed", ({ counted }) ->
+    counted.lines.find((e: any) -> e.type is "case")?.status should eq "passed"
+    note_texts(counted) should include "1 snapshots are no longer used"
+  it "is tidied by a whole update run", ({ updated, snap }) ->
+    updated.code should eq 0
+    keys(snap) should eq [`=== ${FLAKY_KEY} 1`]
+
+BROKEN := '''
+import { describe, subject, operator should, match_snapshot } from "#civetan"
+
+describe "broken", ->
+  it := subject -> "new value"
+  it "updates and then fails", (value) ->
+    value should match_snapshot
+    throw new Error "fails after the snapshot"
+'''
+
+broken_update := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", BROKEN
+    mkdirSync join(w.dir, "__snapshots__"), recursive: true
+    seeded := record [['["broken","updates and then fails"] 1', '"old value"']]
+    w.write SNAP, seeded
+    run := await w.there "-j", "1", "--retries", "1", "-u"
+    { run, seeded, snap: w.read SNAP }
+  finally
+    w.dispose()
+
+describe "an update whose case fails in the end", ->
+  it := subject -> await broken_update()
+
+  it "fails", ({ run }) -> run.summary.totals.failed should eq 1
+  it "leaves the recorded value as it was", ({ seeded, snap }) -> snap should eq seeded
+
+broken_new := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", BROKEN
+    run := await w.there "-j", "1"
+    { run, made: existsSync join(w.dir, SNAP) }
+  finally
+    w.dispose()
+
+describe "a new snapshot whose case fails", ->
+  it := subject -> await broken_new()
+
+  it "fails", ({ run }) -> run.summary.totals.failed should eq 1
+  it "makes no snapshot file", ({ made }) -> made should eq false
+
+CLEANUP := '''
+import { describe, after, subject, operator should, match_snapshot } from "#civetan"
+
+describe "cleanup", ->
+  after -> throw new Error "cleanup fails"
+  it := subject -> "value"
+  it should match_snapshot
+'''
+
+cleanup_fails := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", CLEANUP
+    run := await w.there "-j", "1"
+    { run, made: existsSync join(w.dir, SNAP) }
+  finally
+    w.dispose()
+
+describe "a case whose cleanup fails after its body passed", ->
+  it := subject -> await cleanup_fails()
+
+  it "fails", ({ run }) -> run.summary.totals.failed should eq 1
+  it "does not keep its snapshot", ({ made }) -> made should eq false
+
+INLINE := '''
+import { describe, subject, operator should, match_inline_snapshot } from "#civetan"
+
+tries .= 0
+describe "inline", ->
+  it := subject -> ++tries
+  it "asks for a rewrite and then fails", (attempt) ->
+    value := attempt is 1 ? "first".toUpperCase() : "old"
+    value should match_inline_snapshot """
+      "old"
+    """
+    throw new Error "the first attempt fails" if attempt is 1
+
+describe "control", ->
+  it := subject -> "fresh".toUpperCase()
+  it should match_inline_snapshot """
+    "stale"
+  """
+'''
+
+inline_retried := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", INLINE
+    run := await w.there "-j", "1", "--retries", "1", "-u"
+    { run, source: w.read "a.spec.civet" }
+  finally
+    w.dispose()
+
+describe "an inline rewrite asked for by a failed attempt", ->
+  it := subject -> await inline_retried()
+
+  it "leaves both cases passing", ({ run }) -> run.summary.totals.passed should eq 2
+  it "never reaches the source", ({ source }) -> source should_not include '"FIRST"'
+  it "leaves the literal the passing attempt matched", ({ source }) ->
+    source should include '      "old"\n'
+  it "still rewrites the literal of a case that passed", ({ source }) ->
+    source should include '"FRESH"'
+
+HOOKS := '''
+import { describe, before_all, after_all, subject, operator should, match_snapshot, eq } from "#civetan"
+
+describe "suite", ->
+  before_all -> "from before" should match_snapshot
+  after_all -> "from the first after" should match_snapshot
+  after_all -> throw new Error "the second after_all fails"
+  it := subject -> 1
+  it should eq 1
+'''
+
+hooks_failed := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", HOOKS
+    run := await w.there "-j", "1"
+    { run, snap: w.read SNAP }
+  finally
+    w.dispose()
+
+describe "a suite hook that fails after an earlier one of its kind recorded", ->
+  it := subject -> await hooks_failed()
+
+  it "reports the hook error", ({ run }) -> run.summary.totals.hook_errors should eq 1
+  it "keeps only what the kind that succeeded recorded", ({ snap }) ->
+    keys(snap) should eq ['=== {"suite":["suite"],"hook":"before_all"} 1']
+
+LATE := '''
+import { describe, subject, operator should, match_snapshot, eq } from "#civetan"
+
+late: string[] := []
+describe "late", ->
+  it := subject -> 0
+  it "leaves work behind", ->
+    setTimeout =>
+      try
+        "late" should match_snapshot
+        late.push "written"
+      catch error
+        late.push String error
+    , 20
+    return
+  it "is running when it lands", ->
+    await new Promise (resolve) -> setTimeout resolve, 200
+    late.length should eq 1
+'''
+
+late_work := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", LATE
+    run := await w.there "-j", "1"
+    { run, made: existsSync join(w.dir, SNAP) }
+  finally
+    w.dispose()
+
+describe "work a finished case left behind", ->
+  it := subject -> await late_work()
+
+  it "leaves both cases passing", ({ run }) -> run.summary.totals.passed should eq 2
+  it "cannot record into the case running after it", ({ made }) -> made should eq false
+
+model_files := (dir: string) -> readdirSync(dir).filter (name) -> /^model-\d+[.]json$/.test name
+
+modelled := once ->
+  w := workspace "run-model"
+  try
+    w.write "a.spec.civet", flaky("first", "second")
+    await w.there "-j", "1", "--retries", "1", "--setup", "setup.mjs"
+    models := model_files(w.dir).map((name) -> JSON.parse readFileSync(join(w.dir, name), "utf8"))
+      .filter (model: any) -> model?
+    models[0]
+  finally
+    w.dispose()
+
+describe "the run model after a retry that passed", ->
+  it := subject -> await modelled()
+
+  it "commits the passing attempt only", (model: any) ->
+    model.committed.map((entry: any) -> [entry.owner.path, entry.attempt]) should eq [
+      [["flaky", "records on its second attempt"], 1]
+    ]
+  it "commits the keys that attempt used", (model: any) ->
+    model.committed[0].used.map((entry: any) -> entry.key) should eq [`${FLAKY_KEY} 1`]
+  it "leaves no stage open", (model: any) -> model.stages should eq []
+
+PICTURE := (fails: boolean) => '''
+import { describe, subject, after, should } from "#civetan"
+import { browse, match_screenshot } from "civetan-dance/browser"
+
+describe "a page worth a picture", ->
+''' + "\n" + (fails ? '  after -> throw new Error "cleanup fails"\n' : "")
+  + '  it := subject -> browse("http://example.test").does()\n'
+  + '  it should match_screenshot "kept"\n'
+
+pictures := (dir: string): string[] ->
+  root := join dir, "__screenshots__", "a.spec.civet"
+  return [] unless existsSync root
+  found: string[] := []
+  for name of readdirSync root
+    found.push ...readdirSync(join(root, name)).map (picture) -> join root, name, picture
+  found.sort()
+
+OLD := "not the picture this run takes"
+
+screenshots := once ->
+  w := workspace "attempt-staging"
+  there := (...flags: string[]) => w.there "-j", "1", "--setup", "setup.mjs", ...flags
+  try
+    w.write "a.spec.civet", PICTURE false
+    recorded := await there "-u"
+    [baseline] := pictures w.dir
+    writeFileSync baseline, OLD
+    w.write "a.spec.civet", PICTURE true
+    failed_update := await there "-u"
+    kept := readFileSync baseline, "utf8"
+    rmSync baseline
+    failed_new := await there()
+    made := pictures w.dir
+    w.write "a.spec.civet", PICTURE false
+    writeFileSync baseline, OLD
+    passed_update := await there "-u"
+    replaced := readFileSync(baseline, "utf8") is not OLD
+    { recorded, failed_update, kept, failed_new, made, passed_update, replaced }
+  finally
+    w.dispose()
+
+describe "a screenshot baseline and the case that took it", ->
+  it := subject -> await screenshots()
+
+  it "is recorded by a case that passes", ({ recorded }) -> recorded.summary.totals.passed should eq 1
+
+  context "when an update's case fails", ->
+    it "fails", ({ failed_update }) -> failed_update.summary.totals.failed should eq 1
+    it "leaves the baseline as it was", ({ kept }) -> kept should eq OLD
+
+  context "when a new picture's case fails", ->
+    it "fails", ({ failed_new }) -> failed_new.summary.totals.failed should eq 1
+    it "records no baseline", ({ made }) -> made should eq []
+
+  context "when an update's case passes", ->
+    it "passes", ({ passed_update }) -> passed_update.summary.totals.passed should eq 1
+    it "replaces the baseline", ({ replaced }) -> replaced should eq true

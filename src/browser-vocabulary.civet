@@ -12,7 +12,9 @@ import { relative } from "node:path"
 import type {
   BrowserContext, Download, Frame, Page, Request, Response, WebSocket, Worker,
 } from "playwright"
-import { recording_for, register_sweeper } from "./snapshot.civet"
+import {
+  recording_for, register_sweeper, screenshot_recording, stage_image, stage_image_use, staged_image,
+} from "./snapshot.civet"
 import {
   array_of, boolean_value, exact_object, finite_number_value, integer_between, optional,
   one_of_values, pass_value, plain_object_value, string_or_regex_value, string_record_value,
@@ -1012,6 +1014,9 @@ register_sweeper (files, update, projects) =>
   return { obsolete: stale.length, dropped: 0 } unless update
   { obsolete: 0, dropped: drop_baselines stale }
 , => baselines.reset()
+, (paths) =>
+  baselines.claim path for path of paths
+  return
 
 export type ScreenshotOptions = CompareOptions & {
   /** Which element. The page, when none is named. */
@@ -1060,16 +1065,20 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
     async (runtime, polarity) =>
       # The project is the run's, not the spec's: a matrix decides which browser this picture
       # came from, and a baseline shared across two of them is a baseline neither can trust.
-      { file, path, project, update, allow_new } := recording_for()
+      # Asked before the first await: a picture arriving after its attempt ended is refused.
+      owner := screenshot_recording()
+      { file, path, project, update, allow_new } := recording_for owner
       # Relative, like every other path this reports: an absolute one names a machine, and
       # the reader of a failure is rarely on it.
       identity := {
         file: relative(process.cwd(), file), path, name, project
         platform: platform()
       }
+      where := baseline_path identity
       # Usage means this run referred to the identity, not that capture or comparison passed.
       # Mark it before either capture so an unstable/failed update cannot sweep its baseline.
-      baselines.used identity
+      # Within an attempt the mark waits with the attempt, and the case's outcome settles it.
+      baselines.used identity unless stage_image_use owner, where
       # Two pictures that agree before either is compared. One alone cannot tell a settled
       # page from a page still drawing, and a baseline recorded from the second kind is a
       # failure waiting for whichever run is unlucky.
@@ -1082,7 +1091,10 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
           pass: computed_polarity(false, polarity)
           detail: "the page was still changing: two screenshots taken in a row differed"
         }
-      saved := baselines.read identity
+      # What this attempt recorded under the name, else what the run found beside the spec;
+      # never what an earlier attempt of the case recorded.
+      staged := staged_image owner, where
+      saved := staged ?? baselines.read identity
       if saved is undefined or update
         unless allow_new or update
           return {
@@ -1090,7 +1102,8 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
             detail: `no screenshot is recorded for ${JSON.stringify name}; rerun with -u to`
               + " record one (CI is set, so this run may not)"
           }
-        written := baselines.write identity, second
+        # Within an attempt the picture is written only once its case has succeeded.
+        written := stage_image(owner, where, second) ? where : baselines.write identity, second
         return {
           pass: computed_polarity(true, polarity)
           detail: saved is undefined ? `recorded ${written}` : `replaced ${written}`
@@ -1100,10 +1113,12 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
       return { pass: computed_polarity(true, polarity) } if difference.same
       diff := encode_png diff_pixels(
         expected_pixels, actual_pixels, compare_options.per_channel ?? 0)
-      await runtime.attach {
-        kind: "screenshot", role: "expected", name
-        baseline: baseline_path(identity), mime: "image/png"
-      }
+      # A picture this attempt recorded is not beside the spec yet, so there is no file to name.
+      unless staged
+        await runtime.attach {
+          kind: "screenshot", role: "expected", name
+          baseline: where, mime: "image/png"
+        }
       await runtime.attach {
         kind: "screenshot", role: "actual", name
         file: "screenshot.png", bytes: second, mime: "image/png"
@@ -1115,7 +1130,7 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
         mime: "image/png"
       }
       { pass: computed_polarity(false, polarity),
-        detail: `${difference.reason}; the baseline is ${baseline_path identity}` }
+        detail: `${difference.reason}; the baseline is ${where}` }
     targets: screenshot_targets
     negation: { kind: "refused", reason:
       `should_not match_screenshot ${JSON.stringify name} does not measure a meaningful opposite; ` +

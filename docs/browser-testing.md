@@ -635,6 +635,15 @@ update whose page is still changing, or whose capture fails, does not delete the
 version-controlled baseline. Usage belongs only to the current run and is cleared after sweeping
 or an explicit programmatic `reset()`.
 
+A baseline is written only when the case that took it passes, cleanup and every assertion
+included, and only once the run finishes. A case that fails records no new baseline and leaves
+an existing one as it was, under `-u` too. With `--retries`, each attempt records on its own. A
+retry compares against the baseline the run found beside the spec, not against a picture an
+earlier attempt took. Only the attempt that passes has its pictures written, and a baseline only
+a failed attempt referred to does not count as in use. A case that fails in the end still keeps
+every baseline it referred to from being removed as unused. A run whose owned work could not be
+confirmed stopped writes no baselines, as it writes no snapshots.
+
 A `--browser-project` selection is a partial run: it updates reached snapshots without removing
 other projects' text or image baselines. A complete run prunes images only for its registered
 projects and current platform. Baselines whose project cannot be determined safely are retained.
