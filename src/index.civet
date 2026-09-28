@@ -20,8 +20,9 @@ import {
   start_owned_call, start_owned_child_call, start_owned_resource_cleanup, type Deadline,
 } from "./execution.civet"
 import {
-  adopt_stage, begin_recording, close_stage, discard_stage, flush_snapshots, open_stage,
-  reset_sweep_state, set_new_snapshots, set_update_mode, sweep_scopes, within_stage, type Stage,
+  adopt_stage, begin_recording, close_stage, discard_stage, flush_snapshots, late_refusals,
+  open_stage, reset_sweep_state, set_new_snapshots, set_update_mode, sweep_scopes, within_stage,
+  type Refusal, type Stage,
 } from "./snapshot.civet"
 import {
   reporters, blank, case_id, SCHEMA, stdout, type CaseRef, type Event, type Out,
@@ -1646,7 +1647,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
   # Validation failure ran no cases; it cannot establish snapshot or baseline usage.
   # Do not write snapshots while timed-out work may still mutate values either.
   nothing := { written: 0, obsolete: [] as string[], dropped: [] as string[],
-               conflicts: [] as string[] }
+               conflicts: [] as string[], unwritten: [] as string[] }
   snaps := not project_error and run_gate("snapshot_flush") ? flush_snapshots(ran) : nothing
   emit { type: "note", level: "info", text: "Snapshots updated" } if snaps.written
   if snaps.dropped.length
@@ -1672,6 +1673,19 @@ run_body := (options: RunOptions): Promise<Summary> =>
     emit { type: "note", level: "warn", text:
       `${snaps.conflicts.length} files changed while this run was reading them, so what it`
       + ` recorded was not written: ${snaps.conflicts.join ", "}` }
+  if snaps.unwritten.length
+    emit { type: "note", level: "warn", text:
+      `${snaps.unwritten.length} screenshot baselines could not be written: ${snaps.unwritten.join ", "}` }
+  # Each of these was told it was not recorded, inside a case that had already been reported.
+  # The case keeps its verdict; the run says what it refused, since nothing else will.
+  refused := late_refusals()
+  if refused.length
+    emit { type: "note", level: "warn", text:
+      `${refused.length} records arrived after the attempt they belong to had ended,`
+      + ` so they were not recorded: ${refused.map(refusal_text).join "; "}.`
+      + " A callback belongs to the attempt that started its work, and that of a shared"
+      + " resource (a server started in before_all, a socket the first case opened) to whoever"
+      + " created the resource, even when it fires inside another case's listener" }
   # Every note comes before run-end, so a consumer can stop reading there
   if poisoned
     emit { type: "note", level: "warn", text: "Owned work could not be confirmed stopped in time."
@@ -1695,6 +1709,14 @@ run_body := (options: RunOptions): Promise<Summary> =>
   duration := performance.now() - began
   emit { type: "run-end", schema: SCHEMA, totals, failures, timed_out, duration }
   { ...totals, failures, timed_out, duration }
+
+/** Name a refused record's owner the way a reader finds it: its file, its case, its attempt. */
+refusal_text := (refusal: Refusal): string =>
+  { owner } := refusal
+  project := owner.project is undefined ? "" : ` [${owner.project}]`
+  named := owner.kind is "case" ? owner.path.join(" ")
+    : [...owner.path, owner.hook].join(" ")
+  `${refusal.what} for ${owner.file}: ${named}${project} (attempt ${refusal.attempt + 1})`
 
 /** Run the collected tree. Shared runner state permits only one run at a time. */
 export run := (options: RunOptions = {}): Promise<Summary> =>

@@ -1,11 +1,11 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync } from "node:fs"
-import { resolve, dirname, join, basename } from "node:path"
+import { resolve, dirname, join, basename, relative } from "node:path"
 import { pretty, value_matcher, MATCHER, type ValueMatcher } from "./matcher.civet"
 import { source_lines, type Src } from "./source.civet"
 import {
-  observe_file, type AttemptStage, type CommittedObservation, type FileObservation, type HookKind,
-  type Owner, type StagedUse, type StagedWrite,
+  digest_of, observe_file, type AttemptStage, type CommittedObservation, type CommittedWrite,
+  type FileObservation, type HookKind, type Owner, type StagedUse, type StagedWrite,
 } from "./run-model.civet"
 
 /**
@@ -138,6 +138,8 @@ export interface Stage extends AttemptStage
   closed: boolean
   /** Pictures this attempt recorded, so a second screenshot of the same name reads it back. */
   images: Map<string, Uint8Array>
+  /** What arrived for this attempt after it had ended, and was not recorded. */
+  refused: string[]
 
 /**
  * Who a record taken now belongs to, and the numbering of its records.
@@ -182,12 +184,44 @@ recording := (): Recording =>
   return current if not current.stage and current.made > held.made
   held
 
-/** Refuse a record for an attempt that has ended. */
-assert_open := (found: Recording): void =>
-  if found.stage?.closed
-    throw new Error "this record was taken after the attempt it belongs to had ended,"
-      + " so it was not recorded"
-  return
+/** A record that arrived after the attempt it belongs to had ended, and was not taken. */
+export interface Refusal
+  owner: Owner
+  attempt: number
+  /** What was not recorded: "a snapshot", or a screenshot by its name. */
+  what: string
+
+refusals: Refusal[] := []
+
+/**
+ * What a late record is told, and why the attempt it reached may not be the one it expected.
+ *
+ * Work carries the attempt that started it however late it runs, and a callback belongs to
+ * whoever created the resource that calls it back, not to whoever is listening when it fires.
+ */
+LATE_REASON := " arrived after the attempt it belongs to had ended."
+  + " Work keeps the attempt that started it, however late it runs: a timer a case left behind,"
+  + " and equally the callback of a shared resource, such as the handler of a server started in"
+  + " before_all or a socket the first case opened, which belongs to whoever created the resource"
+  + " even when it fires inside another case's listener"
+
+/**
+ * Refuse a record for an attempt that has ended, and say so; undefined while it is open.
+ *
+ * Refused rather than thrown: the throw would land in whatever late callback made the record,
+ * where nothing catches it, and take the run and the records of every other case down with it.
+ * Nor does it fail anything. The case it belongs to has already been reported, and the run names
+ * what it refused before it ends.
+ */
+export refuse_late := (found: Recording, what: string): string | undefined =>
+  stage := found.stage
+  return undefined unless stage?.closed
+  stage.refused.push what
+  refusals.push { owner: stage.owner, attempt: stage.attempt, what }
+  `not recorded: ${what}` + LATE_REASON
+
+/** @internal What this run refused because it arrived after its attempt had ended. */
+export late_refusals := (): readonly Refusal[] => refusals
 
 /**
  * What the run is recording for, and under which rules.
@@ -220,7 +254,7 @@ export set_case := (
 
 /** @internal A stage for one attempt of an owner. It takes records once entered. */
 export open_stage := (owner: Owner, attempt: number): Stage =>
-  { owner, attempt, used: [], writes: [], closed: false, images: new Map }
+  { owner, attempt, used: [], writes: [], closed: false, images: new Map, refused: [] }
 
 /**
  * @internal Run `body` for the stage's owner: a case's file and path, or a suite and hook kind.
@@ -273,15 +307,23 @@ mark_uses := (uses: readonly StagedUse[], as: "used" | "kept"): void =>
   claim_images images
   return
 
+/** What the run keeps of a write it took over: a picture by its digest, since flush has its bytes. */
+committed_write := (write: StagedWrite): CommittedWrite =>
+  return write unless write.kind is "image"
+  { kind: "image", path: write.path, ...digest_of write.bytes }
+
 /** @internal Take over a closed stage whose owner succeeded: its records and its usage. */
 export adopt_stage := (stage: Stage): CommittedObservation =>
   stage.closed = true
   mark_uses stage.used, "used"
   apply_write write for write of stage.writes
   targets := [...new Set stage.writes.map (write) => write.path]
+  writes := stage.writes.map committed_write
+  # The pictures are waiting to be written now; the stage need not hold them as well.
+  stage.writes = []
   stage.images.clear()
   {
-    owner: stage.owner, attempt: stage.attempt, used: [...stage.used], writes: [...stage.writes]
+    owner: stage.owner, attempt: stage.attempt, used: [...stage.used], writes
     before: targets.map (path) => first_observation path
   }
 
@@ -302,6 +344,7 @@ export begin_recording := (): void =>
   record_files.clear()
   pending_images.clear()
   observed.clear()
+  refusals.length = 0
   rewrites.length = 0
   current = recording_of "", []
   return
@@ -325,12 +368,10 @@ note_write := (found: Recording, write: StagedWrite): void =>
 
 /**
  * @internal Who a screenshot taken now belongs to. Asked before the first await, so a picture
- * that arrives after its attempt ended is refused rather than recorded for the next one.
+ * that arrives after its attempt ended is refused (`refuse_late`) rather than recorded for the
+ * next one.
  */
-export screenshot_recording := (): Recording =>
-  found := recording()
-  assert_open found
-  found
+export screenshot_recording := (): Recording => recording()
 
 /** @internal The picture this attempt already recorded at `path`, if it recorded one. */
 export staged_image := (found: Recording, path: string): Uint8Array | undefined =>
@@ -338,18 +379,19 @@ export staged_image := (found: Recording, path: string): Uint8Array | undefined 
   first_observation resolve path
   found.stage.images.get resolve path
 
-/** @internal Note that an attempt referred to a baseline; false when no attempt owns it. */
+/**
+ * @internal Note that an attempt referred to a baseline; false when no attempt owns it. An
+ * attempt that has ended takes nothing, which the caller learns from `refuse_late`.
+ */
 export stage_image_use := (found: Recording, path: string): boolean =>
-  assert_open found
   return false unless found.stage
-  note_use found, { kind: "image", path: resolve path }
+  note_use found, { kind: "image", path: resolve path } unless found.stage.closed
   true
 
-/** @internal Record a picture for an attempt; false when no attempt owns it. */
+/** @internal Record a picture for an attempt; false when no attempt owns it. As above once ended. */
 export stage_image := (found: Recording, path: string, bytes: Uint8Array): boolean =>
-  assert_open found
   return false unless found.stage
-  note_write found, { kind: "image", path: resolve(path), bytes }
+  note_write found, { kind: "image", path: resolve(path), bytes } unless found.stage.closed
   true
 
 /** The one run allowed to replace a record this cannot read, and how to ask for it. */
@@ -473,15 +515,9 @@ store_for := (file: string): Store =>
  * snapshot can be found: no case opened it, so no store exists for it, and nothing else
  * in here would ever look at it.
  */
-export flush_snapshots := (ran: string[] = []):
-    { written: number, obsolete: string[], dropped: string[], conflicts: string[] } =>
-  # Baselines come from attempts that succeeded, and only now are they written.
-  for [path, bytes] of pending_images
-    mkdirSync dirname(path), recursive: true
-    tmp := `${path}.writing-${process.pid}-${serial++}`
-    writeFileSync tmp, bytes
-    renameSync tmp, path
-  pending_images.clear()
+export flush_snapshots := (ran: string[] = []): {
+  written: number, obsolete: string[], dropped: string[], conflicts: string[], unwritten: string[]
+} =>
   inline := flush_rewrites()
   written .= inline.written
   conflicts := inline.conflicts
@@ -523,6 +559,7 @@ export flush_snapshots := (ran: string[] = []):
     written++
   stores.clear()
   record_files.clear()
+  unwritten := flush_images()
   # Not a ternary: `? [` reads as an optional element access, so these open as statements.
   left: string[] .= []
   removed: string[] .= []
@@ -530,7 +567,32 @@ export flush_snapshots := (ran: string[] = []):
     removed = dropped
   else
     left = [...obsolete, ...dropped]
-  { written, obsolete: left, dropped: removed, conflicts }
+  { written, obsolete: left, dropped: removed, conflicts, unwritten }
+
+/**
+ * Write the baselines taken over from attempts that succeeded, last of all the records.
+ *
+ * Each on its own: a picture that cannot be written is named, with why, rather than ending the
+ * flush, so the text and inline records and the rest of the pictures are still written, and the
+ * run still ends. What it wrote of its temp file is removed again.
+ */
+flush_images := (): string[] =>
+  unwritten: string[] := []
+  for [path, bytes] of pending_images
+    tmp := `${path}.writing-${process.pid}-${serial++}`
+    try
+      mkdirSync dirname(path), recursive: true
+      writeFileSync tmp, bytes
+      renameSync tmp, path
+    catch error
+      # The temp file, if it was made. One that cannot be removed either is left behind.
+      try
+        rmSync tmp, force: true
+      catch
+        undefined
+      unwritten.push `${relative process.cwd(), path} (${(error as Error)?.message ?? String error})`
+  pending_images.clear()
+  unwritten
 
 /** A snapshot may be long, but a value this big is a mistake rather than a record */
 SNAPSHOT_LINES := 100_000
@@ -548,7 +610,8 @@ compare := (actual: unknown) =>
   # Without a source location the file would be `__snapshots__/.snap` in the working
   # directory, which belongs to no spec and would collide with every other such case
   found := recording()
-  assert_open found
+  refused := refuse_late found, "a snapshot"
+  return { pass: true, actual, detail: refused } if refused
   unless found.file
     throw new Error "a snapshot needs to know which file its case is in,"
       + " and this one has no source location"
@@ -601,7 +664,8 @@ export match_inline_snapshot := (expected: string, where?: Src): ValueMatcher<un
       # A hook written in one file but run for another — a root before_all is a template
       # every spec file runs through — would have all of them rewriting the same literal.
       found := recording()
-      assert_open found
+      refused := refuse_late found, "an inline snapshot's rewrite"
+      return { pass: true, actual: body, detail: refused } if refused
       if found.file and resolve(where.path) !== resolve(found.file)
         return { pass: false, actual: body, expected: want, detail:
           "an inline snapshot can only be updated from the file it is written in;"

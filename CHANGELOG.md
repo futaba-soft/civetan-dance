@@ -36,7 +36,12 @@ The rules for what counts as a break are in
   removes it.
   A `before_all` or `after_all` saves its snapshots only when every callback of that kind in its
   suite succeeds. Work a case leaves running after it ends can no longer record a snapshot into
-  the next case: the matcher throws instead.
+  the next case. What it records is not saved: the matcher answers that it was not recorded, and
+  the run names each such record in a warning before it ends, without changing any case's
+  verdict or the exit code. A callback belongs to the case whose work started it, and that of a
+  shared resource (the handler of a server started in `before_all`, a socket the first case
+  opened) to whoever created the resource, so a record taken there is refused too, even inside
+  another case's listener.
 
 ## 0.1.0 — 2026-09-03
 

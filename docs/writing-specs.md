@@ -95,7 +95,9 @@ every assertion it started have to succeed first. Until then, what the case reco
 apart from the files, so a case that fails:
 
 - records no new snapshot, and creates no snapshot file, even when the run may record new ones;
-- leaves an existing record as it was under `-u`, and keeps it from being tidied away as unused;
+- leaves an existing record as it was under `-u`, and keeps the records it reached from being
+  tidied away as unused. A record the case never reached, because it failed before getting
+  there, is not kept: a whole `-u` run can still remove it. A later version keeps those too;
 - does not rewrite its `match_inline_snapshot` literal under `-u`.
 
 With `--retries`, each attempt records on its own. A retry compares against the records the run
@@ -106,8 +108,16 @@ When every attempt fails, nothing any of them recorded is saved.
 A `before_all` or `after_all` records for its suite. Every callback of that kind in the suite
 has to succeed before any of them saves its snapshots; the other kind is settled separately.
 
-Work that a case leaves running after it ends cannot record a snapshot. The matcher throws
-instead, so a late value never lands in the next case's records.
+Work that a case leaves running after it ends cannot record a snapshot, so a late value never
+lands in the next case's records. The matcher does not throw, since nothing would catch it in a
+late callback: it answers that the value was not recorded, and the run names each such record
+in a warning before it ends. The case's verdict and the run's exit code stay as they were.
+
+What counts as late follows the work, not the clock. A callback belongs to the case whose work
+started it, and the callback of a shared resource belongs to whoever created the resource: the
+handler of a server started in `before_all`, or a socket the first case opened. A snapshot taken
+in such a callback is refused even when it fires inside another case's listener, so take it in
+the case itself, from the value the callback handed over.
 
 ## Asynchronous prerequisites
 

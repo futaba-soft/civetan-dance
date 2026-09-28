@@ -13,10 +13,10 @@
  *
  * The values are data with no behaviour attached, but not all of them survive a JSON
  * round trip. A worker's `fork` channel serializes as JSON by default, which turns an
- * `undefined` inside an array (the project of a case run without one) into `null`, and a
- * `FileObservation`'s `Uint8Array` into an object keyed by index. The form a worker sends
- * the model to its parent in is S9's to decide; nothing sends it yet.
+ * `undefined` inside an array (the project of a case run without one) into `null`. The form a
+ * worker sends the model to its parent in is S9's to decide; nothing sends it yet.
  */
+import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 
 # ═══ Owners ═════════════════════════════════════════════════════════════
@@ -163,21 +163,31 @@ export interface OwnerRecord
   ambiguous: boolean
 
 # ═══ Observations ═══════════════════════════════════════════════════════
-/** What a file held when a run first read it, so a later write can tell it moved since. */
+/**
+ * What a file held when a run first read it, so a later write can tell it moved since.
+ *
+ * A digest and a length rather than the bytes. Telling a file that moved from one that did not
+ * needs only its content's identity, and a run observes every record and baseline it compares:
+ * holding their bytes would keep them all, until the next run, for no question asked of them.
+ */
 export type FileObservation =
   | { path: string, exists: false }
-  | { path: string, exists: true, bytes: Uint8Array }
+  | { path: string, exists: true, sha256: string, length: number }
+
+/** The identity of some content: what `FileObservation` and a committed picture keep of it. */
+export digest_of := (bytes: Uint8Array): { sha256: string, length: number } =>
+  { sha256: createHash("sha256").update(bytes).digest("hex"), length: bytes.length }
 
 export observe_file := (path: string): FileObservation =>
   return { path, exists: false } unless existsSync path
-  { path, exists: true, bytes: new Uint8Array readFileSync path }
+  { path, exists: true, ...digest_of readFileSync path }
 
 /** Whether the file still holds exactly what the observation saw. */
 export unchanged_since := (seen: FileObservation): boolean =>
   now := observe_file seen.path
   return not now.exists if not seen.exists
   return false unless now.exists
-  Buffer.from(now.bytes).equals Buffer.from(seen.bytes)
+  now.length is seen.length and now.sha256 is seen.sha256
 
 /** One thing an attempt meant to record, held until the attempt is known to have succeeded. */
 export type StagedWrite =
@@ -200,12 +210,20 @@ export interface AttemptStage
   used: StagedUse[]
   writes: StagedWrite[]
 
+/**
+ * What a committed stage wrote. A picture is named by its content's digest: its bytes go to the
+ * file when the run flushes, and nothing afterwards needs them.
+ */
+export type CommittedWrite =
+  | Exclude<StagedWrite, { kind: "image" }>
+  | { kind: "image", path: string, sha256: string, length: number }
+
 /** A stage taken over once its owner finished successfully; what was there before is kept. */
 export interface CommittedObservation
   owner: Owner
   attempt: number
   used: StagedUse[]
-  writes: StagedWrite[]
+  writes: CommittedWrite[]
   before: FileObservation[]
 
 # ═══ The model ══════════════════════════════════════════════════════════

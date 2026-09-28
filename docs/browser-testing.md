@@ -644,6 +644,12 @@ a failed attempt referred to does not count as in use. A case that fails in the 
 every baseline it referred to from being removed as unused. A run whose owned work could not be
 confirmed stopped writes no baselines, as it writes no snapshots.
 
+Baselines are written after the text snapshots and inline rewrites, each on its own. One that
+cannot be written, because its directory cannot be made or the file replaced, is named in a
+warning at the end of the run, and the rest are still written. A screenshot taken after its
+case's attempt has ended is not recorded, as a late snapshot is not (see
+[When a snapshot is saved](writing-specs.md#when-a-snapshot-is-saved)).
+
 A `--browser-project` selection is a partial run: it updates reached snapshots without removing
 other projects' text or image baselines. A complete run prunes images only for its registered
 projects and current platform. Baselines whose project cannot be determined safely are retained.

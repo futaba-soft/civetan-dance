@@ -13,10 +13,19 @@
 # [x] work left behind by a finished case cannot record into the case running after it
 # [x] the run model holds the passing attempt as committed, and no stage left open
 # [x] a failed screenshot update leaves the baseline as it was, and a failed case records none
-import { describe, context, subject, should, should_not, eq, include } from "#civetan"
+#
+# Review of S7b:
+# [x] a late record is not recorded and says so, rather than throwing
+# [x] a late record nobody catches ends neither the run nor the file's other records (-j 1, -j 2)
+# [x] the run names what it refused before run-end
+# [x] a baseline that cannot be written ends neither the run nor the text records
+# [x] the run model holds no picture's bytes once the run has flushed
+# [x] a picture an attempt took is one it will record, not one it has recorded
+# [x] a comparison against a picture the attempt took earlier says it is not written yet
+import { describe, context, subject, should, should_not, eq, include, match, be_less_than } from "#civetan"
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { workspace, once, note_texts } from "./support.civet"
+import { workspace, once, note_texts, successful_node_script } from "./support.civet"
 
 SNAP := "__snapshots__/a.spec.civet.snap"
 keys := (text: string): string[] => text.match(/^=== .*/gm) ?? []
@@ -216,23 +225,29 @@ describe "a suite hook that fails after an earlier one of its kind recorded", ->
     keys(snap) should eq ['=== {"suite":["suite"],"hook":"before_all"} 1']
 
 LATE := '''
-import { describe, subject, operator should, match_snapshot, eq } from "#civetan"
+import { describe, subject, operator should, match_snapshot, eq, match } from "#civetan"
+import { match_screenshot } from "civetan-dance/browser"
+import { encode_png } from "../../dist/browser-screenshot.js"
 
+PNG := encode_png { width: 1, height: 1, data: Uint8Array.from [0, 0, 0, 255] }
+runtime := { screenshot: async -> PNG, attach: async -> undefined }
 late: string[] := []
 describe "late", ->
   it := subject -> 0
   it "leaves work behind", ->
-    setTimeout =>
+    setTimeout async =>
       try
-        "late" should match_snapshot
-        late.push "written"
+        late.push match_snapshot.test("late").detail ?? "recorded"
+        late.push (await match_screenshot("late").run(runtime, "positive")).detail ?? "recorded"
       catch error
-        late.push String error
+        late.push `threw ${error}`
     , 20
     return
   it "is running when it lands", ->
     await new Promise (resolve) -> setTimeout resolve, 200
-    late.length should eq 1
+    late.length should eq 2
+    late[0] should match /^not recorded: /
+    late[1] should match /^not recorded: /
 '''
 
 late_work := once ->
@@ -240,15 +255,59 @@ late_work := once ->
   try
     w.write "a.spec.civet", LATE
     run := await w.there "-j", "1"
-    { run, made: existsSync join(w.dir, SNAP) }
+    { run, made: existsSync(join w.dir, SNAP), pictures: existsSync(join w.dir, "__screenshots__") }
   finally
     w.dispose()
 
 describe "work a finished case left behind", ->
   it := subject -> await late_work()
 
-  it "leaves both cases passing", ({ run }) -> run.summary.totals.passed should eq 2
-  it "cannot record into the case running after it", ({ made }) -> made should eq false
+  it "leaves both cases passing, told it was not recorded", ({ run }) ->
+    run.summary.totals.passed should eq 2
+  it "cannot record into the case running after it", ({ made, pictures }) ->
+    [made, pictures] should eq [false, false]
+  it "is named before the run ends", ({ run }) ->
+    note_texts(run) should match /2 records .*not recorded.*leaves work behind/s
+    kinds := run.lines.map (e: any) -> e.type
+    kinds.lastIndexOf("note") should be_less_than kinds.indexOf "run-end"
+
+# Nobody catches this one. The case that left it behind has passed and been reported; what
+# arrives afterwards must not take the run, or the records of the case it lands in, down with it.
+UNGUARDED := '''
+import { describe, subject, operator should, match_snapshot } from "#civetan"
+
+describe "unguarded", ->
+  it := subject -> 0
+  it "leaves work behind", ->
+    setTimeout (=> "late" should match_snapshot), 20
+    return
+  it "records after it", ->
+    await new Promise (resolve) -> setTimeout resolve, 200
+    "kept" should match_snapshot
+'''
+
+unguarded := (jobs: string) => once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", UNGUARDED
+    run := await w.there "-j", jobs
+    { run, snap: existsSync(join w.dir, SNAP) ? w.read(SNAP) : "" }
+  finally
+    w.dispose()
+
+for jobs of ["1", "2"]
+  late_unguarded := unguarded jobs
+  describe `a late record nobody catches, with -j ${jobs}`, ->
+    it := subject -> await late_unguarded()
+
+    it "still ends the run as passed", ({ run }) ->
+      [run.code, run.summary?.totals.passed] should eq [0, 2]
+    it "names the case whose attempt had ended", ({ run }) ->
+      note_texts(run) should match /1 records .*not recorded.*leaves work behind/s
+    it "keeps what the other case of the file recorded", ({ snap }) ->
+      snap should include '"kept"'
+    it "records nothing for the late value", ({ snap }) ->
+      snap should_not include '"late"'
 
 model_files := (dir: string) -> readdirSync(dir).filter (name) -> /^model-\d+[.]json$/.test name
 
@@ -331,3 +390,169 @@ describe "a screenshot baseline and the case that took it", ->
   context "when an update's case passes", ->
     it "passes", ({ passed_update }) -> passed_update.summary.totals.passed should eq 1
     it "replaces the baseline", ({ replaced }) -> replaced should eq true
+
+TWO_KINDS := '''
+import { describe, subject, should, match_snapshot } from "#civetan"
+import { browse, match_screenshot } from "civetan-dance/browser"
+
+describe "a page worth a picture", ->
+  it := subject -> browse("http://example.test").does()
+  it should match_screenshot "kept"
+
+describe "text", ->
+  it := subject -> "text value"
+  it should match_snapshot
+'''
+
+unwritable := once ->
+  w := workspace "attempt-staging"
+  there := (...flags: string[]) => w.there "-j", "1", "--setup", "setup.mjs", ...flags
+  try
+    w.write "a.spec.civet", TWO_KINDS
+    await there()
+    [baseline] := pictures w.dir
+    # A file where the pictures' directory goes. Nothing is read from under it, so the case
+    # records a new picture, and making the directory for it fails.
+    rmSync join(w.dir, "__screenshots__"), recursive: true
+    writeFileSync join(w.dir, "__screenshots__"), "in the way"
+    rmSync join(w.dir, SNAP)
+    run := await there()
+    {
+      run, baseline: baseline.slice(w.dir.length + 1)
+      snap: existsSync(join w.dir, SNAP) ? w.read(SNAP) : ""
+    }
+  finally
+    w.dispose()
+
+describe "a baseline that cannot be written", ->
+  it := subject -> await unwritable()
+
+  it "still ends the run", ({ run }) -> run.summary?.totals.passed should eq 2
+  it "does not stop the text records being written", ({ snap }) ->
+    snap should include '"text value"'
+  it "is named before the run ends", ({ run, baseline }) ->
+    note_texts(run) should include `could not be written: ${baseline}`
+
+# Replacing the picture fails only once its temp file is written: the path is a directory.
+RENAME_FAILS := '''
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import {
+  adopt_stage, begin_recording, close_stage, flush_snapshots, open_stage, screenshot_recording,
+  stage_image, within_stage,
+} from "../../dist/snapshot.js"
+
+const dir = join(import.meta.dirname, "pictures")
+const blocked = join(dir, "blocked.png")
+begin_recording()
+const stage = open_stage({ kind: "case", file: "a.spec.civet", path: ["pictures"] }, 0)
+within_stage(stage, "a.spec.civet", ["pictures"], undefined, undefined, () => {
+  stage_image(screenshot_recording(), blocked, new Uint8Array([1]))
+  stage_image(screenshot_recording(), join(dir, "written.png"), new Uint8Array([2]))
+})
+close_stage(stage)
+adopt_stage(stage)
+// Only now, as another process might: what the run observed before was no picture at all.
+mkdirSync(join(blocked, "in the way"), { recursive: true })
+const { unwritten } = flush_snapshots([])
+console.log(JSON.stringify({ unwritten, left: readdirSync(dir).sort() }))
+'''
+
+rename_fails := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "probe.mjs", RENAME_FAILS
+    JSON.parse (await successful_node_script join(w.dir, "probe.mjs")).stdout
+  finally
+    w.dispose()
+
+describe "a baseline whose replacement fails after its temp file is written", ->
+  it := subject -> await rename_fails()
+
+  it "is named with why", ({ unwritten }) ->
+    unwritten.length should eq 1
+    unwritten[0] should match /blocked[.]png [(]EISDIR/
+  it "leaves no temp file, and still writes the next picture", ({ left }) ->
+    left should eq ["blocked.png", "written.png"]
+
+MODEL_SETUP := '''
+import { writeFileSync } from "node:fs"
+import { run_model } from "../../dist/index.js"
+import driver from "./setup.mjs"
+
+export default () => {
+  const stop = driver()
+  return () => {
+    writeFileSync(`model-${process.pid}.json`, JSON.stringify(run_model() ?? null))
+    stop()
+  }
+}
+'''
+
+pictured_model := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", PICTURE false
+    w.write "model-setup.mjs", MODEL_SETUP
+    await w.there "-j", "1", "--setup", "model-setup.mjs"
+    for name of model_files w.dir
+      rmSync join(w.dir, name)
+    # Replacing a picture that is there, so what was observed before it held something.
+    await w.there "-j", "1", "--setup", "model-setup.mjs", "-u"
+    [model] := model_files(w.dir).map (name) -> JSON.parse readFileSync(join(w.dir, name), "utf8")
+    model
+  finally
+    w.dispose()
+
+describe "the run model after a picture was written", ->
+  it := subject -> await pictured_model()
+
+  it "names the picture it committed without holding its bytes", (model: any) ->
+    writes := model.committed.flatMap (entry: any) -> entry.writes
+    writes.map((write: any) -> [write.kind, "bytes" in write]) should eq [["image", false]]
+  it "holds no file's bytes in what it observed before", (model: any) ->
+    before := model.committed.flatMap (entry: any) -> entry.before
+    before.map((seen: any) -> [seen.exists, "bytes" in seen]) should eq [[true, false]]
+
+WORDS := '''
+import { describe, subject, operator should, eq, match } from "#civetan"
+import { match_screenshot } from "civetan-dance/browser"
+import { encode_png } from "../../dist/browser-screenshot.js"
+
+picture := (shade: number) =>
+  encode_png { width: 1, height: 1, data: Uint8Array.from [shade, shade, shade, 255] }
+taking := (bytes: Uint8Array) =>
+  attached: string[] := []
+  { attached, runtime: { screenshot: async -> bytes, attach: async (evidence: any) -> attached.push evidence.role } }
+
+describe "words", ->
+  it := subject -> 0
+  it "says a new picture will be recorded", ->
+    result := await match_screenshot("fresh").run taking(picture 0).runtime, "positive"
+    result.detail should match /^will record __screenshots__.* once its case passes$/
+  it "says the picture it compared against is not written yet", ->
+    await match_screenshot("twice").run taking(picture 0).runtime, "positive"
+    { attached, runtime } := taking picture 255
+    result := await match_screenshot("twice").run runtime, "positive"
+    result.pass should eq false
+    result.detail should match /the picture this attempt took earlier .* not written to __screenshots__/
+    attached should eq ["actual", "diff"]
+'''
+
+worded := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", WORDS
+    run := await w.there "-j", "1"
+    { run, pictures: pictures w.dir }
+  finally
+    w.dispose()
+
+describe "what a picture an attempt took says about itself", ->
+  it := subject -> await worded()
+
+  it "passes the cases that read it", ({ run }) ->
+    cases := run.lines.filter (e: any) -> e.type is "case"
+    seen := cases.map (e: any) -> [e.name, e.status, e.failure?.message]
+    seen should eq [["says a new picture will be recorded", "passed", undefined], ["says the picture it compared against is not written yet", "passed", undefined]]
+  it "records the pictures of the cases that passed", ({ pictures }) -> pictures.length should eq 2

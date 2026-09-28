@@ -4,6 +4,7 @@
 import { describe, subject, should, eq, include, include_properties } from "#civetan"
 import { readdirSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
+import { createHash } from "node:crypto"
 import { workspace, once, successful_node_script } from "./support.civet"
 import { observe_file, unchanged_since } from "../dist/run-model.js"
 
@@ -433,8 +434,11 @@ describe "observing a file before writing it", ->
       { held, absent, untouched, untouched_absence, moved: unchanged_since(held), appeared: unchanged_since(absent) }
     finally
       w.dispose()
-  it "keeps the bytes a present file held", ({ held }) ->
-    (held.exists ? Buffer.from(held.bytes).toString() : undefined) should eq "one\n"
+  # What it held is told apart by a digest and a length: a run observes every record and
+  # baseline it compares, and holding their bytes until the next run would grow with them.
+  it "keeps a digest of what a present file held, not its bytes", ({ held }) ->
+    digest := createHash("sha256").update("one\n").digest "hex"
+    [held.exists, (held as any).sha256, (held as any).length, "bytes" in held] should eq [true, digest, 4, false]
   it "records a missing file as absent", ({ absent }) -> absent.exists should eq false
   it "sees a file still missing as unchanged", ({ untouched_absence }) -> untouched_absence should eq true
   it "sees a file that was not touched as unchanged", ({ untouched }) -> untouched should eq true
