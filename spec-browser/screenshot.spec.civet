@@ -4,7 +4,7 @@ import { context, describe, eq, given, include, MATCH_WITH_CONTEXT, should, subj
 import { create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
 import { computed_expectation, target } from "../dist/browser-ir.js"
 import { current_execution } from "../dist/execution.js"
-import { browse, by_css, match_screenshot, visit } from "civetan-dance/browser"
+import { browse, by_css, match_screenshot, visit, within_time } from "civetan-dance/browser"
 
 register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
 
@@ -35,18 +35,20 @@ describe "a recorded picture", ->
 
 describe "screenshot mask cardinality in Playwright", ->
   visitor := given -> browse ""
-  measured := (masked: any) ->
-    expected := capture_with_mask masked
+  measured := (masked: any, within_ms?: number) ->
+    expected := within_ms is undefined ? capture_with_mask(masked) : within_time(within_ms, capture_with_mask masked)
     execution := current_execution "measure screenshot mask cardinality"
     expected[MATCH_WITH_CONTEXT]((-> visitor().does visit MASKS), {
       polarity: "positive", execution
     })
 
+  # Waited for until the deadline (S5); whichever of the deadline and Playwright's own wait
+  # settles first, the failure names the mask.
   context "a missing strict-one mask", ->
-    it := subject async -> await measured by_css ".missing"
+    it := subject async -> await measured by_css(".missing"), 300
     it "is rejected before Playwright can accept the empty locator", (result) ->
       result.pass should eq false
-      result.detail should include "matched no elements"
+      result.detail should include 'by_css ".missing"'
 
   context "a duplicate strict-one mask", ->
     it := subject async -> await measured by_css ".duplicate"

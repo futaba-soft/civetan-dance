@@ -1,0 +1,88 @@
+# S5 (R20): when a driver wait outlives the deadline, the executor's timeout wins the race and
+# its message is the one the reader sees. The driver names what it is about to wait on before
+# waiting, so that message can still say which frame boundary or mask it was.
+#
+# [x] a hidden assertion inside a frame that never attaches names the frame boundary
+# [x] an action inside a frame that never attaches names the frame boundary
+# [x] a wait the driver has withdrawn is not named
+import { context, describe, subject, should, eq } from "#civetan"
+import { button, by_css, click, iframe, show, within_frame, within_time } from "../dist/browser-vocabulary.js"
+import { computed_expectation } from "../dist/browser-ir.js"
+import { browse } from "../dist/browser-vocabulary.js"
+import { execute_browser_matcher } from "../dist/browser-executor.js"
+import { create_fake_browser_driver } from "../dist/browser-fake.js"
+import { create_case_execution, run_with_execution } from "../dist/execution.js"
+
+# The fake answers every resolve like a frame that never attaches: it says what it waits on,
+# then holds until its budget is aborted, and only then rejects. The deadline therefore always
+# settles first, independent of how fast either side is.
+hold := (budget: any, waiting: string, withdrawn: boolean) ->
+  budget.waiting_on? waiting
+  budget.waiting_on? undefined if withdrawn
+  new Promise (_resolve, reject) ->
+    budget.signal.addEventListener "abort", (-> reject new Error "stopped"), once: true
+
+stalled := (withdrawn: boolean) ->
+  fake := create_fake_browser_driver()
+  {
+    ...fake
+    start_run: async (...run_args: any[]) ->
+      run := await (fake.start_run as any) ...run_args
+      {
+        ...run
+        start_attempt: async (...attempt_args: any[]) ->
+          attempt := await run.start_attempt ...attempt_args
+          {
+            ...attempt
+            resolve: (target: any, budget: any) ->
+              # A mask resolves at once; its wait belongs to the screenshot.
+              return attempt.resolve target, budget if target.description is 'by_css "#mask"'
+              hold budget, 'frame boundary frame "Pay" to attach', withdrawn
+            screenshot: (_selected: unknown, budget: any) ->
+              hold budget, 'strict-one mask by_css "#mask" to attach', withdrawn
+          }
+      }
+  }
+
+judged := async (expected: any, scenario: any, polarity: "positive" | "complement", withdrawn = false) ->
+  execution := create_case_execution 2_000
+  completion := await run_with_execution execution, ->
+    execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+      execute_browser_matcher scenario, expected, stalled(withdrawn), attempt, polarity
+  await execution.run.close()
+  outcome := completion.outcome as any
+  throw outcome.reason if outcome.status is "rejected"
+  failed := outcome.value.steps.find (step: any) -> step.status is "failed"
+  { pass: outcome.value.pass, detail: failed?.detail }
+
+inside := -> within_frame iframe(titled: "Pay"), button "Go"
+
+describe "S5 a hidden assertion whose frame never attaches", ->
+  it := subject -> judged within_time(50, show inside()), (-> browse("").does()), "complement"
+  it "names the frame boundary it was waiting for", (out) ->
+    out should eq {
+      pass: false
+      detail: 'within_time 50ms, show button "Go" within frame "Pay" ran out of time waiting for frame boundary frame "Pay" to attach'
+    }
+
+describe "S5 an action whose frame never attaches", ->
+  it := subject -> judged show(button "Done"), (-> browse("").does within_time(50, click inside())), "positive"
+  it "names the frame boundary it was waiting for", (out) ->
+    out.pass should eq false
+    out.detail should eq 'within_time 50ms, click button "Go" within frame "Pay" ran out of time waiting for frame boundary frame "Pay" to attach'
+
+describe "S5 a screenshot whose strict-one mask never attaches", ->
+  masked := by_css "#mask"
+  captured := computed_expectation "capture with a late mask", async (runtime) ->
+    await runtime.screenshot undefined, mask: [masked]
+    { pass: true }
+  , targets: [masked]
+  it := subject -> judged within_time(50, captured), (-> browse("").does()), "positive"
+  it "names the mask it was waiting for", (out) ->
+    out.pass should eq false
+    out.detail should eq 'within_time 50ms, capture with a late mask ran out of time waiting for strict-one mask by_css "#mask" to attach'
+
+describe "S5 a wait the driver has already withdrawn", ->
+  it := subject -> judged within_time(50, show inside()), (-> browse("").does()), "complement", true
+  it "is not named", (out) ->
+    out.detail should eq 'within_time 50ms, show button "Go" within frame "Pay" ran out of time'

@@ -17,6 +17,12 @@ export interface OperationBudget
   readonly deadline_is_signaled?: boolean
   /** @internal The clock which produced deadline_at. */
   readonly now?: () => number
+  /**
+   * @internal Told what the operation is about to wait on, before it waits; `undefined` once
+   * that wait is over. The caller's own timeout can then still name what was pending, whichever
+   * of its deadline and the backend's rejection settles first.
+   */
+  readonly waiting_on?: (description: string | undefined) => void
 
 export interface DeadlineClock
   now(): number

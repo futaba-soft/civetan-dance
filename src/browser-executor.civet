@@ -348,15 +348,44 @@ export class BrowserExecutorDiagnostic extends Error
     @compared = compared
     @ownership = ownership
 
+/**
+ * What a driver call said it is about to wait on, such as a frame boundary to attach.
+ *
+ * The driver names it before the wait starts. When the deadline wins the race against the
+ * driver's own rejection, the timeout is the message the reader sees, and it can still say what
+ * was pending; which of the two settles first no longer decides whether that is lost.
+ */
+interface PendingWait
+  # One slot per driver call. Calls sharing a deadline, such as a computed expectation's mask
+  # resolutions, report into the same PendingWait without withdrawing each other's waits.
+  readonly slots: { waiting: string | undefined }[]
+
+pending_wait := (): PendingWait => { slots: [] }
+
+waiting_budget := (budget: OperationBudget, pending: PendingWait): OperationBudget =>
+  slot: { waiting: string | undefined } := { waiting: undefined }
+  pending.slots.push slot
+  Object.freeze {
+    ...budget
+    waiting_on: (description: string | undefined): void =>
+      slot.waiting = description
+      return
+  }
+
+ran_out_of_time := (what: string, pending?: PendingWait): string =>
+  waiting := (pending?.slots ?? []).flatMap (slot) => slot.waiting is undefined ? [] : [slot.waiting]
+  return `${what} ran out of time` unless waiting.length
+  `${what} ran out of time waiting for ${[...new Set(waiting)].join " and "}`
+
 await_owned := async <T>(
   body: () => Awaitable<T>, deadline: Deadline, what: string,
-  code = "browser-expectation-timeout"
+  code = "browser-expectation-timeout", pending?: PendingWait
 ): Promise<T> =>
   result := await await_owned_call deadline, => start_owned_call body
   verdict := result.verdict
   return verdict.value if verdict.kind is "value"
   throw verdict.error if verdict.kind is "error"
-  throw new BrowserExecutorDiagnostic code, `${what} ran out of time`, undefined,
+  throw new BrowserExecutorDiagnostic code, ran_out_of_time(what, pending), undefined,
     result.ownership.kind is "underlying_work_pending", undefined, result.ownership
 
 /**
@@ -614,9 +643,11 @@ poll_state := async (
   if window.kind is "continuous"
     finishes_at := prepared.scenario_completed_at + window.for_ms
     while true
+      pending := pending_wait()
       value := await await_owned(
-        (=> prepared.attempt.read(observation, time_left(deadline, expected.description))),
-        deadline, expected.description)
+        (=> prepared.attempt.read(observation,
+          waiting_budget(time_left(deadline, expected.description), pending))),
+        deadline, expected.description, undefined, pending)
       # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
       comparison := await await_owned (async =>
         accepted := await expected.predicate.test value
@@ -634,9 +665,11 @@ poll_state := async (
       return { matches: true, actual: value } if remaining_window <= 0
       await pause_before_retry deadline, Math.min(5, remaining_window)
   while true
+    pending := pending_wait()
     value := await await_owned(
-      (=> prepared.attempt.read(observation, time_left(deadline, expected.description))),
-      deadline, expected.description)
+      (=> prepared.attempt.read(observation,
+        waiting_budget(time_left(deadline, expected.description), pending))),
+      deadline, expected.description, undefined, pending)
     # architecture: opaque-owned-producer the author-defined observation predicate is the owned leaf
     accepted .= await await_owned (=> expected.predicate.test value), deadline,
       expected.description
@@ -891,15 +924,21 @@ export prepare_browser_run := async (
           command.kind is "hover" or command.kind is "fill" or command.kind is "select" or
             command.kind is "press" or command.kind is "upload"
         ensure_target command.target
-        operands.push await await_owned (=> allocation.driver.resolve(command.target, budget)),
-          action_deadline, action.description, "browser-action-timeout"
+        pending := pending_wait()
+        operands.push await await_owned (=> allocation.driver.resolve(command.target,
+          waiting_budget(budget, pending))), action_deadline, action.description,
+          "browser-action-timeout", pending
       else if command.kind is "drag"
         ensure_target command.from
         ensure_target command.to
-        operands.push await await_owned (=> allocation.driver.resolve(command.from, budget)),
-          action_deadline, action.description, "browser-action-timeout"
-        operands.push await await_owned (=> allocation.driver.resolve(command.to, budget)),
-          action_deadline, action.description, "browser-action-timeout"
+        from_pending := pending_wait()
+        operands.push await await_owned (=> allocation.driver.resolve(command.from,
+          waiting_budget(budget, from_pending))), action_deadline, action.description,
+          "browser-action-timeout", from_pending
+        to_pending := pending_wait()
+        operands.push await await_owned (=> allocation.driver.resolve(command.to,
+          waiting_budget(budget, to_pending))), action_deadline, action.description,
+          "browser-action-timeout", to_pending
       await await_owned (=> allocation.driver.act(command, operands, budget)), action_deadline,
         action.description, "browser-action-timeout"
       return
@@ -1140,6 +1179,9 @@ export settle_browser_run := async (
             attachments: Object.freeze([...registered_attachments]) }
           return { step, registered_attachments }
         if expected.expectation_kind is "computed"
+          # The author's computation races the same deadline as the driver calls inside it, so
+          # its own timeout names what they were waiting on too.
+          computed_pending := pending_wait()
           available_resources := new Set expected.resources.map (ref) => ref.id
           available_targets := new Set expected.targets
           runtime: ComputedBrowserRuntime := {
@@ -1157,21 +1199,22 @@ export settle_browser_run := async (
                     `computed expectation cannot screenshot undeclared target ${JSON.stringify target_.description}`
               resolved := selected
                 ? await await_owned(
-                    (=> prepared.attempt.resolve(
-                      selected, time_left(expectation_deadline, expected.description))),
-                    expectation_deadline, expected.description)
+                    (=> prepared.attempt.resolve(selected, waiting_budget(
+                      time_left(expectation_deadline, expected.description), computed_pending))),
+                    expectation_deadline, expected.description, undefined, computed_pending)
                 : undefined
               resolved_masks := await Promise.all (screenshot_options.mask ?? []).map (mask) =>
                 await_owned(
-                  (=> prepared.attempt.resolve(
-                    mask, time_left(expectation_deadline, expected.description))),
-                  expectation_deadline, expected.description)
+                  (=> prepared.attempt.resolve(mask, waiting_budget(
+                    time_left(expectation_deadline, expected.description), computed_pending))),
+                  expectation_deadline, expected.description, undefined, computed_pending)
               await_owned(
                 (=> prepared.attempt.screenshot(
-                  resolved, time_left(expectation_deadline, expected.description), {
+                  resolved, waiting_budget(
+                    time_left(expectation_deadline, expected.description), computed_pending), {
                     ...screenshot_options, mask: resolved_masks
                   })),
-                expectation_deadline, expected.description)
+                expectation_deadline, expected.description, undefined, computed_pending)
             attach: async (evidence): Promise<void> =>
               attachment := if evidence.role is "expected"
                 prepared.artifacts.reference evidence
@@ -1182,7 +1225,7 @@ export settle_browser_run := async (
           }
           # architecture: opaque-owned-producer the author-defined canonical computation is the owned leaf
           result := await await_owned (=> expected.run(runtime, polarity)), expectation_deadline,
-            expected.description
+            expected.description, undefined, computed_pending
           unless result.pass
             compared := "actual" in result and "expected" in result and comparable(result.expected)
               ? { actual: result.actual, expected: result.expected }
@@ -1208,11 +1251,12 @@ export settle_browser_run := async (
           watched := observation.window.kind is "continuous"
           if assertion and not watched
             scope := observation.scope
+            pending := pending_wait()
             subject := if scope.kind is "target"
               await await_owned(
-                (=> prepared.attempt.resolve(
-                  scope.target, time_left(expectation_deadline, expected.description))),
-                expectation_deadline, expected.description)
+                (=> prepared.attempt.resolve(scope.target,
+                  waiting_budget(time_left(expectation_deadline, expected.description), pending))),
+                expectation_deadline, expected.description, undefined, pending)
             else
               prepared.registry.get scope.ref
               scope.ref

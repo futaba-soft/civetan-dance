@@ -1,0 +1,121 @@
+# S5 (R19, R20) in a real browser: a strict-one mask that has not attached yet is waited for,
+# and a frame that does not exist is not a hidden element. Run with `npm run test:browser`.
+#
+# [x] a strict-one mask that attaches late is waited for, before each of two captures
+# [x] a strict-one mask that never attaches fails naming it
+# [x] a strict-one mask that attaches as two elements is a strictness failure
+# [x] match_screenshot with a late strict-one mask records and matches (isolated workspace)
+# [x] should_not show inside a missing frame fails naming the frame boundary
+# [x] remain_hidden inside a missing frame fails because nothing was observed
+# [x] inside a frame that exists, a missing element is still hidden for both
+import { context, describe, eq, include, MATCH_WITH_CONTEXT, should, subject } from "#civetan"
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { join, resolve } from "node:path"
+import { cli } from "../spec/support.civet"
+import { create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
+import { computed_expectation } from "../dist/browser-ir.js"
+import { current_execution } from "../dist/execution.js"
+import {
+  browse, button, by_css, iframe, remain_hidden, show, visit, within_frame, within_time,
+} from "civetan-dance/browser"
+
+register_browser_driver create_playwright_driver(), { browser: "chromium", headless: true }
+
+page := (body: string): string => `data:text/html,${encodeURIComponent "<!doctype html>" + body}`
+
+# Masks added 150ms after the document loads, well inside every deadline below.
+LATE := (count: number): string => page `
+  <body style="margin:0">
+  <div id="box" style="width:60px;height:30px;background:#0a0"></div>
+  <script>
+  setTimeout(() => {
+    for (let i = 0; i < ${count}; i++) {
+      const mask = document.createElement("div")
+      mask.className = "late"
+      mask.style.cssText = "width:10px;height:10px;background:#a00"
+      document.body.append(mask)
+    }
+  }, 150)
+  </script>
+`
+
+judged := async (expected: any, body: string, polarity: "positive" | "complement" = "positive") ->
+  visitor := browse ""
+  execution := current_execution "judge a mask or frame absence"
+  await expected[MATCH_WITH_CONTEXT]((-> visitor.does visit body), { polarity, execution })
+
+# Two captures, the way match_screenshot takes them.
+captured_twice := (masked: any, ms: number) -> within_time ms, computed_expectation(
+  "capture twice with a late mask"
+  async (runtime) ->
+    await runtime.screenshot undefined, mask: [masked]
+    await runtime.screenshot undefined, mask: [masked]
+    { pass: true }
+  targets: [masked]
+)
+
+describe "a strict-one screenshot mask that is not there yet", ->
+  context "when it attaches inside the deadline", ->
+    it := subject -> await judged captured_twice(by_css(".late"), 3_000), LATE(1)
+    it "is waited for and both captures succeed", (result) -> result.pass should eq true
+
+  context "when it never attaches", ->
+    it := subject -> await judged captured_twice(by_css(".never"), 400), LATE(1)
+    it "fails naming the mask", (result) ->
+      result.pass should eq false
+      result.detail should include 'by_css ".never"'
+
+  context "when it attaches as two elements", ->
+    it := subject -> await judged captured_twice(by_css(".late"), 3_000), LATE(2)
+    it "is a strictness failure", (result) ->
+      result.pass should eq false
+      result.detail should include "expected exactly one"
+
+describe "match_screenshot with a late strict-one mask", ->
+  it := subject async ->
+    root := mkdtempSync resolve("spec/.tmp-s5-late-mask-")
+    try
+      writeFileSync join(root, "late.spec.civet"), `
+        import { describe, subject, should } from "civetan-dance"
+        import { browse, by_css, match_screenshot, visit, create_playwright_driver, register_browser_driver } from "civetan-dance/browser"
+        register_browser_driver create_playwright_driver(), { trace: "off", aria_snapshot: "off", artifacts: ${JSON.stringify join(root, "artifacts")} }
+        describe "late mask", ->
+          it := subject -> browse("").does visit ${JSON.stringify LATE(1)}
+          it should match_screenshot "late", in: by_css("#box"), mask: [by_css(".late")]
+      `
+      recorded := await cli join(root, "late.spec.civet"), "-j", "1", "-u", "--reporter", "json"
+      matched := await cli join(root, "late.spec.civet"), "-j", "1", "--reporter", "json"
+      shots := join root, "__screenshots__", "late.spec.civet"
+      {
+        recorded: recorded.code, matched: matched.code
+        baselines: existsSync(shots) ? readdirSync(shots).length : 0
+      }
+    finally
+      rmSync root, recursive: true, force: true
+  it "records the baseline and then matches it", (out) ->
+    out should eq { recorded: 0, matched: 0, baselines: 1 }
+
+NO_FRAME := page "<main>no frame here</main>"
+EMPTY_FRAME := page '<iframe title="Pay" srcdoc="<p>nothing to press</p>"></iframe>'
+inside := -> within_frame iframe(titled: "Pay"), button "Go"
+
+describe "a hidden element inside a frame", ->
+  context "should_not show when the frame does not exist", ->
+    it := subject -> await judged within_time(500, show inside()), NO_FRAME, "complement"
+    it "fails naming the frame boundary it waited for", (result) ->
+      result.pass should eq false
+      result.detail should include 'frame boundary frame "Pay"'
+
+  context "remain_hidden when the frame does not exist", ->
+    it := subject -> await judged within_time(1_000, remain_hidden(inside(), for_ms: 200)), NO_FRAME
+    it "fails because the observation scope does not exist", (result) ->
+      result.pass should eq false
+      result.detail should include 'frame boundary frame "Pay" matched no elements, so the observation scope does not exist'
+
+  context "should_not show when the frame exists and the element does not", ->
+    it := subject -> await judged within_time(2_000, show inside()), EMPTY_FRAME, "complement"
+    it "holds", (result) -> result.pass should eq true
+
+  context "remain_hidden when the frame exists and the element does not", ->
+    it := subject -> await judged within_time(2_000, remain_hidden(inside(), for_ms: 200)), EMPTY_FRAME
+    it "holds", (result) -> result.pass should eq true

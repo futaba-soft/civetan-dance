@@ -338,3 +338,134 @@ describe "S4 trace whose reservation spends the cleanup budget", ->
   , 2_000, "on")
   it "does not start the native trace stop after expiry", (out) ->
     out should eq { stops: [], outcome: "timed-out" }
+
+# S5: a strict-one mask with no match yet waits for it with the time left, then is counted
+# again. The fake counts cost 30ms of logical time each, so the numbers below are exact.
+mask_target := -> target { kind: "css", selector: "#mask" }
+
+# The count answers in order; the last answer repeats.
+counted := (clock: any, locator: any, answers: number[]) ->
+  locator.count = async ->
+    answer := answers[Math.min clock.counts, answers.length - 1]
+    clock.counts++
+    clock.now += 30
+    answer
+  return
+
+describe "S5 strict-one mask that attaches after its first count", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
+    counted clock, locator, [0, 1]
+    locator.waitFor = async (options: any) -> calls.push { kind: "wait-for", state: options?.state, timeout: options?.timeout }
+    mask := await driver.resolve mask_target(), budget
+    await driver.screenshot undefined, budget, { mask: [mask] }
+    calls
+  it "waits with the time left, counts again, and captures with what remains after that", (calls) ->
+    calls should eq [
+      { kind: "wait-for", state: "attached", timeout: 870 }
+      { kind: "screenshot", timeout: 840 }
+    ]
+
+describe "S5 strict-one mask that never attaches", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
+    counted clock, locator, [0]
+    locator.waitFor = async (options: any) ->
+      calls.push { kind: "wait-for", timeout: options?.timeout }
+      throw new Error "Timeout exceeded"
+    mask := await driver.resolve mask_target(), budget
+    result := await settle -> driver.screenshot undefined, budget, { mask: [mask] }
+    { calls, result, description: mask.target.description }
+  it "gives the wait a finite remainder and fails naming the mask", (out) ->
+    out.calls should eq [{ kind: "wait-for", timeout: 870 }]
+    out.result.code should eq "browser-target-no-match"
+    out.result.message should eq `target ${out.description} matched no elements`
+
+describe "S5 strict-one mask that attaches as two elements", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
+    counted clock, locator, [0, 2]
+    locator.waitFor = async (options: any) -> calls.push { kind: "wait-for", timeout: options?.timeout }
+    mask := await driver.resolve mask_target(), budget
+    result := await settle -> driver.screenshot undefined, budget, { mask: [mask] }
+    { calls, code: result.code }
+  it "counts again after the wait and refuses the ambiguity without capturing", (out) ->
+    out should eq { calls: [{ kind: "wait-for", timeout: 870 }], code: "browser-target-strictness" }
+
+describe "S5 strict-one mask whose wait spends the budget", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
+    counted clock, locator, [0, 1]
+    locator.waitFor = async (options: any) -> calls.push { kind: "wait-for", timeout: options?.timeout }; clock.now = 1000
+    mask := await driver.resolve mask_target(), budget
+    result := await settle -> driver.screenshot undefined, budget, { mask: [mask] }
+    { calls, counts: clock.counts, code: result.code }
+  it "reports the expiry without counting again or capturing", (out) ->
+    out should eq { calls: [{ kind: "wait-for", timeout: 870 }], counts: 1, code: "browser-operation-timeout" }
+
+describe "S5 empty collection mask", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
+    counted clock, locator, [0]
+    locator.waitFor = async (options: any) -> calls.push { kind: "wait-for", timeout: options?.timeout }
+    mask := await driver.resolve target({ kind: "css", selector: ".optional" }, { cardinality: "many" }), budget
+    await driver.screenshot undefined, budget, { mask: [mask] }
+    { calls, counts: clock.counts }
+  it "stays a no-op: nothing is counted or awaited", (out) ->
+    out should eq { calls: [{ kind: "screenshot", timeout: 900 }], counts: 0 }
+
+describe "S5 two consecutive captures with a mask that detaches between them", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
+    counted clock, locator, [0, 1, 0, 1]
+    locator.waitFor = async (options: any) -> calls.push { kind: "wait-for", timeout: options?.timeout }
+    mask := await driver.resolve mask_target(), budget
+    await driver.screenshot undefined, budget, { mask: [mask] }
+    await driver.screenshot undefined, budget, { mask: [mask] }
+    calls.map (call: any) -> call.kind
+  it "waits for it before each capture", (kinds) ->
+    kinds should eq ["wait-for", "screenshot", "wait-for", "screenshot"]
+
+# What the caller was last told was pending, at the moment each native wait starts.
+told := (budget: any, calls: any[], locator: any, outcome: "attach" | "reject") ->
+  pending: (string | undefined)[] := []
+  budget.waiting_on = (description: string | undefined) -> pending.push description; return
+  locator.waitFor = async ->
+    calls.push { kind: "wait-for", pending: pending.at -1 }
+    throw new Error "Timeout exceeded" if outcome is "reject"
+  pending
+
+for outcome of ["attach", "reject"] as const
+  describe `S5 strict-one mask wait that ends in ${outcome}`, ->
+    it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
+      counted clock, locator, [0, 1]
+      pending := told budget, calls, locator, outcome
+      mask := await driver.resolve mask_target(), budget
+      await settle -> driver.screenshot undefined, budget, { mask: [mask] }
+      { wait: calls[0], pending, description: mask.target.description }
+    it "names the mask to its caller before waiting, and withdraws it only after an attach", (out) ->
+      out.wait should eq { kind: "wait-for", pending: `strict-one mask ${out.description} to attach` }
+      out.pending should eq outcome is "attach"
+        ? [out.wait.pending, undefined]
+        : [out.wait.pending]
+
+  describe `S5 frame boundary wait that ends in ${outcome}`, ->
+    it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
+      counted clock, locator, [0, 1]
+      pending := told budget, calls, locator, outcome
+      await settle -> driver.resolve framed(), budget
+      { wait: calls[0], pending }
+    it "names the frame boundary to its caller before waiting, and withdraws it only after an attach", (out) ->
+      out.wait should eq { kind: "wait-for", pending: "frame boundary fixture frame to attach" }
+      out.pending should eq outcome is "attach"
+        ? [out.wait.pending, undefined]
+        : [out.wait.pending]
+
+describe "S5 interval read inside a frame that is absent when the window opens", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
+    counted clock, locator, [0, 1]
+    locator.waitFor = async (options: any) -> calls.push { kind: "wait-for", timeout: options?.timeout }
+    result := await settle -> driver.read {
+      scope: { kind: "target", target: framed() }, query: { kind: "visible" }
+      window: { kind: "continuous", starts: "scenario-complete", for_ms: 200 }
+    }, budget
+    { calls, counts: clock.counts, result }
+  it "does not wait for the frame and fails because the observation scope does not exist", (out) ->
+    out.calls should eq []
+    out.counts should eq 1
+    out.result.code should eq "browser-target-no-match"
+    out.result.message should eq "frame boundary fixture frame matched no elements, so the observation scope does not exist; an element inside a missing frame is not hidden"

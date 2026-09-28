@@ -191,7 +191,8 @@ something another does not.
 raw-bound frame; resource descriptions retain both the kind and label, such as `button "Print"
 within page "receipt"`. `within_frame` is deliberately separate because it crosses a browsing
 context boundary. Its iframe target must resolve strictly to one element, while the child keeps
-its own cardinality.
+its own cardinality. An iframe that has not attached yet is waited for until the deadline; if it
+never does, the failure names the frame boundary it was waiting for, not only that time ran out.
 
 ### Actions
 
@@ -499,6 +500,13 @@ matches is hidden for these visibility expectations. Its value, text, actions, a
 single-element operations still require exactly one match, and two or more matches are always a
 strictness failure.
 
+A missing frame is not a hidden element. Zero matches count as hidden only for the element inside
+a `within_frame` scope that exists; the frame itself must exist. `should_not show` waits for the
+frame to attach and then judges the element inside it, and fails naming the frame boundary if it
+never attaches. `remain_hidden … for_ms:` watches a window that opens when the scenario completes,
+so it does not wait for the frame: a frame missing when the window opens, or at any point in it,
+fails the expectation because there was nothing to observe.
+
 Separate `should` statements are separate cases and run the scenario separately. `all_of` runs
 it once and reports every failure together:
 
@@ -634,9 +642,12 @@ write a positive screenshot expectation for the state the case should have.
 The capture options above map to Playwright's screenshot options. `animations`, `caret`, and
 `scale` keep Playwright's names and values. `mask` takes civetan targets (including collection
 targets) rather than Playwright `Locator` objects, preserving planning and scope checks. A
-`strict-one` mask must resolve to exactly one element; a collection mask may resolve to zero or
-more. The same options are applied to both consecutive stability captures and work for page and
-locator screenshots.
+`strict-one` mask must resolve to exactly one element. One that matches nothing yet is waited for
+until the deadline, then counted again: one match is masked, none fails naming the mask, and two
+or more are a strictness failure. A mask that already matches two or more fails at once. A
+collection mask may resolve to zero or more and is never waited for. The same options, and the
+same wait, are applied to both consecutive stability captures and work for page and locator
+screenshots.
 
 Playwright takes the screenshot; civetan stores the baseline and decides what counts as
 different. `toHaveScreenshot` is not used — it belongs to the Playwright runner.
@@ -829,8 +840,8 @@ window “absent”. A delegated assertion is given the remaining time and does 
 
 For operations with a native timeout, the Playwright driver recalculates the remaining time
 immediately before the call.
-Frame resolution and both ends of a drag spend the action's budget; screenshot mask measurements
-spend the screenshot's budget. None of these steps starts a fresh timeout for the final operation.
+Frame resolution and both ends of a drag spend the action's budget; screenshot mask measurements,
+and the wait for a strict-one mask that has not attached, spend the screenshot's budget. None of these steps starts a fresh timeout for the final operation.
 An expired or aborted budget prevents new native work. Only an unlimited budget maps to
 Playwright's `timeout: 0`; an expired finite budget never does.
 

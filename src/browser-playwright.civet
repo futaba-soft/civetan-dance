@@ -696,6 +696,8 @@ attempt_driver := (
   base_for_ref := (ref: ResourceRef<unknown>): string | undefined =>
     native := registry.get ref
     base_for_native native
+  # An absent frame boundary is waited for, except by an interval observation: its window opens
+  # when the scenario completes, and a frame that is missing then leaves nothing to observe.
   scope_for := async (scope: ScopeRecipe, budget: OperationBudget, wait_for_frame = true): Promise<Scope> =>
     remaining_timeout budget
     return primary if scope.kind is "scenario-default"
@@ -709,13 +711,20 @@ attempt_driver := (
     remaining_timeout budget
     count .= await with_budget_timeout own_native_call((=> boundary.count())), budget, => new BrowserDriverDiagnostic(
       "browser-target-timeout", `frame boundary ${description} could not be measured in time`)
-    if count is 0 and wait_for_frame
+    if count is 0 and not wait_for_frame
+      throw new BrowserDriverDiagnostic "browser-target-no-match",
+        `frame boundary ${description} matched no elements, so the observation scope does not exist; ` +
+        "an element inside a missing frame is not hidden"
+    if count is 0
       # Outside the try: an expired budget is not a frame that never appeared.
       timeout := remaining_timeout budget
+      # Named before the wait, so a caller whose deadline wins the race can still say what it was.
+      budget.waiting_on? `frame boundary ${description} to attach`
       try
         await own_native_call => boundary.first().waitFor { state: "attached", timeout }
       catch
         ensure_strict_one_cardinality description, 0, true
+      budget.waiting_on? undefined
       remaining_timeout budget
       count = await own_native_call => boundary.count()
     ensure_strict_one_cardinality description, count, true
@@ -846,7 +855,8 @@ attempt_driver := (
     scope := observation.scope
     query := observation.query
     if scope.kind is "target"
-      locator := locator_of await scope_for(scope.target.scope, budget), scope.target.recipe
+      interval := observation.window?.kind is "continuous"
+      locator := locator_of await scope_for(scope.target.scope, budget, not interval), scope.target.recipe
       wait := { timeout: remaining_timeout budget }
       return (await own_native_call(=> locator.isVisible())) as unknown as T if query.kind is "visible"
       return (await own_native_call(=> locator.textContent wait)) as unknown as T if query.kind is "text"
@@ -888,14 +898,29 @@ attempt_driver := (
       assert_screenshot_mask_owner subject_owner, masked.owner for masked of masks
       return
     validate_snapshot()
-    for masked of masks
-      continue if masked.target.cardinality is "many"
+    measure := async (masked: ResolvedTarget): Promise<number> =>
       remaining_timeout budget
-      count := await with_budget_timeout own_native_call(
+      await with_budget_timeout own_native_call(
         => (masked.native as Locator).count()), budget, =>
         new BrowserDriverDiagnostic "browser-target-timeout",
           `target ${masked.target.description} could not be measured in time`
-      ensure_strict_one_cardinality masked.target.description, count
+    # A collection mask may match nothing. A strict-one mask names one element, and one that
+    # has not attached yet is waited for, like a frame boundary; each capture waits again.
+    for masked of masks
+      continue if masked.target.cardinality is "many"
+      description := masked.target.description
+      count .= await measure masked
+      if count is 0
+        # Outside the try: an expired budget is not a mask that never appeared.
+        timeout := remaining_timeout budget
+        budget.waiting_on? `strict-one mask ${description} to attach`
+        try
+          await own_native_call => (masked.native as Locator).first().waitFor { state: "attached", timeout }
+        catch
+          ensure_strict_one_cardinality description, 0
+        budget.waiting_on? undefined
+        count = await measure masked
+      ensure_strict_one_cardinality description, count
     # Cardinality yields to navigation/crash callbacks. Recheck the identical captured owners,
     # with no await before the native screenshot method is synchronously invoked.
     validate_snapshot()
