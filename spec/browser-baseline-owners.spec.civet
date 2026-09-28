@@ -22,10 +22,13 @@
 # [x] a gone case's picture under a project the unit cases did not run is kept
 # [x] a run narrowed by --browser-project removes nothing and says nothing of unused baselines
 # [x] a baseline -u could not remove ends the run with exit 2 and a snapshot-error
+#
+# Review of S7d:
+# [x] a programmatic run that did not sweep leaves no usage to the next run in the process
 import { describe, context, subject, should, should_not, eq, include } from "#civetan"
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { workspace, once, note_texts } from "./support.civet"
+import { workspace, once, note_texts, successful_node_script } from "./support.civet"
 import { baseline_path, encode_png } from "../dist/browser-screenshot.js"
 
 SPEC := "a.spec.civet"
@@ -263,3 +266,58 @@ unless_root "a baseline a whole -u run could not remove", ->
     run.lines.filter((e: any) => e.type is "snapshot-error").map((e: any) => e.path) should eq [gone]
   it "leaves it where it is", ({ left }) -> left should eq true
   it "does not count it as removed", ({ run }) -> note_texts(run) should_not include "were removed"
+
+# ═══ A second programmatic run in one process ════════════════════════════
+
+# The case takes a different picture each round. The first round is narrowed, so it sweeps
+# nothing; what it used must not keep the second, whole round from finding its picture unused.
+TWO_RUNS := '''
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { collect_file, subject, run } from "../../dist/index.js";
+import { match_screenshot } from "../../dist/browser-public.js";
+import { baseline_path, encode_png } from "../../dist/browser-screenshot.js";
+import { register } from "./helper.mjs";
+
+process.chdir(import.meta.dirname);
+register(undefined);
+const PNG = encode_png({ width: 1, height: 1, data: Uint8Array.from([10, 20, 30, 255]) });
+const runtime = { screenshot: async () => PNG, attach: async () => undefined };
+const at = (name) => baseline_path({ file: "a.spec.civet", path: ["takes a picture"], name, platform: process.platform });
+for (const name of ["first", "second"]) {
+  mkdirSync(dirname(at(name)), { recursive: true });
+  writeFileSync(at(name), PNG);
+}
+let round = "first";
+await collect_file("a.spec.civet", async () => {
+  subject(() => 0)("takes a picture", async () => {
+    await match_screenshot(round).run(runtime, "positive");
+  });
+});
+const notes = [];
+const quiet = { reporter: { on: (e) => { if (e.type === "note") notes.push(e.text) } } };
+const narrowed = await run({ ...quiet, grep: /takes/, update_snapshots: true });
+round = "second";
+const whole = await run({ ...quiet, update_snapshots: true });
+console.log(JSON.stringify({
+  passed: [narrowed.passed, whole.passed], notes,
+  first: existsSync(at("first")), second: existsSync(at("second")),
+}));
+'''
+
+two_runs := once ->
+  w := workspace "browser-baseline-scope"
+  try
+    w.write "probe.mjs", TWO_RUNS
+    JSON.parse (await successful_node_script join(w.dir, "probe.mjs")).stdout
+  finally
+    w.dispose()
+
+describe "a whole programmatic run after a narrowed one in the same process", ->
+  it := subject -> await two_runs()
+
+  it "passes the case both times", ({ passed }) -> passed should eq [1, 1]
+  it "removes the picture only the narrowed run took", ({ first }) -> first should eq false
+  it "says so", ({ notes }) ->
+    notes should include "1 screenshot baselines are no longer used and were removed"
+  it "keeps the picture the whole run took", ({ second }) -> second should eq true

@@ -469,7 +469,10 @@ export interface BaselineStore
    * run that reaches every case.
    */
   obsolete(files: readonly string[], run: RunModel | undefined): string[]
-  /** Every file in these specs' case directories, whether or not it is a baseline. */
+  /**
+   * The pictures (`.png`) in these specs' case directories, which hold everything the run could
+   * write or remove there. Nothing else is read.
+   */
   existing(files: readonly string[]): string[]
   /** Starts a run with no inherited usage observations. */
   reset(): void
@@ -557,7 +560,8 @@ export create_baseline_store := (): BaselineStore =>
         for directory of entries root
           continue unless directory.isDirectory()
           for picture of entries join root, directory.name
-            found.push join root, directory.name, picture.name if picture.isFile()
+            continue unless picture.isFile() and picture.name.endsWith ".png"
+            found.push join root, directory.name, picture.name
       catch
         # What cannot be looked at is not observed, and nothing unobserved is removed.
         continue

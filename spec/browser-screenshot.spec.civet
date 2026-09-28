@@ -17,6 +17,8 @@
 # [x] baseline use is scoped to one run across sweep and reset
 # [x] compressed IDAT input is bounded and trailing zlib-stream junk is rejected
 # [x] conformance probes are bounded; assertion launch stays separate so failures cannot become skips
+# Review of S7d:
+# [x] what a run observes before it starts is the pictures it could write or remove, nothing else
 import { after_all, context, describe, subject, should, should_not, eq, include, throw_error } from "#civetan"
 import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
@@ -714,6 +716,26 @@ describe "two differently encoded screenshots of the same pixels", ->
     Buffer.from(out.plain).equals(Buffer.from(out.annotated)) should eq false
     out.result.pass should eq true
     out.result.detail should include "recorded"
+
+# Every existing picture is read and hashed before the run starts, so what else sits beside
+# them, which the run neither writes nor removes, is left unread.
+describe "the files a run observes beside a spec's baselines", ->
+  ROOT := mkdtempSync join(tmpdir(), "civetan-baseline-existing-")
+  FILE := join ROOT, "existing.spec.civet"
+
+  after_all ->
+    rmSync ROOT, recursive: true, force: true
+    return
+
+  it := subject ->
+    picture := baseline_path { file: FILE, path: ["case"], name: "page", platform: process.platform }
+    mkdirSync join(dirname(picture), "nested"), recursive: true
+    writeFileSync picture, "picture"
+    writeFileSync join(dirname(picture), "notes.txt"), "notes"
+    writeFileSync join(dirname(picture), "page.png.orig"), "backup"
+    { picture, found: create_baseline_store().existing [FILE] }
+
+  it "are the pictures alone", ({ picture, found }) -> found should eq [picture]
 
 describe "baseline usage across programmatic runs", ->
   ROOT := mkdtempSync join(tmpdir(), "civetan-baseline-runs-")

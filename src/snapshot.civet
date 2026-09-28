@@ -501,11 +501,14 @@ export discard_stage := (stage: Stage, keep: boolean): void =>
   return
 
 /**
- * @internal Start a run with nothing recorded, staged or waiting to be written, deciding what it
- * may remove from `with_model`.
+ * @internal Start a run with nothing recorded, staged, used or waiting to be written, deciding
+ * what it may remove from `with_model`.
  */
 export begin_recording := (with_model?: RunModel): void =>
   drop_recorded()
+  # A run that swept nothing, narrowed or stopped, leaves what it used behind; the next one in
+  # the process must not take that as its own.
+  reset_sweep_state()
   observed.clear()
   refusals.length = 0
   withheld.length = 0

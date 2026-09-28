@@ -630,8 +630,8 @@ unused payload after a valid picture.
 The first run records and passes, unless `CI` is set, where it fails instead. `-u` re-records.
 Reaching a screenshot identity marks its baseline in use before capture: an update whose page
 is still changing, or whose capture fails, does not delete the existing version-controlled
-baseline. Usage belongs only to the current run and is cleared after sweeping or an explicit
-programmatic `reset()`.
+baseline. Usage belongs only to the current run: it is cleared when a run starts, after
+sweeping, and by an explicit programmatic `reset()`.
 
 A baseline is written only when the case that took it passes, cleanup and every assertion
 included, and only once the run finishes. A case that fails records no new baseline and leaves
@@ -694,7 +694,10 @@ A baseline goes on the same terms as a recorded text snapshot (see
 [When a record is removed](writing-specs.md#when-a-record-is-removed)). Only a run that reaches
 every case looks for unused baselines. A run narrowed with `-g`, `-f`, `.only` or
 `--browser-project` updates the baselines it reaches under `-u`, removes none, and says nothing
-of unused ones. A run that reaches every case finds a baseline unused in two ways only:
+of unused ones. As for the records, `.only` narrows only the run that holds it: under `-j 1` that
+is the whole run, and with `-j 2` or more only the worker of its file, so the other files'
+baselines are removed and counted as below. A run that reaches every case finds a baseline
+unused in two ways only:
 
 - The case that took it passed and no longer takes it: a screenshot it no longer asks for by
   that name, or one only a branch it no longer enters took.
