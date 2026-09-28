@@ -1,0 +1,465 @@
+# What a run may remove from the recorded text, and when it may replace a file it cannot read.
+#
+# A record goes only when the run has seen that nothing owns it any more: its owner is gone
+# from a spec the run read completely, under a project the run covered, or its owner passed
+# without asking for it. An owner that was skipped, left as todo, blocked by its before_all,
+# failed before reaching its snapshot, or ran under a project this run left out keeps what it
+# owns. A file this cannot read is replaced only when every owner in its spec passed.
+#
+# S7c TDD list:
+# [x] a case its before_all blocked keeps its record
+# [x] a case that throws before its snapshot keeps its record
+# [x] a browser case whose page check fails keeps its record
+# [x] a skipped case keeps its record
+# [x] a todo case keeps its record
+# [x] a project taken out of the registration keeps its records
+# [x] the record of a case gone from a spec the run read completely is removed
+# [x] a key the passing owner no longer asks for is removed
+# [x] without -u, only what -u would remove is counted as no longer used, and -u says what it removed
+# [x] a record file no case opened, changed while the run held it, is not removed
+# [x] removing the last record removes the file rather than leaving the stamp alone
+# [x] a damaged file is recorded again by a whole -u in which every owner passes
+# [x] a damaged file whose spec has a skipped case keeps its bytes, and its cases say why
+# [x] a damaged file whose spec has a case that fails keeps its bytes, and the run says so
+# [x] two cases with the same path neither overwrite nor remove the record they share
+# [x] a .snap that cannot be written is named, and the run still ends
+# [x] a file where a case's screenshot directory belongs leaves the sweep, and the run, intact
+# [x] an inline literal that cannot be written back is named, and the run still ends
+#
+# The user's decision (2026-09-28): a narrowed run only updates what it reaches.
+# [x] -u -g removes nothing and counts nothing as unused, and updates the record it reaches
+# [x] -u --browser-project removes nothing and counts nothing as unused, and updates the record it reaches
+import { describe, context, subject, should, should_not, eq, include, match } from "#civetan"
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
+import { workspace, once, note_texts } from "./support.civet"
+
+SNAP := "__snapshots__/a.spec.civet.snap"
+STAMP := "civetan-dance snapshot v1\n\n"
+keys := (text: string): string[] => text.match(/^=== .*/gm) ?? []
+record := (entries: [string, string][]): string =>
+  STAMP + entries.map(([key, body]) => `=== ${key}\n${body}\n`).join ""
+case_key := (...path: string[]): string => `${JSON.stringify path} 1`
+read_or_empty := (w: { dir: string, read: (p: string) => string }, p: string): string =>
+  existsSync(join w.dir, p) ? w.read(p) : ""
+
+# ═══ Owners that did not pass keep what they own ═════════════════════════
+
+OWNERS := '''
+import { describe, before_all, subject, operator should, match_snapshot } from "#civetan"
+
+describe "blocked", ->
+  before_all -> throw new Error "the before_all fails"
+  it := subject -> "blocked value"
+  it should match_snapshot
+
+describe "thrown", ->
+  it := subject -> "thrown value"
+  it "throws before its snapshot", (value) ->
+    throw new Error "fails first" if value
+    value should match_snapshot
+
+describe "skipped", ->
+  it := subject -> "skipped value"
+  it.skip "is skipped", (value) -> value should match_snapshot
+
+describe "todo", ->
+  it := subject -> "todo value"
+  it "is not written yet"
+
+describe "kept", ->
+  it := subject -> "kept value"
+  it should match_snapshot
+
+describe "fewer", ->
+  it := subject -> "one"
+  it "takes one now", (value) -> value should match_snapshot
+'''
+
+SEEDED := [
+  [case_key("blocked", "should match the snapshot"), '"blocked value"']
+  [case_key("thrown", "throws before its snapshot"), '"thrown value"']
+  [case_key("skipped", "is skipped"), '"skipped value"']
+  [case_key("todo", "is not written yet"), '"todo value"']
+  [case_key("kept", "should match the snapshot"), '"kept value"']
+  [case_key("gone", "was here"), '"gone value"']
+  [case_key("fewer", "takes one now"), '"one"']
+  ['["fewer","takes one now"] 2', '"two"']
+] as [string, string][]
+
+owners_run := once ->
+  w := workspace "snapshot-retention"
+  try
+    w.write "a.spec.civet", OWNERS
+    mkdirSync join(w.dir, "__snapshots__"), recursive: true
+    w.write SNAP, record SEEDED
+    counted := await w.there "-j", "1"
+    updated := await w.there "-j", "1", "-u"
+    { counted, updated, left: keys w.read SNAP }
+  finally
+    w.dispose()
+
+held := (key: string) => `=== ${key}`
+
+describe "a whole -u run and the owners that did not pass", ->
+  it := subject -> await owners_run()
+
+  it "keeps the record of a case its before_all blocked", ({ left }) ->
+    left should include held case_key("blocked", "should match the snapshot")
+  it "keeps the record of a case that threw before its snapshot", ({ left }) ->
+    left should include held case_key("thrown", "throws before its snapshot")
+  it "keeps the record of a skipped case", ({ left }) ->
+    left should include held case_key("skipped", "is skipped")
+  it "keeps the record of a todo case", ({ left }) ->
+    left should include held case_key("todo", "is not written yet")
+  it "keeps the record the passing case asked for", ({ left }) ->
+    left should include held case_key("kept", "should match the snapshot")
+  it "removes the record of a case gone from the spec", ({ left }) ->
+    left should_not include held case_key("gone", "was here")
+  it "removes the key the passing case no longer asks for", ({ left }) ->
+    left should_not include held '["fewer","takes one now"] 2'
+    left should include held case_key("fewer", "takes one now")
+  it "counts, without -u, only the two -u removes", ({ counted }) ->
+    note_texts(counted) should include "2 snapshots are no longer used (-u tidies them up)"
+  it "says what -u removed", ({ updated }) ->
+    note_texts(updated) should include "2 snapshots are no longer used and were removed"
+
+# ═══ Projects ════════════════════════════════════════════════════════════
+
+PAGES := '''
+import { describe, given, subject, should, match_snapshot } from "#civetan"
+import { browse, show, button } from "civetan-dance/browser"
+
+describe "pages", ->
+  visitor := given -> browse "http://example.test"
+
+  passing := subject ->
+    "page value" should match_snapshot
+    visitor().does()
+  passing should show button "Save"
+
+  failing := subject -> visitor().does()
+  failing should show button "Missing"
+'''
+
+page_key := (project: string, name: string): string =>
+  `${JSON.stringify { project, path: ["pages", name] }} 1`
+SAVE := 'should show button "Save"'
+MISSING := 'should show button "Missing"'
+
+projects_run := once ->
+  w := workspace "snapshot-retention"
+  try
+    w.write "a.spec.civet", PAGES
+    mkdirSync join(w.dir, "__snapshots__"), recursive: true
+    w.write SNAP, record [
+      [page_key("chromium", SAVE), '"page value"']
+      [page_key("mobile", SAVE), '"page value"']
+      [page_key("chromium", MISSING), '"never reached"']
+    ]
+    run := await w.there "-j", "1", "-u", "--setup", "setup-chromium.mjs"
+    { run, left: keys w.read SNAP }
+  finally
+    w.dispose()
+
+describe "a whole -u run with a project taken out of the registration", ->
+  it := subject -> await projects_run()
+
+  it "runs the project that is left", ({ run }) ->
+    [run.summary?.totals.passed, run.summary?.totals.failed] should eq [1, 1]
+  it "keeps the records of the project it left out", ({ left }) ->
+    left should include held page_key("mobile", SAVE)
+  it "keeps the record of a browser case whose page check failed", ({ left }) ->
+    left should include held page_key("chromium", MISSING)
+  it "keeps the record the passing case asked for", ({ left }) ->
+    left should include held page_key("chromium", SAVE)
+
+# ═══ Narrowed runs only update ═══════════════════════════════════════════
+
+# What a narrowed run would remove under a whole one: the record of a gone case, and a key the
+# passing case no longer asks for. The value it reaches is stale, so the update shows.
+narrowed_seed := [
+  [case_key("gone", "was here"), '"gone value"']
+  [case_key("fewer", "takes one now"), '"stale"']
+  ['["fewer","takes one now"] 2', '"two"']
+] as [string, string][]
+
+grepped := once ->
+  w := workspace "snapshot-retention"
+  try
+    w.write "a.spec.civet", OWNERS
+    mkdirSync join(w.dir, "__snapshots__"), recursive: true
+    w.write SNAP, record narrowed_seed
+    run := await w.there "-j", "1", "-u", "-g", "fewer"
+    { run, snap: w.read SNAP }
+  finally
+    w.dispose()
+
+describe "a -u run narrowed with -g", ->
+  it := subject -> await grepped()
+
+  it "updates the record it reaches", ({ snap }) ->
+    snap should include '=== ["fewer","takes one now"] 1\n"one"\n'
+  it "removes nothing", ({ snap }) ->
+    keys(snap) should eq [held(case_key("fewer", "takes one now")), held('["fewer","takes one now"] 2'), held(case_key("gone", "was here"))]
+  it "says nothing is no longer used", ({ run }) -> note_texts(run) should_not include "no longer used"
+
+selected_project := once ->
+  w := workspace "snapshot-retention"
+  try
+    w.write "a.spec.civet", PAGES
+    mkdirSync join(w.dir, "__snapshots__"), recursive: true
+    w.write SNAP, record [
+      [page_key("chromium", SAVE), '"stale"']
+      [`${JSON.stringify { project: "chromium", path: ["pages", SAVE] }} 2`, '"no longer asked for"']
+    ]
+    run := await w.there "-j", "1", "-u", "--browser-project", "chromium", "--setup", "setup-both.mjs"
+    { run, snap: w.read SNAP }
+  finally
+    w.dispose()
+
+describe "a -u run narrowed with --browser-project", ->
+  it := subject -> await selected_project()
+
+  it "updates the record it reaches", ({ snap }) ->
+    snap should include `=== ${page_key("chromium", SAVE)}\n"page value"\n`
+  it "removes nothing", ({ snap }) -> keys(snap).length should eq 2
+  it "says nothing is no longer used", ({ run }) -> note_texts(run) should_not include "no longer used"
+
+# ═══ Files no case opened ════════════════════════════════════════════════
+
+MOVES_ITS_RECORDS := '''
+import { describe, subject, should, eq } from "#civetan"
+import { appendFileSync } from "node:fs"
+
+describe "no snapshot", ->
+  it := subject -> 1
+  it "changes the record file while the run holds it", ->
+    appendFileSync "__snapshots__/a.spec.civet.snap", '=== ["other"] 1\\n"added"\\n'
+'''
+
+moved := once ->
+  w := workspace "snapshot-retention"
+  try
+    w.write "a.spec.civet", MOVES_ITS_RECORDS
+    mkdirSync join(w.dir, "__snapshots__"), recursive: true
+    w.write SNAP, record [[case_key("gone", "was here"), '"gone value"']]
+    run := await w.there "-j", "1", "-u"
+    { run, left: read_or_empty w, SNAP }
+  finally
+    w.dispose()
+
+describe "a record file no case opened, changed while the run held it", ->
+  it := subject -> await moved()
+
+  it "passes", ({ run }) -> run.summary?.totals.passed should eq 1
+  it "is not removed", ({ left }) -> left should include '"added"'
+  it "says it was left alone", ({ run }) ->
+    note_texts(run) should include "changed while this run was reading them"
+
+# ═══ The last record ═════════════════════════════════════════════════════
+
+# The first attempt takes a snapshot and fails; the retry passes without one. The only key
+# was the failed attempt's, so the case that passed does not use it.
+RETRIED := '''
+import { describe, subject, operator should, match_snapshot } from "#civetan"
+
+tries .= 0
+describe "retried", ->
+  it := subject -> ++tries
+  it "records only on its first attempt", (attempt) ->
+    if attempt is 1
+      "first" should match_snapshot
+      throw new Error "the first attempt fails"
+'''
+
+last_record := once ->
+  w := workspace "snapshot-retention"
+  try
+    w.write "a.spec.civet", RETRIED
+    mkdirSync join(w.dir, "__snapshots__"), recursive: true
+    w.write SNAP, record [[case_key("retried", "records only on its first attempt"), '"first"']]
+    run := await w.there "-j", "1", "--retries", "1", "-u"
+    { run, made: existsSync join(w.dir, SNAP) }
+  finally
+    w.dispose()
+
+describe "removing the last record of a file", ->
+  it := subject -> await last_record()
+
+  it "passes", ({ run }) -> run.summary?.totals.passed should eq 1
+  it "removes the file rather than leaving its stamp alone", ({ made }) -> made should eq false
+
+# ═══ A file this cannot read ═════════════════════════════════════════════
+
+DAMAGED := STAMP + "was here before the merge\n" + '=== ["whole","should match the snapshot"] 1\n"old"\n'
+
+WHOLE := (extra: string) => '''
+import { describe, subject, operator should, match_snapshot } from "#civetan"
+
+describe "whole", ->
+  it := subject -> "recorded again"
+  it should match_snapshot
+''' + "\n" + extra
+
+damaged_run := (extra: string) => once ->
+  w := workspace "snapshot-retention"
+  try
+    w.write "a.spec.civet", WHOLE extra
+    mkdirSync join(w.dir, "__snapshots__"), recursive: true
+    w.write SNAP, DAMAGED
+    run := await w.there "-j", "1", "-u"
+    { run, left: w.read SNAP }
+  finally
+    w.dispose()
+
+recovered := damaged_run ""
+describe "a damaged file under a whole -u in which every owner passes", ->
+  it := subject -> await recovered()
+
+  it "passes", ({ run }) -> [run.code, run.summary?.totals.passed] should eq [0, 1]
+  it "is recorded again", ({ left }) ->
+    left should eq record [['["whole","should match the snapshot"] 1', '"recorded again"']]
+
+with_skip := damaged_run '''
+describe "skipped", ->
+  it := subject -> "not now"
+  it.skip "is skipped", (value) -> value should match_snapshot
+'''
+describe "a damaged file whose spec has a skipped case", ->
+  it := subject -> await with_skip()
+
+  it "keeps its bytes", ({ left }) -> left should eq DAMAGED
+  it "fails the case that reaches it, saying why", ({ run }) ->
+    run.code should eq 1
+    failed := run.lines.find (e: any) -> e.type is "case" and e.status is "failed"
+    failed?.failure?.message should match /is damaged: .*is skipped/s
+
+with_failure := damaged_run '''
+describe "failing", ->
+  it := subject -> "fails later"
+  it "fails after its snapshot", (value) ->
+    value should match_snapshot
+    throw new Error "fails"
+'''
+describe "a damaged file whose spec has a case that fails", ->
+  it := subject -> await with_failure()
+
+  it "keeps its bytes", ({ left }) -> left should eq DAMAGED
+  it "fails the run", ({ run }) -> run.code should eq 1
+  it "says it did not record the file again", ({ run }) ->
+    note_texts(run) should match /could not be read and were not recorded again: __snapshots__.a[.]spec[.]civet[.]snap/
+
+# ═══ Two owners answering to one key ═════════════════════════════════════
+
+TWICE := '''
+import { describe, subject, operator should, match_snapshot } from "#civetan"
+
+describe "twice", ->
+  it := subject -> "new"
+  it should match_snapshot
+  it should match_snapshot
+'''
+
+twice_run := once ->
+  w := workspace "snapshot-retention"
+  try
+    w.write "a.spec.civet", TWICE
+    mkdirSync join(w.dir, "__snapshots__"), recursive: true
+    seeded := record [[case_key("twice", "should match the snapshot"), '"old"']]
+    w.write SNAP, seeded
+    run := await w.there "-j", "1", "-u"
+    { run, seeded, left: read_or_empty w, SNAP }
+  finally
+    w.dispose()
+
+describe "two cases with the same path under -u", ->
+  it := subject -> await twice_run()
+
+  it "neither overwrite nor remove the record they share", ({ seeded, left }) -> left should eq seeded
+  it "say they did not record it", ({ run }) ->
+    note_texts(run) should include "share their path with another declaration"
+
+# ═══ Writes that fail ════════════════════════════════════════════════════
+
+TEXT := '''
+import { describe, subject, operator should, match_snapshot } from "#civetan"
+
+describe "text", ->
+  it := subject -> "text value"
+  it should match_snapshot
+'''
+
+unwritable_text := once ->
+  w := workspace "snapshot-retention"
+  try
+    w.write "a.spec.civet", TEXT
+    # A file where the records' directory goes.
+    w.write "__snapshots__", "in the way"
+    await w.there "-j", "1"
+  finally
+    w.dispose()
+
+describe "a .snap that cannot be written", ->
+  it := subject -> await unwritable_text()
+
+  it "still ends the run", (run) -> [run.code, run.summary?.totals.passed] should eq [0, 1]
+  it "is named with why", (run) ->
+    note_texts(run) should match /could not be written: __snapshots__.a[.]spec[.]civet[.]snap [(]E/
+
+# The baselines are swept by the browser entry, which a spec has to load for the sweep to run.
+SWEPT := '''
+import { describe, subject, should, eq } from "#civetan"
+import { browse } from "civetan-dance/browser"
+
+void browse
+describe "unit", ->
+  it := subject -> 1
+  it should eq 1
+'''
+
+blocked_sweep := once ->
+  w := workspace "snapshot-retention"
+  try
+    w.write "a.spec.civet", SWEPT
+    mkdirSync join(w.dir, "__screenshots__", "a.spec.civet"), recursive: true
+    w.write "__screenshots__/a.spec.civet/stray", "not a directory"
+    run := await w.there "-j", "1", "--setup", "setup-chromium.mjs"
+    { run, stray: read_or_empty w, "__screenshots__/a.spec.civet/stray" }
+  finally
+    w.dispose()
+
+describe "a file where a case's screenshot directory belongs", ->
+  it := subject -> await blocked_sweep()
+
+  it "leaves the run to end", ({ run }) -> [run.code, run.summary?.totals.passed] should eq [0, 1]
+  it "is left where it is", ({ stray }) -> stray should eq "not a directory"
+
+INLINE := '''
+import { describe, subject, operator should, match_inline_snapshot } from "#civetan"
+
+describe "inline", ->
+  it := subject -> "fresh".toUpperCase()
+  it should match_inline_snapshot """
+    "stale"
+  """
+'''
+
+unwritable_inline := once ->
+  w := workspace "snapshot-retention"
+  try
+    w.write "a.spec.civet", INLINE
+    chmodSync join(w.dir, "a.spec.civet"), 0o444
+    run := await w.there "-j", "1", "-u"
+    { run, source: readFileSync join(w.dir, "a.spec.civet"), "utf8" }
+  finally
+    chmodSync join(w.dir, "a.spec.civet"), 0o644
+    w.dispose()
+
+describe "an inline literal that cannot be written back", ->
+  it := subject -> await unwritable_inline()
+
+  it "still ends the run", ({ run }) -> [run.code, run.summary?.totals.passed] should eq [0, 1]
+  it "leaves the source as it was", ({ source }) -> source should eq INLINE
+  it "is named with why", ({ run }) ->
+    note_texts(run) should match /could not be written: a[.]spec[.]civet [(]E/

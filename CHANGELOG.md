@@ -32,8 +32,7 @@ The rules for what counts as a break are in
   the run found them, not against what a failed attempt recorded. In 0.1.0, a first attempt that
   recorded a new snapshot and then failed made the retry compare against that value. Only the
   attempt that passes saves anything. When a retry passes, a key only the failed attempts used
-  no longer counts as used: a run that reaches every case reports it as unused, and `-u`
-  removes it.
+  no longer counts as used: the run reports it as unused, and `-u` removes it.
   A `before_all` or `after_all` saves its snapshots only when every callback of that kind in its
   suite succeeds. Work a case leaves running after it ends can no longer record a snapshot into
   the next case. What it records is neither compared nor saved, `match_inline_snapshot`
@@ -47,6 +46,36 @@ The rules for what counts as a break are in
   fails that case, `soft` or not. A resource a case created, such as a socket or a server the
   first case opened lazily for the cases after it, stays that case's, so a record its callback
   takes for a later case is refused, even inside the later case's listener.
+- **Breaking:** a `-u` run that reaches every case removes a snapshot record only once it has
+  seen that nothing owns it: its case or suite hook is gone from a spec the run loaded
+  completely, or it passed without asking for that record (a key past the last `match_snapshot`
+  it now takes, or one only an `if` it no longer enters used). In 0.1.0 such a run removed every
+  record no case asked for. Now these are kept, under `-u` too:
+  - the records of a case that was skipped (`it.skip`, `describe.skip`) or left as todo;
+  - the records of a case that failed, including one that failed before reaching its
+    snapshot, and of one its `before_all` blocked;
+  - the records of two cases or hooks that share a path. Neither of them writes one either, new
+    or under `-u`: the record they share stays as it was, and the run names them in a warning.
+
+  The same rule decides what a run without `-u` reports as no longer used. A run narrowed with
+  `-g`, `-f` or `.only` still removes nothing and reports nothing as unused, as in 0.1.0: under
+  `-u` it updates the records it reaches and leaves the rest. `-u` now says how many records it
+  removed, as it already said how many files. A snapshot file whose last record is removed is
+  deleted, rather than left holding only its first line, which the next run would refuse to
+  read. A snapshot file no case opened is
+  removed or rewritten only when it still holds what it held when the run started; one that
+  changed meanwhile is left alone and named, as a file a case opened already was.
+- **Breaking:** a snapshot file this version cannot read (an unknown first line, or damage below
+  it) is replaced by `-u` only when that run reaches every case and every case and suite hook
+  in the spec passes. The replacement holds what those cases and hooks recorded. In 0.1.0 a
+  `-u` run that reached every case replaced it whatever became of the cases. Now, when a case
+  in the spec is skipped or todo, or two declarations share a path, the case that reaches the
+  file fails and says why, and the file is left as it was. When a case or hook fails during the run, the file is also kept byte for
+  byte, and a warning names it as not recorded again. The promise of 0.1.0 still holds: only a
+  `-u` run that reaches every case replaces such a file.
+- A snapshot file or a `match_inline_snapshot` source that cannot be written no longer ends the
+  run without `run-end`. Each is named with why in a warning before the run ends, and the rest
+  are still written.
 
 ## 0.1.0 — 2026-09-03
 

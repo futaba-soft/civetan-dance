@@ -476,6 +476,8 @@ export create_baseline_store := (): BaselineStore =>
       continue unless existsSync root
       for name of readdirSync root
         directory := join root, name
+        # Something other than a case's directory is not a baseline, and is left where it is.
+        continue unless statSync(directory).isDirectory()
         for picture of readdirSync directory
           if coverage
             suffix := `-${coverage.platform}.png`
@@ -487,6 +489,7 @@ export create_baseline_store := (): BaselineStore =>
               /^[^\n]+-[0-9a-f]{8}$/.test(stem) and not /-[0-9a-f]{8}-/.test(stem)
             continue unless covered
           path := join directory, picture
+          continue unless statSync(path).isFile()
           left.push path unless seen.has resolve path
     left
   reset := (): void =>

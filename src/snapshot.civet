@@ -4,8 +4,9 @@ import { resolve, dirname, join, basename, relative } from "node:path"
 import { pretty, value_matcher, MATCHER, type ValueMatcher } from "./matcher.civet"
 import { source_lines, type Src } from "./source.civet"
 import {
-  digest_of, observe_file, type AttemptStage, type CommittedObservation, type CommittedWrite,
-  type FileObservation, type HookKind, type Owner, type StagedUse, type StagedWrite,
+  declaration_key, digest_of, is_complete, observe_file, owner_record, unchanged_since,
+  type AttemptStage, type CommittedObservation, type CommittedWrite, type FileObservation,
+  type HookKind, type Owner, type RunModel, type StagedUse, type StagedWrite,
 } from "./run-model.civet"
 
 /**
@@ -23,6 +24,10 @@ unguard := (l: string) => l.startsWith(" ") and AMBIGUOUS.test(l) ? l.slice(1) :
 
 interface Store
   path: string
+  /** The spec the records answer for, as the run's inventory names it. */
+  spec: string
+  /** A case opened it; false for one the flush read because no case did. */
+  opened: boolean
   entries: Map<string, string>
   used: Set<string>
   dirty: boolean
@@ -31,8 +36,17 @@ interface Store
    * that succeeded asked for them, but the owner's failure is no reason to remove them.
    */
   kept: Set<string>
-  /** Exactly what was read, so a file that moved underneath can be told apart from one that did not. */
-  read: string?
+  /**
+   * What the entries were read from, so a file that moved underneath can be told apart from one
+   * that did not.
+   */
+  seen: FileObservation
+  /**
+   * Why the file could not be read, when it could not. Its entries then start empty and hold only
+   * what this run records, and the file is replaced by them only once every owner in its spec
+   * has passed (`replace_blocker`).
+   */
+  damage?: string
 
 stores := new Map<string, Store>
 /** The same stores, by the record file they hold, which is what a staged write names. */
@@ -42,11 +56,37 @@ pending_images := new Map<string, Uint8Array>
 /** What each file held when this run first looked at it. */
 observed := new Map<string, FileObservation>
 first_observation := (path: string): FileObservation =>
-  seen := observed.get path
+  at := resolve path
+  seen := observed.get at
   return seen if seen
-  made := observe_file path
-  observed.set path, made
+  made := observe_file at
+  observed.set at, made
   made
+/**
+ * What the run declared, covered and how each owner ended: what decides whether a record may be
+ * removed, and whether a file this cannot read may be replaced. Absent outside a run, where
+ * nothing is removed or replaced.
+ */
+model: RunModel? .= undefined
+/** Records an owner asked for whose declaration shares its path with another, and so were not written. */
+withheld: string[] := []
+/** Where the records of a spec are kept. */
+snap_path := (file: string): string => join dirname(file), "__snapshots__", basename(file) + ".snap"
+/** A path as a warning names it. */
+shown := (path: string): string => relative process.cwd(), path
+/** Why an I/O call failed, in a line. */
+reason := (error: unknown): string => (error as Error)?.message ?? String error
+
+/**
+ * @internal Observe the record files of the specs a run is about to run, before any case does.
+ *
+ * A file no case opens is still read at the end, to find the records nothing owns any more. What
+ * it held before the run is what tells a file the run may tidy from one that moved while it ran.
+ */
+export observe_records := (files: readonly string[]): void =>
+  first_observation resolve snap_path file for file of files
+  return
+
 /** Part of the temp name, so two civetan processes cannot take each other's file */
 serial .= 0
 update_mode .= false
@@ -85,27 +125,39 @@ export reset_sweep_state := (): void =>
   registered.reset() for registered of sweepers
   return
 
+/** One scope's sweep, which throws what `sweep_scopes` would have named. */
 export sweep := (
   files: readonly string[], update: boolean, projects?: readonly (string | undefined)[]
 ): { obsolete: number, dropped: number } =>
-  sweep_scopes [{ files, projects }], update
+  { obsolete, dropped, failed } := sweep_scopes [{ files, projects }], update
+  throw new Error failed.join ", " if failed.length
+  { obsolete, dropped }
 
-/** Sweep every file/project scope before discarding the run's shared usage observations. */
+/**
+ * Sweep every file/project scope before discarding the run's shared usage observations.
+ *
+ * A scope whose sweep fails, because something in the way cannot be read or removed, is named in
+ * `failed` with why, and the other scopes are still swept.
+ */
 export sweep_scopes := (
   scopes: readonly { files: readonly string[], projects?: readonly (string | undefined)[] }[]
   update: boolean
-): { obsolete: number, dropped: number } =>
+): { obsolete: number, dropped: number, failed: string[] } =>
   obsolete .= 0
   dropped .= 0
+  failed: string[] := []
   try
     for registered of sweepers
       for { files, projects } of scopes
-        counted := registered.sweep files, update, projects
-        obsolete += counted.obsolete
-        dropped += counted.dropped
+        try
+          counted := registered.sweep files, update, projects
+          obsolete += counted.obsolete
+          dropped += counted.dropped
+        catch error
+          failed.push `${files.map(shown).join ", "} (${reason error})`
   finally
     reset_sweep_state()
-  { obsolete, dropped }
+  { obsolete, dropped, failed }
 
 export set_update_mode := (on: boolean, whole = true): void =>
   update_mode = on
@@ -340,13 +392,25 @@ committed_write := (write: StagedWrite): CommittedWrite =>
   return write unless write.kind is "image"
   { kind: "image", path: write.path, ...digest_of write.bytes }
 
-/** @internal Take over a closed stage whose owner succeeded: its records and its usage. */
-export adopt_stage := (stage: Stage): CommittedObservation =>
+/**
+ * @internal Take over a closed stage whose owner succeeded: its records and its usage.
+ *
+ * An owner whose declaration shares its path with another (`ambiguous`) answers to the same keys
+ * as that other one, so neither can say the record is its own. Its text records are neither
+ * written nor taken as unused: what it referred to is kept as it was, and the run says so.
+ */
+export adopt_stage := (stage: Stage, ambiguous = false): CommittedObservation =>
   stage.closed = true
-  mark_uses stage.used, "used"
-  apply_write write for write of stage.writes
-  targets := [...new Set stage.writes.map (write) => write.path]
-  writes := stage.writes.map committed_write
+  texts: StagedUse[] := ambiguous ? stage.used.filter((use) => use.kind is "text") : []
+  mark_uses stage.used.filter((use) => not texts.includes use), "used"
+  mark_uses texts, "kept"
+  adopted := ambiguous ? stage.writes.filter((write) => write.kind is not "text") : stage.writes
+  for write of stage.writes
+    if write.kind is "text" and not adopted.includes write
+      withheld.push `${shown write.path}: ${write.key}`
+  apply_write write for write of adopted
+  targets := [...new Set adopted.map (write) => write.path]
+  writes := adopted.map committed_write
   # The pictures are waiting to be written now; the stage need not hold them as well.
   stage.writes = []
   stage.images.clear()
@@ -366,15 +430,28 @@ export discard_stage := (stage: Stage, keep: boolean): void =>
   stage.images.clear()
   return
 
-/** @internal Start a run with nothing recorded, staged or waiting to be written. */
-export begin_recording := (): void =>
+/**
+ * @internal Start a run with nothing recorded, staged or waiting to be written, deciding what it
+ * may remove from `with_model`.
+ */
+export begin_recording := (with_model?: RunModel): void =>
+  drop_recorded()
+  observed.clear()
+  refusals.length = 0
+  withheld.length = 0
+  model = with_model
+  current = recording_of "", []
+  return
+
+/**
+ * @internal Let go of everything the run recorded without writing it: a run that does not flush
+ * keeps no stores, rewrites or pictures' bytes until the next one begins.
+ */
+export drop_recorded := (): void =>
   stores.clear()
   record_files.clear()
   pending_images.clear()
-  observed.clear()
-  refusals.length = 0
   rewrites.length = 0
-  current = recording_of "", []
   return
 
 /** An attempt's use goes to its stage; one named directly counts at once. */
@@ -421,13 +498,6 @@ export stage_image := (found: Recording, path: string, bytes: Uint8Array): boole
   return false unless found.stage
   note_write found, { kind: "image", path: resolve(path), bytes } unless found.stage.closed
   true
-
-/** The one run allowed to replace a record this cannot read, and how to ask for it. */
-replace_advice := (): string =>
-  (update_mode
-    ? " Recording it again needs a run that reaches every case in it,"
-      + " so drop -g / -f / .only and run -u once"
-    : " Record it again with -u, or delete it")
 
 strings := (v: unknown): boolean => Array.isArray(v) and v.every((x) => typeof x is "string")
 
@@ -506,96 +576,261 @@ read_records := (lines: string[]): { entries: Map<string, string> } | { damage: 
   return { damage: "it holds no record" } unless entries.size
   return { entries }
 
+/** An owner or a declaration as a warning names it: its path, and its project in brackets. */
+owner_name := (owner: { kind: string, path: string[], hook?: HookKind, project?: string }): string =>
+  named := owner.kind is "case" ? owner.path.join(" ") : [...owner.path, owner.hook].join(" ")
+  project := owner.project is undefined ? "" : ` [${owner.project}]`
+  `"${named}"${project}`
+
+/**
+ * What stops the run replacing a file this cannot read, if anything does.
+ *
+ * Replacing it drops every record in it, and the run can only put back the ones it recorded. That
+ * is all of them only when every owner in the spec ran and passed: a case that was skipped,
+ * filtered out, blocked or failed, or that ran under a project this run left out, still owns
+ * what it had in there. So the run has to reach every case (no -g, -f, .only or
+ * --browser-project), the spec has to have finished declaring its cases, every project its
+ * registration names has to have run, no two declarations may share a path, and every case and
+ * suite hook in the spec has to pass. `settled` is false while the run is still going: owners
+ * that have not run yet do not stop it then.
+ */
+replace_blocker := (spec: string, settled: boolean): string | undefined =>
+  unless model
+    return whole_run ? undefined : "this run does not reach every case: drop -g, -f and .only"
+  unless model.coverage.conditions.whole
+    return "this run does not reach every case: drop -g, -f, .only and --browser-project"
+  entry := model.inventory.files.find (it) => it.file is spec and it.state is "complete"
+  return "its spec did not finish declaring its cases" unless entry
+  cover := model.coverage.files.find (it) => it.file is spec
+  return "this run did not settle which projects its spec runs under" unless cover
+  return ".only narrows its spec" if cover.focused
+  left_out := cover.registered.filter (project) => not cover.browser.includes project
+  if left_out.length
+    return `this run leaves out the project ${left_out.map(String).join ", "}`
+  if entry.ambiguous.length
+    return "two declarations in its spec share a path, so their records cannot be told apart"
+  rows := model.owners.filter (row) => row.owner.file is spec
+  for declaration of [...entry.cases, ...entry.hooks]
+    key := declaration_key declaration
+    unless rows.some (row) => declaration_key(row.owner) is key
+      return `${owner_name declaration} does not run`
+  # Cases first: a suite hook whose cases were all skipped says only that it did not run.
+  ordered := [...rows.filter((row) => row.owner.kind is "case"), ...rows.filter((row) => row.owner.kind is not "case")]
+  for row of ordered
+    return `${owner_name row.owner} is ${row.selection}` if row.selection is not "selected"
+    continue if row.outcome is "passed" or (not settled and row.outcome is "not-run")
+    return `${owner_name row.owner} ${row.outcome is "not-run" ? "did not run" : "is " + row.outcome}`
+  undefined
+
+/** The id part of a key, as `recording_of` writes it. */
+type KeyId = string[] | { project?: string, path?: string[], suite?: string[], hook?: HookKind }
+
+/**
+ * @internal The owner a text record's key names, in the spec the record file answers for; undefined
+ * when the key is not one this writes.
+ *
+ * A key holds the path and the project, and whether the owner is a case or a suite hook, but not
+ * whether a case was a unit or a browser case.
+ */
+export key_owner := (spec: string, key: string): Owner | undefined =>
+  return undefined unless valid_key key
+  id := JSON.parse(key.slice 0, key.lastIndexOf " ") as KeyId
+  return { kind: "case", file: spec, path: id } if Array.isArray id
+  if id.path
+    # valid_key accepts a case's path under an object only with its project.
+    return { kind: "case", file: spec, path: id.path, project: id.project ?? "" }
+  base := { kind: "suite-hook" as const, file: spec, path: id.suite ?? [], hook: id.hook ?? "before_all" }
+  id.project is undefined ? base : { ...base, project: id.project }
+
+/**
+ * @internal Whether this run has seen that nothing owns a record of `owner` any more.
+ *
+ * Two ways only. The owner is gone: its spec finished declaring its cases, declares nothing under
+ * that path, and this run covered the project the record was taken under for every kind of owner
+ * the record could have come from. Or it passed, and so asked for every record it still wants; the
+ * caller has already kept the keys it asked for. Anything else keeps the record: an owner that was
+ * skipped, left as todo, filtered out, blocked, failed or never reached; an owner with no row, as
+ * one under a project this run left out; an owner whose path another declaration shares.
+ */
+export removable := (run: RunModel, owner: Owner): boolean =>
+  return false unless is_complete run, owner.file
+  cover := run.coverage.files.find (it) => it.file is owner.file
+  return false unless cover
+  entry := run.inventory.files.find (it) => it.file is owner.file and it.state is "complete"
+  return false unless entry
+  key := declaration_key owner
+  declared := [...entry.cases, ...entry.hooks].filter (declaration) => declaration_key(declaration) is key
+  unless declared.length
+    # A suite hook runs under the run's own project, as a unit case does. A case whose
+    # declaration is gone may have been either kind, so both have to cover its project.
+    return cover.unit.includes(owner.project) and
+      (owner.kind is "suite-hook" or cover.browser.includes owner.project)
+  return false if declared.some (declaration) => declaration.ambiguous
+  found := owner_record run, owner
+  found is not undefined and found is not "ambiguous" and found.outcome is "passed"
+
+/**
+ * Whether the flush may take a record away. Only a run that reaches every case removes anything,
+ * or counts it as no longer used: one narrowed by -g, -f, .only or --browser-project updates what
+ * it reaches and leaves the rest, as 0.1.0 did.
+ */
+may_remove := (spec: string, key: string): boolean =>
+  return false unless model?.coverage.conditions.whole
+  owner := key_owner spec, key
+  owner is not undefined and removable model, owner
+
+/** Read a spec's record file as it is now. What cannot be read is noted, and holds no entries. */
+load_store := (file: string, path: string): Store =>
+  loaded: Store := {
+    path, spec: shown(file), opened: false, entries: new Map, used: new Set, kept: new Set, dirty: false
+    seen: { path: resolve(path), exists: false }
+  }
+  return loaded unless existsSync path
+  raw := readFileSync path
+  loaded.seen = { path: resolve(path), exists: true, ...digest_of raw }
+  lines := raw.toString("utf8").split "\n"
+  if lines.0 is not STAMP
+    loaded.damage = `${path} is not a snapshot record this civetan reads`
+      + ` (its first line should be "${STAMP}").`
+  else
+    read := read_records lines
+    if "damage" in read
+      loaded.damage = `${path} is damaged: ${read.damage}.`
+    else
+      loaded.entries = read.entries
+  loaded
+
 store_for := (file: string): Store =>
   cached := stores.get file
   return cached if cached
 
-  path := join dirname(file), "__snapshots__", basename(file) + ".snap"
-  entries .= new Map<string, string>
-  if existsSync path
-    lines := (readFileSync path, "utf8").split "\n"
-    # A run reaching every case rewrites the file from what it saw, so it is the way back
-    # from one this cannot read: it alone may replace without reading.
-    full_update := update_mode and whole_run
-    if lines.0 is not STAMP
-      unless full_update
-        throw new Error `${path} is not a snapshot record this civetan reads`
-          + ` (its first line should be "${STAMP}").` + replace_advice()
-    else
-      read := read_records lines
-      if "damage" in read
-        unless full_update
-          throw new Error `${path} is damaged: ${read.damage}.` + replace_advice()
-      else
-        entries = read.entries
-
-  s := { path, entries, used: new Set<string>, kept: new Set<string>, dirty: false,
-         read: existsSync(path) ? readFileSync(path, "utf8") : undefined }
+  path := snap_path file
+  s := load_store file, path
+  if s.damage
+    unless update_mode
+      throw new Error s.damage + " Record it again with -u, or delete it"
+    # Only a -u run in which every owner of the spec passes replaces it, from what it recorded.
+    # One that cannot says so to the case that reached it, rather than recording into a file it
+    # would then have to leave as it was.
+    blocker := replace_blocker s.spec, false
+    if blocker
+      throw new Error s.damage + " Recording it again needs a -u run in which every case and"
+        + ` suite hook of its spec runs and passes, and ${blocker}`
+  s.opened = true
   first_observation path
   stores.set file, s
   record_files.set path, s
   s
 
+/** What a flush wrote, removed, left alone, and could not do. */
+export interface Flushed
+  written: number
+  /** Records nothing owns any more, left in place by a run without -u: `path: key`. */
+  obsolete: string[]
+  /** Records nothing owns any more, removed by -u: `path: key`. */
+  removed: string[]
+  /** Record files removed because nothing in them was left. */
+  dropped: string[]
+  /** Files that moved while the run held them, so what it recorded was not written. */
+  conflicts: string[]
+  /** Screenshot baselines that could not be written, with why. */
+  unwritten: string[]
+  /** Record files and inline literals that could not be written or removed, with why. */
+  failed: string[]
+  /** Files this cannot read that -u did not replace, with what stopped it. */
+  unrecovered: string[]
+  /** Records not written because their owner shares its path with another declaration. */
+  withheld: string[]
+
 /**
- * Write what the run recorded.
+ * Write what the run recorded, and tidy what nothing owns any more.
  *
- * `ran` names the spec files the run reached, so a file whose spec no longer takes any
- * snapshot can be found: no case opened it, so no store exists for it, and nothing else
- * in here would ever look at it.
+ * `ran` names the spec files the run reached, so a record file no case opened is looked at too:
+ * no store exists for it, and nothing else in here would ever read it. It is read as it is now,
+ * and changed only while it still holds what it held before the run (`observe_records`).
+ *
+ * Every write and removal is its own: one that fails is named, with why, and the rest go on, so
+ * the run still reaches its end.
  */
-export flush_snapshots := (ran: string[] = []): {
-  written: number, obsolete: string[], dropped: string[], conflicts: string[], unwritten: string[]
-} =>
+export flush_snapshots := (ran: string[] = []): Flushed =>
   inline := flush_rewrites()
   written .= inline.written
   conflicts := inline.conflicts
-  dropped: string[] := []
+  failed := inline.failed
   obsolete: string[] := []
-  if whole_run
+  removed: string[] := []
+  dropped: string[] := []
+  unrecovered: string[] := []
+  if model
     for file of ran
       continue if stores.has file
-      path := join dirname(file), "__snapshots__", basename(file) + ".snap"
-      continue unless existsSync path
-      dropped.push path
-      if update_mode
-        rmSync path, force: true
+      path := snap_path file
+      before := observed.get resolve path
+      # A file that was not there before the run is not one it may tidy.
+      continue unless before?.exists
+      try
+        s := load_store file, path
+        # What decides is what it held before the run, so one changed since is left alone.
+        s.seen = before
+        stores.set file, s
+      catch error
+        failed.push `${shown path} (${reason error})`
   for s of stores.values()
-    # Stale keys are tracked per snapshot file.
-    stale: string[] := []
-    for key of s.entries.keys()
-      stale.push key unless s.used.has(key) or s.kept.has(key)
-    # Partial runs cannot classify untouched entries as obsolete.
-    obsolete.push ...stale if whole_run
-    if update_mode and whole_run
-      for key of stale
-        s.entries.delete key
-      s.dirty = true if stale.length
+    if s.damage
+      continue unless update_mode
+      blocker := replace_blocker s.spec, true
+      if blocker
+        # One no case recorded into is only left as it was, which no one asked otherwise.
+        unrecovered.push `${shown s.path} (${blocker})` if s.opened
+        continue
+      # Replaced by what the run recorded, which may be nothing at all.
+      s.dirty = true
+    else
+      stale := [...s.entries.keys()].filter (key) =>
+        not s.used.has(key) and not s.kept.has(key) and may_remove(s.spec, key)
+      named := stale.map (key) => `${shown s.path}: ${key}`
+      if update_mode
+        s.entries.delete key for key of stale
+        removed.push ...named
+        s.dirty = true if stale.length
+      else
+        obsolete.push ...named
     continue unless s.dirty
     # Written whole from what was read, so a file that moved since is one this would undo.
-    now := existsSync(s.path) ? readFileSync(s.path, "utf8") : undefined
-    if now !== s.read
+    unless unchanged_since s.seen
       conflicts.push s.path
       continue
-    out: string[] := [STAMP, ""]
-    for [key, body] of [...s.entries].sort ([a], [b]) => a < b ? -1 : 1
-      out.push MARK + key, ...body.split("\n").map guard
-    mkdirSync dirname(s.path), recursive: true
-    # Atomic replacement avoids leaving a partial snapshot file.
     tmp := `${s.path}.writing-${process.pid}-${serial++}`
-    writeFileSync tmp, out.join("\n") + "\n"
-    renameSync tmp, s.path
-    written++
+    try
+      if s.entries.size is 0
+        # Nothing left: the file goes, rather than a stamp with nothing under it, which reads
+        # back as damage.
+        if s.seen.exists
+          rmSync s.path
+          dropped.push shown s.path
+      else
+        out: string[] := [STAMP, ""]
+        for [key, body] of [...s.entries].sort ([a], [b]) => a < b ? -1 : 1
+          out.push MARK + key, ...body.split("\n").map guard
+        mkdirSync dirname(s.path), recursive: true
+        # Atomic replacement avoids leaving a partial snapshot file.
+        writeFileSync tmp, out.join("\n") + "\n"
+        renameSync tmp, s.path
+        written++
+    catch error
+      try
+        rmSync tmp, force: true
+      catch
+        undefined
+      failed.push `${shown s.path} (${reason error})`
   stores.clear()
   record_files.clear()
   unwritten := flush_images()
-  # Not a ternary: `? [` reads as an optional element access, so these open as statements.
-  left: string[] .= []
-  removed: string[] .= []
-  if update_mode
-    removed = dropped
-  else
-    left = [...obsolete, ...dropped]
-  { written, obsolete: left, dropped: removed, conflicts, unwritten }
+  held_back := withheld.splice 0
+  {
+    written, obsolete, removed, dropped, conflicts, unwritten, failed, unrecovered
+    withheld: held_back
+  }
 
 /**
  * Write the baselines taken over from attempts that succeeded, last of all the records.
@@ -727,28 +962,36 @@ apply_rewrite := (ls: string[], line: number, body: string): boolean =>
   ls.splice open + 1, close - open - 1, ...body.split("\n").map (l) => pad + l
   true
 
-flush_rewrites := (): { written: number, conflicts: string[] } =>
+flush_rewrites := (): { written: number, conflicts: string[], failed: string[] } =>
   by_file := new Map<string, typeof rewrites>
   for r of rewrites
     list := by_file.get(r.path) ?? []
     list.push r
     by_file.set r.path, list
+  rewrites.length = 0
   n .= 0
   conflicts: string[] := []
+  failed: string[] := []
   for [path, list] of by_file
-    was := source_lines path
-    # The whole file is written back from what was read when it loaded. If it has moved
-    # since — another civetan updating the same spec, or the author saving mid-run —
-    # writing would take that change out without saying so.
-    if readFileSync(path, "utf8") !== was.join "\n"
-      conflicts.push path
-      continue
-    ls := was.slice()
-    # Bottom-up edits keep the remaining line numbers stable.
-    for r of list.sort (a, b) => b.line - a.line
-      n++ if apply_rewrite ls, r.line, r.body
-    writeFileSync path, ls.join "\n"
-  rewrites.length = 0
-  { written: n, conflicts }
+    # Each file on its own: one that cannot be read or written is named, with why, and the
+    # rest are still written.
+    try
+      was := source_lines path
+      # The whole file is written back from what was read when it loaded. If it has moved
+      # since — another civetan updating the same spec, or the author saving mid-run —
+      # writing would take that change out without saying so.
+      if readFileSync(path, "utf8") !== was.join "\n"
+        conflicts.push path
+        continue
+      ls := was.slice()
+      applied .= 0
+      # Bottom-up edits keep the remaining line numbers stable.
+      for r of list.sort (a, b) => b.line - a.line
+        applied++ if apply_rewrite ls, r.line, r.body
+      writeFileSync path, ls.join "\n"
+      n += applied
+    catch error
+      failed.push `${shown path} (${reason error})`
+  { written: n, conflicts, failed }
 
 void MATCHER

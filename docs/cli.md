@@ -44,6 +44,18 @@ civetan [paths...] [-g <regex>] [-f] [-w] [-t <milliseconds>] [--retries <count>
       --                     Treat all remaining arguments as paths
 ```
 
+`-u` records every snapshot a passing case takes, over what was there. A run that reaches every
+case (no `-g`, `-f`, `.only` or `--browser-project`) also removes the records nothing owns any
+more: those of a case or suite hook gone from a spec that loaded completely, under a project the
+run ran, and the keys a passing owner no longer asks for. It keeps the records of cases that
+were skipped, todo, blocked or failed, of projects the run did not run, and of cases that share
+a path with another. Without `-u`, such a run counts the records it would remove in a warning.
+A narrowed run removes nothing and counts nothing as unused. A snapshot file that loses its last record is deleted. A snapshot
+file this version cannot read is replaced only by a `-u` run with no `-g`, `-f`, `.only` or
+`--browser-project` in which every case and suite hook of that spec passes; otherwise it is left
+as it was and the run says so. See
+[When a record is removed](writing-specs.md#when-a-record-is-removed).
+
 `--init` creates `civetconfig.json` with the required operators, or checks the existing
 Civet settings. With `--globals` or `--browser-globals`, it also enables the corresponding
 runtime globals and adds their TypeScript types:

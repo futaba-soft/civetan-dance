@@ -95,9 +95,8 @@ every assertion it started have to succeed first. Until then, what the case reco
 apart from the files, so a case that fails:
 
 - records no new snapshot, and creates no snapshot file, even when the run may record new ones;
-- leaves an existing record as it was under `-u`, and keeps the records it reached from being
-  tidied away as unused. A record the case never reached, because it failed before getting
-  there, is not kept: a whole `-u` run can still remove it. A later version keeps those too;
+- leaves an existing record as it was under `-u`, and keeps every record it owns from being
+  tidied away as unused, the ones it failed before reaching included;
 - does not rewrite its `match_inline_snapshot` literal under `-u`.
 
 With `--retries`, each attempt records on its own. A retry compares against the records the run
@@ -129,6 +128,50 @@ started it, and the callback of a shared resource belongs to whoever created the
   listener. Create such a resource in `before_all`, or take the snapshot in the case itself from
   the value the callback handed over.
 - An `after_all` runs once its suite's cases are done, so what it created answers to no case.
+
+### When a record is removed
+
+Only a run that reaches every case removes records, or counts them as no longer used. A run
+narrowed with `-g`, `-f`, `.only` or `--browser-project` updates the records it reaches under
+`-u` and leaves every other record as it is.
+
+A record goes only once the run has seen that nothing owns it. Its owner is the case or suite
+hook the record's key names, under the project it ran with. A run that reaches every case, with
+`-u` or not, finds a record unused in two ways only:
+
+- Its owner is gone. The spec loaded completely and no longer declares that case or hook, and
+  the run ran the project the record was taken under.
+- Its owner passed without asking for it: a key past the last `match_snapshot` the case now
+  takes, or one only a branch it no longer enters used.
+
+Everything else is kept, whatever the run reached:
+
+- a case that was skipped or left as todo;
+- a case that failed, even one that failed before reaching its snapshot, and one its
+  `before_all` blocked;
+- a browser project taken out of the registration. A
+  record whose case is gone is kept too when the run did not run its project for every kind of
+  case (unit or browser) the record could have come from, since a record does not say which;
+- two cases or hooks with the same path. Neither can say the record is its own, so neither
+  writes it, new or under `-u`, and the run names them in a warning.
+
+Without `-u`, the run counts the unused records in a warning. With `-u`, it removes them and
+says how many. A snapshot file whose last record goes is deleted rather than left holding only
+its first line. A snapshot file that no case of the run opened is read at the end, and changed
+only if it still holds what it held when the run started. Like a file a case opened, one that
+changed meanwhile is left alone, and the run names it.
+
+A snapshot file this version cannot read, because its first line is not the format's stamp or
+something below it is damaged, stops every case that reaches it. `-u` replaces it only when the
+run reaches every case, runs every browser project the spec registers, and every case and suite
+hook in that spec passes; the new file holds what they recorded. When a case in the spec is
+skipped or todo, or two declarations share a path, the case that reaches the file fails and
+says why. When a case or hook fails during the run, the file is left as it was, byte for byte,
+and a warning names it as not recorded again. Either way the run does not pass.
+
+A snapshot file or an inline literal that cannot be written, because a file is where its
+directory should be or it cannot be replaced, is named with why in a warning before the run
+ends, and the rest are still written.
 
 ## Asynchronous prerequisites
 

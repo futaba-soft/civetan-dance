@@ -20,9 +20,9 @@ import {
   start_owned_call, start_owned_child_call, start_owned_resource_cleanup, type Deadline,
 } from "./execution.civet"
 import {
-  adopt_stage, begin_recording, close_stage, discard_stage, flush_snapshots, late_refusals,
-  open_stage, reset_sweep_state, set_new_snapshots, set_update_mode, sweep_scopes, within_stage,
-  type Refusal, type Stage,
+  adopt_stage, begin_recording, close_stage, discard_stage, drop_recorded, flush_snapshots,
+  late_refusals, observe_records, open_stage, reset_sweep_state, set_new_snapshots,
+  set_update_mode, sweep_scopes, within_stage, type Flushed, type Refusal, type Stage,
 } from "./snapshot.civet"
 import {
   reporters, blank, case_id, SCHEMA, stdout, type CaseRef, type Event, type Out,
@@ -973,7 +973,10 @@ run_body := (options: RunOptions): Promise<Summary> =>
   ambiguous_keys := new Set model.inventory.files.flatMap (entry) => entry.ambiguous
   set_update_mode !!options.update_snapshots, whole_run
   set_new_snapshots options.new_snapshots !== "fail"
-  begin_recording()
+  # The model decides what the flush may remove; the spec files' record files are observed
+  # before any case runs, so one that moves while the run holds it is left alone.
+  begin_recording model
+  observe_records root.children.filter((c): c is Group => "children" in c and !!c.file).map (g) => g.name
   style: Style := {
     color: options.color ?? false, detail: options.detail ?? "all", slow: options.slow
   }
@@ -1136,10 +1139,10 @@ run_body := (options: RunOptions): Promise<Summary> =>
     at := model.stages.indexOf stage
     model.stages.splice at, 1 if at >= 0
     return
-  settle_stage := (stage: Stage, succeeded: boolean): void =>
+  settle_stage := (stage: Stage, succeeded: boolean, ambiguous: boolean): void =>
     forget_stage stage
     if succeeded
-      model.committed.push adopt_stage stage
+      model.committed.push adopt_stage stage, ambiguous
     else
       discard_stage stage, true
     return
@@ -1210,7 +1213,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
           location: place where
         }
       spill hook.where ? relative(process.cwd(), hook.where.path) : ""
-    settle_stage stage, not failed
+    settle_stage stage, not failed, !!hook_rows.get(group)?.get(kind)?.ambiguous
     failed
 
   walk := (
@@ -1588,7 +1591,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
         passed_stage := result.status is "passed" ? stages.-1 : undefined
         for stage of stages
           if stage is passed_stage
-            model.committed.push adopt_stage stage
+            model.committed.push adopt_stage stage, !!case_row?.ambiguous
           else
             discard_stage stage, not passed_stage
         if case_row
@@ -1646,10 +1649,18 @@ run_body := (options: RunOptions): Promise<Summary> =>
     ran.push c.name if "children" in c and c.file
   # Validation failure ran no cases; it cannot establish snapshot or baseline usage.
   # Do not write snapshots while timed-out work may still mutate values either.
-  nothing := { written: 0, obsolete: [] as string[], dropped: [] as string[],
-               conflicts: [] as string[], unwritten: [] as string[] }
-  snaps := not project_error and run_gate("snapshot_flush") ? flush_snapshots(ran) : nothing
+  nothing: Flushed := {
+    written: 0, obsolete: [], removed: [], dropped: [], conflicts: [], unwritten: [], failed: []
+    unrecovered: [], withheld: []
+  }
+  flushing := not project_error and run_gate("snapshot_flush")
+  snaps := flushing ? flush_snapshots(ran) : nothing
+  # A run that does not write keeps nothing it recorded, the pictures' bytes included.
+  drop_recorded() unless flushing
   emit { type: "note", level: "info", text: "Snapshots updated" } if snaps.written
+  if snaps.removed.length
+    emit { type: "note", level: "info", text:
+      `${snaps.removed.length} snapshots are no longer used and were removed` }
   if snaps.dropped.length
     emit { type: "note", level: "info", text:
       `${snaps.dropped.length} snapshot files are no longer used and were removed` }
@@ -1662,17 +1673,31 @@ run_body := (options: RunOptions): Promise<Summary> =>
     ? sweep_scopes(sweep_owners.map((file) => ({
         files: file ? [file] : [], projects: file_projects.get(file)
       })), !!options.update_snapshots)
-    : { obsolete: 0, dropped: 0 }
+    : { obsolete: 0, dropped: 0, failed: [] as string[] }
   if swept.dropped
     emit { type: "note", level: "info", text:
       `${swept.dropped} screenshot baselines are no longer used and were removed` }
   if swept.obsolete
     emit { type: "note", level: "warn", text:
       `${swept.obsolete} screenshot baselines are no longer used (-u tidies them up)` }
+  if swept.failed.length
+    emit { type: "note", level: "warn", text:
+      `the screenshot baselines of ${swept.failed.length} spec files could not be swept: ${swept.failed.join ", "}` }
   if snaps.conflicts.length
     emit { type: "note", level: "warn", text:
       `${snaps.conflicts.length} files changed while this run was reading them, so what it`
       + ` recorded was not written: ${snaps.conflicts.join ", "}` }
+  if snaps.failed.length
+    emit { type: "note", level: "warn", text:
+      `${snaps.failed.length} snapshot files or inline snapshot sources could not be written: ${snaps.failed.join ", "}` }
+  if snaps.unrecovered.length
+    emit { type: "note", level: "warn", text:
+      `${snaps.unrecovered.length} snapshot files could not be read and were not recorded again:`
+      + ` ${snaps.unrecovered.join ", "}. Each was left as it was` }
+  if snaps.withheld.length
+    emit { type: "note", level: "warn", text:
+      `${snaps.withheld.length} snapshots were not recorded, since their owners share their path`
+      + ` with another declaration: ${snaps.withheld.join ", "}` }
   if snaps.unwritten.length
     emit { type: "note", level: "warn", text:
       `${snaps.unwritten.length} screenshot baselines could not be written: ${snaps.unwritten.join ", "}` }
