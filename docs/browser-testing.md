@@ -859,6 +859,7 @@ A step's N starts where that step starts to observe:
 |---|---|
 | Action | The action's start |
 | Event | Its observer being armed, before the scenario |
+| Stream, such as `log_console` | Its observer being armed, before the scenario; freezing it after the scenario spends the same N |
 | State | The start of its judgment, after the scenario |
 | Computed or raw expectation | The start of its run, after the scenario |
 | `all_of` | The first of its members to start, as above |
@@ -876,6 +877,10 @@ of arming, and the text must show by the same instant, however long the scenario
 ```coffee
 within_time 2000, all_of(send_request(method: "POST"), show(text(exactly: "Saved")))
 ```
+
+A stream member starts the group at its arm in the same way, and is frozen after the scenario on
+the group's deadline. So in `within_time 2000, all_of(log_console(level: "error"), …)` a scenario
+that runs past 2000ms leaves no time to freeze the stream, and that member fails as out of time.
 
 To give the state its own 2000ms after the scenario, bound the member rather than the group:
 

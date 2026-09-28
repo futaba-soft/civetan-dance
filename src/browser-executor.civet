@@ -244,8 +244,17 @@ bounded_deadline := (parent: Deadline, local_limit_ms?: number): Deadline | Boun
   return parent if local_limit_ms is undefined or local_limit_ms <= 0
   started_at := performance.now()
   # A group may start after its parent ran out. The child is then already out of time too: it
-  # says so when asked, rather than throwing the parent's refusal from here.
-  initial := parent.expired() ? undefined : parent.budget local_limit_ms
+  # says so when asked, rather than throwing the parent's refusal from here. `expired()` and
+  # `budget()` each read the clock, so the parent can run out between them: that refusal means
+  # the same thing as the check before it.
+  initial := if parent.expired()
+    undefined
+  else
+    try
+      parent.budget local_limit_ms
+    catch error
+      throw error unless error instanceof ExecutionDeadlineReached
+      undefined
   deadline_at := initial ? initial.deadline_at : parent.deadline_at
   controller := new AbortController()
   signal := controller.signal
@@ -1354,10 +1363,17 @@ export settle_browser_run := async (
             # Bounded here as well as in the backend: a driver that forgets its budget would
             # otherwise hold the case open until the case deadline, which is the one failure
             # that tells a reader nothing about what it was waiting for.
-            await await_owned(
-              => observer.wait time_left(expectation_deadline, expected.description)
-              expectation_deadline, expected.description
-            )
+            try
+              await await_owned(
+                => observer.wait time_left(expectation_deadline, expected.description)
+                expectation_deadline, expected.description
+              )
+            catch error
+              # The wait's answer can be seen at or after the deadline although the event arrived
+              # before it. The latch says when it arrived, so it decides, not when the wait saw it.
+              timed_out := error instanceof BrowserExecutorDiagnostic and
+                error.code is "browser-expectation-timeout"
+              throw error unless timed_out and observer.latched()
             arrival = observer.latched()
             unless arrival
               throw new BrowserExecutorDiagnostic "browser-observer-protocol",

@@ -1356,11 +1356,14 @@ describe "browser executor", ->
         completion := await run_with_execution execution, ->
           execution.run_attempt { ordinal: 46, retry: 0 }, (attempt) ->
             execute_browser_matcher (-> scenario [visitor], visitor.page, []), expected, fake, attempt
+        # Read before the abort below: only the case's own deadline has fired by now, not the step's 20ms.
+        case_reason := execution.deadline.signal.reason
         execution.abort()
-        (completion.outcome as any).value
+        { result: (completion.outcome as any).value, case_ran_out: case_reason?.name is "ExecutionDeadlineReached" }
 
-      it "stops at the case deadline", (result: any) ->
-        result.failures[0].error.code should eq "browser-expectation-timeout"
+      it "stops at the case deadline", (out: any) ->
+        out.result.failures[0].error.code should eq "browser-expectation-timeout"
+        out.case_ran_out should eq true
 
   context "a none-quantified scenario window", ->
     it := subject async ->

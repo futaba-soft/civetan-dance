@@ -20,6 +20,8 @@ import { by_css, have_title, remain_hidden } from "../dist/browser-vocabulary.js
 # [x] a finite continuous window cannot first finish after the deadline
 # [x] a completed window keeps success after the deadline delivers abort
 # [x] abort before predicate acceptance prevents success
+# S6 review TDD list:
+# [x] an accepted event predicate survives the case deadline expiring right after acceptance
 
 # Removing the owned await's abort listener marks the end of its acceptance boundary.
 # Expire there, after its final deadline check, without wall-clock races or call counts.
@@ -198,6 +200,32 @@ describe "S1a accepted assertion verdicts", ->
       await execution.run.close()
       boundary.deadline.expired() should eq true
       (completion.outcome as any).value.pass should eq true
+
+  # The event's predicate is awaited on the case's deadline, not the expectation's, so the case
+  # boundary is the one that has to arrive right after acceptance.
+  it "keeps an accepted event predicate when the case deadline expires right after it", async ->
+    boundary := expire_after_acceptance()
+    visitor := visitor_plan "Alice"
+    observation := event_observation<unknown> visitor.page, { kind: "console" }, "messages"
+    expected := expectation observation, predicate<unknown>("accepted", ->
+      boundary.arm()
+      true)
+    fake := create_fake_browser_driver {
+      observers: { messages: { value: { text: "saved" }, fire: "wait" } }
+    }
+    execution := create_case_execution 2_000
+    completion := await run_with_execution execution, ->
+      execution.run_attempt { ordinal: 0, retry: 0 }, async (attempt) ->
+        prepared := await prepare_browser_run(
+          (-> scenario [visitor], visitor.page, []), [expected], fake, attempt
+        )
+        await settle_browser_run { ...prepared, deadlines: [create_deadline(undefined)] }, [expected],
+          "positive", boundary.deadline
+    await execution.run.close()
+    result := (completion.outcome as any).value
+    boundary.deadline.expired() should eq true
+    result.pass should eq true
+    result.steps.map((step: any) -> step.status) should eq ["armed", "passed"]
 
   for failure of ["read", "predicate", "deadline", "unfinished window"]
     it `reports a continuous ${failure} failure without inventing a comparison`, async ->

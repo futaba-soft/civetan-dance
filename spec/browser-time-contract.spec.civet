@@ -23,10 +23,12 @@ import { manual_deadline_clock } from "./browser-driver-conformance.civet"
 # [x] an event matched in time still passes when settle comes after its deadline
 # [x] an event arriving after its deadline fails even while the deadline timer is late
 # [x] a latched event does not pass once the case itself has run out
+# [x] an event latched just before the deadline passes although its wait answered at the deadline
 # [x] a group's N counts from its first member's judgment, not from before allocation
 # [x] a group with an event counts from the arm, after allocation
 # [x] a later member does not start the group's N again
 # [x] a nested group cannot outlast its parent
+# [x] a group begun as its parent's deadline passes between two readings of the clock times out
 
 # Only the fake's own seam moves the clock, so an arrival lands on a chosen side of the deadline.
 fake_arrival := async (arrives_at: number) ->
@@ -187,14 +189,22 @@ request_event := (visitor: any, limit_ms?: number): any ->
 # Prepare arms at 0; `between` runs after the scenario and before settle.
 judge_event := async (options: {
   fire: "arm" | "wait", emit_at?: number, settle_at: number, case_ms?: number, before?: (advance_to: (at: number) => void) => any
+  # Where the clock stands once the arrival is latched, before the wait's answer is observed.
+  answered_at?: number
 }) -> on_manual_clock async ({ clock, advance_to }) ->
   visitor := visitor_plan "Alice"
   sent := request_event visitor, 50
   emitted := options.emit_at
+  answered := options.answered_at
   fake := create_fake_browser_driver {
     observers: new Map [[sent.observation, {
       value: "sent", fire: options.fire
-      on_emit: -> advance_to emitted if emitted is not undefined
+      on_emit: ->
+        advance_to emitted if emitted is not undefined
+        # Queued ahead of the wait's own continuation, so it runs after the latch and before
+        # the owned await sees the answer.
+        queueMicrotask (-> advance_to answered) if answered is not undefined
+        return
     }]]
   }
   earlier := options.before?(advance_to)
@@ -226,6 +236,13 @@ describe "an event expectation under within_time 50", ->
     it "fails as out of time, although its deadline timer had not fired yet", (out: any) ->
       out.step.status should eq "failed"
       out.code should eq "browser-expectation-timeout"
+
+  context "whose event arrives at 49 during the wait, answered only at 50", ->
+    it := subject -> judge_event fire: "wait", emit_at: 49, answered_at: 50, settle_at: 10
+
+    it "passes: the arrival latched in time decides, not when the wait saw it", (out: any) ->
+      out.code should eq undefined
+      out.step.status should eq "passed"
 
   context "matched at 0, when the case itself runs out during settle", ->
     it := subject -> judge_event {
@@ -307,3 +324,41 @@ describe "within_time 50 around all_of", ->
     it "keeps the nested group inside the parent's N", (out: any) ->
       out.visible should eq "passed"
       out.assert_deadline should eq 150
+
+# The attempt's deadline, read twice when a group begins: once to ask whether it has run out,
+# once for the group's budget. The scenario leaves the clock at 49, and the clock reaches 50 as
+# the group asks for its budget, so the two readings fall on either side of the deadline.
+crossing_deadline := (manual: ReturnType<typeof manual_deadline_clock>, group_ms: number) ->
+  real := create_deadline 50, undefined, manual.clock
+  deadline := {
+    ...real
+    budget: (limit_ms?: number) ->
+      manual.advance_to 50 if limit_ms is group_ms
+      real.budget limit_ms
+  }
+  { deadline, before_judgment: (-> manual.advance_to 49; return) }
+
+describe "a within_time group begun as the case crosses its deadline", ->
+  it := subject -> on_manual_clock async (manual) ->
+    visitor := visitor_plan "Alice"
+    visible := expectation(
+      state_observation<boolean>(visitor.page, { kind: "url" }, "banner shown")
+      predicate<boolean>("shown", -> true)
+      driver_assertion: { kind: "visible" }
+    )
+    fake := create_fake_browser_driver { assertions: { visible: [{ pass: true }] } }
+    execution := create_case_execution 2_000, undefined, undefined, undefined, manual.clock
+    { deadline, before_judgment } := crossing_deadline manual, 100
+    completion := await run_with_execution execution, ->
+      execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+        crossed_attempt := Object.create attempt, { deadline: { value: deadline } }
+        execute_browser_matcher (->
+          before_judgment()
+          scenario [visitor], visitor.page, []
+        ), within_time(100, all_of(visible)), fake, crossed_attempt
+    await execution.run.close()
+    completion.outcome
+
+  it "reports the member as out of time instead of rejecting the whole settle", (outcome: any) ->
+    outcome.status should eq "fulfilled"
+    outcome.value.failures.map((failure: any) -> failure.error.code) should eq ["browser-expectation-timeout"]
