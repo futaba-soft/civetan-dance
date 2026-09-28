@@ -436,17 +436,17 @@ describe "S5 two consecutive captures with a mask that detaches between them", -
     kinds should eq ["wait-for", "screenshot", "wait-for", "screenshot"]
 
 # What the caller was last told was pending, at the moment each native wait starts.
-told := (budget: any, calls: any[], locator: any, outcome: "attach" | "reject" | "close") ->
+told := (budget: any, calls: any[], locator: any, outcome: "attach" | "close") ->
   pending: (string | undefined)[] := []
   budget.waiting_on = (description: string | undefined) -> pending.push description; return
   locator.waitFor = async ->
     calls.push { kind: "wait-for", pending: pending.at -1 }
-    throw new TimeoutError "Timeout exceeded." if outcome is "reject"
     throw closed_error() if outcome is "close"
   pending
 
-# However the wait ends, it is over: a caller whose deadline wins later must not name it.
-for outcome of ["attach", "reject", "close"] as const
+# A wait that attached, or that something other than time ended, is over: a caller whose
+# deadline wins later is not timing out on it and must not name it.
+for outcome of ["attach", "close"] as const
   describe `S5 strict-one mask wait that ends in ${outcome}`, ->
     it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
       counted clock, locator, [0, 1]
@@ -468,15 +468,16 @@ for outcome of ["attach", "reject", "close"] as const
       out.wait should eq { kind: "wait-for", pending: "frame boundary fixture frame to attach" }
       out.pending should eq [out.wait.pending, undefined]
 
-# A wait that ends because the budget ran out is the one the caller's own timeout is about:
-# stopping the native call after that deadline ends the wait before the timeout is written.
-for ending of ["spent", "aborted"] as const
+# The wait is given the time left, so Playwright's TimeoutError means the budget ran out with
+# it, and the caller's own timeout is about this wait. That holds even when the timer fires a
+# fraction of a millisecond early and the clock still shows time left; an abort is the same.
+for ending of ["spent", "nearly spent", "aborted"] as const
   describe `S5 strict-one mask wait that ends with its budget ${ending}`, ->
     it := subject -> probe async ({ driver, budget, clock, calls, locator, controller }) ->
       counted clock, locator, [0]
       pending := told budget, calls, locator, "attach"
       locator.waitFor = async ->
-        if ending is "spent" then clock.now = 1000 else controller.abort()
+        if ending is "aborted" then controller.abort() else clock.now = ending is "spent" ? 1000 : 999.5
         throw new TimeoutError "Timeout 870ms exceeded."
       mask := await driver.resolve mask_target(), budget
       await settle -> driver.screenshot undefined, budget, { mask: [mask] }
@@ -489,7 +490,7 @@ for ending of ["spent", "aborted"] as const
       counted clock, locator, [0]
       pending := told budget, calls, locator, "attach"
       locator.waitFor = async ->
-        if ending is "spent" then clock.now = 1000 else controller.abort()
+        if ending is "aborted" then controller.abort() else clock.now = ending is "spent" ? 1000 : 999.5
         throw new TimeoutError "Timeout 870ms exceeded."
       await settle -> driver.resolve framed(), budget
       pending

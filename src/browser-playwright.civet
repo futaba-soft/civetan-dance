@@ -379,17 +379,6 @@ operation_budget_expired := (): Error =>
 timed_out := (error: unknown): boolean =>
   error instanceof Error and error.name is "TimeoutError"
 
-/**
- * A wait is over once it settles, however it ended, so the caller stops naming it. Except when
- * the budget ran out with it: the caller's deadline then wins, and stopping the native call
- * after that deadline also ends the wait, before the caller has written its timeout. That
- * timeout is about this wait, so the name stays.
- */
-withdraw_wait := (budget: OperationBudget): void =>
-  remaining := time_left budget
-  budget.waiting_on? undefined unless budget.signal.aborted or (remaining is not undefined and remaining <= 0)
-  return
-
 /** What an absent frame boundary does to the operation that crosses it. */
 type FrameAbsence = "wait" | "interval" | "no-match"
 
@@ -400,6 +389,34 @@ remaining_timeout := (budget: OperationBudget, expired: () => Error = operation_
   remaining := time_left budget
   throw expired() if budget.signal.aborted or (remaining is not undefined and remaining <= 0)
   remaining ?? 0
+
+/**
+ * Waits for `locator` to attach with all the time left; false when it did not attach in that
+ * time. The wait is named to the caller before it starts, so a timeout the caller writes while
+ * it runs can say what it was waiting on.
+ *
+ * Nothing stops the native wait at the caller's deadline: the caller's stop request is a no-op
+ * for a native call. The wait ends by itself, and Playwright's own timeout, set to the whole
+ * remainder, is what ends it when time runs out. So a TimeoutError means the budget ran out with
+ * this wait, even when the timer fired a fraction of a millisecond early and the clock still
+ * shows time left; the caller then reports a timeout that is about this wait, and the name
+ * stays. It stays after an abort too. When the wait attached, or something other than time
+ * ended it (a closed page), a later timeout is not about this wait, and the name is withdrawn.
+ */
+attached_in_time := async (budget: OperationBudget, name: string, locator: Locator): Promise<boolean> =>
+  # Outside the try: an expired budget is not a target that never appeared.
+  timeout := remaining_timeout budget
+  budget.waiting_on? name
+  try
+    await own_native_call => locator.waitFor { state: "attached", timeout }
+  catch error
+    # Only running out means the target never attached; a page closed under the wait is that.
+    out_of_time := timed_out error
+    budget.waiting_on? undefined unless out_of_time or budget.signal.aborted
+    throw error unless out_of_time
+    return false
+  budget.waiting_on? undefined unless budget.signal.aborted
+  true
 
 # ═══ The driver ══════════════════════════════════════════════════════════
 
@@ -736,18 +753,8 @@ attempt_driver := (
         `frame boundary ${description} matched no elements, so the observation scope does not exist; ` +
         "the interval cannot be observed without its frame"
     if count is 0 and absent is "wait"
-      # Outside the try: an expired budget is not a frame that never appeared.
-      timeout := remaining_timeout budget
-      # Named before the wait, so a caller whose deadline wins the race can still say what it was.
-      budget.waiting_on? `frame boundary ${description} to attach`
-      try
-        await own_native_call => boundary.first().waitFor { state: "attached", timeout }
-      catch error
-        # Only running out means the frame never attached; a page closed under the wait is that.
-        throw error unless timed_out error
+      unless await attached_in_time budget, `frame boundary ${description} to attach`, boundary.first()
         ensure_strict_one_cardinality description, 0, true
-      finally
-        withdraw_wait budget
       remaining_timeout budget
       count = await own_native_call => boundary.count()
     ensure_strict_one_cardinality description, count, true
@@ -934,19 +941,11 @@ attempt_driver := (
       description := masked.target.description
       count .= await measure masked
       if count is 0
-        # Outside the try: an expired budget is not a mask that never appeared.
-        timeout := remaining_timeout budget
-        budget.waiting_on? `strict-one mask ${description} to attach`
-        try
-          await own_native_call => (masked.native as Locator).first().waitFor { state: "attached", timeout }
-        catch error
-          # Only running out means the mask never attached; a page closed under the wait is that.
-          throw error unless timed_out error
+        mask_locator := (masked.native as Locator).first()
+        unless await attached_in_time budget, `strict-one mask ${description} to attach`, mask_locator
           # A navigation during the wait moved the page on; that, not the miss, is the failure.
           validate_snapshot()
           ensure_strict_one_cardinality description, 0
-        finally
-          withdraw_wait budget
         count = await measure masked
       ensure_strict_one_cardinality description, count
     # Cardinality yields to navigation/crash callbacks. Recheck the identical captured owners,
