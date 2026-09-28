@@ -34,15 +34,16 @@
 # [x] under the nearest node_modules holding something other than .cache, named by the working directory
 # [x] given a directory, in it under the same name, with no walk
 # [x] a run told CIVETAN_MEMO_DIR is nothing uses the nearest node_modules
-# [x] a run this suite starts from the package root uses the suite's own directory
+# [x] a run this suite starts from the package root uses the suite's own directory, and writes nothing to the real one
+# [x] support takes an inherited CIVETAN_MEMO_DIR only when it is its own spec/.tmp-*, and hands it on absolute
 import { describe, context, subject, should, should_not, eq, include } from "#civetan"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { createHash } from "node:crypto"
 import { tmpdir } from "node:os"
-import { dirname, join, resolve } from "node:path"
-import { workspace, once, cli, cli_in_with, memo_at, real_memo_at } from "./support.civet"
+import { dirname, join, relative, resolve } from "node:path"
+import { workspace, once, cli, cli_in_with, cli_with, memo_at, real_memo_at } from "./support.civet"
 # @ts-expect-error the memo is internal JavaScript and has no public declaration
 import { memo_path, next_memo } from "../dist/memo.js"
 
@@ -646,17 +647,26 @@ describe "memo_path given a directory", ->
     at should eq join(dir!, `${key_of cwd}.json`)
 
 # This suite's own runs keep their memos in a directory of their own (spec/support.civet), so
-# that running it leaves nothing in this package's node_modules. These two say where a run's
-# memo goes with that directory given and with it set back to nothing.
+# that running it leaves nothing in this package's node_modules. These say where a run's memo
+# goes with that directory given and with it set back to nothing.
+#
+# `real_root` is what the real memo of a run made at the package root holds for the fixture's
+# file, read before cleanup: the run that goes there must be seen not to have written it.
 failing_run := (run: (w: ReturnType<typeof workspace>) => Promise<unknown>, memo: (w: ReturnType<typeof workspace>) => string) => once ->
   w := workspace "failed-memo"
   at := memo w
+  file := relative process.cwd(), resolve(w.dir, "a.spec.civet")
   try
     w.write "a.spec.civet", spec_of("a", x: "fail")
     await run w
-    { at, cases: read_memo at }
+    root_memo := real_memo_at process.cwd()
+    real_root := existsSync(root_memo) ? read_memo(root_memo).filter((c: any) => c.file is file) : []
+    { at, file, cases: read_memo(at), real_root }
   finally
-    rmSync at, force: true
+    # Only what this run could have written for itself: a memo in the suite's own directory, or
+    # the one its workspace keys under node_modules. Never the package's own memo there.
+    if dirname(at) is dirname(memo_at w.dir) or at is real_memo_at w.dir
+      rmSync at, force: true
     w.dispose()
 
 describe "a run with CIVETAN_MEMO_DIR set to nothing", ->
@@ -674,7 +684,47 @@ describe "a run this suite starts from the package root", ->
     (_w) => memo_at process.cwd()
   )()
 
-  it "remembers the failure", ({ cases }) ->
-    cases.map((c: any) => c.path) should include ["a", "x"]
-  it "keeps it in the suite's own directory, not under node_modules", ({ at }) ->
-    at should_not eq real_memo_at process.cwd()
+  it "remembers the failure", ({ file, cases }) ->
+    cases should include ref(file, "a", "x")
+  it "leaves nothing of it in the package's own memo under node_modules", ({ real_root }) ->
+    real_root should eq []
+
+# spec/support.civet takes the directory from a run it was started under only when it is one of
+# its own, spec/.tmp-*. A spec in a workspace imports it and says what it got.
+SUPPORT_SAYS := [
+  'import { describe, subject, should, eq } from "#civetan"'
+  'import { dirname, basename, resolve } from "node:path"'
+  'import { memo_at } from "../support.civet"'
+  'describe "support", ->'
+  '  it := subject -> dirname memo_at "."'
+  '  it "keeps memos in a spec/.tmp- directory", (dir) -> [dirname(dir), basename(dir).startsWith(".tmp-")] should eq [resolve("spec"), true]'
+  '  it "hands the same directory on", (dir) -> process.env.CIVETAN_MEMO_DIR should eq dir'
+].join "\n"
+
+/**
+ * A run from the package root, with CIVETAN_MEMO_DIR set to what `given` names, of a spec that
+ * imports support. `given` gets a directory outside the package to name, if it wants one.
+ * Whatever it names is this test's own, and goes with it.
+ */
+support_under := (given: (w: ReturnType<typeof workspace>, outside: string) => string) => once ->
+  w := workspace "failed-memo"
+  outside := mkdtempSync join(tmpdir(), "civetan-memo-dir-")
+  dir := given w, outside
+  try
+    w.write "support.spec.civet", SUPPORT_SAYS
+    r := await cli_with { CIVETAN_MEMO_DIR: dir }, "-r", "json", w.dir
+    { code: r.code, summary: r.summary }
+  finally
+    rmSync resolve(dir), recursive: true, force: true
+    rmSync outside, recursive: true, force: true
+    w.dispose()
+
+describe "support given a CIVETAN_MEMO_DIR outside spec/", ->
+  it := subject -> await support_under((_w, outside) => join(outside, "memos"))()
+
+  it "makes a directory of its own", ({ code, summary }) -> [code, summary?.totals?.passed, summary?.totals?.failed] should eq [0, 2, 0]
+
+describe "support given a relative CIVETAN_MEMO_DIR in spec/", ->
+  it := subject -> await support_under((_w, _outside) => join("spec", `.tmp-${process.pid}-memo-relative`))()
+
+  it "takes it, and hands it on as an absolute path", ({ code, summary }) -> [code, summary?.totals?.passed, summary?.totals?.failed] should eq [0, 2, 0]

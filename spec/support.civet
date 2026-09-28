@@ -2,7 +2,7 @@ import { execFile, execFileSync, spawn } from "node:child_process"
 import { promisify } from "node:util"
 import { mkdtempSync, cpSync, rmSync, readFileSync, writeFileSync, readdirSync, realpathSync } from "node:fs"
 import { createHash } from "node:crypto"
-import { join, resolve } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
 import type { Awaitable } from "#civetan"
 
 exec := promisify execFile
@@ -130,10 +130,17 @@ sweep := (): void =>
  *
  * Removed as this process exits. One killed first leaves it behind under a name `sweep()`
  * recognises, `.tmp-<pid>-`, and the next run clears it.
+ *
+ * An inherited one is taken only when it is one of these: under this package's spec/, with a
+ * `.tmp-` name. Anything else is ignored and replaced. A relative value would name a different
+ * directory in each run started from another working directory, so it is taken as an absolute
+ * path and handed on as one. And the specs here remove the memos they make, so a value naming
+ * the real cache under node_modules would have their cleanup delete real memos.
  */
 MEMO_DIR := do
-  inherited := process.env.CIVETAN_MEMO_DIR
-  if inherited
+  inherited := process.env.CIVETAN_MEMO_DIR ? resolve(process.env.CIVETAN_MEMO_DIR) : ""
+  if inherited and dirname(inherited) is resolve("spec") and basename(inherited).startsWith(".tmp-")
+    process.env.CIVETAN_MEMO_DIR = inherited
     inherited
   else
     sweep()
