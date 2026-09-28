@@ -2,6 +2,7 @@ import { collecting, collection_is_running, inside_collection_run, run_collected
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { relative } from "node:path"
+import { platform } from "node:os"
 import { declaration_root } from "./declaration-root.civet"
 import {
   condense, read_decl, read_override, source_lines, statement_head, type Src,
@@ -39,6 +40,11 @@ import {
 } from "./browser-registry.civet"
 import { execution_attempt_identity, logical_case_identity } from "./browser-artifact-identity.civet"
 import { BrowserReportConstructionError, merge_browser_reports } from "./browser-report-projection.civet"
+import {
+  create_run_model, declaration_key, mark_ambiguous,
+  type DeclarationState, type FileDeclarations, type HookKind, type OwnerRecord, type RunModel,
+  type Selection,
+} from "./run-model.civet"
 export * from "./matcher.civet"
 /**
  * Which module a name resolves to, said before anything imports it.
@@ -236,6 +242,16 @@ export describe: Describe := Object.assign(
 )
 export context := describe
 
+/**
+ * How far each spec file's declarations got, by the name it was begun under.
+ *
+ * Kept apart from the tree because a file that is rolled back leaves the tree, and that it was
+ * read and said nothing usable is itself what a later decision needs to know.
+ */
+file_states := new Map<string, DeclarationState>
+/** Every file begun, in order, so a rollback can find the ones begun after its mark. */
+begun: string[] := []
+
 /** @internal Add an invisible ownership boundary for one spec file. */
 export begin_file := (name: string): (() => void) =>
   collecting "begin_file"
@@ -245,6 +261,10 @@ export begin_file := (name: string): (() => void) =>
     structural_ordinal: root.children.length
   }
   root.children.push g
+  # Ending the file says nothing about whether the import got to the end, so only an
+  # accepted collection makes it complete.
+  file_states.set name, "collecting"
+  begun.push name
   previous := current
   current = g
   # An interception is one spec's, so which spec is being read is part of registering one.
@@ -259,6 +279,31 @@ export begin_file := (name: string): (() => void) =>
       set_active_spec undefined
       end_browser_file()
     return
+
+/**
+ * @internal Read one spec's declarations, keeping them only if reading them succeeded.
+ *
+ * Complete needs every step: the import returned, the end of the file returned, and the file
+ * registered at least one case. Anything short of that rolls the file back and throws, or
+ * answers false for a file that registered nothing.
+ */
+export collect_file := async (name: string, load: () => Promise<unknown>): Promise<boolean> =>
+  undo := mark()
+  before := registered
+  try
+    end_file := begin_file name
+    try
+      await load()
+    finally
+      end_file()
+  catch error
+    undo()
+    throw error
+  if registered is before
+    undo()
+    return false
+  file_states.set name, "complete"
+  true
 
 # ═══ param / given: preconditions ═══════════════════════════════════════
 export before := (fn: Thunk): void =>
@@ -853,10 +898,76 @@ export interface Summary extends Totals
   timed_out: boolean
   duration: number
 
+/** The model of the run in progress, or of the last one to finish. */
+last_model: RunModel? .= undefined
+/** @internal What the current or last run declared, covered, and how each owner ended. */
+export run_model := (): RunModel | undefined => last_model
+
+/** The callbacks each suite-hook owner of a group runs; a file's include the run's own. */
+hooks_of := (g: Group): [HookKind, SuiteHook[]][] => [
+  ["before_all", g.file ? [...root.before_all, ...g.before_all] : g.before_all]
+  ["after_all", g.file ? [...g.after_all, ...root.after_all] : g.after_all]
+]
+
+/**
+ * Every declaration in the collected tree, file by file, with how far each file got.
+ *
+ * Declarations made outside any spec file belong to the run that was handed them, so they
+ * count as complete: calling run() is what accepted them.
+ */
+inventory_of := (): FileDeclarations[] =>
+  entries := new Map<string, FileDeclarations>
+  entry_for := (owner: string, state: DeclarationState): FileDeclarations =>
+    file := relative process.cwd(), owner
+    found := entries.get file
+    return found if found
+    made: FileDeclarations := { file, state, cases: [], hooks: [], ambiguous: [] }
+    entries.set file, made
+    made
+  # Files that were read and rolled back are gone from the tree but not from the inventory.
+  for [name, state] of file_states
+    entry_for name, state
+  visit := (g: Group, chain: Group[]): void =>
+    ch := [...chain, g]
+    owner := owner_of chain, g
+    # A file is listed even when it declared nothing; the run's own root only when it did.
+    entry := => entry_for owner, g.file ? (file_states.get(g.name) ?? "collecting") : "complete"
+    entry() if g.file
+    trail := names_of ch
+    unless g is root
+      for [hook, hooks] of hooks_of g
+        continue unless hooks.length
+        entry().hooks.push { kind: "suite-hook", file: entry().file, path: trail, hook, ambiguous: false }
+    for c of g.children
+      if "children" in c
+        visit c, ch
+      else
+        entry().cases.push {
+          kind: "case", file: entry().file, path: [...trail, c.name], browser: !!c.browser
+          ambiguous: false
+        }
+    return
+  visit root, []
+  files := [...entries.values()]
+  for entry of files
+    mark_ambiguous entry
+  files
+
 run_body := (options: RunOptions): Promise<Summary> =>
   # Partial runs update reached snapshots without deleting untouched entries.
   whole_run := not options.grep and not options.only and not options.failed_only and
     not has_only and options.browser_project is undefined
+  # A fresh model per run: nothing a previous run observed or staged carries over.
+  model := create_run_model {
+    whole: whole_run, failed_only: !!options.failed_only
+    ...(options.grep ? { grep: String options.grep } : {})
+    ...(options.only ? { only: options.only.map (ref) => ({ ...ref, path: [...ref.path] }) } : {})
+    ...(options.browser_project is undefined ? {} : { browser_project: options.browser_project })
+    ...(options.project is undefined ? {} : { project: options.project })
+  }
+  last_model = model
+  model.inventory.files = inventory_of()
+  ambiguous_keys := new Set model.inventory.files.flatMap (entry) => entry.ambiguous
   set_update_mode !!options.update_snapshots, whole_run
   set_new_snapshots options.new_snapshots !== "fail"
   style: Style := {
@@ -907,13 +1018,15 @@ run_body := (options: RunOptions): Promise<Summary> =>
 
   project_error: string? .= undefined
   file_projects := new Map<string, (string | undefined)[]>
+  registered_projects := new Map<string, (string | undefined)[]>
+  owners := root.children.filter((child): child is Group => "children" in child and !!child.file)
+    .map (group) => group.name
+  owners.push "" unless owners.length
   try
-    owners := root.children.filter((child): child is Group => "children" in child and !!child.file)
-      .map (group) => group.name
-    owners.push "" unless owners.length
     available: (string | undefined)[] := []
     for owner of owners
       projects := browser_project_names undefined, owner
+      registered_projects.set owner, projects
       available.push ...projects
       file_projects.set owner, options.browser_project is undefined ? projects : projects.filter((project) => project is options.browser_project)
     effective_projects := options.browser_project_collection
@@ -923,6 +1036,19 @@ run_body := (options: RunOptions): Promise<Summary> =>
       throw new Error unknown_browser_project(options.browser_project, effective_projects)
   catch error
     project_error = describe_error error
+  # Coverage is only what the run could establish: a run that could not settle its projects
+  # covered no file.
+  unless project_error
+    for owner of owners
+      group := root.children.find (child) => "children" in child and child.file and child.name is owner
+      selected := options.project is not undefined ? [options.project]
+        : [...new Set [undefined, ...(file_projects.get(owner) ?? [])]]
+      model.coverage.files.push {
+        file: relative(process.cwd(), owner), platform: platform()
+        registered: registered_projects.get(owner) ?? []
+        projects: selected
+        focused: group ? !!(group as Group).focus : has_only
+      }
   projects_for := (example: Example, owner: string): (string | undefined)[] =>
     return [options.project] if options.project is not undefined
     return [undefined] unless example.browser
@@ -932,6 +1058,13 @@ run_body := (options: RunOptions): Promise<Summary> =>
   # Compute selection once so case status and suite-hook activation agree.
   verdicts := new Map<Example, Status>
   wanted := new Set<Group>
+  # Every owner's row, found again when the walk learns how it ended.
+  case_rows := new Map<Example, Map<string | undefined, OwnerRecord>>
+  hook_rows := new Map<Group, Map<HookKind, OwnerRecord>>
+  row := (record: OwnerRecord): OwnerRecord =>
+    record.ambiguous = ambiguous_keys.has declaration_key record.owner
+    model.owners.push record
+    record
   # --failed uses file/path/project IDs because joined names are ambiguous.
   asked := options.only and new Set options.only.map (c) => case_id c
   survey := (g: Group, chain: Group[], prefix: string, dropped: boolean): boolean =>
@@ -951,17 +1084,42 @@ run_body := (options: RunOptions): Promise<Summary> =>
       focused := focus_of(ch) ? (c.only or ch.some((x) => x.only)) : true
       identities := projects_for(c, owner_of(chain, g)).map (project) => case_ref(file, [...trail, c.name], project)
       continue unless identities.length
-      matched := (not options.grep or fresh_re(options.grep).test(here + c.name))
-        and (not asked or identities.some (identity) => asked.has case_id identity)
+      grepped := not options.grep or fresh_re(options.grep).test(here + c.name)
+      matched := grepped and (not asked or identities.some (identity) => asked.has case_id identity)
       status: Status? :=
         off or c.skip ? (c.todo ? "todo" : "skipped") :
         not focused ? "excluded" :
         not matched ? "filtered" : undefined
+      rows := new Map<string | undefined, OwnerRecord>
+      for identity of identities
+        selection: Selection .= "selected"
+        if not focused
+          selection = "excluded"
+        else if not grepped or (asked and not asked.has case_id identity)
+          selection = "filtered"
+        owner := identity.project is undefined
+          ? { kind: "case" as const, file: identity.file, path: identity.path }
+          : { kind: "case" as const, file: identity.file, path: identity.path, project: identity.project }
+        rows.set identity.project, row {
+          owner, selection, ambiguous: false
+          outcome: off or c.skip ? (c.todo ? "todo" : "skipped") : "not-run"
+        }
+      case_rows.set c, rows
       if status
         verdicts.set c, status
       else
         any = true
     wanted.add g if any
+    unless g is root
+      rows := new Map<HookKind, OwnerRecord>
+      for [hook, hooks] of hooks_of g
+        continue unless hooks.length
+        base := { kind: "suite-hook" as const, file, path: trail, hook }
+        rows.set hook, row {
+          owner: options.project is undefined ? base : { ...base, project: options.project }
+          selection: any ? "selected" : "filtered", outcome: "not-run", ambiguous: false
+        }
+      hook_rows.set g, rows
     any
 
   suite_hooks := async (
@@ -1057,9 +1215,17 @@ run_body := (options: RunOptions): Promise<Summary> =>
     where_from := relative process.cwd(), owner
     # Emit one file event in both serial and worker runs.
     emit { type: "file", path: where_from } if g.file
-    all_before := g.file ? [...root.before_all, ...g.before_all] : g.before_all
+    [[, all_before], [, all_after]] := hooks_of g
     blocked := stopped or (active and
       await suite_hooks "before_all", all_before, scope, trail, owner, depth, limit)
+    # A suite that never became active leaves its hooks not-run; one under a failed
+    # before_all is blocked, whichever kind it is.
+    settle_hook := (hook: HookKind, failed: boolean): void =>
+      record := hook_rows.get(g)?.get hook
+      return unless record
+      record.outcome = stopped ? "blocked" : active ? (failed ? "failed" : "passed") : "not-run"
+      return
+    settle_hook "before_all", blocked
     for c of g.children
       # Reset interception ownership for each case or child suite.
       set_active_spec owner or undefined
@@ -1081,7 +1247,9 @@ run_body := (options: RunOptions): Promise<Summary> =>
         selected := not asked or asked.has case_id case_ref(where_from, path, selected_project)
         status: Status? := verdicts.get(c) ?? (not selected ? "filtered" : undefined)
           ?? (blocked ? "blocked" : undefined)
+        case_row := case_rows.get(c)?.get selected_project
         if status
+          case_row.outcome = "blocked" if case_row and status is "blocked"
           totals[status]++
           emit { ...base, status, duration: 0 }
           continue
@@ -1094,6 +1262,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
 
         unset := unset_params ch
         if unset.length
+          case_row.outcome = "failed" if case_row
           totals.failed++
           failures.push case_ref where_from, path, selected_project
           emit {
@@ -1368,6 +1537,9 @@ run_body := (options: RunOptions): Promise<Summary> =>
           result = result.status is "passed"
             ? { ...result, duration, attempts: records, flaky: true }
             : { ...result, duration, attempts: records }
+        # The last attempt decides: a case that passed on retry passed.
+        if case_row
+          case_row.outcome = result.status is "passed" ? "passed" : "failed"
         if result.status is "passed"
           totals.passed++
         else
@@ -1379,9 +1551,10 @@ run_body := (options: RunOptions): Promise<Summary> =>
     # after_all is the suite's unwind path. Even a poisoned run may have resources partly
     # acquired by before_all, so attempt that unwind under its cleanup limit. Poison remains
     # latched, and suite_hooks reports any cleanup failure without resuming normal work.
+    after_failed .= false
     if active
-      all_after := g.file ? [...g.after_all, ...root.after_all] : g.after_all
-      await suite_hooks "after_all", all_after, scope, trail, owner, depth, cleanup_limit
+      after_failed = await suite_hooks "after_all", all_after, scope, trail, owner, depth, cleanup_limit
+    settle_hook "after_all", after_failed
     return
 
   emit { type: "run-start", schema: SCHEMA }
@@ -1480,6 +1653,7 @@ export run := (options: RunOptions = {}): Promise<Summary> =>
 export mark := () =>
   collecting "mark"
   undo_browser := mark_browser_registrations()
+  files_begun := begun.length
   children := root.children.length
   before_hooks := root.before.length
   after_hooks := root.after.length
@@ -1494,6 +1668,8 @@ export mark := () =>
   expected := new Set root.expects_error
   () =>
     undo_browser()
+    for name of begun.slice files_begun
+      file_states.set name, "rolled-back"
     root.children.length = children
     root.before.length = before_hooks
     root.after.length = after_hooks
@@ -1519,6 +1695,9 @@ export reset := (): void =>
       + " discard what the next run is being given"
   reset_sweep_state()
   reset_browser_files()
+  file_states.clear()
+  begun.length = 0
+  last_model = undefined
   registered = 0
   root.children.length = 0
   root.before.length = 0

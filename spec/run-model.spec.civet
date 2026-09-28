@@ -1,0 +1,298 @@
+# What a run declared, what it covered and how each owner ended, kept apart from one another.
+# The model is internal, so a setup module reads it once the run has settled and writes it
+# beside the specs: the run it describes is the CLI's own, serial or in a worker.
+import { describe, subject, should, eq, include, include_properties } from "#civetan"
+import { readdirSync, readFileSync } from "node:fs"
+import { join } from "node:path"
+import { workspace, once, successful_node_script } from "./support.civet"
+import { observe_file, unchanged_since } from "../dist/run-model.js"
+
+interface Modelled
+  code: number
+  lines: any[]
+  models: any[]
+  /** What the run left in its directory. */
+  left: string[]
+
+modelled := async (files: Record<string, string>, ...flags: string[]): Promise<Modelled> =>
+  w := workspace "run-model"
+  try
+    for [file, contents] of Object.entries files
+      w.write file, contents
+    run := await w.there "--setup", "setup.mjs", ...flags
+    models := readdirSync(w.dir).filter((name) -> /^model-\d+[.]json$/.test name)
+      .map (name) -> JSON.parse readFileSync(join(w.dir, name), "utf8")
+    { code: run.code, lines: run.lines, models, left: readdirSync w.dir }
+  finally
+    w.dispose()
+
+state_of := (model: any, file: string) ->
+  model.inventory.files.find((entry: any) -> entry.file is file)?.state
+
+GOOD := '''
+import { describe, subject, should, eq } from "#civetan"
+describe "good", ->
+  it := subject -> 1
+  it should eq 1
+'''
+
+describe "declaration completeness", ->
+  serial := once -> modelled {
+    "a.spec.civet": GOOD
+    "b.spec.civet": GOOD + 'throw new Error "broken import"\n'
+    "c.spec.civet": 'import { describe } from "#civetan"\ndescribe "nothing", -> return\n'
+  }, "-j", "1"
+  it := subject -> (await serial()).models
+  it "writes one model for the serial run", (models) -> models.length should eq 1
+  it "counts a file whose import and collection succeeded as complete", (models) ->
+    state_of(models[0], "a.spec.civet") should eq "complete"
+  it "does not count a file whose import threw half way as complete", (models) ->
+    state_of(models[0], "b.spec.civet") should eq "rolled-back"
+  it "does not count a file whose collection was refused for registering nothing", (models) ->
+    state_of(models[0], "c.spec.civet") should eq "rolled-back"
+
+  # The import returns; the end of the file then settles an interception that cannot be made.
+  unsettled := once async ->
+    result := await modelled {
+      "tool.mjs": 'export const run = () => { throw new Error("the real one ran") }\n'
+      "sut.mjs": 'import { run } from "./tool.mjs"\nexport const go = (what) => run("pnpm", [what])\n'
+      "d.spec.civet": '''
+        import { writeFileSync } from "node:fs"
+        import { describe, subject, should, eq, intercept_module } from "#civetan"
+        import { go } from "./sut.mjs"
+        intercept_module "./tool.mjs", (original) -> { ...original, run: undefined }
+        describe "unsettled", ->
+          it := subject -> 1
+          it should eq 1
+        writeFileSync "imported", ""
+      '''
+    }, "-j", "1"
+    result
+  ended := subject -> await unsettled()
+  ended "does not count a file whose end failed after its import returned as complete", ({ models, lines, left }) ->
+    left should include "imported"
+    lines.find((event: any) -> event.type is "file-error")?.message should include "expected a function"
+    state_of(models[0], "d.spec.civet") should eq "rolled-back"
+
+row_of := (model: any, path: string[], project?: string) ->
+  model.owners.filter((record: any) ->
+    record.owner.kind is "case" and JSON.stringify(record.owner.path) is JSON.stringify(path)
+      and record.owner.project is project)
+
+hook_of := (model: any, path: string[], hook: string) ->
+  model.owners.filter((record: any) ->
+    record.owner.kind is "suite-hook" and record.owner.hook is hook
+      and JSON.stringify(record.owner.path) is JSON.stringify(path))
+
+SELECTION := '''
+import { describe, subject, should, eq } from "#civetan"
+describe "chosen", ->
+  it := subject -> 1
+  it should eq 1
+describe "left out", ->
+  it := subject -> 1
+  it should eq 1
+  it.skip "skipped", -> return
+  it "todo"
+'''
+
+for jobs of ["1", "2"]
+  describe `selection with -j ${jobs}`, ->
+    grepped := once -> modelled { "a.spec.civet": SELECTION }, "-j", jobs, "-g", "chosen"
+    it := subject -> (await grepped()).models[0]
+    it "keeps a case grep left out in the inventory", (model) ->
+      paths := model.inventory.files.find((entry: any) -> entry.file is "a.spec.civet").cases
+        .map (declaration: any) -> declaration.path.join " / "
+      paths should eq ["chosen / should eq 1", "left out / should eq 1", "left out / skipped", "left out / todo"]
+    it "marks the case grep left out as filtered and not run", (model) ->
+      rows := row_of(model, ["left out", "should eq 1"]).map (record: any) -> [record.selection, record.outcome]
+      rows should eq [["filtered", "not-run"]]
+    it "gives the chosen case its result", (model) ->
+      rows := row_of(model, ["chosen", "should eq 1"]).map (record: any) -> [record.selection, record.outcome]
+      rows should eq [["selected", "passed"]]
+    it "keeps skip and todo as declared outcomes", (model) ->
+      [...row_of(model, ["left out", "skipped"]), ...row_of(model, ["left out", "todo"])]
+        .map((record: any) -> record.outcome) should eq ["skipped", "todo"]
+
+BLOCKED := '''
+import { describe, subject, should, eq, before_all, after_all } from "#civetan"
+describe "suite", ->
+  before_all -> return
+  before_all -> throw new Error "second callback fails"
+  after_all -> return
+  it := subject -> 1
+  it should eq 1
+  describe "inner", ->
+    after_all -> return
+    it "unreached", -> return
+'''
+
+for jobs of ["1", "2"]
+  describe `a failed before_all with -j ${jobs}`, ->
+    failed := once -> modelled { "a.spec.civet": BLOCKED }, "-j", jobs
+    it := subject -> (await failed()).models[0]
+    it "keeps the cases it stopped as blocked", (model) ->
+      [...row_of(model, ["suite", "should eq 1"]), ...row_of(model, ["suite", "inner", "unreached"])]
+        .map((record: any) -> record.outcome) should eq ["blocked", "blocked"]
+    it "owns both before_all callbacks as one failed owner", (model) ->
+      hook_of(model, ["suite"], "before_all").map((record: any) -> record.outcome) should eq ["failed"]
+    it "still runs and settles the suite's own after_all", (model) ->
+      hook_of(model, ["suite"], "after_all").map((record: any) -> record.outcome) should eq ["passed"]
+    it "leaves a nested suite's after_all blocked", (model) ->
+      hook_of(model, ["suite", "inner"], "after_all").map((record: any) -> record.outcome) should eq ["blocked"]
+
+DUPLICATE := '''
+import { describe, subject, should, eq, before_all } from "#civetan"
+describe "twice", ->
+  before_all -> return
+  it := subject -> 1
+  it "same", -> return
+  it "same", -> return
+  it "alone", -> return
+describe "twice", ->
+  before_all -> return
+  it := subject -> 1
+  it "other", -> return
+'''
+
+describe "duplicate declarations", ->
+  duplicated := once -> modelled { "a.spec.civet": DUPLICATE }, "-j", "1"
+  it := subject -> (await duplicated()).models[0]
+  it "keeps both declarations of one path rather than the last", (model) ->
+    row_of(model, ["twice", "same"]).length should eq 2
+  it "marks both as ambiguous", (model) ->
+    row_of(model, ["twice", "same"]).map((record: any) -> record.ambiguous) should eq [true, true]
+  it "names the ambiguous case in the inventory", (model) ->
+    entry := model.inventory.files.find (file: any) -> file.file is "a.spec.civet"
+    entry.ambiguous should include JSON.stringify ["case", "a.spec.civet", ["twice", "same"]]
+  it "leaves a path declared once unambiguous", (model) ->
+    row_of(model, ["twice", "alone"]).map((record: any) -> record.ambiguous) should eq [false]
+  it "marks two suites' hooks of one kind at one path as ambiguous", (model) ->
+    hook_of(model, ["twice"], "before_all").map((record: any) -> record.ambiguous) should eq [true, true]
+
+REGISTER := (project: string) -> '''
+import { register_browser_driver } from "../../dist/browser-registry.js"
+import { create_fake_browser_driver } from "../../dist/browser-fake.js"
+register_browser_driver create_fake_browser_driver(), project: 
+''' + JSON.stringify(project) + '''
+
+import { describe, subject, should } from "#civetan"
+import { browse, show, button } from "civetan-dance/browser"
+describe "browser", ->
+  it := subject -> browse("http://example.test").does()
+  it should show button "Save"
+'''
+
+for jobs of ["1", "2"]
+  describe `project coverage with -j ${jobs}`, ->
+    covered := once -> modelled { "a.spec.civet": REGISTER("desktop"), "b.spec.civet": REGISTER("mobile") }, "-j", jobs
+    it := subject -> await covered()
+    projects_of := (models: any[], file: string) ->
+      models.flatMap((model: any) -> model.coverage.files).filter((entry: any) -> entry.file is file)
+        .map (entry: any) -> entry.projects
+    it "covers each file with its own project only", ({ models }) ->
+      projects_of(models, "a.spec.civet") should eq [[null, "desktop"]]
+      projects_of(models, "b.spec.civet") should eq [[null, "mobile"]]
+    it "gives each file's case row its own project", ({ models }) ->
+      models.flatMap((model: any) -> model.owners).map((record: any) -> [record.owner.file, record.owner.project])
+        .sort() should eq [["a.spec.civet", "desktop"], ["b.spec.civet", "mobile"]]
+
+RETRIED := '''
+import { existsSync, writeFileSync } from "node:fs"
+import { describe, subject, should, eq } from "#civetan"
+describe "flaky", ->
+  it := subject -> 1
+  it "passes the second time", ->
+    first := not existsSync "tried"
+    writeFileSync "tried", ""
+    throw new Error "first attempt" if first
+  it "never passes", -> throw new Error "always"
+'''
+
+describe "the outcome after retries", ->
+  retried := once -> modelled { "a.spec.civet": RETRIED }, "-j", "1", "--retries", "1"
+  it := subject -> (await retried()).models[0]
+  it "takes a case that passed on its last attempt as passed", (model) ->
+    row_of(model, ["flaky", "passes the second time"]).map((record: any) -> record.outcome) should eq ["passed"]
+  it "takes a case that failed every attempt as failed", (model) ->
+    row_of(model, ["flaky", "never passes"]).map((record: any) -> record.outcome) should eq ["failed"]
+
+# A programmatic run can be started again in the same process, so what one run observed has
+# to stay with it.
+describe "starting another run", ->
+  it := subject async ->
+    w := workspace "run-model"
+    try
+      w.write "probe.mjs", '''
+        import { collect_file, subject, run, run_model, reset } from "../../dist/index.js";
+        const quiet = { reporter: { on: () => {} } };
+        await collect_file("first.spec.civet", async () => { subject(() => 1)("first case", () => {}); });
+        await run(quiet);
+        const first = run_model();
+        const owner = first.owners[0].owner;
+        first.stages.push({ owner, attempt: 0, used: [{ path: "a.snap", key: "k" }], writes: [] });
+        first.committed.push({ owner, attempt: 0, used: [], writes: [], before: [] });
+        await run({ ...quiet, grep: /nothing matches this/ });
+        const second = run_model();
+        reset();
+        const cleared = run_model();
+        await collect_file("second.spec.civet", async () => { subject(() => 1)("second case", () => {}); });
+        await run(quiet);
+        const third = run_model();
+        console.log(JSON.stringify({
+          fresh: second !== first,
+          stages: second.stages.length, committed: second.committed.length,
+          outcome: second.owners.map((record) => [record.selection, record.outcome]),
+          cleared: cleared === undefined,
+          files: third.inventory.files.map((entry) => [entry.file, entry.state]),
+        }));
+      '''
+      JSON.parse((await successful_node_script `${w.dir}/probe.mjs`).stdout)
+    finally
+      w.dispose()
+  it "starts each run with no stage or committed observation from the one before", (result) ->
+    result should include_properties fresh: true, stages: 0, committed: 0
+  it "does not carry the earlier run's outcome into the next", (result) ->
+    result.outcome should eq [["filtered", "not-run"]]
+  it "drops the model and the file states with the collection", (result) ->
+    result.cleared should eq true
+    result.files should eq [["second.spec.civet", "complete"]]
+
+describe "observing a file before writing it", ->
+  it := subject ->
+    w := workspace "run-model"
+    try
+      w.write "held.snap", "one\n"
+      held := observe_file join(w.dir, "held.snap")
+      absent := observe_file join(w.dir, "absent.snap")
+      untouched := unchanged_since held
+      untouched_absence := unchanged_since absent
+      w.write "held.snap", "two\n"
+      w.write "absent.snap", ""
+      { held, absent, untouched, untouched_absence, moved: unchanged_since(held), appeared: unchanged_since(absent) }
+    finally
+      w.dispose()
+  it "keeps the bytes a present file held", ({ held }) ->
+    (held.exists ? Buffer.from(held.bytes).toString() : undefined) should eq "one\n"
+  it "records a missing file as absent", ({ absent }) -> absent.exists should eq false
+  it "sees a file still missing as unchanged", ({ untouched_absence }) -> untouched_absence should eq true
+  it "sees a file that was not touched as unchanged", ({ untouched }) -> untouched should eq true
+  it "sees a file rewritten since as changed", ({ moved }) -> moved should eq false
+  it "sees a file that appeared since as changed", ({ appeared }) -> appeared should eq false
+
+UNREACHED := '''
+import { describe, subject, should, eq } from "#civetan"
+describe "stops", ->
+  it := subject -> 1
+  it "hangs", -> await new Promise (resolve) -> setTimeout resolve, 400
+  it "never reached", -> return
+'''
+
+describe "a case the run stopped before", ->
+  stopped := once -> modelled { "a.spec.civet": UNREACHED }, "-j", "1", "-t", "50"
+  it := subject -> await stopped()
+  it "reports it skipped", ({ lines }) ->
+    lines.find((event: any) -> event.type is "case" and event.name is "never reached")?.status should eq "skipped"
+  it "keeps it selected and not run rather than skipped", ({ models }) ->
+    rows := row_of(models[0], ["stops", "never reached"]).map (record: any) -> [record.selection, record.outcome]
+    rows should eq [["selected", "not-run"]]

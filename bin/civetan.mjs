@@ -675,7 +675,7 @@ delete process.env.CIVETAN_COLLECT
 // ── worker: run one file and stream its events back ──────────────────
 if (AM_WORKER) {
   await register_loader(targets.map((t) => dirname(resolvePath(t))))
-  const { run, mark, cases_registered, begin_file } = await import("../dist/index.js")
+  const { run, collect_file } = await import("../dist/index.js")
   const file = targets[0]
   let runtime
   const { SCHEMA, blank } = await import("../dist/reporter.js")
@@ -713,16 +713,9 @@ if (AM_WORKER) {
         message: "the module runtime never came up, so this file was not loaded" })
     }
     if (runtime && !blocked) {
-      const undo = mark()
-      try {
-        const end_file = begin_file(file)
-        try { await runtime.importModule(file) } finally { end_file() }
-      } catch (error) {
-        undo()
-        throw error
-      }
-      if (cases_registered() === 0) {
-        undo()
+      // Rolled back and rethrown when the import or the end of the file fails.
+      const collected = await collect_file(file, () => runtime.importModule(file))
+      if (!collected) {
         send({ type: "file-error", path: relative(process.cwd(), file), message: NO_CASES })
       } else if (COLLECT_WORKER) {
         try {
@@ -1306,7 +1299,7 @@ const announcing = (r, notes) => notes.length === 0 ? r : {
 
 // One tree, so `only` reaches across every file.
 const run_serially = async (files, server) => {
-  const { run, mark, cases_registered, begin_file } = await import("../dist/index.js")
+  const { run, collect_file } = await import("../dist/index.js")
   const { captured, release } = capture()
   const file_errors = []
   const runtime_errors = []
@@ -1334,18 +1327,13 @@ const run_serially = async (files, server) => {
     // A spec whose interception could not be prepared is not read at all. Reading it would
     // run the code it meant to hold back.
     if (blocked.has(relative(process.cwd(), f))) continue
-    // A file that throws half way through has still registered whatever came before it.
-    const undo = mark()
-    const before = cases_registered()
+    // A file that throws half way through has still registered whatever came before it, and
+    // collect_file rolls that back before rethrowing.
     try {
-      const end_file = begin_file(f)
-      try { await runtime.importModule(f) } finally { end_file() }
-      if (cases_registered() === before) {
-        undo()
+      if (!await collect_file(f, () => runtime.importModule(f))) {
         file_errors.push({ path: relative(process.cwd(), f), message: NO_CASES })
       }
     } catch (e) {
-      undo()
       file_errors.push({ path: relative(process.cwd(), f), message: await explain(String(e?.stack ?? e)) })
     }
   }

@@ -1,0 +1,200 @@
+/**
+ * What one run declared, which part of it the run covered, and how each owner ended.
+ *
+ * The three are kept apart because each answers a different question. A case nobody selected
+ * is still declared, so its records still have an owner; a case that was selected and never
+ * reached is not a case that passed; and a file whose import failed half way has not said
+ * which cases it holds, so nothing it did not mention can be taken as gone.
+ *
+ * Nothing here decides what to delete or keep. It is the record those decisions read.
+ * Every value is plain data, so a run in a worker can hand it on as it is.
+ */
+import { existsSync, readFileSync } from "node:fs"
+
+# ═══ Owners ═════════════════════════════════════════════════════════════
+export type HookKind = "before_all" | "after_all"
+
+/** One case row: a declared case under one project. */
+export interface CaseOwner
+  kind: "case"
+  /** The owning spec, relative to the working directory, as case IDs spell it. */
+  file: string
+  path: string[]
+  project?: string
+
+/** Every callback of one kind in one suite, which succeed or fail as one. */
+export interface HookOwner
+  kind: "suite-hook"
+  file: string
+  /** The suite's describe path; the file itself is []. */
+  path: string[]
+  hook: HookKind
+  project?: string
+
+export type Owner = CaseOwner | HookOwner
+
+/** The declaration an owner comes from, without the project the run gave it. */
+export declaration_key := (owner: Owner): string =>
+  owner.kind is "case"
+    ? JSON.stringify ["case", owner.file, owner.path]
+    : JSON.stringify ["suite-hook", owner.file, owner.path, owner.hook]
+
+/** One owner's identity: its declaration and the project it ran under. */
+export owner_key := (owner: Owner): string =>
+  JSON.stringify [declaration_key(owner), owner.project ?? null]
+
+# ═══ DeclarationInventory ═══════════════════════════════════════════════
+/**
+ * How far a file's declarations got.
+ *
+ * - collecting: begun and not accepted. The import may still be running, or it threw, or the
+ *   end of the file did; ending the file is not by itself an answer.
+ * - complete: the import and the end of the file both succeeded and the collection was accepted.
+ *   Only this says the file declared everything it holds.
+ * - rolled-back: its declarations were discarded, so it says nothing about what it holds.
+ */
+export type DeclarationState = "collecting" | "complete" | "rolled-back"
+
+export interface CaseDeclaration
+  kind: "case"
+  file: string
+  path: string[]
+  /** Runs once per browser project rather than once. */
+  browser: boolean
+  /** Another declaration in the same file has the same path. */
+  ambiguous: boolean
+
+export interface HookDeclaration
+  kind: "suite-hook"
+  file: string
+  path: string[]
+  hook: HookKind
+  ambiguous: boolean
+
+export interface FileDeclarations
+  file: string
+  state: DeclarationState
+  cases: CaseDeclaration[]
+  hooks: HookDeclaration[]
+  /** Declaration keys that more than one declaration answers to. */
+  ambiguous: string[]
+
+export interface DeclarationInventory
+  files: FileDeclarations[]
+
+# ═══ Coverage ═══════════════════════════════════════════════════════════
+/** Where a case can be left out of a run without being any less declared. */
+export type Selection = "selected" | "filtered" | "excluded"
+
+export interface SelectionConditions
+  grep?: string
+  only?: { file: string, path: string[], project?: string }[]
+  failed_only: boolean
+  browser_project?: string
+  project?: string
+  /** Nothing narrowed the run: no grep, no ID list, no --failed, no .only, no project choice. */
+  whole: boolean
+
+export interface FileCoverage
+  file: string
+  platform: string
+  /** The browser projects this file's registration set declares. */
+  registered: (string | undefined)[]
+  /** The project identities this run gave the file's owners. */
+  projects: (string | undefined)[]
+  /** Something in the file asked, with .only, to be the only thing that runs. */
+  focused: boolean
+
+export interface Coverage
+  conditions: SelectionConditions
+  files: FileCoverage[]
+
+# ═══ OwnerOutcome ═══════════════════════════════════════════════════════
+/**
+ * How an owner ended, once retries are done.
+ *
+ * not-run is a selected owner the run never reached, and every owner nobody selected; which
+ * of the two it was is the owner's selection, not its outcome.
+ */
+export type OwnerOutcome = "passed" | "failed" | "skipped" | "todo" | "blocked" | "not-run"
+
+export interface OwnerRecord
+  owner: Owner
+  selection: Selection
+  outcome: OwnerOutcome
+  ambiguous: boolean
+
+# ═══ Observations ═══════════════════════════════════════════════════════
+/** What a file held when a run first read it, so a later write can tell it moved since. */
+export type FileObservation =
+  | { path: string, exists: false }
+  | { path: string, exists: true, bytes: Uint8Array }
+
+export observe_file := (path: string): FileObservation =>
+  return { path, exists: false } unless existsSync path
+  { path, exists: true, bytes: new Uint8Array readFileSync path }
+
+/** Whether the file still holds exactly what the observation saw. */
+export unchanged_since := (seen: FileObservation): boolean =>
+  now := observe_file seen.path
+  return not now.exists if not seen.exists
+  return false unless now.exists
+  Buffer.from(now.bytes).equals Buffer.from(seen.bytes)
+
+/** One thing an attempt meant to record, held until the attempt is known to have succeeded. */
+export type StagedWrite =
+  | { kind: "text", path: string, key: string, value: string }
+  | { kind: "inline", path: string, line: number, value: string }
+  | { kind: "image", path: string, bytes: Uint8Array }
+
+/** One attempt's records and the keys it used, apart from every other attempt's. */
+export interface AttemptStage
+  owner: Owner
+  attempt: number
+  used: { path: string, key: string }[]
+  writes: StagedWrite[]
+
+/** A stage taken over once its owner finished successfully; what was there before is kept. */
+export interface CommittedObservation
+  owner: Owner
+  attempt: number
+  used: { path: string, key: string }[]
+  writes: StagedWrite[]
+  before: FileObservation[]
+
+# ═══ The model ══════════════════════════════════════════════════════════
+export interface RunModel
+  inventory: DeclarationInventory
+  coverage: Coverage
+  owners: OwnerRecord[]
+  stages: AttemptStage[]
+  committed: CommittedObservation[]
+
+export create_run_model := (conditions: SelectionConditions): RunModel =>
+  { inventory: { files: [] }, coverage: { conditions, files: [] }, owners: [], stages: [], committed: [] }
+
+/** Declarations that answer to one key more than once are marked, not merged. */
+export mark_ambiguous := (entry: FileDeclarations): void =>
+  seen := new Map<string, number>
+  keys := [...entry.cases, ...entry.hooks].map (declaration) => declaration_key declaration
+  for key of keys
+    seen.set key, (seen.get(key) ?? 0) + 1
+  entry.ambiguous = [...seen].filter(([, count]) => count > 1).map ([key]) => key
+  for declaration of [...entry.cases, ...entry.hooks]
+    declaration.ambiguous = entry.ambiguous.includes declaration_key declaration
+  return
+
+/** Whether a file's declarations are complete, so what it no longer declares is gone. */
+export is_complete := (model: RunModel, file: string): boolean =>
+  model.inventory.files.some (entry) => entry.file is file and entry.state is "complete"
+
+/**
+ * The record for one owner, or "ambiguous" when more than one declaration answers to it.
+ * An ambiguous owner is never the one to delete or overwrite a record for.
+ */
+export owner_record := (model: RunModel, owner: Owner): OwnerRecord | "ambiguous" | undefined =>
+  key := owner_key owner
+  found := model.owners.filter (record) => owner_key(record.owner) is key
+  return undefined unless found.length
+  return "ambiguous" if found.length > 1 or found[0].ambiguous
+  found[0]
