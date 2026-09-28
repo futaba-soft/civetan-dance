@@ -1036,24 +1036,27 @@ run_body := (options: RunOptions): Promise<Summary> =>
       throw new Error unknown_browser_project(options.browser_project, effective_projects)
   catch error
     project_error = describe_error error
+  # The project identities a case of one kind runs under, one owner row each. Coverage reads
+  # the same answer, so a project it lists always has the rows to go with it.
+  projects_of_kind := (browser: boolean, owner: string): (string | undefined)[] =>
+    return [options.project] if options.project is not undefined
+    return [undefined] unless browser
+    projects := file_projects.get(owner) ?? []
+    projects.length or options.browser_project is not undefined ? projects : [undefined]
+  projects_for := (example: Example, owner: string): (string | undefined)[] =>
+    projects_of_kind !!example.browser, owner
   # Coverage is only what the run could establish: a run that could not settle its projects
   # covered no file.
   unless project_error
     for owner of owners
       group := root.children.find (child) => "children" in child and child.file and child.name is owner
-      selected := options.project is not undefined ? [options.project]
-        : [...new Set [undefined, ...(file_projects.get(owner) ?? [])]]
       model.coverage.files.push {
         file: relative(process.cwd(), owner), platform: platform()
         registered: registered_projects.get(owner) ?? []
-        projects: selected
+        unit: projects_of_kind false, owner
+        browser: projects_of_kind true, owner
         focused: group ? !!(group as Group).focus : has_only
       }
-  projects_for := (example: Example, owner: string): (string | undefined)[] =>
-    return [options.project] if options.project is not undefined
-    return [undefined] unless example.browser
-    projects := file_projects.get(owner) ?? []
-    projects.length or options.browser_project is not undefined ? projects : [undefined]
 
   # Compute selection once so case status and suite-hook activation agree.
   verdicts := new Map<Example, Status>

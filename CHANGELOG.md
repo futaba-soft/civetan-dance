@@ -19,6 +19,10 @@ The rules for what counts as a break are in
   types. A resolved TypeScript installation that fails to load remains an error.
   The `types: ["civetan-dance/globals"]` written by 0.1.0 is still an explicit list:
   delete the `types` key and rerun to restore automatic loading (`[]` does not restore it).
+- A spec file that registers no cases of its own is now reported as having none under
+  `-j 2` or more even when a `--setup` module registers cases. Workers used to count the
+  setup's cases toward the file and run it as if it had some; they now count only what the
+  file registered, as `-j 1` already did.
 
 ## 0.1.0 — 2026-09-03
 

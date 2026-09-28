@@ -2,7 +2,7 @@
 # The model is internal, so a setup module reads it once the run has settled and writes it
 # beside the specs: the run it describes is the CLI's own, serial or in a worker.
 import { describe, subject, should, eq, include, include_properties } from "#civetan"
-import { readdirSync, readFileSync } from "node:fs"
+import { readdirSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { workspace, once, successful_node_script } from "./support.civet"
 import { observe_file, unchanged_since } from "../dist/run-model.js"
@@ -14,17 +14,29 @@ interface Modelled
   /** What the run left in its directory. */
   left: string[]
 
-modelled := async (files: Record<string, string>, ...flags: string[]): Promise<Modelled> =>
+model_files := (dir: string) -> readdirSync(dir).filter (name) -> /^model-\d+[.]json$/.test name
+
+/** Runs the CLI once per flag list in one directory, and keeps the models of the last run. */
+modelled_runs := async (files: Record<string, string>, runs: string[][]): Promise<Modelled> =>
   w := workspace "run-model"
   try
     for [file, contents] of Object.entries files
       w.write file, contents
-    run := await w.there "--setup", "setup.mjs", ...flags
-    models := readdirSync(w.dir).filter((name) -> /^model-\d+[.]json$/.test name)
-      .map (name) -> JSON.parse readFileSync(join(w.dir, name), "utf8")
+    run .= undefined as any
+    for flags of runs
+      for name of model_files w.dir
+        rmSync join(w.dir, name)
+      run = await w.there "--setup", "setup.mjs", ...flags
+    # A worker that only collects a file's projects for --browser-project never runs, so it
+    # writes null rather than a model.
+    models := model_files(w.dir).map((name) -> JSON.parse readFileSync(join(w.dir, name), "utf8"))
+      .filter (model: any) -> model?
     { code: run.code, lines: run.lines, models, left: readdirSync w.dir }
   finally
     w.dispose()
+
+modelled := (files: Record<string, string>, ...flags: string[]): Promise<Modelled> =>
+  modelled_runs files, [flags]
 
 state_of := (model: any, file: string) ->
   model.inventory.files.find((entry: any) -> entry.file is file)?.state
@@ -73,6 +85,16 @@ describe "declaration completeness", ->
     left should include "imported"
     lines.find((event: any) -> event.type is "file-error")?.message should include "expected a function"
     state_of(models[0], "d.spec.civet") should eq "rolled-back"
+
+# A worker counts what the spec itself registered, as a serial run does, so cases a setup
+# registered in that worker do not stand in for a spec that has none.
+describe "a spec with no cases beside a setup that registers one", ->
+  it := subject -> modelled {
+    "setup.mjs": 'import { subject } from "../../dist/index.js"\nsubject(() => 1)("from setup", () => {})\n'
+    "a.spec.civet": 'import { describe } from "#civetan"\ndescribe "nothing", -> return\n'
+  }, "-j", "2"
+  it "reports the spec as having no cases with -j 2", ({ lines }) ->
+    lines.filter((event: any) -> event.type is "file-error").map((event: any) -> [event.path, event.message.split("\n")[0]]) should eq [["a.spec.civet", "this file registered no test cases."]]
 
 row_of := (model: any, path: string[], project?: string) ->
   model.owners.filter((record: any) ->
@@ -141,6 +163,24 @@ for jobs of ["1", "2"]
     it "leaves a nested suite's after_all blocked", (model) ->
       hook_of(model, ["suite", "inner"], "after_all").map((record: any) -> record.outcome) should eq ["blocked"]
 
+AFTER_ALL_FAILS := '''
+import { describe, subject, should, eq, after_all } from "#civetan"
+describe "unwinds", ->
+  after_all -> return
+  after_all -> throw new Error "cleanup fails"
+  it := subject -> 1
+  it should eq 1
+'''
+
+for jobs of ["1", "2"]
+  describe `a failed after_all with -j ${jobs}`, ->
+    failed := once -> modelled { "a.spec.civet": AFTER_ALL_FAILS }, "-j", jobs
+    it := subject -> (await failed()).models[0]
+    it "owns both after_all callbacks as one failed owner", (model) ->
+      hook_of(model, ["unwinds"], "after_all").map((record: any) -> record.outcome) should eq ["failed"]
+    it "keeps the case that ran before it passed", (model) ->
+      row_of(model, ["unwinds", "should eq 1"]).map((record: any) -> record.outcome) should eq ["passed"]
+
 DUPLICATE := '''
 import { describe, subject, should, eq, before_all } from "#civetan"
 describe "twice", ->
@@ -183,19 +223,130 @@ describe "browser", ->
   it should show button "Save"
 '''
 
+coverage_of := (models: any[], file: string) ->
+  models.flatMap((model: any) -> model.coverage.files).filter((entry: any) -> entry.file is file)
+
 for jobs of ["1", "2"]
   describe `project coverage with -j ${jobs}`, ->
     covered := once -> modelled { "a.spec.civet": REGISTER("desktop"), "b.spec.civet": REGISTER("mobile") }, "-j", jobs
     it := subject -> await covered()
-    projects_of := (models: any[], file: string) ->
-      models.flatMap((model: any) -> model.coverage.files).filter((entry: any) -> entry.file is file)
-        .map (entry: any) -> entry.projects
-    it "covers each file with its own project only", ({ models }) ->
-      projects_of(models, "a.spec.civet") should eq [[null, "desktop"]]
-      projects_of(models, "b.spec.civet") should eq [[null, "mobile"]]
+    it "covers each file's browser cases with its own project only", ({ models }) ->
+      coverage_of(models, "a.spec.civet").map((entry: any) -> entry.browser) should eq [["desktop"]]
+      coverage_of(models, "b.spec.civet").map((entry: any) -> entry.browser) should eq [["mobile"]]
     it "gives each file's case row its own project", ({ models }) ->
       models.flatMap((model: any) -> model.owners).map((record: any) -> [record.owner.file, record.owner.project])
         .sort() should eq [["a.spec.civet", "desktop"], ["b.spec.civet", "mobile"]]
+
+# Registers one fake driver per configuration, written as the object literal it is given.
+REGISTER_EACH := (...configurations: string[]) ->
+  lines := configurations.map (configuration) -> `register_browser_driver create_fake_browser_driver(), ${configuration}\n`
+  '''
+  import { register_browser_driver } from "../../dist/browser-registry.js"
+  import { create_fake_browser_driver } from "../../dist/browser-fake.js"
+  ''' + "\n" + lines.join("") + '''
+
+  import { describe, subject, should, eq } from "#civetan"
+  import { browse, show, button } from "civetan-dance/browser"
+  describe "unit", ->
+    it := subject -> 1
+    it should eq 1
+  describe "browser", ->
+    it := subject -> browse("http://example.test").does()
+    it should show button "Save"
+  '''
+
+for jobs of ["1", "2"]
+  describe `unit and browser coverage with -j ${jobs}`, ->
+    chosen := once -> modelled {
+      "a.spec.civet": REGISTER_EACH '{ project: "mobile" }'
+      "b.spec.civet": REGISTER_EACH '{ project: "desktop" }', '{ project: "mobile" }'
+    }, "-j", jobs, "--browser-project", "desktop"
+    unprojected := once -> modelled { "c.spec.civet": REGISTER_EACH "{}" }, "-j", jobs
+    it := subject -> { chosen: await chosen(), unprojected: await unprojected() }
+    it "covers the unit cases of a file whose browser cases the chosen project left out", ({ chosen }) ->
+      coverage_of(chosen.models, "a.spec.civet").map((entry: any) -> [entry.unit, entry.browser]) should eq [[[null], []]]
+    it "gives those browser cases no owner row", ({ chosen }) ->
+      rows := chosen.models.flatMap((model: any) -> model.owners).filter (record: any) -> record.owner.file is "a.spec.civet"
+      rows.map((record: any) -> record.owner.path[0]) should eq ["unit"]
+    it "covers browser cases run without a project apart from unit cases", ({ unprojected }) ->
+      coverage_of(unprojected.models, "c.spec.civet").map((entry: any) -> [entry.unit, entry.browser]) should eq [[[null], [null]]]
+    it "gives the browser cases run without a project a row with none", ({ unprojected }) ->
+      rows := unprojected.models.flatMap((model: any) -> model.owners).filter (record: any) -> record.owner.path[0] is "browser"
+      rows.map((record: any) -> "project" in record.owner) should eq [false]
+    it "narrows a file's browser coverage to the chosen project", ({ chosen }) ->
+      coverage_of(chosen.models, "b.spec.civet").map((entry: any) -> [entry.registered, entry.browser]) should eq [[["desktop", "mobile"], ["desktop"]]]
+
+FOCUSED := '''
+import { describe, subject, should, eq } from "#civetan"
+describe.only "picked", ->
+  it := subject -> 1
+  it should eq 1
+describe "beside it", ->
+  it := subject -> 1
+  it should eq 1
+'''
+
+for jobs of ["1", "2"]
+  describe `.only with -j ${jobs}`, ->
+    focused := once -> modelled { "a.spec.civet": FOCUSED }, "-j", jobs
+    it := subject -> (await focused()).models[0]
+    it "marks the case .only left out as excluded and not run", (model) ->
+      row_of(model, ["beside it", "should eq 1"]).map((record: any) -> [record.selection, record.outcome]) should eq [["excluded", "not-run"]]
+    it "keeps the case .only picked selected", (model) ->
+      row_of(model, ["picked", "should eq 1"]).map((record: any) -> [record.selection, record.outcome]) should eq [["selected", "passed"]]
+
+# The desktop driver fails the one assertion; the mobile driver passes it.
+DESKTOP_FAILS := '''
+import { register_browser_driver } from "../../dist/browser-registry.js"
+import { create_fake_browser_driver } from "../../dist/browser-fake.js"
+register_browser_driver create_fake_browser_driver({ assertions: { visible: [{ pass: false, detail: "desktop failed" }] } }), project: "desktop"
+register_browser_driver create_fake_browser_driver({ assertions: { visible: [{ pass: true }] } }), project: "mobile"
+
+import { describe, subject, should } from "#civetan"
+import { browse, show, button } from "civetan-dance/browser"
+describe "browser", ->
+  it := subject -> browse("http://example.test").does()
+  it should show button "Save"
+'''
+
+for jobs of ["1", "2"]
+  describe `a --failed replay with -j ${jobs}`, ->
+    replayed := once -> modelled_runs { "a.spec.civet": DESKTOP_FAILS }, [["-j", jobs], ["-j", jobs, "--failed"]]
+    it := subject -> (await replayed()).models[0]
+    it "selects only the project that failed", (model) ->
+      ["desktop", "mobile"].map((project) -> row_of(model, ["browser", 'should show button "Save"'], project).map((record: any) -> record.selection)) should eq [["selected"], ["filtered"]]
+
+describe "projects that failed to resolve", ->
+  unknown := once -> modelled { "a.spec.civet": REGISTER("desktop") }, "-j", "1", "--browser-project", "missing"
+  it := subject -> await unknown()
+  it "reports the unknown project", ({ lines }) ->
+    lines.some((event: any) -> event.type is "runtime-error" and event.message.includes "missing") should eq true
+  it "covers no file", ({ models }) -> models[0].coverage.files should eq []
+
+FAILS_OUTSIDE_THE_BODY := '''
+import { describe, subject, should, eq, soft, param, after } from "#civetan"
+describe "unset", ->
+  n := param<number>()
+  it := subject -> n()
+  it should eq 1
+describe "soft", ->
+  it := subject -> 1
+  it "fails softly", (value) -> value should soft eq 2
+describe "after", ->
+  after -> throw new Error "after fails"
+  it := subject -> 1
+  it should eq 1
+'''
+
+describe "failures that are not a thrown body", ->
+  failing := once -> modelled { "a.spec.civet": FAILS_OUTSIDE_THE_BODY }, "-j", "1"
+  it := subject -> (await failing()).models[0]
+  it "takes a case whose param was never set as failed", (model) ->
+    row_of(model, ["unset", "should eq 1"]).map((record: any) -> record.outcome) should eq ["failed"]
+  it "takes a case whose soft assertion failed as failed", (model) ->
+    row_of(model, ["soft", "fails softly"]).map((record: any) -> record.outcome) should eq ["failed"]
+  it "takes a case whose after failed as failed", (model) ->
+    row_of(model, ["after", "should eq 1"]).map((record: any) -> record.outcome) should eq ["failed"]
 
 RETRIED := '''
 import { existsSync, writeFileSync } from "node:fs"

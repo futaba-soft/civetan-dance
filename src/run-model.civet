@@ -6,8 +6,16 @@
  * reached is not a case that passed; and a file whose import failed half way has not said
  * which cases it holds, so nothing it did not mention can be taken as gone.
  *
- * Nothing here decides what to delete or keep. It is the record those decisions read.
- * Every value is plain data, so a run in a worker can hand it on as it is.
+ * Nothing here decides what to delete or keep. It is the record those decisions read, and it
+ * holds them to one rule: a declaration with no owner row was not observed by this run. What
+ * it owns stays, and a failure remembered for it stays unresolved; the absence of a row is
+ * never evidence that the owner is gone or that it passed.
+ *
+ * The values are data with no behaviour attached, but not all of them survive a JSON
+ * round trip. A worker's `fork` channel serializes as JSON by default, which turns an
+ * `undefined` inside an array (the project of a case run without one) into `null`, and a
+ * `FileObservation`'s `Uint8Array` into an object keyed by index. The form a worker sends
+ * the model to its parent in is S9's to decide; nothing sends it yet.
  */
 import { existsSync, readFileSync } from "node:fs"
 
@@ -92,7 +100,10 @@ export interface SelectionConditions
   failed_only: boolean
   browser_project?: string
   project?: string
-  /** Nothing narrowed the run: no grep, no ID list, no --failed, no .only, no project choice. */
+  /**
+   * Nothing narrowed the run: no grep, no ID list, no --failed, no .only and no
+   * --browser-project. `project` is not one of these conditions; whole reads nothing from it.
+   */
   whole: boolean
 
 export interface FileCoverage
@@ -100,8 +111,17 @@ export interface FileCoverage
   platform: string
   /** The browser projects this file's registration set declares. */
   registered: (string | undefined)[]
-  /** The project identities this run gave the file's owners. */
-  projects: (string | undefined)[]
+  /**
+   * The project identities this run gave the file's unit cases, those not run once per
+   * browser project. `undefined` is the identity of a case run without a project.
+   */
+  unit: (string | undefined)[]
+  /**
+   * The project identities this run gave the file's browser cases. Empty when it gave them
+   * none, as when --browser-project names a project the file does not register; `[undefined]`
+   * when they ran without a project. A case has an owner row under exactly these.
+   */
+  browser: (string | undefined)[]
   /** Something in the file asked, with .only, to be the only thing that runs. */
   focused: boolean
 
