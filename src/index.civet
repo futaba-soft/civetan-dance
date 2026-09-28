@@ -1684,8 +1684,9 @@ run_body := (options: RunOptions): Promise<Summary> =>
       `${refused.length} records arrived after the attempt they belong to had ended,`
       + ` so they were not recorded: ${refused.map(refusal_text).join "; "}.`
       + " A callback belongs to the attempt that started its work, and that of a shared"
-      + " resource (a server started in before_all, a socket the first case opened) to whoever"
-      + " created the resource, even when it fires inside another case's listener" }
+      + " resource a case created (a socket the first case opened) to that case, even when it"
+      + " fires inside another case's listener. That of a resource a before_all created belongs"
+      + " to the case of its suite that is running" }
   # Every note comes before run-end, so a consumer can stop reading there
   if poisoned
     emit { type: "note", level: "warn", text: "Owned work could not be confirmed stopped in time."

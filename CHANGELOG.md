@@ -36,12 +36,17 @@ The rules for what counts as a break are in
   removes it.
   A `before_all` or `after_all` saves its snapshots only when every callback of that kind in its
   suite succeeds. Work a case leaves running after it ends can no longer record a snapshot into
-  the next case. What it records is not saved: the matcher answers that it was not recorded, and
-  the run names each such record in a warning before it ends, without changing any case's
-  verdict or the exit code. A callback belongs to the case whose work started it, and that of a
-  shared resource (the handler of a server started in `before_all`, a socket the first case
-  opened) to whoever created the resource, so a record taken there is refused too, even inside
-  another case's listener.
+  the next case. What it records is neither compared nor saved, `match_inline_snapshot`
+  included: the matcher answers that it was not recorded, and the run names each such record in
+  a warning before it ends, without changing any case's verdict or the exit code. The record or
+  baseline it would have used is kept from being removed by a whole `-u` run. A callback belongs
+  to the case whose work started it, and that of a shared resource to whoever created the
+  resource. The callback of a resource a `before_all` created, such as the handler of a server
+  it started, records for the case of that suite (or a suite inside it) in the same file that
+  is running when it fires, as in 0.1.0: it is compared under that case's key, and a mismatch
+  fails that case, `soft` or not. A resource a case created, such as a socket or a server the
+  first case opened lazily for the cases after it, stays that case's, so a record its callback
+  takes for a later case is refused, even inside the later case's listener.
 
 ## 0.1.0 — 2026-09-03
 

@@ -647,7 +647,10 @@ confirmed stopped writes no baselines, as it writes no snapshots.
 Baselines are written after the text snapshots and inline rewrites, each on its own. One that
 cannot be written, because its directory cannot be made or the file replaced, is named in a
 warning at the end of the run, and the rest are still written. A screenshot taken after its
-case's attempt has ended is not recorded, as a late snapshot is not (see
+case's attempt has ended, or whose attempt ends while its pictures are being taken, is not
+recorded or compared, as a late snapshot is not, and the baseline it would have used is kept
+from being removed as unused. A screenshot taken in the callback of a resource a `before_all`
+created belongs to the case of that suite running at the time (see
 [When a snapshot is saved](writing-specs.md#when-a-snapshot-is-saved)).
 
 A `--browser-project` selection is a partial run: it updates reached snapshots without removing

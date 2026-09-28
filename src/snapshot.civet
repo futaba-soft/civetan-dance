@@ -182,7 +182,26 @@ recording := (): Recording =>
   return current unless held
   # civetan's own specs name a case from inside one of theirs to exercise the matchers.
   return current if not current.stage and current.made > held.made
+  return current if serves_case held, current
   held
+
+/**
+ * Whether a record carrying a `before_all` that has ended is one for the case running now.
+ *
+ * What a `before_all` starts is there for the cases of its suite: the handler of the server it
+ * started runs as the hook's work, but runs because a case asked it something. A case of that
+ * suite, in that file, whose attempt is open, is the one it answers. A case that has ended is
+ * not: work it started stays its own, and is refused once it arrives late. Nor is an
+ * `after_all`, which runs once the suite's cases are done.
+ */
+serves_case := (held: Recording, running: Recording): boolean =>
+  hook := held.stage?.owner
+  owner := running.stage?.owner
+  return false unless held.stage?.closed and hook?.kind is "suite-hook" and hook.hook is "before_all"
+  return false unless running.stage and not running.stage.closed and owner?.kind is "case"
+  return false unless owner.file is hook.file and running.file is held.file
+  # The case's path ends with its own name, so a suite's path is always the shorter.
+  hook.path.length < owner.path.length and hook.path.every (name, at) => owner.path[at] is name
 
 /** A record that arrived after the attempt it belongs to had ended, and was not taken. */
 export interface Refusal
@@ -201,9 +220,9 @@ refusals: Refusal[] := []
  */
 LATE_REASON := " arrived after the attempt it belongs to had ended."
   + " Work keeps the attempt that started it, however late it runs: a timer a case left behind,"
-  + " and equally the callback of a shared resource, such as the handler of a server started in"
-  + " before_all or a socket the first case opened, which belongs to whoever created the resource"
-  + " even when it fires inside another case's listener"
+  + " and equally the callback of a shared resource a case created, such as a socket the first"
+  + " case opened, which belongs to that case even when it fires inside another case's listener."
+  + " Only a resource a before_all created answers to the case of its suite that is running"
 
 /**
  * Refuse a record for an attempt that has ended, and say so; undefined while it is open.
@@ -213,11 +232,20 @@ LATE_REASON := " arrived after the attempt it belongs to had ended."
  * Nor does it fail anything. The case it belongs to has already been reported, and the run names
  * what it refused before it ends.
  */
-export refuse_late := (found: Recording, what: string): string | undefined =>
+export refuse_late := (
+  found: Recording, what: string, would_use?: () => StagedUse | undefined
+): string | undefined =>
   stage := found.stage
   return undefined unless stage?.closed
   stage.refused.push what
   refusals.push { owner: stage.owner, attempt: stage.attempt, what }
+  # What it would have used is kept: a record arriving late is no evidence that nothing uses it.
+  # A record file that cannot be read keeps nothing, and is not thrown into a late callback.
+  try
+    use := would_use?()
+    mark_uses [use], "kept" if use
+  catch
+    undefined
   `not recorded: ${what}` + LATE_REASON
 
 /** @internal What this run refused because it arrived after its attempt had ended. */
@@ -606,19 +634,24 @@ render := (v: unknown) =>
       + ` (it does not fit in ${SNAPSHOT_LINES} lines)`
   lines.join "\n"
 
+/** The key the next snapshot of this owner takes. */
+next_key := (found: Recording): string =>
+  n := (found.seq.get(found.id) ?? 0) + 1
+  found.seq.set found.id, n
+  `${found.id} ${n}`
+
 compare := (actual: unknown) =>
   # Without a source location the file would be `__snapshots__/.snap` in the working
   # directory, which belongs to no spec and would collide with every other such case
   found := recording()
-  refused := refuse_late found, "a snapshot"
+  refused := refuse_late found, "a snapshot", =>
+    found.file ? { kind: "text", path: store_for(found.file).path, key: next_key found } : undefined
   return { pass: true, actual, detail: refused } if refused
   unless found.file
     throw new Error "a snapshot needs to know which file its case is in,"
       + " and this one has no source location"
   body := render actual
-  n := (found.seq.get(found.id) ?? 0) + 1
-  found.seq.set found.id, n
-  key := `${found.id} ${n}`
+  key := next_key found
   store := store_for found.file
   note_use found, { kind: "text", path: store.path, key }
 
@@ -657,15 +690,17 @@ rewrites: { path: string, line: number, body: string }[] := []
  */
 export match_inline_snapshot := (expected: string, where?: Src): ValueMatcher<unknown> =>
   value_matcher "match the inline snapshot", (a) =>
+    # Refused before it is compared, as a late snapshot is: a failure thrown into the callback
+    # that arrived late would reach nothing that catches it.
+    found := recording()
+    refused := refuse_late found, "an inline snapshot"
+    return { pass: true, actual: a, detail: refused } if refused
     body := render a
     want := dedent expected
     return { pass: true, actual: body } if body is want
     if update_mode and where
       # A hook written in one file but run for another — a root before_all is a template
       # every spec file runs through — would have all of them rewriting the same literal.
-      found := recording()
-      refused := refuse_late found, "an inline snapshot's rewrite"
-      return { pass: true, actual: body, detail: refused } if refused
       if found.file and resolve(where.path) !== resolve(found.file)
         return { pass: false, actual: body, expected: want, detail:
           "an inline snapshot can only be updated from the file it is written in;"

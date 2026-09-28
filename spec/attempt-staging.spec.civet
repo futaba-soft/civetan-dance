@@ -22,6 +22,16 @@
 # [x] the run model holds no picture's bytes once the run has flushed
 # [x] a picture an attempt took is one it will record, not one it has recorded
 # [x] a comparison against a picture the attempt took earlier says it is not written yet
+#
+# Review of the refusal:
+# [x] the handler of a server a before_all started records for the case of its suite that asks it
+# [x] it fails that case when it differs, soft or not, and a whole -u keeps its record
+# [x] the handler of another suite's server is still refused
+# [x] the key a refused late snapshot would have used is kept by a whole -u
+# [x] the baseline a refused late screenshot would have used is kept by a whole -u
+# [x] a late inline snapshot that differs is refused, not compared, and the run still ends
+# [x] a picture whose attempt ends while it is being taken is refused
+# [x] a run does not name what an earlier run in the process refused
 import { describe, context, subject, should, should_not, eq, include, match, be_less_than } from "#civetan"
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
@@ -556,3 +566,280 @@ describe "what a picture an attempt took says about itself", ->
     seen := cases.map (e: any) -> [e.name, e.status, e.failure?.message]
     seen should eq [["says a new picture will be recorded", "passed", undefined], ["says the picture it compared against is not written yet", "passed", undefined]]
   it "records the pictures of the cases that passed", ({ pictures }) -> pictures.length should eq 2
+
+# A server a before_all starts is the suite's, and so is its handler: work the suite's hook
+# started. A case of that suite that asks it something is running, though, and what the handler
+# records then is that case's, as it was before attempts were staged.
+SERVED := (value: string, guarded: boolean) => '''
+import { describe, before_all, after_all, subject, operator should, match_snapshot, soft, eq } from "#civetan"
+import { createServer, type Server } from "node:http"
+
+served: { server?: Server } := {}
+describe "served", ->
+  before_all ->
+    served.server = createServer (request, response) =>
+''' + "\n" + (guarded
+    ? `      try\n        ${JSON.stringify value} should match_snapshot\n`
+      + '        response.end "ok"\n'
+      + '      catch error\n'
+      + '        response.statusCode = 500\n'
+      + '        response.end String error\n'
+    : `      ${JSON.stringify value} should soft match_snapshot\n`
+      + '      response.end "ok"\n')
+  + '    await new Promise<void> (resolve) -> served.server!.listen 0, "127.0.0.1", resolve\n'
+  + '  after_all -> await new Promise (resolve) -> served.server!.close resolve\n'
+  + '  it := subject -> 0\n'
+  + '  it "asks the server", ->\n'
+  + '    { port } := served.server!.address() as any\n'
+  + '    (await fetch `http://127.0.0.1:${port}/`).status should eq 200\n'
+
+SERVED_KEY := '["served","asks the server"] 1'
+
+served_runs := once ->
+  w := workspace "attempt-staging"
+  seed := (value: string): string =>
+    mkdirSync join(w.dir, "__snapshots__"), recursive: true
+    seeded := record [[SERVED_KEY, JSON.stringify value]]
+    w.write SNAP, seeded
+    seeded
+  try
+    w.write "a.spec.civet", SERVED("served", false)
+    fresh := await w.there "-j", "1"
+    fresh_snap := existsSync(join w.dir, SNAP) ? w.read(SNAP) : ""
+    matched := await w.there "-j", "1"
+    seed "something else"
+    soft_mismatch := await w.there "-j", "1"
+    w.write "a.spec.civet", SERVED("served", true)
+    hard_mismatch := await w.there "-j", "1"
+    seeded := seed "served"
+    updated := await w.there "-j", "1", "-u"
+    updated_snap := existsSync(join w.dir, SNAP) ? w.read(SNAP) : ""
+    { fresh, fresh_snap, matched, soft_mismatch, hard_mismatch, seeded, updated, updated_snap }
+  finally
+    w.dispose()
+
+describe "a record the handler of a server a before_all started takes for a running case", ->
+  it := subject -> await served_runs()
+
+  it "is recorded for the case", ({ fresh, fresh_snap }) ->
+    fresh.summary?.totals.passed should eq 1
+    keys(fresh_snap) should eq [`=== ${SERVED_KEY}`]
+  it "is compared, and counted as used, when it is there", ({ matched }) ->
+    matched.summary?.totals.passed should eq 1
+    note_texts(matched) should_not include "not recorded"
+    note_texts(matched) should_not include "no longer used"
+  it "fails the case when it differs, soft or not", ({ soft_mismatch, hard_mismatch }) ->
+    [soft_mismatch.summary?.totals.failed, hard_mismatch.summary?.totals.failed] should eq [1, 1]
+  it "is kept by a whole -u run", ({ seeded, updated, updated_snap }) ->
+    updated.code should eq 0
+    updated_snap should eq seeded
+
+# A resource another suite's before_all started is not this case's work, and stays refused.
+ELSEWHERE := '''
+import { describe, before_all, subject, operator should, match_snapshot, eq, match } from "#civetan"
+import { createServer, type Server } from "node:http"
+
+served: { server?: Server, detail?: string } := {}
+describe "starts", ->
+  before_all ->
+    served.server = createServer (request, response) =>
+      served.detail = match_snapshot.test("elsewhere").detail ?? "recorded"
+      response.end "ok"
+    await new Promise<void> (resolve) -> served.server!.listen 0, "127.0.0.1", resolve
+  it := subject -> 0
+  it should eq 0
+
+describe "asks", ->
+  it := subject -> 0
+  it "asks the other suite's server", ->
+    { port } := served.server!.address() as any
+    await fetch `http://127.0.0.1:${port}/`
+    await new Promise (resolve) -> served.server!.close resolve
+    served.detail should match /^not recorded: /
+'''
+
+elsewhere := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", ELSEWHERE
+    run := await w.there "-j", "1"
+    { run, made: existsSync join(w.dir, SNAP) }
+  finally
+    w.dispose()
+
+describe "a record the handler of another suite's server takes", ->
+  it := subject -> await elsewhere()
+
+  it "is refused", ({ run, made }) ->
+    [run.summary?.totals.passed, made] should eq [2, false]
+    note_texts(run) should match /1 records .*not recorded.*starts before_all/s
+
+# What a late record would have used is not evidence that nothing uses it.
+LATE_KEPT := '''
+import { describe, subject, operator should, match_snapshot } from "#civetan"
+
+describe "unguarded", ->
+  it := subject -> 0
+  it "leaves work behind", ->
+    setTimeout (=> "late" should match_snapshot), 20
+    return
+  it "waits", ->
+    await new Promise (resolve) -> setTimeout resolve, 200
+'''
+
+late_kept := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", LATE_KEPT
+    mkdirSync join(w.dir, "__snapshots__"), recursive: true
+    seeded := record [['["unguarded","leaves work behind"] 1', '"late"']]
+    w.write SNAP, seeded
+    run := await w.there "-j", "1", "-u"
+    { run, seeded, snap: existsSync(join w.dir, SNAP) ? w.read(SNAP) : "" }
+  finally
+    w.dispose()
+
+describe "the record a refused late snapshot would have used", ->
+  it := subject -> await late_kept()
+
+  it "is refused", ({ run }) -> note_texts(run) should match /1 records .*not recorded/s
+  it "is kept by a whole -u run", ({ seeded, snap }) -> snap should eq seeded
+
+LATE_PICTURE := (late: boolean) => '''
+import { describe, subject, operator should } from "#civetan"
+import { match_screenshot } from "civetan-dance/browser"
+import { encode_png } from "../../dist/browser-screenshot.js"
+
+PNG := encode_png { width: 1, height: 1, data: Uint8Array.from [0, 0, 0, 255] }
+runtime := { screenshot: async -> PNG, attach: async -> undefined }
+describe "late", ->
+  it := subject -> 0
+  it "takes a picture", ->
+''' + "\n" + (late
+    ? '    setTimeout (=> match_screenshot("late").run(runtime, "positive")), 20\n    return\n'
+    : '    await match_screenshot("late").run(runtime, "positive")\n')
+  + '  it "waits", ->\n'
+  + '    await new Promise (resolve) -> setTimeout resolve, 200\n'
+
+late_picture_kept := once ->
+  w := workspace "attempt-staging"
+  try
+    # A browser driver is registered, so a whole run sweeps the baselines of its project.
+    there := (...flags: string[]) => w.there "-j", "1", "--setup", "setup.mjs", ...flags
+    w.write "a.spec.civet", LATE_PICTURE false
+    await there()
+    before := pictures w.dir
+    w.write "a.spec.civet", LATE_PICTURE true
+    run := await there "-u"
+    { run, before, after: pictures w.dir }
+  finally
+    w.dispose()
+
+describe "the baseline a refused late screenshot would have used", ->
+  it := subject -> await late_picture_kept()
+
+  it "is refused", ({ run }) -> note_texts(run) should match /1 records .*not recorded/s
+  it "is kept by a whole -u run", ({ before, after }) ->
+    before.length should eq 1
+    after should eq before
+
+# Refused before it is compared, as a late snapshot is, and never thrown into a timer.
+LATE_INLINE := '''
+import { describe, subject, operator should, match_inline_snapshot } from "#civetan"
+
+describe "inline", ->
+  it := subject -> 0
+  it "leaves work behind", ->
+    setTimeout (=> "late" should match_inline_snapshot """
+      "not what arrives"
+    """), 20
+    return
+  it "waits", ->
+    await new Promise (resolve) -> setTimeout resolve, 200
+'''
+
+late_inline := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", LATE_INLINE
+    run := await w.there "-j", "1"
+    { run, source: w.read "a.spec.civet" }
+  finally
+    w.dispose()
+
+describe "a late inline snapshot that differs", ->
+  it := subject -> await late_inline()
+
+  it "ends the run as passed", ({ run }) -> [run.code, run.summary?.totals.passed] should eq [0, 2]
+  it "is named before the run ends", ({ run }) ->
+    note_texts(run) should match /1 records .*an inline snapshot.*leaves work behind/s
+  it "leaves the source as it was", ({ source }) -> source should eq LATE_INLINE
+
+# The stage closes while the pictures are being taken: the first question passed, the second refuses.
+SLOW_PICTURE := '''
+import { describe, subject, operator should, eq, match } from "#civetan"
+import { match_screenshot } from "civetan-dance/browser"
+import { encode_png } from "../../dist/browser-screenshot.js"
+
+PNG := encode_png { width: 1, height: 1, data: Uint8Array.from [0, 0, 0, 255] }
+slow := { screenshot: (=> new Promise (resolve) -> setTimeout (=> resolve PNG), 50), attach: async -> undefined }
+late: string[] := []
+describe "slow", ->
+  it := subject -> 0
+  it "leaves a picture being taken", ->
+    match_screenshot("slow").run(slow, "positive").then (result) -> late.push result.detail ?? "recorded"
+    return
+  it "waits", ->
+    await new Promise (resolve) -> setTimeout resolve, 300
+    late.length should eq 1
+    late[0] should match /^not recorded: /
+'''
+
+slow_picture := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "a.spec.civet", SLOW_PICTURE
+    run := await w.there "-j", "1"
+    { run, pictures: pictures w.dir }
+  finally
+    w.dispose()
+
+describe "a picture whose attempt ends while it is being taken", ->
+  it := subject -> await slow_picture()
+
+  it "is told it was not recorded", ({ run }) -> run.summary?.totals.passed should eq 2
+  it "is named before the run ends", ({ run }) ->
+    note_texts(run) should match /1 records .*the screenshot "slow".*leaves a picture being taken/s
+  it "records nothing", ({ pictures }) -> pictures should eq []
+
+# A programmatic run can be started again in the same process; what one refused is its own.
+TWO_RUNS := '''
+import { collect_file, subject, run, reset, match_snapshot } from "../../dist/index.js";
+const notes = [];
+const quiet = { reporter: { on: (e) => { if (e.type === "note") notes.push(e.text) } } };
+await collect_file("first.spec.civet", async () => {
+  subject(() => 0)("leaves work behind", () => { setTimeout(() => match_snapshot.test("late"), 20) });
+  subject(() => 0)("waits", () => new Promise((resolve) => setTimeout(resolve, 200)));
+});
+await run(quiet);
+const first = notes.splice(0);
+reset();
+await collect_file("second.spec.civet", async () => { subject(() => 0)("does nothing late", () => {}); });
+await run(quiet);
+console.log(JSON.stringify({ first, second: notes }));
+'''
+
+two_runs := once ->
+  w := workspace "attempt-staging"
+  try
+    w.write "probe.mjs", TWO_RUNS
+    JSON.parse (await successful_node_script join(w.dir, "probe.mjs")).stdout
+  finally
+    w.dispose()
+
+describe "a run after one that refused a late record", ->
+  it := subject -> await two_runs()
+
+  it "follows a run that named it", ({ first }) -> first.join("\n") should include "not recorded"
+  it "names nothing it did not refuse itself", ({ second }) ->
+    second.join("\n") should_not include "not recorded"

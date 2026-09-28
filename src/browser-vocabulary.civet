@@ -1068,10 +1068,6 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
       # came from, and a baseline shared across two of them is a baseline neither can trust.
       # Asked before the first await: a picture arriving after its attempt ended is refused.
       owner := screenshot_recording()
-      # One that arrives after its attempt ended is not recorded, and says so rather than throw.
-      what := `the screenshot ${JSON.stringify name}`
-      late := refuse_late owner, what
-      return { pass: computed_polarity(true, polarity), detail: late } if late
       { file, path, project, update, allow_new } := recording_for owner
       # Relative, like every other path this reports: an absolute one names a machine, and
       # the reader of a failure is rarely on it.
@@ -1080,6 +1076,12 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
         platform: platform()
       }
       where := baseline_path identity
+      # One that arrives after its attempt ended is not recorded, and says so rather than throw.
+      # The baseline it would have used is kept all the same.
+      what := `the screenshot ${JSON.stringify name}`
+      would_use := => ({ kind: "image" as const, path: where })
+      late := refuse_late owner, what, would_use
+      return { pass: computed_polarity(true, polarity), detail: late } if late
       # Usage means this run referred to the identity, not that capture or comparison passed.
       # Mark it before either capture so an unstable/failed update cannot sweep its baseline.
       # Within an attempt the mark waits with the attempt, and the case's outcome settles it.
@@ -1108,7 +1110,7 @@ export match_screenshot := (name: string, options: ScreenshotOptions = {}): Expe
               + " record one (CI is set, so this run may not)"
           }
         # The attempt may have ended while the pictures were being taken.
-        ended := refuse_late owner, what
+        ended := refuse_late owner, what, would_use
         return { pass: computed_polarity(true, polarity), detail: ended } if ended
         # Within an attempt the picture is written only once its case has succeeded, so until
         # then it is one the run will record, not one it has.

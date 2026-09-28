@@ -109,15 +109,26 @@ A `before_all` or `after_all` records for its suite. Every callback of that kind
 has to succeed before any of them saves its snapshots; the other kind is settled separately.
 
 Work that a case leaves running after it ends cannot record a snapshot, so a late value never
-lands in the next case's records. The matcher does not throw, since nothing would catch it in a
-late callback: it answers that the value was not recorded, and the run names each such record
-in a warning before it ends. The case's verdict and the run's exit code stay as they were.
+lands in the next case's records. The matcher does not compare it and does not throw, since
+nothing would catch it in a late callback: it answers that the value was not recorded, and the
+run names each such record in a warning before it ends. This holds for `match_inline_snapshot`
+too. The case's verdict and the run's exit code stay as they were. The record the late value
+would have been compared with is kept as it was: a whole `-u` run does not remove it.
 
 What counts as late follows the work, not the clock. A callback belongs to the case whose work
-started it, and the callback of a shared resource belongs to whoever created the resource: the
-handler of a server started in `before_all`, or a socket the first case opened. A snapshot taken
-in such a callback is refused even when it fires inside another case's listener, so take it in
-the case itself, from the value the callback handed over.
+started it, and the callback of a shared resource belongs to whoever created the resource.
+
+- A resource a `before_all` created, such as the handler of a server it started, answers to the
+  case of that suite (or of a suite inside it) in the same file that is running when the
+  callback fires. The snapshot is that case's: it is compared and recorded under the case's key,
+  and a mismatch fails the case, `soft` or not. Fired when no such case is running, or from a
+  case of another suite, it is refused.
+- A resource a case created belongs to that case. A socket the first case opened, or a server a
+  case started lazily and kept for the cases after it, calls back as the first case's work, so a
+  snapshot taken there from a later case is refused even when it fires inside that later case's
+  listener. Create such a resource in `before_all`, or take the snapshot in the case itself from
+  the value the callback handed over.
+- An `after_all` runs once its suite's cases are done, so what it created answers to no case.
 
 ## Asynchronous prerequisites
 
