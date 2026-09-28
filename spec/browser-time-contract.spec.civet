@@ -7,7 +7,7 @@ import {
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
 import { create_playwright_run_driver } from "../dist/browser-playwright.js"
 import {
-  all_of, computed_expectation, event_observation, expectation, predicate, resource_ref, scenario,
+  all_of, atomic_action, computed_expectation, event_observation, expectation, predicate, resource_ref, scenario,
   state_observation, visitor_plan, within_time,
 } from "../dist/browser-ir.js"
 import { mkdtempSync, rmSync } from "node:fs"
@@ -29,6 +29,9 @@ import { manual_deadline_clock } from "./browser-driver-conformance.civet"
 # [x] a later member does not start the group's N again
 # [x] a nested group cannot outlast its parent
 # [x] a group begun as its parent's deadline passes between two readings of the clock times out
+# S6 follow-up TDD list:
+# [x] a latch does not rescue a timed-out wait whose work is still running
+# [x] an action begun after the case ran out leaves no listener on the case's signal
 
 # Only the fake's own seam moves the clock, so an arrival lands on a chosen side of the deadline.
 fake_arrival := async (arrives_at: number) ->
@@ -362,3 +365,105 @@ describe "a within_time group begun as the case crosses its deadline", ->
   it "reports the member as out of time instead of rejecting the whole settle", (outcome: any) ->
     outcome.status should eq "fulfilled"
     outcome.value.failures.map((failure: any) -> failure.error.code) should eq ["browser-expectation-timeout"]
+
+# The fake's own wait answers the moment it latches. This observer latches while its wait is
+# open but never answers the wait, and ignores the wait's signal: the backend has not stopped.
+latching_without_answer := (fake: any) -> {
+  ...fake
+  start_run: async (...run_args: any[]) ->
+    backing := await (fake.start_run as any)(...run_args)
+    {
+      ...backing
+      start_attempt: async (...attempt_args: any[]) ->
+        driver := await (backing.start_attempt as any)(...attempt_args)
+        {
+          ...driver
+          arm: async (...arm_args: any[]) ->
+            armed := await (driver.arm as any)(...arm_args)
+            arrival: any .= undefined
+            {
+              ...armed
+              latched: -> arrival
+              wait: (budget: any) ->
+                arrival = Object.freeze { value: "sent", observed_at: budget.now?() ?? performance.now() }
+                new Promise<never> -> undefined
+            }
+        }
+    }
+}
+
+describe "an event latched during a wait that never answers", ->
+  it := subject async ->
+    visitor := visitor_plan "Alice"
+    sent := request_event visitor, 20
+    fake := create_fake_browser_driver {
+      observers: new Map [[sent.observation, { value: "sent", fire: "never" }]]
+    }
+    execution := create_case_execution 2_000
+    completion := await run_with_execution execution, ->
+      execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+        execute_browser_matcher (-> scenario [visitor], visitor.page, []), sent,
+          latching_without_answer(fake), attempt
+    left_running := execution.left_work_behind
+    await execution.run.close()
+    result := (completion.outcome as any).value
+    { result, left_running }
+
+  it "fails as out of time instead of passing on the latch", ({ result }: any) ->
+    result.steps.map((step: any) -> step.status) should eq ["armed", "failed"]
+    result.failures.map((failure: any) -> failure.error.code) should eq ["browser-expectation-timeout"]
+    result.failures.0.error.ownership.kind should eq "underlying_work_pending"
+
+  it "reports the wait as left running", ({ left_running }: any) ->
+    left_running should eq true
+
+# Abort listeners on a signal, added and not yet removed.
+track_abort_listeners := (signal: AbortSignal): Set<unknown> ->
+  live := new Set<unknown>
+  add := signal.addEventListener.bind signal
+  remove := signal.removeEventListener.bind signal
+  Object.defineProperty signal, "addEventListener", {
+    configurable: true
+    value: (type: string, listener: any, options?: any) ->
+      live.add listener if type is "abort"
+      add type, listener, options
+  }
+  Object.defineProperty signal, "removeEventListener", {
+    configurable: true
+    value: (type: string, listener: any, options?: any) ->
+      live.delete listener if type is "abort"
+      remove type, listener, options
+  }
+  live
+
+describe "an action with its own timeout, begun after the case ran out", ->
+  # The case runs out as the page is published to its armed event, after every arm and before
+  # the scenario's action. The case's timer runs on wall time, so its signal has not fired yet
+  # when the action begins.
+  it := subject -> on_manual_clock async ({ advance_to }) ->
+    visitor := visitor_plan "Alice"
+    sent := request_event visitor
+    fake := create_fake_browser_driver {
+      observers: new Map [[sent.observation, { value: "sent", fire: "never", on_binding: -> advance_to 500 }]]
+    }
+    execution := create_case_execution 100
+    live: Set<unknown> .= new Set
+    completion := await run_with_execution execution, ->
+      execution.run_attempt { ordinal: 0, retry: 0 }, (attempt) ->
+        live = track_abort_listeners attempt.deadline.signal
+        execute_browser_matcher (->
+          scenario [visitor], visitor.page, [atomic_action({ kind: "reload" }, timeout_ms: 20)]
+        ), sent, fake, attempt
+    left := live.size
+    await execution.run.close()
+    result := (completion.outcome as any).value
+    { result, left }
+
+  it "fails the action as out of time and skips the judgment", ({ result }: any) ->
+    result.steps.map((step: any) -> [step.role, step.status]) should eq [
+      ["expectation", "armed"], ["action", "failed"], ["expectation", "skipped"]
+    ]
+    result.steps.1.detail should eq "execution deadline reached"
+
+  it "leaves no listener on the case's signal", ({ left }: any) ->
+    left should eq 0

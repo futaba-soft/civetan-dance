@@ -888,8 +888,10 @@ export prepare_browser_run := async (
         close_bounded_deadline action_deadline if action.timeout_ms is not undefined and
           action.timeout_ms > 0
       return
-    budget := action_deadline.budget()
     try
+      # Inside the try: a child begun after its parent ran out refuses here, and it still has a
+      # listener on the parent's signal to remove.
+      budget := action_deadline.budget()
       if action.kind is "capture"
         armed := await await_owned (=> allocation.driver.arm_capture<unknown>(action, budget)),
           action_deadline, action.description, "browser-action-timeout"
@@ -1371,9 +1373,12 @@ export settle_browser_run := async (
             catch error
               # The wait's answer can be seen at or after the deadline although the event arrived
               # before it. The latch says when it arrived, so it decides, not when the wait saw it.
-              timed_out := error instanceof BrowserExecutorDiagnostic and
-                error.code is "browser-expectation-timeout"
-              throw error unless timed_out and observer.latched()
+              # Only when the wait is known to have stopped: this error is the one path by which
+              # work still running reaches the attempt, and a rescue would call it quiescent.
+              stopped_at_timeout := error instanceof BrowserExecutorDiagnostic and
+                error.code is "browser-expectation-timeout" and
+                error.ownership?.kind is "stopped_confirmed"
+              throw error unless stopped_at_timeout and observer.latched()
             arrival = observer.latched()
             unless arrival
               throw new BrowserExecutorDiagnostic "browser-observer-protocol",
