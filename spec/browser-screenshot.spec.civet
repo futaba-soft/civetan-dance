@@ -19,8 +19,9 @@
 # [x] conformance probes are bounded; assertion launch stays separate so failures cannot become skips
 # Review of S7d:
 # [x] what a run observes before it starts is the pictures it could write or remove, nothing else
+# [x] a case directory that cannot be read hides only its own pictures from what a run observes
 import { after_all, context, describe, subject, should, should_not, eq, include, throw_error } from "#civetan"
-import { mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
@@ -736,6 +737,34 @@ describe "the files a run observes beside a spec's baselines", ->
     { picture, found: create_baseline_store().existing [FILE] }
 
   it "are the pictures alone", ({ picture, found }) -> found should eq [picture]
+
+# A root process reads a directory whatever its mode.
+unless_root := process.getuid?.() is 0 ? describe.skip : describe
+
+# A picture first observed when it is compared could be overwritten by -u after another process
+# changed it, so one unreadable directory must not hide the readable ones after it.
+unless_root "the files a run observes beside a case directory it cannot read", ->
+  ROOT := mkdtempSync join(tmpdir(), "civetan-baseline-unreadable-")
+  FILE := join ROOT, "unreadable.spec.civet"
+  PICTURES := join ROOT, "__screenshots__", "unreadable.spec.civet"
+  LOCKED := join PICTURES, "bbb"
+
+  after_all ->
+    chmodSync LOCKED, 0o755
+    rmSync ROOT, recursive: true, force: true
+    return
+
+  it := subject ->
+    pictures := for name of ["aaa", "bbb", "ccc"]
+      picture := join PICTURES, name, `x-${process.platform}.png`
+      mkdirSync dirname(picture), recursive: true
+      writeFileSync picture, "picture"
+      picture
+    chmodSync LOCKED, 0o000
+    { pictures, found: create_baseline_store().existing [FILE] }
+
+  it "are those of the directories it can read", ({ pictures, found }) ->
+    [...found].sort() should eq [pictures[0], pictures[2]]
 
 describe "baseline usage across programmatic runs", ->
   ROOT := mkdtempSync join(tmpdir(), "civetan-baseline-runs-")

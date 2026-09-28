@@ -552,19 +552,22 @@ export create_baseline_store := (): BaselineStore =>
           path := join root, directory.name, picture.name
           left.push path if stale and not seen.has resolve path
     left
+  # What cannot be looked at is not observed, and nothing unobserved is removed. A directory that
+  # cannot be read hides only itself, so the pictures beside it are still observed.
+  readable := (directory: string): Dirent[] =>
+    try
+      entries directory
+    catch
+      []
   existing := (files: readonly string[]): string[] =>
     found: string[] := []
     for file of files
       root := join dirname(file), "__screenshots__", basename(file)
-      try
-        for directory of entries root
-          continue unless directory.isDirectory()
-          for picture of entries join root, directory.name
-            continue unless picture.isFile() and picture.name.endsWith ".png"
-            found.push join root, directory.name, picture.name
-      catch
-        # What cannot be looked at is not observed, and nothing unobserved is removed.
-        continue
+      for directory of readable root
+        continue unless directory.isDirectory()
+        for picture of readable join root, directory.name
+          continue unless picture.isFile() and picture.name.endsWith ".png"
+          found.push join root, directory.name, picture.name
     found
   reset := (): void =>
     seen.clear()
