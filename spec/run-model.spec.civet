@@ -48,19 +48,29 @@ describe "good", ->
   it should eq 1
 '''
 
+# GOOD ends without a newline, so what follows it starts on a line of its own. The marker is
+# written after the describe has registered its case and just before the throw.
+THROWS_AFTER_REGISTERING := GOOD + "\n" + '''
+import { writeFileSync } from "node:fs"
+writeFileSync "registered-then-threw", ""
+throw new Error "broken import"
+'''
+
 describe "declaration completeness", ->
   serial := once -> modelled {
     "a.spec.civet": GOOD
-    "b.spec.civet": GOOD + 'throw new Error "broken import"\n'
+    "b.spec.civet": THROWS_AFTER_REGISTERING
     "c.spec.civet": 'import { describe } from "#civetan"\ndescribe "nothing", -> return\n'
   }, "-j", "1"
-  it := subject -> (await serial()).models
-  it "writes one model for the serial run", (models) -> models.length should eq 1
-  it "counts a file whose import and collection succeeded as complete", (models) ->
+  it := subject -> await serial()
+  it "writes one model for the serial run", ({ models }) -> models.length should eq 1
+  it "counts a file whose import and collection succeeded as complete", ({ models }) ->
     state_of(models[0], "a.spec.civet") should eq "complete"
-  it "does not count a file whose import threw half way as complete", (models) ->
+  it "does not count a file whose import threw half way as complete", ({ models, lines, left }) ->
+    left should include "registered-then-threw"
+    lines.find((event: any) -> event.type is "file-error" and event.path is "b.spec.civet")?.message should include "broken import"
     state_of(models[0], "b.spec.civet") should eq "rolled-back"
-  it "does not count a file whose collection was refused for registering nothing", (models) ->
+  it "does not count a file whose collection was refused for registering nothing", ({ models }) ->
     state_of(models[0], "c.spec.civet") should eq "rolled-back"
 
   # The import returns; the end of the file then settles an interception that cannot be made.

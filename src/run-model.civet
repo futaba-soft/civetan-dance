@@ -67,7 +67,13 @@ export interface CaseDeclaration
   kind: "case"
   file: string
   path: string[]
-  /** Runs once per browser project rather than once. */
+  /**
+   * Runs once per browser project rather than once.
+   *
+   * Only the declaration knows this. A record an earlier run left, a text snapshot's key or a
+   * memo's `CaseRef`, holds the file, the path and the project, not whether the case was a
+   * unit or a browser case. See `FileCoverage` for what that means once the declaration is gone.
+   */
   browser: boolean
   /** Another declaration in the same file has the same path. */
   ambiguous: boolean
@@ -106,6 +112,18 @@ export interface SelectionConditions
    */
   whole: boolean
 
+/**
+ * Which project identities a run gave one file's cases, unit and browser apart.
+ *
+ * A record with no declaration left behind it is read against the coverage of the kind it came
+ * from, and a record from an earlier run does not say its kind. With no project, it may be a
+ * unit case's or a browser case's run without a project. So when a record's kind cannot be
+ * settled, and the coverage of every kind it could be is not all there, the record is kept: it
+ * is no ground to delete it or to resolve a memo. For example, an earlier run ran browser case A
+ * without a project and left a record; A is gone this time and the file's coverage is
+ * `unit: [undefined]`, `browser: []`. The record could be a unit case's, which this run covered,
+ * or A's, which it did not, so it stays.
+ */
 export interface FileCoverage
   file: string
   platform: string
