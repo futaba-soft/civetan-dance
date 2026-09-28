@@ -1188,12 +1188,14 @@ flush_rewrites := async (): Promise<{ written: number, conflicts: string[], unwr
           + " text, which writing it would change outside the literal. The spec was left as it was" }
         continue
       read := await reader_for path
+      # Read into a tree once, for every request in it.
+      tree := read source
       # Each literal by its range, with every request that led to it; a call that leads nowhere
       # is named once, however many owners reached it.
       ranges := new Map<string, { was: Literal, requests: InlineRequest[] }>
       refusals := new Map<string, string>
       for r of list.toSorted (a, b) => a.line - b.line or a.column - b.column
-        found := locate read, source, r.line, r.column, r.expected
+        found := locate tree, source, r.line, r.column, r.expected
         if "refused" in found
           refusals.set place_of(r), found.refused unless refusals.has place_of r
           continue

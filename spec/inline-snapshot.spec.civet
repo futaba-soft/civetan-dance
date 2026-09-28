@@ -20,6 +20,12 @@
 # [x] through workers the conflict still ends the parent with exit 2
 # [x] a position the source map did not carry back to a call is not rewritten
 # [x] the native loader and Vite both lead back to the call
+# [x] a U+2028 before the calls: nothing is written, each is named, exit 2 (native and Vite)
+# [x] a lone CR in a block before the calls: nothing is written, each is named, exit 2 (native and Vite)
+# [x] a U+2029 before the calls: the same, through the native loader
+# [x] CRLF before the calls still leads back to each (covered by "a CRLF source")
+# [x] a value holding U+2028, U+2029 and CR is written escaped, in a block and on one line
+# [x] after that, a second -u still finds the calls below it
 import { describe, subject, should, should_not, eq, include, match } from "#civetan"
 import { mkdirSync, rmSync, symlinkSync } from "node:fs"
 import { join } from "node:path"
@@ -319,7 +325,8 @@ describe "located", ->
 
 LOCATED_AFTER := LOCATED.replace(`'"stale"'`, String.raw`"\"fresh\""`).replace '\n      "stale"', '\n      "fresh"'
 
-located := (vite: boolean) => once ->
+/** Run -u over `source` through the native loader or Vite, then run it again as it was left. */
+through := (source: string, vite: boolean) => once ->
   w := workspace "vite"
   adapter := vite ? ["--module-adapter", "vite", "--project", w.dir] : []
   modules := join w.dir, "node_modules"
@@ -328,7 +335,7 @@ located := (vite: boolean) => once ->
   symlinkSync join(process.cwd(), "node_modules/vite"), join(modules, "vite"), "dir"
   try
     rmSync join(w.dir, "b.spec.civet")
-    w.write "a.spec.civet", LOCATED
+    w.write "a.spec.civet", source
     update := await w.run ...adapter, "-j", "1", "-u"
     after := w.read "a.spec.civet"
     again := await w.run ...adapter, "-j", "1"
@@ -337,7 +344,7 @@ located := (vite: boolean) => once ->
     w.dispose()
 
 for [name, vite] of [["the native loader", false], ["Vite", true]] as const
-  scenario := located vite
+  scenario := through LOCATED, vite
   describe `${name} leading back to the call`, ->
     it := subject -> await scenario()
 
@@ -346,3 +353,99 @@ for [name, vite] of [["the native loader", false], ["Vite", true]] as const
       after should eq LOCATED_AFTER
     it "reads back what was written", ({ again }) ->
       [again.code, again.summary?.totals.passed] should eq [0, 1]
+
+# A stack counts U+2028, U+2029 and a carriage return on its own as line breaks, which the
+# source's own lines do not. A call below one is at a line the position does not name, and a
+# literal there may hold the same value as the call's own, so it is not taken at all.
+/** Three new inline snapshots in a row, below `before`. */
+separated := (before: string) =>
+  [
+    'import { describe, subject, should, match_inline_snapshot } from "civetan-dance"'
+    ""
+    'describe "separated", ->'
+    "  it := subject -> 1"
+    '  it "asks three times", ->'
+    before
+    '    "A" should match_inline_snapshot ""'
+    '    "B" should match_inline_snapshot ""'
+    '    "C" should match_inline_snapshot ""'
+    ""
+  ].join "\n"
+
+BREAKS := [
+  ["a U+2028 in a string", '    sep := "x\u2028y"', [false, true]]
+  ["a carriage return on its own in a block", '    block := """\n      x\ry\n    """', [false, true]]
+  ["a U+2029 in a string", '    sep := "x\u2029y"', [false]]
+] as const
+
+for [what, before, paths] of BREAKS
+  source := separated before
+  for vite of paths
+    scenario := through source, vite
+    describe `${what} above the calls, through ${vite ? "Vite" : "the native loader"}`, ->
+      it := subject -> await scenario()
+
+      it "leaves the spec as it was", ({ after }) -> after should eq source
+      it "ends the run with exit 2, the case passed", ({ update }) ->
+        [update.code, update.summary?.totals.passed, update.summary?.totals.failed] should eq [2, 1, 0]
+      it "names each call, with why", ({ update }) ->
+        errors := errors_of update
+        errors.length should eq 3
+        why := errors.map (e: any) => /line \d+, column \d+ was not written back: .*counts as a line break/.test e.message
+        why should eq [true, true, true]
+
+SEPARATORS := [
+  'import { describe, subject, operator should, match_inline_snapshot } from "#civetan"'
+  ""
+  'describe "separators", ->'
+  '  it := subject -> "x\\u2028y\\u2029z\\rw"'
+  '  it "in a block", (value) ->'
+  '    value should match_inline_snapshot """'
+  '      "stale"'
+  '    """'
+  '  it "on one line", (value) ->'
+  `    value should match_inline_snapshot '"stale"'`
+  '  it "below them", ->'
+  '    "A" should match_inline_snapshot ""'
+  '    "B" should match_inline_snapshot ""'
+  ""
+].join "\n"
+
+# The value is rendered with its carriage return already escaped, so the backslash of that is
+# escaped in turn; U+2028 and U+2029 are rendered as they are, and escaped where they are written.
+SEPARATORS_AFTER := SEPARATORS
+  .replace('      "stale"', String.raw`      "x\u2028y\u2029z\\rw"`)
+  .replace(`'"stale"'`, String.raw`"\"x\u2028y\u2029z\\rw\""`)
+  .replace('"A" should match_inline_snapshot ""', String.raw`"A" should match_inline_snapshot "\"A\""`)
+  .replace('"B" should match_inline_snapshot ""', String.raw`"B" should match_inline_snapshot "\"B\""`)
+
+/** -u over SEPARATORS, then -u again once the calls below them are made stale. */
+separators := once ->
+  w := workspace "inline-snapshot"
+  try
+    w.write "a.spec.civet", SEPARATORS
+    update := await w.there "-j", "1", "-u"
+    after := w.read "a.spec.civet"
+    stale := after.replace(String.raw`"\"A\""`, '""').replace(String.raw`"\"B\""`, '""')
+    w.write "a.spec.civet", stale
+    second := await w.there "-j", "1", "-u"
+    after_second := w.read "a.spec.civet"
+    again := await w.there "-j", "1"
+    { update, after, second, after_second, again }
+  finally
+    w.dispose()
+
+describe "a value holding U+2028, U+2029 and a carriage return", ->
+  it := subject -> await separators()
+
+  it "is written back", ({ update }) -> [update.code, errors_of(update)] should eq [0, []]
+  it "is written with each of them escaped, in a block and on one line", ({ after }) ->
+    after should_not match /[\u2028\u2029\r]/
+    after should eq SEPARATORS_AFTER
+  it "keeps the block a block", ({ after }) ->
+    after should include 'value should match_inline_snapshot """\n      "x'
+  it "leaves a spec a second -u still finds the calls below in", ({ second, after, after_second }) ->
+    [second.code, errors_of(second)] should eq [0, []]
+    after_second should eq after
+  it "reads back what was written", ({ again }) ->
+    [again.code, again.summary?.totals.passed] should eq [0, 3]

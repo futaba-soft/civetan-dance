@@ -198,8 +198,16 @@ as the call's one argument:
 - a string on one line, `"..."` or `'...'`, which is written as a double-quoted string.
 
 What it writes is escaped so it reads back as the recorded value: quotes, backslashes, backticks
-and line breaks included. A block that cannot hold the value that way becomes a string on one
-line. The rest of the spec is kept byte for byte, its line endings included.
+and line breaks included. A carriage return, U+2028 and U+2029 are always written as `\r`,
+`\u2028` and `\u2029`, never as they are. A block that cannot hold the value that way becomes a
+string on one line. The rest of the spec is kept byte for byte, its line endings included.
+
+A stack counts U+2028, U+2029 and a carriage return with no line feed after it as line breaks,
+where the spec's own lines, split at line feeds, do not. Below one of them, the line a stack
+names is not the call's, and a literal there may hold the same value, so no call below one is
+rewritten: each is left as it was and reported as a `snapshot-error`, with exit code 2. Escape
+such a character in the spec (`\r`, `\u2028`, `\u2029`), or keep it below the calls. Line
+endings of `\r\n` are not affected.
 
 Anything else is not rewritten: a name bound to a string elsewhere, a concatenation, a template
 with interpolation, a call the stack's position does not lead back to (its source map did not

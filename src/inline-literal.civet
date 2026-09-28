@@ -38,6 +38,11 @@ interface Node
 
 FENCE := '"""'
 ONE_LINE := /^(["'])[^\r\n\u2028\u2029]*\1$/
+/**
+ * A line break a stack counts, as JavaScript does, that the lines of the source split at "\n" do
+ * not: U+2028, U+2029, and a carriage return with no line feed after it.
+ */
+UNCOUNTED := /[\u2028\u2029]|\r(?!\n)/
 
 is_node := (v: unknown): v is Node => !!v and typeof v is "object" and not Array.isArray v
 is_token := (v: unknown): v is Token =>
@@ -192,7 +197,10 @@ literal_of := (argument: unknown, source: string): Written | Refusal =>
     return { start: open.$loc.pos, end: close.$loc.pos + 3, form: "block", value }
   NOT_LITERAL
 
-/** Where a line and column (both from 1, the column in UTF-16 units, as a stack counts) fall. */
+/**
+ * Where a line and column (both from 1, the column in UTF-16 units, as a stack counts) fall, in
+ * lines split at "\n". Only above the first break that is `UNCOUNTED` do they agree with a stack.
+ */
 offset_of := (source: string, line: number, column: number): number | undefined =>
   return undefined unless Number.isInteger(line) and Number.isInteger(column) and line >= 1 and column >= 1
   at .= 0
@@ -227,12 +235,19 @@ literal_at := (tree: unknown, source: string, offset: number): (Literal & { valu
 /**
  * @internal The literal an inline snapshot at `line`, `column` was given, if -u may replace it:
  * the call starts there, its one argument is a string written directly in it, and that string
- * holds `expected`, what the call was given when it ran.
+ * holds `expected`, what the call was given when it ran. `tree` is `source` as its Reader reads it.
+ *
+ * Below a break the stack counts and the source's lines do not, the position names a line other
+ * than the call's, where a literal holding the same value may well be, so it is not taken at all.
  */
-export locate := (read: Reader, source: string, line: number, column: number, expected: string): Literal | Refusal =>
+export locate := (tree: unknown, source: string, line: number, column: number, expected: string): Literal | Refusal =>
   offset := offset_of source, line, column
+  if UNCOUNTED.test source.slice 0, offset ?? source.length
+    return { refused: "the spec holds, above it, a U+2028, a U+2029 or a carriage return with no"
+      + " line feed after it, which a stack counts as a line break and the spec's lines do not, so"
+      + " the position the stack gave cannot be trusted" }
   return { refused: "the position the stack gave is not in the source as it reads now" } unless offset?
-  found := literal_at read(source), source, offset
+  found := literal_at tree, source, offset
   return found if "refused" in found
   unless found.value is expected
     return { refused: "the string written there does not hold what the call was given, so the"
@@ -246,12 +261,20 @@ line_of := (source: string, at: number): string =>
   source.slice start, end < 0 ? source.length : end
 
 /**
- * `body` as the text of a `"""` block laid out as `was` is. A backslash and the fence are always
- * escaped; with `all`, so is whatever would start an interpolation under some setting.
+ * `text` with each line break escaped that a stack would count and the source's lines would not.
+ * Written as it is, it would move every call below it to a line its position does not name.
+ */
+uncounted_escaped := (text: string): string =>
+  text.replaceAll("\r", "\\r").replaceAll("\u2028", "\\u2028").replaceAll "\u2029", "\\u2029"
+
+/**
+ * `body` as the text of a `"""` block laid out as `was` is. A backslash, the fence and a line
+ * break the source's lines do not count are always escaped; with `all`, so is whatever would
+ * start an interpolation under some setting.
  */
 block_for := (source: string, was: Literal, body: string, all: boolean): string =>
   escaped := body.split("\n").map (text) =>
-    plain := text.replaceAll("\\", "\\\\").replaceAll(FENCE, '""\\"')
+    plain := uncounted_escaped text.replaceAll("\\", "\\\\").replaceAll(FENCE, '""\\"')
     all ? plain.replaceAll("${", "\\${").replaceAll("#{", "\\#{") : plain
   text := source.slice was.start, was.end
   return FENCE + escaped.0 + FENCE if escaped.length is 1 and not text.includes "\n"
@@ -282,7 +305,8 @@ reads_back := (read: Reader, text: string, body: string): boolean =>
  */
 export replacement := (read: Reader, source: string, was: Literal, body: string): string | undefined =>
   blocks := was.form is "block" ? [block_for(source, was, body, false), block_for(source, was, body, true)] : []
-  candidates := [...blocks, JSON.stringify body]
+  # JSON escapes a carriage return but leaves U+2028 and U+2029 as they are.
+  candidates := [...blocks, uncounted_escaped JSON.stringify body]
   candidates.find (text) => reads_back read, text, body
 
 /**

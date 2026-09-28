@@ -104,8 +104,11 @@ The rules for what counts as a break are in
   with exit code 2, instead of a silent success. When cases ask for different values at one
   literal, none is written, and the run reports a `snapshot-error` naming both, with exit code
   2, instead of keeping the last one. The same value asked for twice is written once. The cases
-  keep their verdicts. What is written is escaped so it reads back as the recorded value, and
-  the rest of the spec, its line endings included, is kept byte for byte.
+  keep their verdicts. What is written is escaped so it reads back as the recorded value, with
+  a carriage return, U+2028 and U+2029 always written as escapes, and the rest of the spec, its
+  line endings included, is kept byte for byte. A call below a U+2028, a U+2029 or a carriage return with no
+  line feed after it, which a stack counts as a line break and the spec's lines do not, is not
+  rewritten but reported as a `snapshot-error`.
 - Something at a snapshot file's place that cannot be read at all, such as a directory, still
   fails the cases of that spec that take a snapshot, with the reason; a warning now names it as
   well, and nothing is written over it or removed from it. A snapshot file in a `__snapshots__`
