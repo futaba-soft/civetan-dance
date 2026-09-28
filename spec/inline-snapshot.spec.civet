@@ -24,6 +24,8 @@
 # [x] a lone CR in a block before the calls: nothing is written, each is named, exit 2 (native and Vite)
 # [x] a U+2029 before the calls: the same, through the native loader
 # [x] CRLF before the calls still leads back to each (covered by "a CRLF source")
+# [x] a U+2028 below the calls: nothing is written, each is named, exit 2
+# [x] a U+2028 in a postfix condition, which Civet hoists ahead of the calls above it: the same (native and Vite)
 # [x] a value holding U+2028, U+2029 and CR is written escaped, in a block and on one line
 # [x] after that, a second -u still finds the calls below it
 import { describe, subject, should, should_not, eq, include, match } from "#civetan"
@@ -355,10 +357,12 @@ for [name, vite] of [["the native loader", false], ["Vite", true]] as const
       [again.code, again.summary?.totals.passed] should eq [0, 1]
 
 # A stack counts U+2028, U+2029 and a carriage return on its own as line breaks, which the
-# source's own lines do not. A call below one is at a line the position does not name, and a
-# literal there may hold the same value as the call's own, so it is not taken at all.
-/** Three new inline snapshots in a row, below `before`. */
-separated := (before: string) =>
+# source's own lines do not. Civet copies such a character from the source into what it
+# generates, and may move it ahead of calls written above it, as it does a postfix condition, so
+# anywhere in the spec it can put a call at a line the position does not name, where a literal
+# may hold the same value as the call's own. No call in such a spec is taken at all.
+/** Three new inline snapshots in a row, with `before` above them and `after` below. */
+separated := (before: string, after: string = "") =>
   [
     'import { describe, subject, should, match_inline_snapshot } from "civetan-dance"'
     ""
@@ -369,20 +373,40 @@ separated := (before: string) =>
     '    "A" should match_inline_snapshot ""'
     '    "B" should match_inline_snapshot ""'
     '    "C" should match_inline_snapshot ""'
+    after
     ""
   ].join "\n"
 
+/** Calls in an array under a postfix condition holding `sep`, which Civet puts ahead of them. */
+hoisted := (...calls: string[]) =>
+  [
+    'import { describe, subject, should, match_inline_snapshot } from "civetan-dance"'
+    ""
+    'describe "hoisted", ->'
+    "  it := subject -> 1"
+    '  it "asks", ->'
+    "    ["
+    ...calls.map (call) => `      ${call}`
+    '    ] if "x\u2028" != ""'
+    ""
+  ].join "\n"
+
+HOISTED_TWO := hoisted `"a" should match_inline_snapshot '"b"'`, `"b" should match_inline_snapshot '"b"'`
+HOISTED_THREE := hoisted ...["A", "B", "C"].map (v) => `"${v}" should match_inline_snapshot ""`
+
 BREAKS := [
-  ["a U+2028 in a string", '    sep := "x\u2028y"', [false, true]]
-  ["a carriage return on its own in a block", '    block := """\n      x\ry\n    """', [false, true]]
-  ["a U+2029 in a string", '    sep := "x\u2029y"', [false]]
+  ["a U+2028 in a string above the calls", separated('    sep := "x\u2028y"'), 3, [false, true]]
+  ["a carriage return on its own in a block above the calls", separated('    block := """\n      x\ry\n    """'), 3, [false, true]]
+  ["a U+2029 in a string above the calls", separated('    sep := "x\u2029y"'), 3, [false]]
+  ["a U+2028 in a string below the calls", separated("", '    sep := "x\u2028y"'), 3, [false]]
+  ["a U+2028 in a postfix condition below two calls", HOISTED_TWO, 1, [false]]
+  ["a U+2028 in a postfix condition below three calls", HOISTED_THREE, 3, [false, true]]
 ] as const
 
-for [what, before, paths] of BREAKS
-  source := separated before
+for [what, source, count, paths] of BREAKS
   for vite of paths
     scenario := through source, vite
-    describe `${what} above the calls, through ${vite ? "Vite" : "the native loader"}`, ->
+    describe `${what}, through ${vite ? "Vite" : "the native loader"}`, ->
       it := subject -> await scenario()
 
       it "leaves the spec as it was", ({ after }) -> after should eq source
@@ -390,9 +414,9 @@ for [what, before, paths] of BREAKS
         [update.code, update.summary?.totals.passed, update.summary?.totals.failed] should eq [2, 1, 0]
       it "names each call, with why", ({ update }) ->
         errors := errors_of update
-        errors.length should eq 3
+        errors.length should eq count
         why := errors.map (e: any) => /line \d+, column \d+ was not written back: .*counts as a line break/.test e.message
-        why should eq [true, true, true]
+        why should eq Array(count).fill true
 
 SEPARATORS := [
   'import { describe, subject, operator should, match_inline_snapshot } from "#civetan"'

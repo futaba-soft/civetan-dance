@@ -106,9 +106,10 @@ The rules for what counts as a break are in
   2, instead of keeping the last one. The same value asked for twice is written once. The cases
   keep their verdicts. What is written is escaped so it reads back as the recorded value, with
   a carriage return, U+2028 and U+2029 always written as escapes, and the rest of the spec, its
-  line endings included, is kept byte for byte. A call below a U+2028, a U+2029 or a carriage return with no
-  line feed after it, which a stack counts as a line break and the spec's lines do not, is not
-  rewritten but reported as a `snapshot-error`.
+  line endings included, is kept byte for byte. A spec with an unescaped U+2028, U+2029 or
+  carriage return not followed by a line feed anywhere in it, which a stack counts as a line
+  break and the spec's lines do not, has none of its inline snapshots rewritten: each is
+  reported as a `snapshot-error`. Escaping the character lets them be rewritten.
 - Something at a snapshot file's place that cannot be read at all, such as a directory, still
   fails the cases of that spec that take a snapshot, with the reason; a warning now names it as
   well, and nothing is written over it or removed from it. A snapshot file in a `__snapshots__`

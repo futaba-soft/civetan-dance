@@ -199,7 +199,8 @@ literal_of := (argument: unknown, source: string): Written | Refusal =>
 
 /**
  * Where a line and column (both from 1, the column in UTF-16 units, as a stack counts) fall, in
- * lines split at "\n". Only above the first break that is `UNCOUNTED` do they agree with a stack.
+ * lines split at "\n". Only in a source with no break that is `UNCOUNTED` do they agree with a
+ * stack.
  */
 offset_of := (source: string, line: number, column: number): number | undefined =>
   return undefined unless Number.isInteger(line) and Number.isInteger(column) and line >= 1 and column >= 1
@@ -237,15 +238,17 @@ literal_at := (tree: unknown, source: string, offset: number): (Literal & { valu
  * the call starts there, its one argument is a string written directly in it, and that string
  * holds `expected`, what the call was given when it ran. `tree` is `source` as its Reader reads it.
  *
- * Below a break the stack counts and the source's lines do not, the position names a line other
- * than the call's, where a literal holding the same value may well be, so it is not taken at all.
+ * A break the stack counts and the source's lines do not can only come from the source, since
+ * Civet copies it and never makes one, but Civet may move it ahead of calls written above it, as
+ * it does a postfix condition. After it, the position names a line other than the call's, where a
+ * literal holding the same value may well be, so in a source holding one nothing is taken at all.
  */
 export locate := (tree: unknown, source: string, line: number, column: number, expected: string): Literal | Refusal =>
+  if UNCOUNTED.test source
+    return { refused: "the spec holds a U+2028, a U+2029 or a carriage return with no line feed"
+      + " after it, which a stack counts as a line break and the spec's lines do not, so the"
+      + " position the stack gave cannot be trusted" }
   offset := offset_of source, line, column
-  if UNCOUNTED.test source.slice 0, offset ?? source.length
-    return { refused: "the spec holds, above it, a U+2028, a U+2029 or a carriage return with no"
-      + " line feed after it, which a stack counts as a line break and the spec's lines do not, so"
-      + " the position the stack gave cannot be trusted" }
   return { refused: "the position the stack gave is not in the source as it reads now" } unless offset?
   found := literal_at tree, source, offset
   return found if "refused" in found
@@ -262,7 +265,7 @@ line_of := (source: string, at: number): string =>
 
 /**
  * `text` with each line break escaped that a stack would count and the source's lines would not.
- * Written as it is, it would move every call below it to a line its position does not name.
+ * Written as it is, it would leave a spec none of whose inline snapshots -u could rewrite again.
  */
 uncounted_escaped := (text: string): string =>
   text.replaceAll("\r", "\\r").replaceAll("\u2028", "\\u2028").replaceAll "\u2029", "\\u2029"
