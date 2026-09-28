@@ -375,6 +375,24 @@ assert_with := async (
 operation_budget_expired := (): Error =>
   new BrowserDriverDiagnostic "browser-operation-timeout", "browser operation budget expired"
 
+/** Playwright's own rejection for a wait that ran out; `safe_playwright_error` keeps its name. */
+timed_out := (error: unknown): boolean =>
+  error instanceof Error and error.name is "TimeoutError"
+
+/**
+ * A wait is over once it settles, however it ended, so the caller stops naming it. Except when
+ * the budget ran out with it: the caller's deadline then wins, and stopping the native call
+ * after that deadline also ends the wait, before the caller has written its timeout. That
+ * timeout is about this wait, so the name stays.
+ */
+withdraw_wait := (budget: OperationBudget): void =>
+  remaining := time_left budget
+  budget.waiting_on? undefined unless budget.signal.aborted or (remaining is not undefined and remaining <= 0)
+  return
+
+/** What an absent frame boundary does to the operation that crosses it. */
+type FrameAbsence = "wait" | "interval" | "no-match"
+
 # Recompute from the absolute deadline; reusing timeout_ms would grant a second full wait.
 # Playwright spells unlimited as zero. Reject expiry first and preserve positive fractions.
 # The rejection is about the budget, whichever operation was about to start.
@@ -696,35 +714,40 @@ attempt_driver := (
   base_for_ref := (ref: ResourceRef<unknown>): string | undefined =>
     native := registry.get ref
     base_for_native native
-  # An absent frame boundary is waited for, except by an interval observation: its window opens
-  # when the scenario completes, and a frame that is missing then leaves nothing to observe.
-  scope_for := async (scope: ScopeRecipe, budget: OperationBudget, wait_for_frame = true): Promise<Scope> =>
+  # What an absent frame boundary means depends on who asks. A resolve or a read at settlement
+  # waits for it to attach. An interval observation does not: its window opens when the
+  # scenario completes, and a frame missing then leaves nothing to observe. The raw runtime's
+  # resolve answers at once, as a plain miss.
+  scope_for := async (scope: ScopeRecipe, budget: OperationBudget, absent: FrameAbsence = "wait"): Promise<Scope> =>
     remaining_timeout budget
     return primary if scope.kind is "scenario-default"
     if scope.kind is "resource"
       held := registry.get scope.ref
       return held as Scope
-    parent := await scope_for scope.parent, budget, wait_for_frame
+    parent := await scope_for scope.parent, budget, absent
     return locator_of(parent, scope.container) if scope.kind is "within"
     boundary := locator_of parent, scope.iframe
     description := scope_description scope
     remaining_timeout budget
     count .= await with_budget_timeout own_native_call((=> boundary.count())), budget, => new BrowserDriverDiagnostic(
       "browser-target-timeout", `frame boundary ${description} could not be measured in time`)
-    if count is 0 and not wait_for_frame
+    if count is 0 and absent is "interval"
       throw new BrowserDriverDiagnostic "browser-target-no-match",
         `frame boundary ${description} matched no elements, so the observation scope does not exist; ` +
-        "an element inside a missing frame is not hidden"
-    if count is 0
+        "the interval cannot be observed without its frame"
+    if count is 0 and absent is "wait"
       # Outside the try: an expired budget is not a frame that never appeared.
       timeout := remaining_timeout budget
       # Named before the wait, so a caller whose deadline wins the race can still say what it was.
       budget.waiting_on? `frame boundary ${description} to attach`
       try
         await own_native_call => boundary.first().waitFor { state: "attached", timeout }
-      catch
+      catch error
+        # Only running out means the frame never attached; a page closed under the wait is that.
+        throw error unless timed_out error
         ensure_strict_one_cardinality description, 0, true
-      budget.waiting_on? undefined
+      finally
+        withdraw_wait budget
       remaining_timeout budget
       count = await own_native_call => boundary.count()
     ensure_strict_one_cardinality description, count, true
@@ -736,9 +759,9 @@ attempt_driver := (
       throw new BrowserDriverDiagnostic "browser-frame-boundary-not-frame",
         `frame boundary ${description} matched a ${String(tag).toLowerCase()} element, not an iframe`
     boundary.contentFrame()
-  resolve := async (target: Target, budget: OperationBudget, wait_for_frame = true): Promise<ResolvedTarget> =>
+  resolve := async (target: Target, budget: OperationBudget, absent: FrameAbsence = "wait"): Promise<ResolvedTarget> =>
     open "resolve a target"
-    native := locator_of await scope_for(target.scope, budget, wait_for_frame), target.recipe
+    native := locator_of await scope_for(target.scope, budget, absent), target.recipe
     { target, native, owner: owner_for_scope(target.scope) }
   act := async (
     command: AtomicCommand, operands: readonly ResolvedTarget[], budget: OperationBudget
@@ -855,8 +878,8 @@ attempt_driver := (
     scope := observation.scope
     query := observation.query
     if scope.kind is "target"
-      interval := observation.window?.kind is "continuous"
-      locator := locator_of await scope_for(scope.target.scope, budget, not interval), scope.target.recipe
+      absent := observation.window?.kind is "continuous" ? "interval" : "wait"
+      locator := locator_of await scope_for(scope.target.scope, budget, absent), scope.target.recipe
       wait := { timeout: remaining_timeout budget }
       return (await own_native_call(=> locator.isVisible())) as unknown as T if query.kind is "visible"
       return (await own_native_call(=> locator.textContent wait)) as unknown as T if query.kind is "text"
@@ -916,9 +939,14 @@ attempt_driver := (
         budget.waiting_on? `strict-one mask ${description} to attach`
         try
           await own_native_call => (masked.native as Locator).first().waitFor { state: "attached", timeout }
-        catch
+        catch error
+          # Only running out means the mask never attached; a page closed under the wait is that.
+          throw error unless timed_out error
+          # A navigation during the wait moved the page on; that, not the miss, is the failure.
+          validate_snapshot()
           ensure_strict_one_cardinality description, 0
-        budget.waiting_on? undefined
+        finally
+          withdraw_wait budget
         count = await measure masked
       ensure_strict_one_cardinality description, count
     # Cardinality yields to navigation/crash callbacks. Recheck the identical captured owners,
@@ -1330,7 +1358,7 @@ attempt_driver := (
         return
       defer: (cleanup: Cleanup, metadata: CleanupMetadata): CleanupRegistration =>
         attempt.defer cleanup, metadata
-      resolve: (target: Target): Promise<ResolvedTarget> => resolve target, deadline.budget(), false
+      resolve: (target: Target): Promise<ResolvedTarget> => resolve target, deadline.budget(), "no-match"
       screenshot: (selected?: ResolvedTarget): Promise<Uint8Array> =>
         screenshot selected, deadline.budget()
     }

@@ -5,9 +5,12 @@
 # [x] a hidden assertion inside a frame that never attaches names the frame boundary
 # [x] an action inside a frame that never attaches names the frame boundary
 # [x] a wait the driver has withdrawn is not named
-import { context, describe, subject, should, eq } from "#civetan"
-import { button, by_css, click, iframe, show, within_frame, within_time } from "../dist/browser-vocabulary.js"
-import { computed_expectation } from "../dist/browser-ir.js"
+# [x] each end of a drag whose frame never attaches names the frame boundary
+# [x] a read at settlement whose frame never attaches names the frame boundary
+# [x] a computed expectation that catches its screenshot's timeout sees the mask named
+import { context, describe, subject, should, eq, include } from "#civetan"
+import { button, by_css, click, drag, iframe, show, within_frame, within_time } from "../dist/browser-vocabulary.js"
+import { computed_expectation, expectation, predicate, state_observation } from "../dist/browser-ir.js"
 import { browse } from "../dist/browser-vocabulary.js"
 import { execute_browser_matcher } from "../dist/browser-executor.js"
 import { create_fake_browser_driver } from "../dist/browser-fake.js"
@@ -35,8 +38,10 @@ stalled := (withdrawn: boolean) ->
           {
             ...attempt
             resolve: (target: any, budget: any) ->
-              # A mask resolves at once; its wait belongs to the screenshot.
-              return attempt.resolve target, budget if target.description is 'by_css "#mask"'
+              # Only a target inside the frame waits; a mask's wait belongs to the screenshot.
+              return attempt.resolve target, budget unless target.description.includes "within frame"
+              hold budget, 'frame boundary frame "Pay" to attach', withdrawn
+            read: (_observation: unknown, budget: any) ->
               hold budget, 'frame boundary frame "Pay" to attach', withdrawn
             screenshot: (_selected: unknown, budget: any) ->
               hold budget, 'strict-one mask by_css "#mask" to attach', withdrawn
@@ -86,3 +91,42 @@ describe "S5 a wait the driver has already withdrawn", ->
   it := subject -> judged within_time(50, show inside()), (-> browse("").does()), "complement", true
   it "is not named", (out) ->
     out.detail should eq 'within_time 50ms, show button "Go" within frame "Pay" ran out of time'
+
+for end of ["from", "to"] as const
+  describe `S5 a drag whose ${end} end is inside a frame that never attaches`, ->
+    dragged := -> end is "from"
+      ? drag(from: inside(), to: button "Done")
+      : drag(from: button("Done"), to: inside())
+    it := subject -> judged show(button "Done"), (-> browse("").does within_time(50, dragged())), "positive"
+    it "names the frame boundary it was waiting for", (out) ->
+      out.pass should eq false
+      out.detail should include 'ran out of time waiting for frame boundary frame "Pay" to attach'
+
+describe "S5 a read at settlement whose frame never attaches", ->
+  # No driver assertion, so the executor reads the state and judges it itself.
+  shown := expectation(
+    state_observation<boolean>(inside(), { kind: "visible" }, "Go")
+    predicate<boolean>("is shown", (visible) -> visible)
+  )
+  it := subject -> judged within_time(50, shown), (-> browse("").does()), "positive"
+  it "names the frame boundary it was waiting for", (out) ->
+    out.pass should eq false
+    out.detail should eq 'within_time 50ms, Go is shown ran out of time waiting for frame boundary frame "Pay" to attach'
+
+describe "S5 a computed expectation that catches its screenshot's timeout", ->
+  masked := by_css "#mask"
+  seen: string[] := []
+  kept := computed_expectation "capture and keep the failure", async (runtime) ->
+    try
+      await runtime.screenshot undefined, mask: [masked]
+    catch error
+      seen.push (error as Error).message
+    { pass: true }
+  , targets: [masked]
+  it := subject ->
+    await judged within_time(50, kept), (-> browse("").does()), "positive"
+    seen
+  it "sees the mask it was waiting for named in the screenshot's own timeout", (messages) ->
+    messages should eq [
+      'within_time 50ms, capture and keep the failure ran out of time waiting for strict-one mask by_css "#mask" to attach'
+    ]

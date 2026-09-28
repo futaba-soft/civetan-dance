@@ -35,20 +35,41 @@ describe "a recorded picture", ->
 
 describe "screenshot mask cardinality in Playwright", ->
   visitor := given -> browse ""
-  measured := (masked: any, within_ms?: number) ->
-    expected := within_ms is undefined ? capture_with_mask(masked) : within_time(within_ms, capture_with_mask masked)
+  measured := (masked: any) ->
+    expected := capture_with_mask masked
     execution := current_execution "measure screenshot mask cardinality"
     expected[MATCH_WITH_CONTEXT]((-> visitor().does visit MASKS), {
       polarity: "positive", execution
     })
 
   # Waited for until the deadline (S5); whichever of the deadline and Playwright's own wait
-  # settles first, the failure names the mask.
+  # settles first, the failure names the mask. Failing at once would name it too, so the time
+  # the capture took, measured from inside the computation, is what shows it waited.
   context "a missing strict-one mask", ->
-    it := subject async -> await measured by_css(".missing"), 300
-    it "is rejected before Playwright can accept the empty locator", (result) ->
-      result.pass should eq false
-      result.detail should include 'by_css ".missing"'
+    it := subject async ->
+      elapsed: number[] := []
+      masked := by_css ".missing"
+      expected := within_time 1_000, computed_expectation(
+        "capture the masked page"
+        async (runtime) ->
+          started := performance.now()
+          try
+            await runtime.screenshot undefined, mask: [masked]
+          finally
+            elapsed.push performance.now() - started
+          { pass: true }
+        targets: [masked]
+      )
+      execution := current_execution "measure screenshot mask cardinality"
+      result := await expected[MATCH_WITH_CONTEXT]((-> visitor().does visit MASKS), {
+        polarity: "positive", execution
+      })
+      { pass: result.pass, detail: result.detail, elapsed }
+    it "waits until the deadline and is rejected before Playwright can accept the empty locator", (out) ->
+      out.pass should eq false
+      out.detail should include 'by_css ".missing"'
+      out.elapsed.length should eq 1
+      (out.elapsed[0] >= 500) should eq true
 
   context "a duplicate strict-one mask", ->
     it := subject async -> await measured by_css ".duplicate"

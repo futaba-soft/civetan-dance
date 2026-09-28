@@ -193,6 +193,9 @@ within page "receipt"`. `within_frame` is deliberately separate because it cross
 context boundary. Its iframe target must resolve strictly to one element, while the child keeps
 its own cardinality. An iframe that has not attached yet is waited for until the deadline; if it
 never does, the failure names the frame boundary it was waiting for, not only that time ran out.
+Two paths do not wait: `remain_hidden … for_ms:` and other interval observations, whose window
+opens when the scenario completes (see [Expectations](#expectations)), and the `resolve` of a raw
+callback's runtime, which fails at once because the frame boundary matched no elements.
 
 ### Actions
 
@@ -504,8 +507,10 @@ A missing frame is not a hidden element. Zero matches count as hidden only for t
 a `within_frame` scope that exists; the frame itself must exist. `should_not show` waits for the
 frame to attach and then judges the element inside it, and fails naming the frame boundary if it
 never attaches. `remain_hidden … for_ms:` watches a window that opens when the scenario completes,
-so it does not wait for the frame: a frame missing when the window opens, or at any point in it,
-fails the expectation because there was nothing to observe.
+so it does not wait for the frame. The window is watched by reading it repeatedly, and a read
+that finds the frame missing fails the expectation because there was nothing to observe; this
+holds for every interval observation inside a frame, not only for hidden. A frame that goes
+away and comes back between two reads is not seen.
 
 Separate `should` statements are separate cases and run the scenario separately. `all_of` runs
 it once and reports every failure together:

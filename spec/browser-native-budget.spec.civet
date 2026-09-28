@@ -38,7 +38,12 @@ probe := async <T>(body: (fixture: any) => Promise<T>, cleanup_limit_ms = 2_000,
     screenshot: async (options: any) -> record "screenshot", options; Uint8Array.from [1]
     contentFrame: -> page
   }
+  # Like Playwright's page events; a test fires framenavigated to stand for a navigation.
+  listeners: Record<string, (...args: any[]) => void> := {}
+  main_frame := {}
   page: any := {
+    on: (event: string, listener: (...args: any[]) => void) -> listeners[event] = listener; page
+    mainFrame: -> main_frame
     locator: -> locator
     context: -> context_
     close: async -> return
@@ -66,7 +71,8 @@ probe := async <T>(body: (fixture: any) => Promise<T>, cleanup_limit_ms = 2_000,
       artifacts := { ...sink, reserve: (evidence: any) -> hooks.reserve(); sink.reserve evidence }
       driver := await run.start_attempt [visitor], visitor.page, scope, registry, scope.deadline.budget(), artifacts
       value := await body {
-        driver, budget, clock, calls, evaluations, hooks, controller, locator, page, scope, execution, registry, visitor
+        driver, budget, clock, calls, evaluations, hooks, controller, locator, page, scope, execution,
+        registry, visitor, listeners
       }
       scope.confirm_quiescent()
       value
@@ -343,6 +349,15 @@ describe "S4 trace whose reservation spends the cleanup budget", ->
 # again. The fake counts cost 30ms of logical time each, so the numbers below are exact.
 mask_target := -> target { kind: "css", selector: "#mask" }
 
+# Playwright rejects a wait that runs out with its own TimeoutError, and anything else, such as
+# a page closed while waiting, with some other error.
+class TimeoutError extends Error
+  @(message: string)
+    super message
+    @name = "TimeoutError"
+
+closed_error := -> new Error "Target page, context or browser has been closed"
+
 # The count answers in order; the last answer repeats.
 counted := (clock: any, locator: any, answers: number[]) ->
   locator.count = async ->
@@ -370,7 +385,7 @@ describe "S5 strict-one mask that never attaches", ->
     counted clock, locator, [0]
     locator.waitFor = async (options: any) ->
       calls.push { kind: "wait-for", timeout: options?.timeout }
-      throw new Error "Timeout exceeded"
+      throw new TimeoutError "Timeout 870ms exceeded."
     mask := await driver.resolve mask_target(), budget
     result := await settle -> driver.screenshot undefined, budget, { mask: [mask] }
     { calls, result, description: mask.target.description }
@@ -421,15 +436,17 @@ describe "S5 two consecutive captures with a mask that detaches between them", -
     kinds should eq ["wait-for", "screenshot", "wait-for", "screenshot"]
 
 # What the caller was last told was pending, at the moment each native wait starts.
-told := (budget: any, calls: any[], locator: any, outcome: "attach" | "reject") ->
+told := (budget: any, calls: any[], locator: any, outcome: "attach" | "reject" | "close") ->
   pending: (string | undefined)[] := []
   budget.waiting_on = (description: string | undefined) -> pending.push description; return
   locator.waitFor = async ->
     calls.push { kind: "wait-for", pending: pending.at -1 }
-    throw new Error "Timeout exceeded" if outcome is "reject"
+    throw new TimeoutError "Timeout exceeded." if outcome is "reject"
+    throw closed_error() if outcome is "close"
   pending
 
-for outcome of ["attach", "reject"] as const
+# However the wait ends, it is over: a caller whose deadline wins later must not name it.
+for outcome of ["attach", "reject", "close"] as const
   describe `S5 strict-one mask wait that ends in ${outcome}`, ->
     it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
       counted clock, locator, [0, 1]
@@ -437,11 +454,9 @@ for outcome of ["attach", "reject"] as const
       mask := await driver.resolve mask_target(), budget
       await settle -> driver.screenshot undefined, budget, { mask: [mask] }
       { wait: calls[0], pending, description: mask.target.description }
-    it "names the mask to its caller before waiting, and withdraws it only after an attach", (out) ->
+    it "names the mask to its caller before waiting, and withdraws it once the wait ends", (out) ->
       out.wait should eq { kind: "wait-for", pending: `strict-one mask ${out.description} to attach` }
-      out.pending should eq outcome is "attach"
-        ? [out.wait.pending, undefined]
-        : [out.wait.pending]
+      out.pending should eq [out.wait.pending, undefined]
 
   describe `S5 frame boundary wait that ends in ${outcome}`, ->
     it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
@@ -449,11 +464,37 @@ for outcome of ["attach", "reject"] as const
       pending := told budget, calls, locator, outcome
       await settle -> driver.resolve framed(), budget
       { wait: calls[0], pending }
-    it "names the frame boundary to its caller before waiting, and withdraws it only after an attach", (out) ->
+    it "names the frame boundary to its caller before waiting, and withdraws it once the wait ends", (out) ->
       out.wait should eq { kind: "wait-for", pending: "frame boundary fixture frame to attach" }
-      out.pending should eq outcome is "attach"
-        ? [out.wait.pending, undefined]
-        : [out.wait.pending]
+      out.pending should eq [out.wait.pending, undefined]
+
+# A wait that ends because the budget ran out is the one the caller's own timeout is about:
+# stopping the native call after that deadline ends the wait before the timeout is written.
+for ending of ["spent", "aborted"] as const
+  describe `S5 strict-one mask wait that ends with its budget ${ending}`, ->
+    it := subject -> probe async ({ driver, budget, clock, calls, locator, controller }) ->
+      counted clock, locator, [0]
+      pending := told budget, calls, locator, "attach"
+      locator.waitFor = async ->
+        if ending is "spent" then clock.now = 1000 else controller.abort()
+        throw new TimeoutError "Timeout 870ms exceeded."
+      mask := await driver.resolve mask_target(), budget
+      await settle -> driver.screenshot undefined, budget, { mask: [mask] }
+      { pending, description: mask.target.description }
+    it "keeps the mask named", (out) ->
+      out.pending should eq [`strict-one mask ${out.description} to attach`]
+
+  describe `S5 frame boundary wait that ends with its budget ${ending}`, ->
+    it := subject -> probe async ({ driver, budget, clock, calls, locator, controller }) ->
+      counted clock, locator, [0]
+      pending := told budget, calls, locator, "attach"
+      locator.waitFor = async ->
+        if ending is "spent" then clock.now = 1000 else controller.abort()
+        throw new TimeoutError "Timeout 870ms exceeded."
+      await settle -> driver.resolve framed(), budget
+      pending
+    it "keeps the frame boundary named", (pending) ->
+      pending should eq ["frame boundary fixture frame to attach"]
 
 describe "S5 interval read inside a frame that is absent when the window opens", ->
   it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
@@ -468,4 +509,56 @@ describe "S5 interval read inside a frame that is absent when the window opens",
     out.calls should eq []
     out.counts should eq 1
     out.result.code should eq "browser-target-no-match"
-    out.result.message should eq "frame boundary fixture frame matched no elements, so the observation scope does not exist; an element inside a missing frame is not hidden"
+    out.result.message should eq "frame boundary fixture frame matched no elements, so the observation scope does not exist; the interval cannot be observed without its frame"
+
+# A wait that ends for any reason other than running out, such as the page closing under it,
+# is that failure, not a mask or frame that never attached.
+describe "S5 strict-one mask whose page closes during the wait", ->
+  it := subject -> probe async ({ driver, budget, clock, locator }) ->
+    counted clock, locator, [0]
+    locator.waitFor = async -> throw closed_error()
+    mask := await driver.resolve mask_target(), budget
+    await settle -> driver.screenshot undefined, budget, { mask: [mask] }
+  it "reports the closure, not a missing mask", (out) ->
+    out.message should eq "Target page, context or browser has been closed"
+
+describe "S5 frame boundary whose page closes during the wait", ->
+  it := subject -> probe async ({ driver, budget, clock, locator }) ->
+    counted clock, locator, [0]
+    locator.waitFor = async -> throw closed_error()
+    await settle -> driver.resolve framed(), budget
+  it "reports the closure, not a missing frame", (out) ->
+    out.message should eq "Target page, context or browser has been closed"
+
+describe "S5 strict-one mask whose document navigates away during the wait", ->
+  it := subject -> probe async ({ driver, budget, clock, locator, listeners, page }) ->
+    counted clock, locator, [0]
+    locator.waitFor = async ->
+      # The new document never has the mask either; the wait runs out there.
+      listeners.framenavigated page.mainFrame()
+      throw new TimeoutError "Timeout 870ms exceeded."
+    mask := await driver.resolve mask_target(), budget
+    await settle -> driver.screenshot undefined, budget, { mask: [mask] }
+  it "reports the changed generation, not a missing mask", (out) ->
+    out.code should eq "browser-mask-owner-mismatch"
+
+describe "S5 raw runtime resolve inside a frame that is absent", ->
+  it := subject -> probe async ({ driver, clock, calls, locator, registry }) ->
+    counted clock, locator, [0]
+    runtime := driver.raw_runtime registry
+    result := await settle -> runtime.resolve framed()
+    { calls, result }
+  it "does not wait and says only that the frame boundary matched nothing", (out) ->
+    out.calls should eq []
+    out.result.code should eq "browser-target-no-match"
+    out.result.message should eq "frame boundary fixture frame matched no elements"
+
+describe "S5 read at settlement inside a frame that attaches after its first count", ->
+  it := subject -> probe async ({ driver, budget, clock, calls, locator }) ->
+    counted clock, locator, [0, 1]
+    locator.waitFor = async (options: any) -> calls.push { kind: "wait-for", timeout: options?.timeout }
+    locator.isVisible = async -> false
+    value := await driver.read { scope: { kind: "target", target: framed() }, query: { kind: "visible" } }, budget
+    { calls, value }
+  it "waits for the frame to attach and then reads inside it", (out) ->
+    out should eq { calls: [{ kind: "wait-for", timeout: 870 }], value: false }

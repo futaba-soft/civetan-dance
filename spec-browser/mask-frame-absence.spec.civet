@@ -2,7 +2,7 @@
 # and a frame that does not exist is not a hidden element. Run with `npm run test:browser`.
 #
 # [x] a strict-one mask that attaches late is waited for, before each of two captures
-# [x] a strict-one mask that never attaches fails naming it
+# [x] a strict-one mask that never attaches is waited for until the deadline, then fails naming it
 # [x] a strict-one mask that attaches as two elements is a strictness failure
 # [x] match_screenshot with a late strict-one mask records and matches (isolated workspace)
 # [x] should_not show inside a missing frame fails naming the frame boundary
@@ -54,16 +54,40 @@ captured_twice := (masked: any, ms: number) -> within_time ms, computed_expectat
   targets: [masked]
 )
 
+# How long a capture spent before it failed, timed from inside the computation so that the
+# visit before it does not count.
+timed_capture := (masked: any, ms: number) ->
+  elapsed: number[] := []
+  expected := within_time ms, computed_expectation(
+    "capture with a mask that never attaches"
+    async (runtime) ->
+      started := performance.now()
+      try
+        await runtime.screenshot undefined, mask: [masked]
+      finally
+        elapsed.push performance.now() - started
+      { pass: true }
+    targets: [masked]
+  )
+  { expected, elapsed }
+
 describe "a strict-one screenshot mask that is not there yet", ->
   context "when it attaches inside the deadline", ->
     it := subject -> await judged captured_twice(by_css(".late"), 3_000), LATE(1)
     it "is waited for and both captures succeed", (result) -> result.pass should eq true
 
+  # Failing at once would also name the mask. What shows the wait is the time it took: most
+  # of the second the expectation had, where a count alone takes a few milliseconds.
   context "when it never attaches", ->
-    it := subject -> await judged captured_twice(by_css(".never"), 400), LATE(1)
-    it "fails naming the mask", (result) ->
-      result.pass should eq false
-      result.detail should include 'by_css ".never"'
+    it := subject ->
+      { expected, elapsed } := timed_capture by_css(".never"), 1_000
+      result := await judged expected, LATE(1)
+      { pass: result.pass, detail: result.detail, elapsed }
+    it "waits for it until the deadline and then fails naming the mask", (out) ->
+      out.pass should eq false
+      out.detail should include 'by_css ".never"'
+      out.elapsed.length should eq 1
+      (out.elapsed[0] >= 500) should eq true
 
   context "when it attaches as two elements", ->
     it := subject -> await judged captured_twice(by_css(".late"), 3_000), LATE(2)
