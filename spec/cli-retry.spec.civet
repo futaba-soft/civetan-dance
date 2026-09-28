@@ -42,7 +42,7 @@ describe "--retries", ->
     rebuilt.status should eq "passed"
 
   it "memoizes and replays only the final failure", ({ memo, replay }) ->
-    memo should eq [{ file: "a.spec.civet", path: ["permanent", "still fails"] }]
+    memo should eq [{ file: "a.spec.civet", path: ["permanent", "still fails"], kind: "unit" }]
     ran := replay.lines.filter((e: any) => e.type is "case" and e.status is not "filtered")
     ran.map((e: any) => e.name) should eq ["still fails"]
 

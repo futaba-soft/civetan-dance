@@ -113,13 +113,19 @@ The rules for what counts as a break are in
 - **Breaking:** `-f` (`--failed`) runs the failures that are still unresolved, not the ones the
   last run reported. In 0.1.0 every run replaced the memo with its own failures, so a run of
   one spec file, or one narrowed by `-g`, forgot every failure elsewhere, and a run without `-f`
-  never read it. Now every run reads it and adds its failures, and a case leaves it only when a
-  run sees it pass with everything it recorded saved, or finds that a spec which loaded
-  completely no longer declares it under a project the run ran. A case that was skipped, todo,
-  blocked or filtered, of a spec whose import failed or whose worker ended early, of a spec file
-  that was removed, or that passed while what it recorded could not be saved, stays remembered.
-  The same path under another browser project is its own entry. The memo is now written to a
-  temporary file and put in place, so a write that fails leaves the previous memo readable.
+  never read it. Now every run adds its failures to it, and a case leaves it only when a run
+  sees it pass with everything it recorded saved, or finds it gone: a spec which loaded
+  completely no longer declares it under a project the run ran for its kind of case (unit or
+  browser), or declares it only under projects other than the one it is remembered under, or
+  the spec file is no longer there in a directory the run searched for specs. A case that was
+  skipped, todo, blocked or filtered, of a spec whose import failed or whose worker ended early,
+  of a spec file removed from somewhere the run did not search, or that passed while what it
+  recorded could not be saved, stays remembered. The same path under another browser project is
+  its own entry. When none of the remembered failures is in a spec the run collected, `-f` runs
+  everything, as 0.1.0 did once the removed spec had dropped out of the memo. The memo is
+  worked out again from what it holds when the run ends, so failures another run added in the
+  meantime are kept, and it is written to a temporary file and put in place, so a write that
+  fails leaves the previous memo readable.
 - Something at a snapshot file's place that cannot be read at all, such as a directory, still
   fails the cases of that spec that take a snapshot, with the reason; a warning now names it as
   well, and nothing is written over it or removed from it. A snapshot file in a `__snapshots__`

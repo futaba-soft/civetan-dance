@@ -273,7 +273,7 @@ describe "--failed", ->
   describe "remembered case", ->
     it := subject -> out().memo
     it "has one failed case by file and path", (m) -> m should eq [
-      { file: "a.spec.civet", path: ["overlapping", "with a name", "case"] }
+      { file: "a.spec.civet", path: ["overlapping", "with a name", "case"], kind: "unit" }
     ]
 
   describe "second run", ->
@@ -286,7 +286,7 @@ describe "--failed", ->
   context "when two specs have cases with the same name", ->
     it := subject -> await across()
     it "remembers the spec with the failure", (o) ->
-      o.memo should eq [{ file: "b.spec.civet", path: ["user", "works"] }]
+      o.memo should eq [{ file: "b.spec.civet", path: ["user", "works"], kind: "unit" }]
     it "runs only that spec's cases", (o) ->
       for r of [o.wide, o.narrow]
         r.lines.filter((l) => l.type is "case" and l.status is "failed")

@@ -658,19 +658,24 @@ const spread_globals = async (dirs) => {
 }
 
 /**
- * The failures earlier runs left unresolved, as file/path/project case IDs, read once before
- * workers start. Read whether or not -f asked: every run adds to the memo and takes out only
- * what it resolved, so it has to know what was there. Only what to run depends on -f.
+ * The failures earlier runs left unresolved, as file/path/project case IDs. Only what this civetan
+ * wrote for this working directory counts: one node_modules can outlive the run that wrote under
+ * it — a restored CI cache brings one back.
  */
-const remembered = MEMO && process.env.CIVETAN_WORKER !== "1"
-  // One node_modules can outlive the run that wrote under it — a restored CI cache brings
-  // one back — so keep only what this civetan wrote for this working directory.
-  ? await readFile(MEMO, "utf8").then(JSON.parse).then((held) =>
-      held?.version === civetan_version() && held?.cwd === process.cwd()
-        && every_case(held.cases) ? held.cases : [])
-    .catch(() => [])
-  : []
-const replay = failed_only && remembered.length ? remembered : undefined
+const read_memo = () => readFile(MEMO, "utf8").then(JSON.parse).then((held) =>
+  held?.version === civetan_version() && held?.cwd === process.cwd()
+    && every_case(held.cases) ? held.cases : [])
+  .catch(() => [])
+/**
+ * The memo as the run began, for -f to replay, read once before workers start. What the run
+ * writes back is worked out from the memo as it is when the run ends (`read_memo` again).
+ */
+const remembered = failed_only && MEMO && process.env.CIVETAN_WORKER !== "1" ? await read_memo() : []
+/**
+ * What -f replays: the remembered failures in the specs this run collected, once it has
+ * collected them. With none there, -f runs everything, as it does with nothing remembered.
+ */
+let replay
 /**
  * What each run observed for the memo (`memo_evidence`), one per worker that reported whole.
  * A file with none, because its worker died or never ran it, keeps what the memo held for it.
@@ -1481,7 +1486,13 @@ const run_in_parallel = async (files, lanes, server) => {
         // Treat worker messages as untrusted input.
         if (!m || typeof m !== "object") return
         if ("memo" in m) {
-          if (!discover && observed === undefined && is_memo_evidence(m.memo)) observed = m.memo
+          // The last one, since the worker sends its own after everything the spec could have
+          // sent; and only about this file, which is all a worker reads.
+          if (!discover && is_memo_evidence(m.memo)) {
+            const own = label(file)
+            observed = { files: m.memo.files.filter((f) => f.file === own),
+              resolved: m.memo.resolved.filter((c) => c.file === own) }
+          }
           return
         }
         if (Array.isArray(m.browser_projects)
@@ -1659,7 +1670,10 @@ if (watching) {
   }
   start()
 } else {
+  /** The directories discovery read whole. `bad` ends the run when it cannot read one. */
   const walked = new Set()
+  /** What discovery enters or collects by name alone, below a directory it walks. */
+  const discoverable = (name) => name !== "node_modules" && !name.startsWith(".")
   const collect = async (target, named) => {
     const path = await realpath(resolvePath(target)).catch(() => resolvePath(target))
     const info = await stat(path).catch(() => null)
@@ -1678,7 +1692,7 @@ if (watching) {
       bad(`cannot read ${relative(process.cwd(), path)}: ${e.message}`)
     }
     const found = await Promise.all(entries
-      .filter((e) => e.name !== "node_modules" && !e.name.startsWith("."))
+      .filter((e) => discoverable(e.name))
       .map((e) => collect(join(path, e.name), false)))
     return found.flat().sort()
   }
@@ -1690,10 +1704,41 @@ if (watching) {
     process.exit(2)
   }
 
+  /**
+   * Whether this run looked for the spec file and it is not there: it is not among what the run
+   * collected, the walk read the directory it would be in whole, and nothing between there and
+   * it would have stopped the walk from finding it. A spec named on the command line, one in a
+   * directory the run did not walk, or one a dot directory hides was never looked for.
+   */
+  const labels = new Set(files.map(label))
+  const vanished = (file) => {
+    if (labels.has(file)) return false
+    const path = resolvePath(file)
+    if (!IS_SPEC.test(path)) return false
+    const below = [basename(path)]
+    let dir = dirname(path)
+    while (!walked.has(dir)) {
+      if (dirname(dir) === dir) return false
+      below.push(basename(dir))
+      dir = dirname(dir)
+    }
+    if (!below.every(discoverable)) return false
+    // It was not collected, so it should not be there. Anything but a clear absence, such as a
+    // directory that has since come back as a link to somewhere else, is left as it was.
+    try { return statSync(path, { throwIfNoEntry: false }) === undefined } catch { return false }
+  }
+
+  if (failed_only) {
+    const mine = remembered.filter((c) => labels.has(c.file))
+      .map(({ file, path, project }) => project === undefined ? { file, path } : { file, path, project })
+    replay = mine.length ? mine : undefined
+  }
   // -g still applies — with a memo, both have to want the case.
   if (failed_only && !replay) {
+    const why = remembered.length ? "none of the unresolved failures is in the specs collected"
+      : "no failures are unresolved"
     console.log("  " + (colored ? "\x1b[2m" : "")
-      + "no failures are unresolved. Running everything" + (colored ? "\x1b[0m" : ""))
+      + why + ". Running everything" + (colored ? "\x1b[0m" : ""))
   }
 
   open_sink(files)
@@ -1717,8 +1762,12 @@ if (watching) {
   }
 
   if (MEMO) {
+    // Read again rather than reusing what the run began with: another run in this directory may
+    // have written it since, and what this one learned applies to that as well as to its own.
+    const held = await read_memo()
+    const gone = new Set(held.map((c) => c.file).filter(vanished))
     await save_memo(MEMO, { version: civetan_version(), cwd: process.cwd(),
-      cases: next_memo(remembered, evidence, summary.failures) })
+      cases: next_memo(held, evidence, summary.failures, gone) })
   }
   // 2 says the run itself did not hold together; 1 says the tests failed.
   const code = summary.file_errors > 0 || summary.runtime_errors > 0 || summary.snapshot_errors > 0 ? 2

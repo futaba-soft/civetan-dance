@@ -55,7 +55,8 @@ export const memo_path = (cwd) => {
 
 /**
  * What one run observed that the memo needs: which files it read whole, what they declared and
- * under which projects, and which cases it saw pass with everything they recorded saved.
+ * of which kind, under which projects, and which cases it saw pass with everything they recorded
+ * saved.
  *
  * Made where the run happened and handed to whoever writes the memo. A worker sends it over its
  * IPC channel, which is JSON, so it holds nothing that a round trip changes: a project the run
@@ -63,6 +64,12 @@ export const memo_path = (cwd) => {
  *
  * `broken` names the files a caller reported as errors (a file that declared nothing, say). Those
  * say nothing either way, as a file whose import failed does not.
+ *
+ * `unit` and `browser` are the projects the run covered for each kind. `runnable` is every project
+ * each kind can run under at all, whatever the run selected: a browser case runs under each
+ * project the file registers, or under none when it registers no named one, and a unit case
+ * under none. It is `null` when a runner project stood in for all of them, since another run
+ * may give the same cases another one.
  */
 export const memo_evidence = (model, broken = []) => {
   const refused = new Set(broken)
@@ -71,16 +78,19 @@ export const memo_evidence = (model, broken = []) => {
     if (unsaved.kind === "file") refused.add(unsaved.file)
     else if (unsaved.owner.kind === "case") owner_ids.add(case_id(unsaved.owner))
   }
+  const named = model.coverage.conditions.project === undefined
   const files = model.inventory.files.map((entry) => {
     const coverage = model.coverage.files.find((c) => c.file === entry.file)
+    const registered = (coverage?.registered ?? []).map((p) => p ?? null)
     return {
       file: entry.file,
       // Only a file read whole, whose projects the run settled, and that lost no save can say a
       // case is gone. Without one of these, what it no longer mentions may simply be unseen.
       settled: entry.state === "complete" && !!coverage && !refused.has(entry.file),
-      declared: entry.cases.map((c) => JSON.stringify(c.path)),
+      declared: entry.cases.map((c) => ({ path: JSON.stringify(c.path), kind: c.browser ? "browser" : "unit" })),
       unit: (coverage?.unit ?? []).map((p) => p ?? null),
       browser: (coverage?.browser ?? []).map((p) => p ?? null),
+      runnable: named ? { unit: [null], browser: registered.length ? registered : [null] } : null,
     }
   })
   const resolved = []
@@ -97,46 +107,73 @@ export const memo_evidence = (model, broken = []) => {
   return { files, resolved }
 }
 
+const KINDS = ["unit", "browser"]
 const names = (v) => Array.isArray(v) && v.every((n) => typeof n === "string")
 const projects = (v) => Array.isArray(v) && v.every((n) => n === null || typeof n === "string")
 const case_ref = (c) => c && typeof c === "object" && typeof c.file === "string" && names(c.path)
   && (c.project === undefined || typeof c.project === "string")
+const declaration = (d) => d && typeof d === "object" && typeof d.path === "string" && KINDS.includes(d.kind)
+const runnable = (r) => r === null || (!!r && typeof r === "object" && projects(r.unit) && projects(r.browser))
 
 /** Whether a worker's message is evidence as `memo_evidence` makes it. It crossed a process. */
 export const is_memo_evidence = (v) =>
   !!v && typeof v === "object" && Array.isArray(v.files) && Array.isArray(v.resolved)
   && v.resolved.every(case_ref)
   && v.files.every((f) => f && typeof f === "object" && typeof f.file === "string"
-    && typeof f.settled === "boolean" && names(f.declared) && projects(f.unit) && projects(f.browser))
+    && typeof f.settled === "boolean" && Array.isArray(f.declared) && f.declared.every(declaration)
+    && projects(f.unit) && projects(f.browser) && runnable(f.runnable))
 
 /**
  * The memo after a run: what it held, less what the run resolved and what it confirmed is gone,
  * with what failed this time.
  *
- * Nothing leaves without evidence. A remembered case leaves when the run saw it pass, or when a
- * settled file no longer declares it and the run covered the project it was remembered under for
- * both kinds of case, since a remembered case does not say which kind it was. A file this run did
- * not read, whose import failed, or whose worker never reported, keeps everything it had; so does
- * a spec file that is not there any more, since nothing here looked for it and found it missing.
+ * Nothing leaves without evidence. A remembered case leaves when the run saw it pass, or when it
+ * is confirmed gone:
+ *
+ * - its spec file is in `vanished`, the files the run's discovery would have found and did not;
+ * - a settled file no longer declares it, and the run covered the project it was remembered under
+ *   for the kind it was, or for both kinds when the entry does not say which (one an earlier
+ *   version wrote);
+ * - a settled file still declares it, but never under that project any more: a browser case
+ *   whose file registers other projects now, or a case that changed kind.
+ *
+ * A file this run did not read, whose import failed, or whose worker never reported, keeps
+ * everything it had; so does a spec file that is not there any more where discovery did not look.
+ *
+ * A failure is remembered with the kind its declaration has, when the run's evidence says so.
  */
-export const next_memo = (previous, evidence, failures) => {
+export const next_memo = (previous, evidence, failures, vanished = new Set()) => {
   const resolved = new Set()
   const files = new Map()
   for (const observed of evidence) {
     for (const c of observed.resolved) resolved.add(case_id(c))
     for (const f of observed.files) files.set(f.file, f)
   }
+  const declarations = (c) => {
+    const path = JSON.stringify(c.path)
+    return files.get(c.file)?.declared.filter((d) => d.path === path) ?? []
+  }
   const gone = (c) => {
+    if (vanished.has(c.file)) return true
     const f = files.get(c.file)
-    if (!f?.settled || f.declared.includes(JSON.stringify(c.path))) return false
+    if (!f?.settled) return false
     const project = c.project ?? null
-    return f.unit.includes(project) && f.browser.includes(project)
+    const kind = KINDS.includes(c.kind) ? c.kind : undefined
+    const declared = declarations(c)
+    if (declared.length) {
+      return !!f.runnable && !declared.some((d) =>
+        (kind === undefined || kind === d.kind) && f.runnable[d.kind].includes(project))
+    }
+    return kind ? f[kind].includes(project) : f.unit.includes(project) && f.browser.includes(project)
   }
   const next = new Map()
   for (const c of previous) {
     if (!resolved.has(case_id(c)) && !gone(c)) next.set(case_id(c), c)
   }
-  for (const c of failures) next.set(case_id(c), c)
+  for (const c of failures) {
+    const kinds = new Set(declarations(c).map((d) => d.kind))
+    next.set(case_id(c), kinds.size === 1 ? { ...c, kind: [...kinds][0] } : c)
+  }
   return [...next.values()]
 }
 

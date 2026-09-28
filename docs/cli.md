@@ -68,17 +68,28 @@ left alone and named in a warning instead. See
 [When a record is removed](writing-specs.md#when-a-record-is-removed).
 
 `-f` runs the failures that are still unresolved, which the runs made in this directory
-remember under `node_modules/.cache/civetan-failed/`. Every run reads that memo, with or without
-`-f`, adds the cases that failed in it, and takes out only what it saw resolved: a case that
-passed with everything it recorded saved, or a case that a spec which loaded completely no
-longer declares, under a project the run ran. Everything else stays, so a run narrowed by paths,
-`-g`, `--browser-project` or `-f` keeps the failures it did not run. A case that is skipped,
-todo, blocked or filtered keeps its entry, and so does every case of a spec whose import failed
-or whose worker ended before it reported, and of a spec file that is no longer there, since the
-run only did not load it. A case that passed while its snapshot, inline literal or screenshot
-baseline could not be saved (a `snapshot-error`, or a file that changed during the run) keeps
-its entry too. Only what `-f` selects depends on it; the memo is kept the same way either way.
-It is replaced whole, so a write that fails leaves the previous one. Deleting it starts over.
+remember under `node_modules/.cache/civetan-failed/`. Every run, with or without `-f`, adds the
+cases that failed in it to that memo, and takes out only what it saw resolved or gone:
+
+- a case that passed with everything it recorded saved;
+- a case that a spec which loaded completely no longer declares, when the run ran that spec's
+  cases of the same kind (unit or browser) under the project the case is remembered under;
+- a case that such a spec still declares, but can no longer run under that project: a browser
+  case whose spec now registers other browser projects, or a case that changed kind;
+- every case of a spec file that is no longer there, in a directory the run searched for specs
+  (a path given to it, or one below that, not a dot directory or `node_modules`).
+
+Everything else stays, so a run narrowed by paths, `-g`, `--browser-project` or `-f` keeps the
+failures it did not run. A case that is skipped, todo, blocked or filtered keeps its entry, and
+so does every case of a spec whose import failed or whose worker ended before it reported, and
+of a spec file that is gone from a directory the run did not search, since the run only did not
+load it. A case that passed while its snapshot, inline literal or screenshot baseline could not
+be saved (a `snapshot-error`, or a file that changed during the run) keeps its entry too. Only
+what `-f` selects depends on it; the memo is kept the same way either way. When none of the
+remembered failures is in a spec the run collected, `-f` says so and runs everything.
+What a run writes back is worked out from the memo as it is when the run ends, so failures
+another run added meanwhile stay. It is replaced whole, so a write that fails leaves the
+previous one. Deleting it starts over.
 
 `--init` creates `civetconfig.json` with the required operators, or checks the existing
 Civet settings. With `--globals` or `--browser-globals`, it also enables the corresponding
