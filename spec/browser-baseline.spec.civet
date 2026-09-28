@@ -9,6 +9,7 @@
 # [x] earlier files do not erase usage before later files are swept, with and without -u
 # [x] local named/unnamed registrations and setup inheritance keep their own coverage
 # [x] unused baselines are pruned only within each file's project and platform coverage
+#     (S7d: a gone case's picture is pruned only under a project every kind of case ran)
 # [x] sweep/reset discard prior-run usage (browser-screenshot.spec.civet)
 import { context, describe, given, subject, should, should_not, eq, include } from "#civetan"
 import { readdirSync, copyFileSync, readFileSync, existsSync } from "node:fs"
@@ -220,9 +221,11 @@ for flags of [[], ["-u"]]
           store.write { file: join(w.dir, file), path: ["unused"], name: "uncovered", project, platform: process.platform }, Uint8Array.from [1]
         for [file, project] of [["a.spec.civet", "desktop"], ["b.spec.civet", undefined]] as const
           store.write { file: join(w.dir, file), path: ["unused"], name: "foreign", project, platform: "foreign" }, Uint8Array.from [2]
+        # A gone case's picture does not say whether a unit or a browser case took it, and a's unit
+        # cases ran without desktop: the run did not cover desktop for every kind it could be (S7d).
+        store.write { file: join(w.dir, "a.spec.civet"), path: ["unused"], name: "obsolete", project: "desktop", platform: process.platform }, Uint8Array.from [3]
         preserved := all_pictures w.dir
-        for [file, project] of [["a.spec.civet", "desktop"], ["b.spec.civet", undefined]] as const
-          store.write { file: join(w.dir, file), path: ["unused"], name: "obsolete", project, platform: process.platform }, Uint8Array.from [3]
+        store.write { file: join(w.dir, "b.spec.civet"), path: ["unused"], name: "obsolete", platform: process.platform }, Uint8Array.from [3]
         before := all_pictures w.dir
         run := await cli_in_with w.dir, { CI: "true" }, ".", "-r", "json", "-j", "1", ...flags
         { seeded, used, preserved, before, run, after: all_pictures w.dir }
@@ -231,11 +234,11 @@ for flags of [[], ["-u"]]
     it "counts or removes only unused pictures in each file's own coverage", (result) ->
       result.seeded should eq [0, 0]
       result.used.length should eq 2
-      result.preserved.length should eq 6
+      result.preserved.length should eq 7
       result.before.length should eq 8
       result.run.code should eq 0
       result.run.summary.totals.passed should eq 2
       result.after should eq (flags.length ? result.preserved : result.before)
       note_texts(result.run) should eq (flags.length
-        ? "2 screenshot baselines are no longer used and were removed"
-        : "2 screenshot baselines are no longer used (-u tidies them up)")
+        ? "1 screenshot baselines are no longer used and were removed"
+        : "1 screenshot baselines are no longer used (-u tidies them up)")

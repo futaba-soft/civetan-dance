@@ -1,0 +1,265 @@
+# Which screenshot baselines a whole run may remove, read from the names it gives them.
+#
+# A baseline's directory is spelled from its case's path, and its file from the screenshot's
+# name, the project and the platform. There is no manifest, so the run spells the directory of
+# every case the spec declares, skipped ones included, and reads each baseline against the case
+# it belongs to. It removes what the text snapshots would remove: a picture whose case is gone
+# from a spec it read completely, under a project it covered, and one a case that passed no
+# longer takes. Everything it cannot put to an owner stays.
+#
+# S7d TDD list:
+# [x] a skipped case's directory answers to its declaration, and its picture is kept
+# [x] a picture a failed case did not take is kept
+# [x] a picture a passed case no longer takes is removed
+# [x] the picture of a case gone from the spec is removed
+# [x] a picture of another platform is kept
+# [x] a picture under a project the run did not run, or cannot tell, is kept
+# [x] a file in a case's directory that is not a baseline is kept, and so is a directory not named like one
+# [x] a picture changed while the run held it is neither replaced nor removed
+# [x] a suite hook's pictures, and those of two cases sharing a path, are kept
+# [x] without -u, what -u would remove is counted and left alone
+# [x] a matrix run removes a passing case's unused pictures of each project it ran
+# [x] a gone case's picture under a project the unit cases did not run is kept
+# [x] a run narrowed by --browser-project removes nothing and says nothing of unused baselines
+# [x] a baseline -u could not remove ends the run with exit 2 and a snapshot-error
+import { describe, context, subject, should, should_not, eq, include } from "#civetan"
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { workspace, once, note_texts } from "./support.civet"
+import { baseline_path, encode_png } from "../dist/browser-screenshot.js"
+
+SPEC := "a.spec.civet"
+TAKEN := 'should match_screenshot "taken"'
+PNG := encode_png { width: 1, height: 1, data: Uint8Array.from [10, 20, 30, 255] }
+HERE := process.platform
+
+/** Where the run puts a picture, relative to the workspace. */
+at := (path: string[], name: string, project?: string, platform: string = HERE): string =>
+  baseline_path { file: SPEC, path, name, project, platform }
+
+registration := (projects: (string | undefined)[]): string =>
+  'import { register } from "./helper.mjs"\n' + projects.map((project) =>
+    `register ${project is undefined ? "undefined" : JSON.stringify project}\n`
+  ).join ""
+
+HEAD := '''
+import { describe, subject, should } from "#civetan"
+import { browse, match_screenshot } from "civetan-dance/browser"
+import { writeFileSync } from "node:fs"
+
+'''
+
+TAKES := (title: string, how = "describe"): string =>
+  `${how} ${JSON.stringify title}, ->\n`
+  + '  it := subject -> browse("http://example.test").does()\n'
+  + '  it should match_screenshot "taken"\n\n'
+
+FAILS := '''
+describe "failed", ->
+  it := subject -> throw new Error "fails before its picture"
+  it should match_screenshot "taken"
+
+'''
+
+/** Every file under `__screenshots__`, with what it holds. */
+contents := (dir: string): string[] =>
+  root := join dir, "__screenshots__"
+  return [] unless existsSync root
+  (readdirSync(root, { recursive: true }) as string[]).sort().flatMap (name) =>
+    full := join root, name
+    try
+      [`${name} ${readFileSync(full).toString "hex"}`]
+    catch
+      [`${name}/`]
+
+seed := (w: { dir: string }, path: string, bytes: Uint8Array | string = PNG): void =>
+  mkdirSync dirname(join w.dir, path), recursive: true
+  writeFileSync join(w.dir, path), bytes
+  return
+
+# ═══ One project, every kind of owner ════════════════════════════════════
+
+OWNED := {
+  passed_taken: at(["passed", TAKEN], "taken")
+  passed_unused: at(["passed", TAKEN], "unused")
+  skipped_taken: at(["skipped", TAKEN], "taken")
+  failed_taken: at(["failed", TAKEN], "taken")
+  failed_unused: at(["failed", TAKEN], "unused")
+  gone_taken: at(["gone", TAKEN], "taken")
+  passed_foreign: at(["passed", TAKEN], "unused", undefined, "foreign")
+  gone_foreign: at(["gone", TAKEN], "taken", undefined, "foreign")
+  passed_retired: at(["passed", TAKEN], "unused", "retired")
+  gone_retired: at(["gone", TAKEN], "taken", "retired")
+  hook: at([], "setup")
+  twin_taken: at(["twin", TAKEN], "taken")
+  twin_unused: at(["twin", TAKEN], "unused")
+}
+STRAYS := {
+  passed_notes: join(dirname(OWNED.passed_taken), "notes.txt")
+  gone_notes: join(dirname(OWNED.gone_taken), "notes.txt")
+  hand_made: join(dirname(dirname OWNED.gone_taken), "hand-made", OWNED.gone_taken.split("/").-1)
+}
+
+OWNERS := registration([undefined]) + HEAD + TAKES("passed") + TAKES("skipped", "describe.skip")
+  + FAILS + TAKES("twin") + TAKES("twin")
+
+owners_run := once ->
+  w := workspace "browser-baseline-scope"
+  try
+    w.write SPEC, OWNERS
+    seed w, path for path of Object.values OWNED
+    seed w, path, "not a picture" for path of Object.values STRAYS
+    before := contents w.dir
+    counted := await w.there "-j", "1"
+    after_count := contents w.dir
+    updated := await w.there "-j", "1", "-u"
+    { before, counted, after_count, updated, after: contents(w.dir), dir: w.dir }
+  finally
+    w.dispose()
+
+/** Whether the listing still holds the picture at `path`. */
+holds := (listing: string[], path: string): boolean =>
+  inner := path.split("/").slice(1).join "/"
+  listing.some (line) => line.startsWith inner + " "
+
+describe "a whole -u run and the baselines of every kind of owner", ->
+  it := subject -> await owners_run()
+
+  it "runs the cases it has", ({ updated }) ->
+    [updated.summary?.totals.passed, updated.summary?.totals.failed, updated.summary?.totals.skipped] should eq [3, 1, 1]
+  it "keeps a skipped case's picture", ({ after }) -> holds(after, OWNED.skipped_taken) should eq true
+  it "keeps the picture a failed case would have taken", ({ after }) -> holds(after, OWNED.failed_taken) should eq true
+  it "keeps a picture a failed case did not take", ({ after }) -> holds(after, OWNED.failed_unused) should eq true
+  it "keeps the picture a passed case takes", ({ after }) -> holds(after, OWNED.passed_taken) should eq true
+  it "removes a picture a passed case no longer takes", ({ after }) -> holds(after, OWNED.passed_unused) should eq false
+  it "removes the picture of a case gone from the spec", ({ after }) -> holds(after, OWNED.gone_taken) should eq false
+  it "keeps the pictures of another platform", ({ after }) ->
+    [holds(after, OWNED.passed_foreign), holds(after, OWNED.gone_foreign)] should eq [true, true]
+  it "keeps the pictures under a project it cannot tell", ({ after }) ->
+    [holds(after, OWNED.passed_retired), holds(after, OWNED.gone_retired)] should eq [true, true]
+  it "keeps a suite hook's picture", ({ after }) -> holds(after, OWNED.hook) should eq true
+  it "keeps the picture of two cases sharing a path", ({ after }) -> holds(after, OWNED.twin_unused) should eq true
+  it "keeps what is not a baseline, and a directory not named like one", ({ after }) ->
+    Object.values(STRAYS).map((path) => holds after, path) should eq [true, true, true]
+  it "removes those two and nothing else", ({ before, after }) ->
+    removed := before.filter (line) => not after.includes line
+    removed.map((line) => line.split(" ").0) should eq [OWNED.gone_taken, OWNED.passed_unused].map((path) => path.split("/").slice(1).join "/").sort()
+  it "says what it removed", ({ updated }) ->
+    note_texts(updated) should include "2 screenshot baselines are no longer used and were removed"
+
+  context "without -u", ->
+    it "counts the same two", ({ counted }) ->
+      note_texts(counted) should include "2 screenshot baselines are no longer used (-u tidies them up)"
+    it "leaves everything where it is", ({ before, after_count }) -> after_count should eq before
+
+# ═══ A matrix of projects ════════════════════════════════════════════════
+
+MATRIX := {
+  desktop_taken: at(["passed", TAKEN], "taken", "desktop")
+  mobile_taken: at(["passed", TAKEN], "taken", "mobile")
+  desktop_unused: at(["passed", TAKEN], "unused", "desktop")
+  mobile_unused: at(["passed", TAKEN], "unused", "mobile")
+  gone_desktop: at(["gone", TAKEN], "taken", "desktop")
+  gone_plain: at(["gone", TAKEN], "taken")
+  retired_unused: at(["passed", TAKEN], "unused", "retired")
+}
+
+matrix_run := once ->
+  w := workspace "browser-baseline-scope"
+  try
+    w.write SPEC, registration(["desktop", "mobile"]) + HEAD + TAKES("passed")
+    seed w, path for path of Object.values MATRIX
+    before := contents w.dir
+    narrowed := await w.there "-j", "1", "-u", "--browser-project", "desktop"
+    after_narrowed := contents w.dir
+    updated := await w.there "-j", "1", "-u"
+    { before, narrowed, after_narrowed, updated, after: contents w.dir }
+  finally
+    w.dispose()
+
+describe "a whole -u run over a matrix of projects", ->
+  it := subject -> await matrix_run()
+
+  it "passes both projects", ({ updated }) -> [updated.code, updated.summary?.totals.passed] should eq [0, 2]
+  it "removes the passing case's unused picture of each project", ({ after }) ->
+    [holds(after, MATRIX.desktop_unused), holds(after, MATRIX.mobile_unused)] should eq [false, false]
+  it "keeps the pictures it takes", ({ after }) ->
+    [holds(after, MATRIX.desktop_taken), holds(after, MATRIX.mobile_taken)] should eq [true, true]
+  # The unit cases ran with no project, and a picture does not say which kind of case took it.
+  it "keeps a gone case's picture under a project the unit cases did not run", ({ after }) ->
+    holds(after, MATRIX.gone_desktop) should eq true
+  it "keeps a gone case's picture under no project, which the browser cases did not run", ({ after }) ->
+    holds(after, MATRIX.gone_plain) should eq true
+  it "keeps a picture under a project the spec no longer registers", ({ after }) ->
+    holds(after, MATRIX.retired_unused) should eq true
+
+  context "narrowed by --browser-project", ->
+    it "removes nothing", ({ before, after_narrowed }) -> after_narrowed should eq before
+    it "says nothing of unused baselines", ({ narrowed }) ->
+      [narrowed.code, note_texts(narrowed).includes "no longer used"] should eq [0, false]
+
+# ═══ A picture that moves while the run holds it ═════════════════════════
+
+MOVING := {
+  taken: at(["passed", TAKEN], "taken")
+  gone: at(["gone", TAKEN], "taken")
+}
+MOVER := (paths: string[]): string =>
+  'describe "later", ->\n'
+  + '  it := subject -> 1\n'
+  + '  it "changes the pictures while the run holds them", ->\n'
+  + paths.map((path) => `    writeFileSync ${JSON.stringify path}, "moved"\n`).join ""
+
+moved_run := once ->
+  w := workspace "browser-baseline-scope"
+  try
+    w.write SPEC, registration([undefined]) + HEAD + TAKES("passed") + MOVER(Object.values MOVING)
+    seed w, path for path of Object.values MOVING
+    run := await w.there "-j", "1", "-u"
+    {
+      run
+      taken: readFileSync(join(w.dir, MOVING.taken), "utf8")
+      gone: existsSync(join w.dir, MOVING.gone) ? readFileSync(join(w.dir, MOVING.gone), "utf8") : null
+    }
+  finally
+    w.dispose()
+
+describe "a picture changed while a whole -u run held it", ->
+  it := subject -> await moved_run()
+
+  it "passes, with exit 0", ({ run }) -> [run.code, run.summary?.totals.passed] should eq [0, 2]
+  it "is not replaced", ({ taken }) -> taken should eq "moved"
+  it "is not removed", ({ gone }) -> gone should eq "moved"
+  it "says it was left alone", ({ run }) ->
+    note_texts(run) should include "changed while this run was reading them"
+  it "does not count it as removed", ({ run }) -> note_texts(run) should_not include "were removed"
+
+# ═══ A picture -u cannot remove ══════════════════════════════════════════
+
+# A root process removes from a directory whatever its mode.
+unless_root := process.getuid?.() is 0 ? describe.skip : describe
+
+locked_run := once ->
+  w := workspace "browser-baseline-scope"
+  gone := at ["gone", TAKEN], "taken"
+  folder := join w.dir, dirname gone
+  try
+    w.write SPEC, registration([undefined]) + HEAD + TAKES("passed")
+    seed w, at(["passed", TAKEN], "taken")
+    seed w, gone
+    chmodSync folder, 0o555
+    run := await w.there "-j", "1", "-u"
+    { run, gone, left: existsSync join(w.dir, gone) }
+  finally
+    chmodSync folder, 0o755
+    w.dispose()
+
+unless_root "a baseline a whole -u run could not remove", ->
+  it := subject -> await locked_run()
+
+  it "passes the case and ends the run with exit 2", ({ run }) ->
+    [run.code, run.summary?.totals.passed, run.summary?.totals.snapshot_errors] should eq [2, 1, 1]
+  it "names the picture in a snapshot-error", ({ run, gone }) ->
+    run.lines.filter((e: any) => e.type is "snapshot-error").map((e: any) => e.path) should eq [gone]
+  it "leaves it where it is", ({ left }) -> left should eq true
+  it "does not count it as removed", ({ run }) -> note_texts(run) should_not include "were removed"

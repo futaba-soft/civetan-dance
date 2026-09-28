@@ -1668,12 +1668,11 @@ run_body := (options: RunOptions): Promise<Summary> =>
     emit { type: "note", level: "warn", text:
       `${snaps.obsolete.length} snapshots are no longer used (-u tidies them up)` }
   # Whatever else the run records follows the same rules; nothing answers when nothing owns any.
+  # A narrowed run removes nothing and counts nothing as unused, as for the text.
   sweep_owners := ran.length ? ran : [""]
   swept := not project_error and run_gate("baseline_sweep") and whole_run
-    ? sweep_scopes(sweep_owners.map((file) => ({
-        files: file ? [file] : [], projects: file_projects.get(file)
-      })), !!options.update_snapshots)
-    : { obsolete: 0, dropped: 0, failed: [] as string[] }
+    ? sweep_scopes(sweep_owners.map((file) => ({ files: file ? [file] : [] })), !!options.update_snapshots)
+    : { obsolete: 0, dropped: 0, failed: [] as string[], conflicts: [] as string[], unremoved: [] }
   if swept.dropped
     emit { type: "note", level: "info", text:
       `${swept.dropped} screenshot baselines are no longer used and were removed` }
@@ -1682,11 +1681,13 @@ run_body := (options: RunOptions): Promise<Summary> =>
       `${swept.obsolete} screenshot baselines are no longer used (-u tidies them up)` }
   if swept.failed.length
     emit { type: "note", level: "warn", text:
-      `the screenshot baselines of ${swept.failed.length} spec files could not be swept: ${swept.failed.join ", "}` }
-  if snaps.conflicts.length
+      `the screenshot baselines of ${swept.failed.length} spec files could not be swept: ${swept.failed.join ", "}.`
+      + " Nothing in them was removed" }
+  conflicts := [...snaps.conflicts, ...swept.conflicts]
+  if conflicts.length
     emit { type: "note", level: "warn", text:
-      `${snaps.conflicts.length} files changed while this run was reading them, so what it`
-      + ` recorded was not written: ${snaps.conflicts.join ", "}` }
+      `${conflicts.length} files changed while this run was reading them, so what it`
+      + ` recorded was not written: ${conflicts.join ", "}` }
   if snaps.failed.length
     emit { type: "note", level: "warn", text:
       `${snaps.failed.length} snapshot files could not be read: ${snaps.failed.join ", "}.`
@@ -1701,7 +1702,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
       + " What they hold was neither compared, written nor removed" }
   # Every owner behind these passed, and the run was to record what they took, so it may not end
   # as if it had: this is the run failing to do what it set out to, as a runtime error is.
-  for lost of snaps.unwritten
+  for lost of [...snaps.unwritten, ...swept.unremoved]
     totals.snapshot_errors++
     emit { type: "snapshot-error", path: lost.path, message: lost.message }
   if snaps.withheld.length

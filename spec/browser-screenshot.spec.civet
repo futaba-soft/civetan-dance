@@ -24,6 +24,7 @@ import { tmpdir } from "node:os"
 import { dirname, join, relative } from "node:path"
 import { deflateSync, inflateSync } from "node:zlib"
 import { set_case, set_update_mode } from "../dist/snapshot.js"
+import { create_run_model } from "../dist/run-model.js"
 import { match_screenshot, reached_baselines } from "../dist/browser-vocabulary.js"
 import {
   baseline_path, compare_pixels, create_baseline_store, decode_png, decode_png_inspected,
@@ -31,6 +32,26 @@ import {
 } from "../dist/browser-screenshot.js"
 
 PNG_SKIPPED_LIMIT := 1024 * 1024
+
+/**
+ * A whole run in which the spec declares one browser case, and that case passed under `project`.
+ * Whether a baseline is unused is asked of a run; outside one, nothing is.
+ */
+passed_run := (file: string, path: string[], project?: string, platform = process.platform) ->
+  spec := relative process.cwd(), file
+  model := create_run_model { whole: true, failed_only: false }
+  model.inventory.files.push {
+    file: spec, state: "complete", hooks: [], ambiguous: []
+    cases: [{ kind: "case", file: spec, path, browser: true, ambiguous: false }]
+  }
+  model.coverage.files.push {
+    file: spec, platform, registered: [project], unit: [undefined], browser: [project], focused: false
+  }
+  model.owners.push {
+    owner: { kind: "case", file: spec, path, project }
+    selection: "selected", outcome: "passed", ambiguous: false
+  }
+  model
 PNG_FILE_LIMIT := 16_777_216 * 4 + 16_384 + 65_536 + PNG_SKIPPED_LIMIT + 65_536
 
 paeth := (left: number, up: number, up_left: number): number ->
@@ -655,7 +676,8 @@ describe "an unstable screenshot update", ->
       screenshot: async -> captures.shift()!
       attach: async -> return
     }, "positive")
-    { result, obsolete: reached_baselines.obsolete [FILE] }
+    # Asked as if the case had passed, which is when an unused baseline would go.
+    { result, obsolete: reached_baselines.obsolete [FILE], passed_run(FILE, ["an unstable screenshot update"]) }
 
   it "marks the baseline used before a changing page can fail", (out: any) ->
     out.result.pass should eq false
@@ -703,26 +725,39 @@ describe "baseline usage across programmatic runs", ->
   it := subject ->
     file := join ROOT, "runs.spec.civet"
     output := execFileSync process.execPath, ["--input-type=module", "-e", '''
+      import { relative } from "node:path";
       import { reset } from "./dist/index.js";
-      import { sweep } from "./dist/snapshot.js";
+      import { begin_recording, observe_records, sweep } from "./dist/snapshot.js";
+      import { create_run_model } from "./dist/run-model.js";
       import { reached_baselines } from "./dist/browser-vocabulary.js";
       const file = process.argv[1];
+      const spec = relative(process.cwd(), file);
       const identity = name => ({ file, path: ["run"], name, platform: process.platform });
       reached_baselines.write(identity("first"), Uint8Array.from([1]));
       reached_baselines.write(identity("second"), Uint8Array.from([2]));
+      // Outside a run nothing says what is unused.
       const unknownSweep = sweep([file], true);
+      const model = create_run_model({ whole: true, failed_only: false });
+      model.inventory.files.push({ file: spec, state: "complete", hooks: [], ambiguous: [],
+        cases: [{ kind: "case", file: spec, path: ["run"], browser: true, ambiguous: false }] });
+      model.coverage.files.push({ file: spec, platform: process.platform, registered: [undefined],
+        unit: [undefined], browser: [undefined], focused: false });
+      model.owners.push({ owner: { kind: "case", file: spec, path: ["run"] }, selection: "selected",
+        outcome: "passed", ambiguous: false });
+      begin_recording(model);
+      observe_records([file]);
       reached_baselines.used(identity("first"));
-      const firstSweep = sweep([file], false, [undefined]);
-      const nextSweep = sweep([file], false, [undefined]);
+      const firstSweep = sweep([file], false);
+      const nextSweep = sweep([file], false);
       reached_baselines.used(identity("first"));
       reset();
-      const afterReset = sweep([file], false, [undefined]);
+      const afterReset = sweep([file], false);
       process.stdout.write(JSON.stringify({ unknownSweep, firstSweep, nextSweep, afterReset }));
     ''', file], { cwd: process.cwd(), encoding: "utf8", timeout: 5_000 }
     JSON.parse output
 
   it "forgets which baselines only the previous run used", (out: any) ->
-    out.unknownSweep should eq { obsolete: 0, dropped: 0 }
+    [out.unknownSweep.obsolete, out.unknownSweep.dropped] should eq [0, 0]
     out.firstSweep.obsolete should eq 1
     out.nextSweep.obsolete should eq 2
     out.afterReset.obsolete should eq 2
@@ -816,7 +851,7 @@ describe "baseline pruning coverage", ->
     ]
     paths := names.map (identity) -> store.write identity, Uint8Array.from [1]
     # No screenshot remains in desktop: coverage cannot be inferred from store.used().
-    obsolete := store.obsolete [file], { projects: ["desktop"], platform: "linux" }
+    obsolete := store.obsolete [file], passed_run(file, ["page"], "desktop", "linux")
     { paths, obsolete }
   it "prunes only the covered project and platform, even with no reached pictures", (out) ->
     out.obsolete should eq [out.paths[0]]

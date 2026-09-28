@@ -627,21 +627,19 @@ scanline bytes, and compressed IDAT bytes are bounded before allocation. Bytes a
 stream are rejected, so an untrusted baseline cannot request input-sized copies or hide an
 unused payload after a valid picture.
 
-The first run records and passes, unless `CI` is set, where it fails instead. `-u` re-records,
-and a whole update run also removes the baselines nothing takes any more; any other run only
-says how many there are. A filtered run cannot tell an untouched baseline from an obsolete one,
-so it says nothing. Reaching a screenshot identity marks its baseline in use before capture: an
-update whose page is still changing, or whose capture fails, does not delete the existing
-version-controlled baseline. Usage belongs only to the current run and is cleared after sweeping
-or an explicit programmatic `reset()`.
+The first run records and passes, unless `CI` is set, where it fails instead. `-u` re-records.
+Reaching a screenshot identity marks its baseline in use before capture: an update whose page
+is still changing, or whose capture fails, does not delete the existing version-controlled
+baseline. Usage belongs only to the current run and is cleared after sweeping or an explicit
+programmatic `reset()`.
 
 A baseline is written only when the case that took it passes, cleanup and every assertion
 included, and only once the run finishes. A case that fails records no new baseline and leaves
 an existing one as it was, under `-u` too. With `--retries`, each attempt records on its own. A
 retry compares against the baseline the run found beside the spec, not against a picture an
 earlier attempt took. Only the attempt that passes has its pictures written, and a baseline only
-a failed attempt referred to does not count as in use. A case that fails in the end still keeps
-every baseline it referred to from being removed as unused. A run whose owned work could not be
+a failed attempt referred to does not count as in use. A case that fails in the end keeps every
+baseline it owns, the ones it did not reach included. A run whose owned work could not be
 confirmed stopped writes no baselines, as it writes no snapshots.
 
 Baselines are written after the text snapshots and inline rewrites, each on its own. One that
@@ -653,10 +651,6 @@ recorded or compared, as a late snapshot is not, and the baseline it would have 
 from being removed as unused. A screenshot taken in the callback of a resource a `before_all`
 created belongs to the case of that suite running at the time (see
 [When a snapshot is saved](writing-specs.md#when-a-snapshot-is-saved)).
-
-A `--browser-project` selection is a partial run: it updates reached snapshots without removing
-other projects' text or image baselines. A complete run prunes images only for its registered
-projects and current platform. Baselines whose project cannot be determined safely are retained.
 
 Two consecutive screenshots must have identical decoded pixels before either is compared against
 the baseline, so a page still drawing is not recorded as settled. PNG compression or ancillary
@@ -693,6 +687,47 @@ was compared, and `diff` is a civetan-encoded RGBA PNG. Unchanged diff pixels ar
 changed pixels are opaque magenta; a dimension change marks the whole actual-sized diff canvas.
 Recording, updating, a successful match, or an unsettled pair does not create comparison
 artifacts.
+
+### Which baselines a run removes
+
+A baseline goes on the same terms as a recorded text snapshot (see
+[When a record is removed](writing-specs.md#when-a-record-is-removed)). Only a run that reaches
+every case looks for unused baselines. A run narrowed with `-g`, `-f`, `.only` or
+`--browser-project` updates the baselines it reaches under `-u`, removes none, and says nothing
+of unused ones. A run that reaches every case finds a baseline unused in two ways only:
+
+- The case that took it passed and no longer takes it: a screenshot it no longer asks for by
+  that name, or one only a branch it no longer enters took.
+- Its case is gone. The spec loaded completely and no longer declares that case, and the run ran
+  the baseline's project for every kind of case (unit or browser) that could have taken it,
+  since a picture does not say which.
+
+Without `-u`, the run counts them in a warning. With `-u`, it removes them and says how many.
+
+There is no manifest. The run spells the directory of every case the spec declares, skipped,
+todo and filtered-out cases included, from the case's path the way it names a baseline, and
+reads each picture in it against that case and the projects its kind ran under. A directory
+that no declared case spells, but that is named the way civetan names one, belongs to a case
+that is gone. Everything the run cannot put to one owner, under one project, on the platform it
+runs on, is kept:
+
+- the baselines of a case that was skipped, left as todo, blocked by its `before_all`, or
+  failed, the ones it did not reach included;
+- a baseline taken on another platform;
+- a baseline whose project the run cannot tell from its name, or of a project it did not run,
+  such as one taken out of the registration;
+- the baselines of two cases with the same path, and those of a suite hook, which are all filed
+  under one directory whichever hook took them;
+- anything under `__screenshots__` that is not named the way civetan names a baseline: another
+  file in a case's directory, a subdirectory, a directory named some other way. A directory is
+  never removed with what is in it; the run removes baselines one file at a time.
+
+The run looks at the baselines of the specs it runs when it starts. One that changes while the
+run goes on, from another civetan or an editor, is neither replaced nor removed: it is left as it
+is now and named in a warning, and the exit code stays as the cases make it. A baseline that
+appears while the run goes on is not removed either. One that `-u` was to remove and could not,
+because its directory may not be written, is left where it is and named with why in a
+`snapshot-error`, and the run exits with code 2, as for a baseline that cannot be written.
 
 ## Reaching past the vocabulary
 

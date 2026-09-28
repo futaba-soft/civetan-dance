@@ -6,7 +6,7 @@ import { source_lines, type Src } from "./source.civet"
 import {
   absent, declaration_key, digest_of, is_complete, observe_file, owner_record, unchanged_since,
   type AttemptStage, type CommittedObservation, type CommittedWrite, type FileObservation,
-  type HookKind, type Owner, type RunModel, type StagedUse, type StagedWrite,
+  type FileCoverage, type HookKind, type Owner, type RunModel, type StagedUse, type StagedWrite,
 } from "./run-model.civet"
 
 /**
@@ -95,6 +95,13 @@ reason := (error: unknown): string => (error as Error)?.message ?? String error
  */
 export observe_records := (files: readonly string[]): void =>
   first_observation resolve snap_path file for file of files
+  # And whatever else the run may write or remove beside them, such as screenshot baselines.
+  for registered of sweepers
+    try
+      first_observation path for path of registered.existing files
+    catch
+      # What cannot be looked at is not observed, and nothing unobserved is removed.
+      undefined
   return
 
 /** Part of the temp name, so two civetan processes cannot take each other's file */
@@ -107,10 +114,21 @@ whole_run .= true
  *
  * Screenshot baselines follow the same update and obsolete rules, but they belong to the
  * browser entry, which a project without browser specs never loads. Whoever owns them says so
- * here, and the runner asks without knowing who answered.
+ * here, and the runner asks without knowing who answered. `run` is what decides whether
+ * anything is no longer used, as it decides for the text (`removable`); outside a run there is
+ * none, and nothing is. What it removes goes through `settle_baselines`, which reports what it
+ * left alone because it changed, and what it could not remove.
  */
 export interface Sweeper
-  (files: readonly string[], update: boolean, projects?: readonly (string | undefined)[]): { readonly obsolete: number, readonly dropped: number }
+  (files: readonly string[], update: boolean, run?: RunModel): Swept
+
+export interface Swept
+  readonly obsolete: number
+  readonly dropped: number
+  /** Files that changed while the run held them, so they were not removed. */
+  readonly conflicts?: readonly string[]
+  /** What the run was to remove and could not, with why. */
+  readonly unremoved?: readonly { path: string, message: string }[]
 
 /**
  * Told which baselines an owner referred to once its stages are settled: the ones an owner
@@ -119,10 +137,16 @@ export interface Sweeper
 export interface Claim
   (paths: readonly string[]): void
 
-sweepers: { sweep: Sweeper, reset: () => void, claim: Claim }[] := []
+/** The files a sweeper may later write or remove, observed before any case runs. */
+export interface Existing
+  (files: readonly string[]): readonly string[]
 
-export register_sweeper := (sweeper: Sweeper, reset: () => void = ->, claim: Claim = ->): void =>
-  sweepers.push { sweep: sweeper, reset, claim }
+sweepers: { sweep: Sweeper, reset: () => void, claim: Claim, existing: Existing }[] := []
+
+export register_sweeper := (
+  sweeper: Sweeper, reset: () => void = ->, claim: Claim = ->, existing: Existing = => []
+): void =>
+  sweepers.push { sweep: sweeper, reset, claim, existing }
   return
 
 claim_images := (paths: readonly string[]): void =>
@@ -135,39 +159,75 @@ export reset_sweep_state := (): void =>
   registered.reset() for registered of sweepers
   return
 
-/** One scope's sweep, which throws what `sweep_scopes` would have named. */
-export sweep := (
-  files: readonly string[], update: boolean, projects?: readonly (string | undefined)[]
-): { obsolete: number, dropped: number } =>
-  { obsolete, dropped, failed } := sweep_scopes [{ files, projects }], update
-  throw new Error failed.join ", " if failed.length
-  { obsolete, dropped }
+/** What sweeping every scope came to. */
+export interface SweptScopes
+  obsolete: number
+  dropped: number
+  /** Scopes whose sweep could not look at what it was to sweep, with why. Nothing in them was removed. */
+  failed: string[]
+  conflicts: string[]
+  unremoved: { path: string, message: string }[]
+
+/** One scope's sweep, which throws what `sweep_scopes` would have named as failed. */
+export sweep := (files: readonly string[], update: boolean): SweptScopes =>
+  swept := sweep_scopes [{ files }], update
+  throw new Error swept.failed.join ", " if swept.failed.length
+  swept
 
 /**
- * Sweep every file/project scope before discarding the run's shared usage observations.
+ * Sweep every file scope before discarding the run's shared usage observations.
  *
- * A scope whose sweep fails, because something in the way cannot be read or removed, is named in
- * `failed` with why, and the other scopes are still swept.
+ * A scope whose sweep fails, because something in the way cannot be read, is named in `failed`
+ * with why, and the other scopes are still swept. A baseline that cannot be removed is named on
+ * its own, in `unremoved`.
  */
 export sweep_scopes := (
-  scopes: readonly { files: readonly string[], projects?: readonly (string | undefined)[] }[]
+  scopes: readonly { files: readonly string[] }[]
   update: boolean
-): { obsolete: number, dropped: number, failed: string[] } =>
-  obsolete .= 0
-  dropped .= 0
-  failed: string[] := []
+): SweptScopes =>
+  swept: SweptScopes := { obsolete: 0, dropped: 0, failed: [], conflicts: [], unremoved: [] }
   try
     for registered of sweepers
-      for { files, projects } of scopes
+      for { files } of scopes
         try
-          counted := registered.sweep files, update, projects
-          obsolete += counted.obsolete
-          dropped += counted.dropped
+          counted := registered.sweep files, update, model
+          swept.obsolete += counted.obsolete
+          swept.dropped += counted.dropped
+          swept.conflicts.push ...(counted.conflicts ?? [])
+          swept.unremoved.push ...(counted.unremoved ?? [])
         catch error
-          failed.push `${files.map(shown).join ", "} (${reason error})`
+          swept.failed.push `${files.map(shown).join ", "} (${reason error})`
   finally
     reset_sweep_state()
-  { obsolete, dropped, failed }
+  swept
+
+/**
+ * @internal Count, or with `update` remove, baselines a sweeper found no longer used.
+ *
+ * Only one that was there when the run started and still holds what it held then: a file that
+ * appeared while the run went on is not one it may tidy, and one that changed is left alone and
+ * named, as a record file that changed is. One that cannot be removed is named with why. It is
+ * the run failing to do what it set out to, as a record file it could not remove is.
+ */
+export settle_baselines := (paths: readonly string[], update: boolean): Swept =>
+  there := paths.filter (path) =>
+    before := observed.get resolve path
+    !!before?.exists and not ("unreadable" in before)
+  return { obsolete: there.length, dropped: 0 } unless update
+  dropped .= 0
+  conflicts: string[] := []
+  unremoved: { path: string, message: string }[] := []
+  for path of there
+    unless unchanged_since observed.get(resolve path)!
+      conflicts.push shown path
+      continue
+    try
+      rmSync path
+      dropped++
+    catch error
+      unremoved.push { path: shown(path), message:
+        `nothing uses this screenshot baseline any more, and it could not be removed (${reason error})` }
+  { obsolete: 0, dropped, conflicts, unremoved }
 
 export set_update_mode := (on: boolean, whole = true): void =>
   update_mode = on
@@ -671,14 +731,19 @@ export removable := (run: RunModel, owner: Owner): boolean =>
   return false unless entry
   key := declaration_key owner
   declared := [...entry.cases, ...entry.hooks].filter (declaration) => declaration_key(declaration) is key
-  unless declared.length
-    # A suite hook runs under the run's own project, as a unit case does. A case whose
-    # declaration is gone may have been either kind, so both have to cover its project.
-    return cover.unit.includes(owner.project) and
-      (owner.kind is "suite-hook" or cover.browser.includes owner.project)
+  return covers_gone cover, owner.kind, owner.project unless declared.length
   return false if declared.some (declaration) => declaration.ambiguous
   found := owner_record run, owner
   found is not undefined and found is not "ambiguous" and found.outcome is "passed"
+
+/**
+ * @internal Whether the run covered the project of an owner whose declaration is gone, for every
+ * kind of owner it could have been. A suite hook runs under the run's own project, as a unit case
+ * does. A case whose declaration is gone may have been either kind, so both have to cover its
+ * project.
+ */
+export covers_gone := (cover: FileCoverage, kind: Owner["kind"], project: string | undefined): boolean =>
+  cover.unit.includes(project) and (kind is "suite-hook" or cover.browser.includes project)
 
 /**
  * Whether the flush may take a record away. Only a run that reaches every case removes anything,
@@ -887,7 +952,7 @@ export flush_snapshots := (ran: string[] = []): Flushed =>
       unwritten.push { path: shown(s.path), message: message + ", and the file was left as it was" }
   stores.clear()
   record_files.clear()
-  unwritten.push ...flush_images()
+  unwritten.push ...flush_images conflicts
   held_back := withheld.splice 0
   unreadable := [...unreadable_files].map ([path, why]) => `${path} (${why})`
   unreadable_files.clear()
@@ -903,9 +968,14 @@ export flush_snapshots := (ran: string[] = []): Flushed =>
  * flush, so the text and inline records and the rest of the pictures are still written, and the
  * run still ends. What it wrote of its temp file is removed again.
  */
-flush_images := (): { path: string, message: string }[] =>
+flush_images := (conflicts: string[]): { path: string, message: string }[] =>
   unwritten: { path: string, message: string }[] := []
   for [path, bytes] of pending_images
+    # Written over what was read, so one that moved since is one this would undo.
+    before := observed.get path
+    if before and not unchanged_since before
+      conflicts.push shown path
+      continue
     tmp := `${path}.writing-${process.pid}-${serial++}`
     try
       mkdirSync dirname(path), recursive: true

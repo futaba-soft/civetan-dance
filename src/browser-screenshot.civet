@@ -6,11 +6,13 @@
  * beside the spec, when it may be written, and what "different" means are civetan's, and they
  * follow the same rules the text snapshots already do.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { basename, dirname, join, resolve } from "node:path"
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync, type Dirent } from "node:fs"
+import { basename, dirname, join, relative, resolve } from "node:path"
 import { deflateSync, inflateSync } from "node:zlib"
 import { createHash } from "node:crypto"
 import { url_for_description } from "./browser-ir.civet"
+import { absent, type CaseDeclaration, type RunModel } from "./run-model.civet"
+import { covers_gone, removable } from "./snapshot.civet"
 
 export interface Pixels
   readonly width: number
@@ -424,16 +426,36 @@ baseline_hash := (value: string): string =>
 keyed := (value: string): string =>
   `${safe value}-${baseline_hash value}`
 
+/** What `keyed` makes, whatever it was made from: up to 60 readable characters, then the hash. */
+KEYED := /^[A-Za-z0-9._-]{1,60}-[0-9a-f]{8}$/
+
+/** The directory of one case's baselines, spelled from the spec and the case's path alone. */
+case_directory := (file: string, path: readonly string[]): string =>
+  join dirname(file), "__screenshots__", basename(file), path_key path
+
+path_key := (path: readonly string[]): string =>
+  `${safe path.join "-"}-${baseline_hash JSON.stringify path}`
+
+/** What a suite hook's pictures are filed under: it reports no path of its own. */
+HOOK_DIRECTORY := path_key []
+
 export baseline_path := (identity: BaselineIdentity): string =>
   parts := [keyed(identity.name), identity.project ? keyed(identity.project) : "", identity.platform]
   file := parts.filter((p) => !!p).join("-") + ".png"
-  joined_path := identity.path.join "-"
-  path_key := `${safe joined_path}-${baseline_hash JSON.stringify identity.path}`
-  join dirname(identity.file), "__screenshots__", basename(identity.file), path_key, file
+  join case_directory(identity.file, identity.path), file
 
-export interface BaselineCoverage
-  readonly platform: string
-  readonly projects: readonly (string | undefined)[]
+/**
+ * Whether a picture's name, its platform taken off, was made under `project`.
+ *
+ * A name alone never says which project it was taken under: the project is the part after the
+ * screenshot's name, and a name may itself read like one. So a named project is recognised by
+ * its own spelling at the end, and no project only when nothing past the name's hash is left
+ * that an unknown project could have written.
+ */
+names_project := (stem: string, project: string | undefined): boolean =>
+  return KEYED.test(stem) and not /-[0-9a-f]{8}-/.test(stem) if project is undefined
+  suffix := `-${keyed project}`
+  stem.endsWith(suffix) and KEYED.test stem.slice(0, -suffix.length)
 
 export interface BaselineStore
   read(identity: BaselineIdentity): Uint8Array | undefined
@@ -442,9 +464,23 @@ export interface BaselineStore
   used(identity: BaselineIdentity): void
   /** The same, for a baseline already named by its path. */
   claim(path: string): void
-  obsolete(files: readonly string[], coverage?: BaselineCoverage): string[]
+  /**
+   * The baselines of these specs that nothing owns any more, as `run` saw it; none outside a
+   * run that reaches every case.
+   */
+  obsolete(files: readonly string[], run: RunModel | undefined): string[]
+  /** Every file in these specs' case directories, whether or not it is a baseline. */
+  existing(files: readonly string[]): string[]
   /** Starts a run with no inherited usage observations. */
   reset(): void
+
+/** The entries of a directory; none when nothing is there. What cannot be read is thrown. */
+entries := (directory: string): Dirent[] =>
+  try
+    readdirSync directory, withFileTypes: true
+  catch error
+    return [] if absent error
+    throw error
 
 export create_baseline_store := (): BaselineStore =>
   seen := new Set<string>
@@ -469,36 +505,64 @@ export create_baseline_store := (): BaselineStore =>
   claim := (path: string): void =>
     seen.add resolve path
     return
-  obsolete := (files: readonly string[], coverage?: BaselineCoverage): string[] =>
+  # There is no manifest. Each directory is read against the case whose path spells its name,
+  # recomputed for every case the spec declares, skipped and filtered ones included; a directory
+  # no declared case spells belongs to a case that is gone, if the run makes names like it at
+  # all. What decides is what decides for the text records (`removable`): an owner that passed
+  # and did not take the picture, or one that is gone under a project the run covered. What
+  # cannot be put to one owner, under one project, on this platform, stays where it is.
+  obsolete := (files: readonly string[], run: RunModel | undefined): string[] =>
     left: string[] := []
+    return left unless run?.coverage.conditions.whole
+    for file of files
+      spec := relative process.cwd(), file
+      cover := run.coverage.files.find (it) => it.file is spec
+      entry := run.inventory.files.find (it) => it.file is spec and it.state is "complete"
+      continue unless cover and entry
+      by_directory := new Map<string, CaseDeclaration[]>
+      for declaration of entry.cases
+        name := path_key declaration.path
+        by_directory.set name, [...(by_directory.get(name) ?? []), declaration]
+      known := [...new Set [...cover.registered, ...cover.unit, ...cover.browser]]
+      suffix := `-${cover.platform}.png`
+      root := join dirname(file), "__screenshots__", basename(file)
+      for directory of entries root
+        continue unless directory.isDirectory()
+        declared := by_directory.get(directory.name) ?? []
+        # Two declarations spelling one directory cannot say which of them a picture is for.
+        continue if declared.length > 1
+        declaration := declared[0]
+        # A suite hook's pictures share one directory, whichever hook took them.
+        continue if not declaration and (directory.name is HOOK_DIRECTORY or not KEYED.test directory.name)
+        # A case's projects are those of its kind; a gone case's kind is not known.
+        projects := declaration ? (declaration.browser ? cover.browser : cover.unit) : known
+        for picture of entries join root, directory.name
+          continue unless picture.isFile() and picture.name.endsWith suffix
+          stem := picture.name.slice 0, -suffix.length
+          named := projects.filter (project) => names_project stem, project
+          continue unless named.length is 1
+          project := named[0]
+          stale := if declaration
+            removable run, { kind: "case", file: spec, path: declaration.path, project }
+          else
+            covers_gone cover, "case", project
+          path := join root, directory.name, picture.name
+          left.push path if stale and not seen.has resolve path
+    left
+  existing := (files: readonly string[]): string[] =>
+    found: string[] := []
     for file of files
       root := join dirname(file), "__screenshots__", basename(file)
-      continue unless existsSync root
-      for name of readdirSync root
-        directory := join root, name
-        # Something other than a case's directory is not a baseline, and is left where it is.
-        continue unless statSync(directory).isDirectory()
-        for picture of readdirSync directory
-          if coverage
-            suffix := `-${coverage.platform}.png`
-            continue unless picture.endsWith suffix
-            stem := picture.slice 0, -suffix.length
-            covered := coverage.projects.some (project) =>
-              return stem.endsWith(`-${keyed project}`) if project is not undefined
-              # A second hash component may belong to an unknown named project. Preserve it.
-              /^[^\n]+-[0-9a-f]{8}$/.test(stem) and not /-[0-9a-f]{8}-/.test(stem)
-            continue unless covered
-          path := join directory, picture
-          continue unless statSync(path).isFile()
-          left.push path unless seen.has resolve path
-    left
+      try
+        for directory of entries root
+          continue unless directory.isDirectory()
+          for picture of entries join root, directory.name
+            found.push join root, directory.name, picture.name if picture.isFile()
+      catch
+        # What cannot be looked at is not observed, and nothing unobserved is removed.
+        continue
+    found
   reset := (): void =>
     seen.clear()
     return
-  { read, write, used, claim, obsolete, reset }
-
-/** Remove the baselines a whole run no longer takes. */
-export drop_baselines := (paths: readonly string[]): number =>
-  for path of paths
-    rmSync path, { force: true }
-  paths.length
+  { read, write, used, claim, obsolete, existing, reset }
