@@ -38,7 +38,7 @@ import {
   type Awaitable, type Matcher, type MatchResult, type ValueMatcher,
   is_browser_matcher, is_matcher, inspects, refuses_negation } from "./matcher.civet"
 import {
-  begin_browser_file, browser_project_names, browser_projects_local, mark_browser_registrations,
+  begin_browser_file, browser_project_names, mark_browser_registrations,
   reset_browser_files, unknown_browser_project,
 } from "./browser-registry.civet"
 import { execution_attempt_identity, logical_case_identity } from "./browser-artifact-identity.civet"
@@ -1030,7 +1030,6 @@ run_body := (options: RunOptions): Promise<Summary> =>
   project_error: string? .= undefined
   file_projects := new Map<string, (string | undefined)[]>
   registered_projects := new Map<string, (string | undefined)[]>
-  local_projects := new Set<string>
   owners := root.children.filter((child): child is Group => "children" in child and !!child.file)
     .map (group) => group.name
   owners.push "" unless owners.length
@@ -1039,7 +1038,6 @@ run_body := (options: RunOptions): Promise<Summary> =>
     for owner of owners
       projects := browser_project_names undefined, owner
       registered_projects.set owner, projects
-      local_projects.add owner if browser_projects_local owner
       available.push ...projects
       file_projects.set owner, options.browser_project is undefined ? projects : projects.filter((project) => project is options.browser_project)
     effective_projects := options.browser_project_collection
@@ -1066,7 +1064,6 @@ run_body := (options: RunOptions): Promise<Summary> =>
       model.coverage.files.push {
         file: relative(process.cwd(), owner), platform: platform()
         registered: registered_projects.get(owner) ?? []
-        registered_locally: local_projects.has owner
         unit: projects_of_kind false, owner
         browser: projects_of_kind true, owner
         focused: group ? !!(group as Group).focus : has_only

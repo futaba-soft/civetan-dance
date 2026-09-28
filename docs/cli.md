@@ -74,11 +74,8 @@ cases that failed in it to that memo, and takes out only what it saw resolved or
 - a case that passed with everything it recorded saved;
 - a case that a spec which loaded completely no longer declares, when the run ran that spec's
   cases of the same kind (unit or browser) under the project the case is remembered under;
-- a case that such a spec still declares, but no longer as a case of either kind that can run
-  under that project: a browser case whose spec now registers other browser projects itself, or
-  a unit case that became a browser case run only under named projects. The browser projects a
-  `--setup` file registers are the run's configuration rather than the spec's, so a run made
-  without them takes out none of the browser failures remembered under them;
+- a case that such a spec now declares only as unit cases, remembered under a browser project,
+  which a unit case does not run under;
 - every case of a spec file that is no longer there, in a directory the run searched for specs
   (a path given to it, or one below that, not a dot directory or `node_modules`).
 
@@ -93,6 +90,13 @@ remembered failures is in a spec the run collected, `-f` says so and runs everyt
 decided by spec file, not by case: when a remembered case's spec is collected but no case in it
 answers to the name any more (it was renamed, say), or `-g` does not match it, `-f` runs nothing
 and passes, until a run without `-f` resolves the entry or the memo is deleted.
+A browser case remembered under a browser project that the run did not run it under stays as
+well: which projects a browser case runs under is up to the run (a `--setup` file, the
+environment a helper reads, which spec first imported a shared helper), so no run can tell it
+will never run there. An entry under a project a spec no longer runs, because the project was
+renamed or is no longer registered, or one remembered without a project from before projects
+were registered, stays until the memo is deleted, and `-f` runs nothing new for it, as for a
+renamed case.
 What a run writes back is worked out from the memo as it is when the run ends, which keeps most
 of what another run in the same directory added meanwhile, but not all: nothing locks the memo,
 so of two runs that end at once, the one that writes last may leave out what the other added.

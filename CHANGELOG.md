@@ -116,12 +116,14 @@ The rules for what counts as a break are in
   never read it. Now every run adds its failures to it, and a case leaves it only when a run
   sees it pass with everything it recorded saved, or finds it gone: a spec which loaded
   completely no longer declares it under a project the run ran for its kind of case (unit or
-  browser), or declares it only as cases that cannot run under the project it is remembered
-  under, by the browser projects the spec registers itself (not a setup's), or the spec file is no longer there in a directory the run searched for specs. A case that was
+  browser), or declares it only as unit cases while it is remembered under a browser project,
+  or the spec file is no longer there in a directory the run searched for specs. A case that was
   skipped, todo, blocked or filtered, of a spec whose import failed or whose worker ended early,
   of a spec file removed from somewhere the run did not search, or that passed while what it
   recorded could not be saved, stays remembered. The same path under another browser project is
-  its own entry. When none of the remembered failures is in a spec the run collected, `-f` runs
+  its own entry. One under a browser project the spec no longer runs it under (a project renamed
+  or no longer registered, or no project, from before projects were registered) stays until the
+  memo is deleted, and `-f` runs nothing new for it, as for a renamed case. When none of the remembered failures is in a spec the run collected, `-f` runs
   everything, as 0.1.0 did once the removed spec had dropped out of the memo. The memo is
   worked out again from what it holds when the run ends, so failures another run added in the
   meantime are mostly kept (nothing locks it), a memo that is there but cannot be read is left

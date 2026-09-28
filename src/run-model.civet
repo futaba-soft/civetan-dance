@@ -131,11 +131,6 @@ export interface FileCoverage
   /** The browser projects this file's registration set declares. */
   registered: (string | undefined)[]
   /**
-   * Whether the file registered that set itself. When it did not, the set is the setup's, which
-   * is the run's configuration and not the spec's: another run may register other projects.
-   */
-  registered_locally: boolean
-  /**
    * The project identities this run gave the file's unit cases, those not run once per
    * browser project. `undefined` is the identity of a case run without a project.
    */

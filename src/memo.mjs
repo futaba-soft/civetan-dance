@@ -66,13 +66,12 @@ export const memo_path = (cwd) => {
  * say nothing either way, as a file whose import failed does not.
  *
  * `unit` and `browser` are the projects the run covered for each kind. `runnable` is every project
- * each kind can run under at all, whatever the run selected: a browser case runs under each
- * project the file registers, or under none when it registers no named one, and a unit case
- * under none. It is `null` when a runner project stood in for all of them, since another run
- * may give the same cases another one. Its `browser` is `null` when the file registered no
- * browser project itself: the projects it runs under are then the setup's, which belong to the
- * run's configuration (a `--setup` file, the environment it reads) rather than to the spec, and
- * a run made without them says nothing about a run made with them.
+ * each kind can run under at all, whatever the run selected: a unit case runs under none. It is
+ * `null` when a runner project stood in for all of them, since another run may give the same
+ * cases another one. Its `browser` is always `null`: which projects a browser case runs under is
+ * the run's to decide, not the spec's. A setup registers them, or the environment a helper reads,
+ * or, in one process, whichever spec imported a shared helper first; so a run that gave a browser
+ * case some projects says nothing about the projects another run gives it.
  */
 export const memo_evidence = (model, broken = []) => {
   const refused = new Set(broken)
@@ -84,8 +83,6 @@ export const memo_evidence = (model, broken = []) => {
   const named = model.coverage.conditions.project === undefined
   const files = model.inventory.files.map((entry) => {
     const coverage = model.coverage.files.find((c) => c.file === entry.file)
-    const registered = (coverage?.registered ?? []).map((p) => p ?? null)
-    const own = coverage?.registered_locally ? (registered.length ? registered : [null]) : null
     return {
       file: entry.file,
       // Only a file read whole, whose projects the run settled, and that lost no save can say a
@@ -94,7 +91,7 @@ export const memo_evidence = (model, broken = []) => {
       declared: entry.cases.map((c) => ({ path: JSON.stringify(c.path), kind: c.browser ? "browser" : "unit" })),
       unit: (coverage?.unit ?? []).map((p) => p ?? null),
       browser: (coverage?.browser ?? []).map((p) => p ?? null),
-      runnable: named ? { unit: [null], browser: own } : null,
+      runnable: named ? { unit: [null], browser: null } : null,
     }
   })
   const resolved = []
@@ -139,11 +136,9 @@ export const is_memo_evidence = (v) =>
  * - a settled file no longer declares it, and the run covered the project it was remembered under
  *   for the kind it was, or for both kinds when the entry does not say which (one an earlier
  *   version wrote);
- * - a settled file still declares it, but no declaration at its path, of either kind, can run
- *   under that project any more: a browser case whose file now registers other projects itself,
- *   or a unit case that became a browser case with named projects. When the file's browser
- *   projects are not its own (`runnable.browser` is `null`), a browser declaration is not known
- *   to be unable to, so the entry stays.
+ * - a settled file still declares it, but only as unit cases, and it is remembered under a browser
+ *   project, which a unit case cannot run under. A browser declaration at its path keeps it
+ *   (`runnable.browser` is `null`): no run knows every project another run may give it.
  *
  * A file this run did not read, whose import failed, or whose worker never reported, keeps
  * everything it had; so does a spec file that is not there any more where discovery did not look.

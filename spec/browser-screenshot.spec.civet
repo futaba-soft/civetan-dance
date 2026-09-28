@@ -48,8 +48,7 @@ passed_run := (file: string, path: string[], project?: string, platform = proces
     cases: [{ kind: "case", file: spec, path, browser: true, ambiguous: false }]
   }
   model.coverage.files.push {
-    file: spec, platform, registered: [project], registered_locally: false, unit: [undefined]
-    browser: [project], focused: false
+    file: spec, platform, registered: [project], unit: [undefined], browser: [project], focused: false
   }
   model.owners.push {
     owner: { kind: "case", file: spec, path, project }
@@ -793,7 +792,7 @@ describe "baseline usage across programmatic runs", ->
       model.inventory.files.push({ file: spec, state: "complete", hooks: [], ambiguous: [],
         cases: [{ kind: "case", file: spec, path: ["run"], browser: true, ambiguous: false }] });
       model.coverage.files.push({ file: spec, platform: process.platform, registered: [undefined],
-        registered_locally: false, unit: [undefined], browser: [undefined], focused: false });
+        unit: [undefined], browser: [undefined], focused: false });
       model.owners.push({ owner: { kind: "case", file: spec, path: ["run"] }, selection: "selected",
         outcome: "passed", ambiguous: false });
       begin_recording(model);

@@ -16,9 +16,10 @@
 # [x] -f whose failures are all in specs the run did not collect runs everything
 # [x] a gone case leaves when the run covered its own kind's project, unit or browser
 # [x] a narrowed --browser-project run keeps the other project's failure of a gone case
-# [x] a declared case leaves the memo under a project it can no longer run under
-# [x] ... only when the spec itself registers its browser projects, not a setup
+# [x] a declared case leaves the memo under a project it can no longer run under, as a unit case
 # [x] ... and stays, as the kind it is now, while its path is declared as another kind
+# [x] a browser case stays under a project, whatever projects a run registers for it
+# [x] ... whether a setup, the environment or a helper another spec imported first decides them
 # [x] an entry without a kind leaves an undeclared case only when both kinds covered its project
 # [x] a memo another run wrote while this one ran keeps what that run added
 # [x] a spec cannot resolve another file's failure by sending a memo message itself
@@ -284,25 +285,16 @@ describe "cases of both kinds gone from a file read whole", ->
 /** BROWSER_SPEC registering its own browser projects, those PROJECTS names, rather than a setup's. */
 LOCAL_SPEC := BROWSER_SPEC.replace('from "civetan-dance/browser"\n', 'from "civetan-dance/browser"\nimport "./matrix.mjs"\n')
 
-/**
- * A browser case failing without a project; then with projects registered, and `second`. The spec
- * registers them itself, so what it registers is the spec's to say.
- */
-reprojected := (second: Record<string, string>, ...flags: string[]) => memo_after [
-  { write: { "a.spec.civet": LOCAL_SPEC }, args: ["."] }
-  { env: { PROJECTS: "chromium,mobile", ...second }, args: [".", ...flags] }
-]
-
 describe "a declared case remembered under a project it can no longer run under", ->
-  context "once the projects it runs under pass", ->
-    it := subject -> await reprojected(PASSES: "1")()
-    it "failed without a project first", ({ runs }) ->
-      runs[0].summary.failures should eq [{ file: "a.spec.civet", path: SHOWS_SAVE }]
+  # A browser case failing under chromium and mobile; then a unit case at its path, in a run of another case.
+  context "as a unit case", ->
+    it := subject -> await memo_after([
+      { write: { "a.spec.civet": BROWSER_SPEC }, env: { PROJECTS: "chromium,mobile" }, args: [".", "--setup", "matrix.mjs"] }
+      { write: { "a.spec.civet": spec_of("matrix", { [SHOWS_SAVE[1]]: "pass", other: "pass" }) }, args: [".", "-g", "other"] }
+    ])()
+    it "failed under both projects first", ({ runs }) ->
+      runs[0].summary.failures.map((f: any) => f.project) should eq ["chromium", "mobile"]
     it "is removed", ({ memo }) -> memo should eq []
-  context "while the projects it runs under fail", ->
-    it := subject -> await reprojected({}, "-j", "1")()
-    it "is replaced by their failures", ({ memo }) ->
-      sorted(memo) should eq [browser_ref("chromium"), browser_ref("mobile")]
   context "in a run narrowed to one browser project", ->
     it := subject -> await memo_after([
       { write: { "a.spec.civet": BROWSER_SPEC }, env: { PROJECTS: "chromium,mobile" }, args: [".", "--setup", "matrix.mjs"] }
@@ -328,6 +320,82 @@ describe "a browser case whose projects a setup registered", ->
     runs[2].summary.failures.map((f: any) => f.project).toSorted() should eq ["chromium", "mobile"]
     runs[2].code should eq 1
 
+/**
+ * A browser case failing without a project; then with projects registered, and `second`. The spec
+ * registers them itself.
+ */
+reprojected := (second: Record<string, string>, ...flags: string[]) => memo_after [
+  { write: { "a.spec.civet": LOCAL_SPEC }, args: ["."] }
+  { env: { PROJECTS: "chromium,mobile", ...second }, args: [".", ...flags] }
+]
+
+# Which projects a spec registers can depend on the run as much as a setup's do: the environment
+# a helper reads, or which spec imported a shared helper first. No run says which projects a
+# browser case can never run under, so an entry under one stays until it passes there.
+describe "a project-less browser case whose spec now registers projects", ->
+  context "once the projects it runs under pass", ->
+    it := subject -> await reprojected(PASSES: "1")()
+    it "failed without a project first", ({ runs }) ->
+      runs[0].summary.failures should eq [{ file: "a.spec.civet", path: SHOWS_SAVE }]
+    it "stays", ({ memo }) -> memo should eq [browser_ref()]
+  context "while the projects it runs under fail", ->
+    it := subject -> await reprojected({}, "-j", "1")()
+    it "stays beside their failures", ({ memo }) ->
+      sorted(memo) should eq sorted [browser_ref(), browser_ref("chromium"), browser_ref("mobile")]
+
+/**
+ * LOCAL_SPEC failing under the projects PROJECTS names, beside a unit case passing in b; a run of
+ * nothing without them, made with `flags`; then -f with them again.
+ */
+unprojected := (...flags: string[]) => memo_after [
+  {
+    write: { "a.spec.civet": LOCAL_SPEC, "b.spec.civet": spec_of("b", z: "pass") }
+    env: { PROJECTS: "chromium,mobile" }
+    args: ["."]
+  }
+  { args: [".", "-g", "nomatch", ...flags] }
+  { env: { PROJECTS: "chromium,mobile" }, args: [".", "-f"] }
+]
+
+describe "a browser case whose own projects the environment names", ->
+  for flags of [[], ["-j", "1"]]
+    way := flags.length ? "in one process" : "through a worker"
+    context way, ->
+      it := subject -> await unprojected(...flags)()
+      it "fails under both projects first", ({ runs }) ->
+        runs[0].summary.failures.map((f: any) => f.project) should eq ["chromium", "mobile"]
+      # -f with nothing remembered would run b as well.
+      it "keeps both failures through a run without them, for -f to replay alone", ({ runs }) ->
+        runs[2].summary.failures.map((f: any) => f.project).toSorted() should eq ["chromium", "mobile"]
+        runs[2].summary.totals.passed should eq 0
+
+/** A browser case in `group`, whose projects the helper it imports registers, as LOCAL_SPEC's. */
+SHARING := (group: string) => LOCAL_SPEC.replace('"matrix"', JSON.stringify group)
+shared_ref := (file: string, group: string, project?: string) =>
+  project is undefined
+    ? { file, path: [group, SHOWS_SAVE[1]], kind: "browser" }
+    : { file, path: [group, SHOWS_SAVE[1]], project, kind: "browser" }
+
+# In one process, the helper is evaluated once, while a imports it, so b's case runs without a
+# project; through workers, each spec registers chromium itself.
+describe "a browser case whose spec shares the helper registering its projects", ->
+  it := subject -> await memo_after([
+    {
+      write: { "a.spec.civet": SHARING("a"), "b.spec.civet": SHARING("b") }
+      env: { PROJECTS: "chromium" }
+      args: [".", "-j", "1"]
+    }
+    { env: { PROJECTS: "chromium" }, args: ["."] }
+  ])()
+
+  it "fails without a project in one process, after the other spec", ({ runs }) ->
+    runs[0].summary.failures.map((f: any) => [f.file, f.project]) should eq [["a.spec.civet", "chromium"], ["b.spec.civet", undefined]]
+  it "keeps that failure through a run with workers", ({ memo }) ->
+    sorted(memo) should eq sorted [
+      shared_ref("a.spec.civet", "a", "chromium"), shared_ref("b.spec.civet", "b")
+      shared_ref("b.spec.civet", "b", "chromium")
+    ]
+
 # A browser case failing without a project; then a unit case at its path, in a run of another case.
 describe "a remembered browser case whose path is now a unit case's", ->
   it := subject -> await memo_after([
@@ -340,10 +408,14 @@ describe "a remembered browser case whose path is now a unit case's", ->
   it "stays, as a unit case", ({ memo }) ->
     memo should eq [{ file: "a.spec.civet", path: SHOWS_SAVE, kind: "unit" }]
 
-/** What a settled a.spec.civet says: one browser case, `b`, under chromium, which the run covered. */
+/**
+ * What a settled a.spec.civet says: one browser case, `b`, under chromium, which the run covered,
+ * and one unit case, `v`.
+ */
 CHROMIUM_ONLY := {
-  file: "a.spec.civet", settled: true, declared: [{ path: '["b"]', kind: "browser" }]
-  unit: [null], browser: ["chromium"], runnable: { unit: [null], browser: ["chromium"] }
+  file: "a.spec.civet", settled: true
+  declared: [{ path: '["b"]', kind: "browser" }, { path: '["v"]', kind: "unit" }]
+  unit: [null], browser: ["chromium"], runnable: { unit: [null], browser: null }
 }
 after_chromium_only := (entry: any) => next_memo [entry], [{ files: [CHROMIUM_ONLY], resolved: [] }], []
 
@@ -352,11 +424,14 @@ describe "an entry an earlier version wrote, without its kind", ->
     it := subject -> after_chromium_only { file: "a.spec.civet", path: ["u"] }
     # It may have been a browser case run without a project, which this run did not cover.
     it "stays when only one kind covered its project", (memo) -> memo.length should eq 1
-  context "for a declared case under a project it can no longer run under", ->
-    it := subject -> after_chromium_only { file: "a.spec.civet", path: ["b"] }
+  context "for a unit case under a project it can no longer run under", ->
+    it := subject -> after_chromium_only { file: "a.spec.civet", path: ["v"], project: "chromium" }
     it "is removed", (memo) -> memo should eq []
+  context "for a browser case under a project the run did not give it", ->
+    it := subject -> after_chromium_only { file: "a.spec.civet", path: ["b"] }
+    it "stays", (memo) -> memo.length should eq 1
   context "when the run cannot say every project its cases run under", ->
-    it := subject -> next_memo [{ file: "a.spec.civet", path: ["b"] }], [{ files: [{ ...CHROMIUM_ONLY, runnable: null }], resolved: [] }], []
+    it := subject -> next_memo [{ file: "a.spec.civet", path: ["v"], project: "chromium" }], [{ files: [{ ...CHROMIUM_ONLY, runnable: null }], resolved: [] }], []
     it "stays", (memo) -> memo.length should eq 1
 
 /** x passes and, while it runs, writes to the memo as another run would. */
