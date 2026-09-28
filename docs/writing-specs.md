@@ -133,7 +133,10 @@ started it, and the callback of a shared resource belongs to whoever created the
 
 Only a run that reaches every case removes records, or counts them as no longer used. A run
 narrowed with `-g`, `-f`, `.only` or `--browser-project` updates the records it reaches under
-`-u` and leaves every other record as it is.
+`-u` and leaves every other record as it is. `.only` narrows the run it is loaded into, as it
+did in 0.1.0. Under `-j 1` every file shares one run, so a `.only` anywhere narrows all of them.
+With `-j 2` or more each file runs in a worker of its own, so only the file holding the `.only`
+is narrowed: the others are run whole, and their records are removed and counted as above.
 
 A record goes only once the run has seen that nothing owns it. Its owner is the case or suite
 hook the record's key names, under the project it ran with. A run that reaches every case, with
@@ -162,16 +165,28 @@ only if it still holds what it held when the run started. Like a file a case ope
 changed meanwhile is left alone, and the run names it.
 
 A snapshot file this version cannot read, because its first line is not the format's stamp or
-something below it is damaged, stops every case that reaches it. `-u` replaces it only when the
-run reaches every case, runs every browser project the spec registers, and every case and suite
-hook in that spec passes; the new file holds what they recorded. When a case in the spec is
-skipped or todo, or two declarations share a path, the case that reaches the file fails and
-says why. When a case or hook fails during the run, the file is left as it was, byte for byte,
-and a warning names it as not recorded again. Either way the run does not pass.
+something below it is damaged, fails every case that reaches it, unless the run is a `-u` run
+that may replace it. `-u` replaces it only when the run reaches every case, runs every browser
+project the spec registers, and every case and suite hook in that spec passes; the new file
+holds what they recorded. When a case in the spec is skipped or todo, or two declarations share
+a path, the case that reaches the file fails and says why. When a case or hook fails during the
+run, the file is left as it was, byte for byte, and a warning names it as not recorded again.
+When every case and hook passed but the new file could not be written, because the file changed
+while the run was reading it or the write failed, it is left as it is now: the run reports a
+`snapshot-error` naming it and exits with code 2, as a run that did not hold together does.
+Either way the run does not pass. A file no case reached, which the run may not replace, is
+left as it was as well, and the warning names it with what stopped the run; since no case
+asked to record it, the run's result does not change.
+
+Something at a snapshot file's place that cannot be read at all, such as a directory, or a file
+this process may not read, fails every case of that spec that takes a snapshot, saying why,
+under `-u` too. The run goes on to its end, names it in a warning, and neither writes nor
+removes anything there.
 
 A snapshot file or an inline literal that cannot be written, because a file is where its
 directory should be or it cannot be replaced, is named with why in a warning before the run
-ends, and the rest are still written.
+ends, and the rest are still written. Both are written to a temporary file beside them and then
+put in place, so one that fails part way leaves the file as it was.
 
 ## Asynchronous prerequisites
 

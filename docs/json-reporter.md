@@ -14,6 +14,7 @@ A run is a sequence of these events:
 | `case` | One result. `file` and `path` identify it; `full` is human-readable. It has `duration` and `location`, plus `failure` when it fails |
 | `hook-error` | A `before_all` / `after_all` failure. It belongs to a suite rather than a case |
 | `runtime-error` | The module runtime failed to start (`setup`) or close (`close`) |
+| `snapshot-error` | `-u` was to record a snapshot file again that this version cannot read, every case and hook of its spec having passed, and could not write it. It has the file's `path` and a `message` |
 | `note` | A warning or similar note. Always before `run-end` |
 | `output` | Output logged by the spec. `stream` is `stdout` / `stderr` |
 | `file-error` | The file yielded no results (load failure, abnormal worker exit, or timeout). It includes its own `path`, so no `file` event precedes it |
@@ -32,7 +33,7 @@ A run is a sequence of these events:
             "extras":[]}}
 {"type":"run-end","schema":9,"timed_out":false,"duration":158.5,
  "totals":{"passed":0,"failed":1,"skipped":0,"todo":0,"filtered":8,"excluded":0,
-           "blocked":0,"file_errors":0,"hook_errors":0,"runtime_errors":0},
+           "blocked":0,"file_errors":0,"hook_errors":0,"runtime_errors":0,"snapshot_errors":0},
  "failures":[{"file":"spec/.demo/diff.spec.civet","path":["structural diff","should eq …"]}]}
 ```
 
@@ -299,8 +300,14 @@ named with `-o` exits with code 2.
 (`-g`), `excluded` (`only`), or `blocked` (failed `before_all`). Human-readable
 totals combine the first four and count `blocked` separately.
 
-Exit code 2 means a `file-error` or `runtime-error` occurred. Code 1 means a test
-or lifecycle hook failed. Otherwise the code is 0.
+Exit code 2 means a `file-error`, `runtime-error` or `snapshot-error` occurred. Code 1 means
+a test or lifecycle hook failed. Otherwise the code is 0.
+
+`snapshot-error` and `totals.snapshot_errors` were added in 0.2.0 without a new `schema`: a new
+event type and a new field are what the table above leaves open. A consumer that skips unknown
+events still reads every case correctly, but only the exit code tells it the run did not pass.
+Code 2 keeps its meaning, that the run did not hold together: every case in such a run passed,
+and the run could not write what it recorded for them.
 
 Spec stdout and stderr are captured as `output` events so they cannot corrupt the
 JSON stream.

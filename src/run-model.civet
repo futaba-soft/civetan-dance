@@ -173,20 +173,32 @@ export interface OwnerRecord
 export type FileObservation =
   | { path: string, exists: false }
   | { path: string, exists: true, sha256: string, length: number }
+  /**
+   * Something is there that could not be read, such as a directory where a file belongs. It
+   * holds nothing the run can compare against, so it is never unchanged since.
+   */
+  | { path: string, exists: true, unreadable: string }
 
 /** The identity of some content: what `FileObservation` and a committed picture keep of it. */
 export digest_of := (bytes: Uint8Array): { sha256: string, length: number } =>
   { sha256: createHash("sha256").update(bytes).digest("hex"), length: bytes.length }
 
+/** What the file holds now. A read that fails says why rather than throwing. */
 export observe_file := (path: string): FileObservation =>
   return { path, exists: false } unless existsSync path
-  { path, exists: true, ...digest_of readFileSync path }
+  try
+    { path, exists: true, ...digest_of readFileSync path }
+  catch error
+    { path, exists: true, unreadable: (error as Error)?.message ?? String error }
 
-/** Whether the file still holds exactly what the observation saw. */
+/**
+ * Whether the file still holds exactly what the observation saw. Something that could not be
+ * read, then or now, counts as changed: nothing says it is the same.
+ */
 export unchanged_since := (seen: FileObservation): boolean =>
   now := observe_file seen.path
   return not now.exists if not seen.exists
-  return false unless now.exists
+  return false if "unreadable" in seen or not now.exists or "unreadable" in now
   now.length is seen.length and now.sha256 is seen.sha256
 
 /** One thing an attempt meant to record, held until the attempt is known to have succeeded. */

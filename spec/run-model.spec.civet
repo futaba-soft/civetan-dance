@@ -1,8 +1,8 @@
 # What a run declared, what it covered and how each owner ended, kept apart from one another.
 # The model is internal, so a setup module reads it once the run has settled and writes it
 # beside the specs: the run it describes is the CLI's own, serial or in a worker.
-import { describe, subject, should, eq, include, include_properties } from "#civetan"
-import { readdirSync, readFileSync, rmSync } from "node:fs"
+import { describe, subject, should, eq, include, include_properties, match } from "#civetan"
+import { mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { join } from "node:path"
 import { createHash } from "node:crypto"
 import { workspace, once, successful_node_script } from "./support.civet"
@@ -444,6 +444,22 @@ describe "observing a file before writing it", ->
   it "sees a file that was not touched as unchanged", ({ untouched }) -> untouched should eq true
   it "sees a file rewritten since as changed", ({ moved }) -> moved should eq false
   it "sees a file that appeared since as changed", ({ appeared }) -> appeared should eq false
+
+describe "observing something that cannot be read", ->
+  it := subject ->
+    w := workspace "run-model"
+    try
+      mkdirSync join(w.dir, "held.snap")
+      seen := observe_file join(w.dir, "held.snap")
+      { seen, same: unchanged_since(seen) }
+    finally
+      w.dispose()
+
+  it "records that it is there", ({ seen }) -> seen.exists should eq true
+  it "records why it could not be read rather than throwing", ({ seen }) ->
+    (seen as any).unreadable should match /^EISDIR/
+  # Nothing says it still holds what it held, so nothing is written over it.
+  it "never sees it as unchanged", ({ same }) -> same should eq false
 
 UNREACHED := '''
 import { describe, subject, should, eq } from "#civetan"

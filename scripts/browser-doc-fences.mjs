@@ -355,7 +355,7 @@ export const validate_browser_doc_result = (fence, result) => {
       { starts: starts.length, ends: ends.length, cases: cases.length })
   const totals = ends[0].totals || {}
   const expected_totals = { passed: 1, failed: 0, skipped: 0, todo: 0, filtered: 0,
-    excluded: 0, blocked: 0, file_errors: 0, hook_errors: 0, runtime_errors: 0 }
+    excluded: 0, blocked: 0, file_errors: 0, hook_errors: 0, runtime_errors: 0, snapshot_errors: 0 }
   if (JSON.stringify(totals) !== JSON.stringify(expected_totals) || cases[0].status !== "passed")
     fail("RESULT_TOTALS", `${fence.scenario_id} did not execute exactly one positive case`, { totals, case_status: cases[0].status })
   const browser = cases[0].browser

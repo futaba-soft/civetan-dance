@@ -96,6 +96,11 @@ export interface Totals
   hook_errors: number
   /** module plugin / bootstrap teardown failures */
   runtime_errors: number
+  /**
+   * Snapshot files `-u` was to record again, every owner in their spec having passed, and could
+   * not write
+   */
+  snapshot_errors: number
 
 export type Event =
   | { type: "run-start", schema: number }
@@ -111,6 +116,8 @@ export type Event =
       depth: number, message: string, location?: Location }
   /** The module runtime never came up, or would not go away again */
   | { type: "runtime-error", phase: "setup" | "close", message: string }
+  /** A snapshot file the run was to record again and could not: `path` is where it is */
+  | { type: "snapshot-error", path: string, message: string }
   | { type: "run-end", schema: number, totals: Totals, failures: CaseRef[],
       timed_out: boolean, duration: number }
 
@@ -141,7 +148,7 @@ export stdout: Out :=
 
 export blank := (): Totals =>
   { passed: 0, failed: 0, skipped: 0, todo: 0, filtered: 0, excluded: 0, blocked: 0,
-    file_errors: 0, hook_errors: 0, runtime_errors: 0 }
+    file_errors: 0, hook_errors: 0, runtime_errors: 0, snapshot_errors: 0 }
 
 export not_run := (t: Totals) => t.skipped + t.todo + t.filtered + t.excluded
 
@@ -155,7 +162,7 @@ export interface Transcript
 
 KINDS := new Set [
   "run-start", "run-end", "file", "group", "case", "note", "output",
-  "file-error", "hook-error", "runtime-error",
+  "file-error", "hook-error", "runtime-error", "snapshot-error",
 ]
 count := (n: unknown): boolean => Number.isSafeInteger(n) and (n as number) >= 0
 str := (v: unknown): boolean => typeof v is "string"
@@ -185,6 +192,7 @@ SHAPES: Record<string, Record<string, (v: unknown) => boolean>> :=
     hook: one_of(["before_all", "after_all"])
     scope: str, depth: deep, message: str
   "runtime-error": { phase: one_of(["setup", "close"]), message: str }
+  "snapshot-error": { path: str, message: str }
   "run-end": { schema: count, timed_out: yes_no, duration: finite }
 
 FIELDS: Record<string, Set<string>> :=
@@ -200,6 +208,7 @@ FIELDS: Record<string, Set<string>> :=
   "file-error": new Set ["type", "path", "message"]
   "hook-error": new Set ["type", "hook", "scope", "depth", "message", "location"]
   "runtime-error": new Set ["type", "phase", "message"]
+  "snapshot-error": new Set ["type", "path", "message"]
   "run-end": new Set ["type", "schema", "totals", "failures", "timed_out", "duration"]
 
 # The parts of a case that are there or not there, checked only when they are.
@@ -257,6 +266,7 @@ tally := (seen: Event[]): Totals =>
     else if e.type is "hook-error" then t.hook_errors++
     else if e.type is "runtime-error" then t.runtime_errors++
     else if e.type is "file-error" then t.file_errors++
+    else if e.type is "snapshot-error" then t.snapshot_errors++
   t
 
 /** Validate a worker transcript, including schema and totals consistency. */
@@ -317,7 +327,7 @@ export inspect := (events: unknown[], schema: number, whole = true): Transcript 
   said := counted as unknown as Record<string, number>
   # Whoever is holding these events may have had too many to keep, and drops the ones that
   # only describe a case. The ones that carry an outcome of their own are never dropped.
-  for k of ["file_errors", "hook_errors", "runtime_errors"]
+  for k of ["file_errors", "hook_errors", "runtime_errors", "snapshot_errors"]
     unless said[k] is totals[k]
       return bad `run-end says ${k} is ${totals[k]}, but its events add up to ${said[k]}`
   for k of STATUSES
@@ -503,6 +513,11 @@ export documentation := (out: Out, style: Style): Reporter =>
       out.line c "31", `✗ module runtime ${e.phase} failed`
       for l of e.message.split "\n"
         out.line `     ${c "31", l}`
+    else if e.type is "snapshot-error"
+      show_path()
+      out.line c "31", `✗ ${e.path} was not recorded again`
+      for l of e.message.split "\n"
+        out.line `     ${c "31", l}`
     else if e.type is "note"
       out.line `  ${c(e.level is "warn" ? "33" : "2", e.text)}`
     else if e.type is "run-end"
@@ -514,6 +529,7 @@ export documentation := (out: Out, style: Style): Reporter =>
         t.file_errors ? `, ${t.file_errors} could not run` : ""}`
       out.line `  ${c "31", `${t.hook_errors} lifecycle hook errors`}` if t.hook_errors
       out.line `  ${c "31", `${t.runtime_errors} module runtime errors`}` if t.runtime_errors
+      out.line `  ${c "31", `${t.snapshot_errors} snapshot files not recorded again`}` if t.snapshot_errors
     return
 
 /**
@@ -529,13 +545,13 @@ export dot := (out: Out, style: Style): Reporter =>
     if e.type is "case"
       out.write e.status is "failed" ? c("31", "F")
         : e.status is "passed" ? c("32", ".") : c("2", "-")
-    else if e.type is "file-error" or e.type is "hook-error" or e.type is "runtime-error"
+    else if e.type is "file-error" or e.type is "hook-error" or e.type is "runtime-error" or e.type is "snapshot-error"
       out.write c "31", "E"
     return
   on: (e) =>
     if e.type is "case"
       failed.push e if e.status is "failed"
-    else if e.type is "file-error" or e.type is "hook-error" or e.type is "runtime-error"
+    else if e.type is "file-error" or e.type is "hook-error" or e.type is "runtime-error" or e.type is "snapshot-error"
       doc.on e
     else if e.type is "note"
       out.line ""

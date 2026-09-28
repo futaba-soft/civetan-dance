@@ -1418,7 +1418,7 @@ const run_in_parallel = async (files, lanes, server) => {
       const events = []
       // The ones that carry the outcome are never the ones dropped
       const always = new Set([
-        "run-start", "run-end", "file-error", "hook-error", "runtime-error", "note",
+        "run-start", "run-end", "file-error", "hook-error", "runtime-error", "snapshot-error", "note",
       ])
       let weight = 0
       const remember = (e) => {
@@ -1692,7 +1692,7 @@ if (watching) {
       .catch(() => {})
   }
   // 2 says the run itself did not hold together; 1 says the tests failed.
-  const code = summary.file_errors > 0 || summary.runtime_errors > 0 ? 2
+  const code = summary.file_errors > 0 || summary.runtime_errors > 0 || summary.snapshot_errors > 0 ? 2
     : summary.failed > 0 || summary.hook_errors > 0 ? 1 : 0
   // Drain queued stream writes before exit.
   await new Promise((done) => {

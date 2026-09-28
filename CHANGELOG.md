@@ -59,7 +59,9 @@ The rules for what counts as a break are in
 
   The same rule decides what a run without `-u` reports as no longer used. A run narrowed with
   `-g`, `-f` or `.only` still removes nothing and reports nothing as unused, as in 0.1.0: under
-  `-u` it updates the records it reaches and leaves the rest. `-u` now says how many records it
+  `-u` it updates the records it reaches and leaves the rest. As in 0.1.0, `.only` narrows the
+  run it is loaded into: every file under `-j 1`, and only its own file's worker with `-j 2` or
+  more, where the other files are run whole and tidied. `-u` now says how many records it
   removed, as it already said how many files. A snapshot file whose last record is removed is
   deleted, rather than left holding only its first line, which the next run would refuse to
   read. A snapshot file no case opened is
@@ -71,11 +73,21 @@ The rules for what counts as a break are in
   `-u` run that reached every case replaced it whatever became of the cases. Now, when a case
   in the spec is skipped or todo, or two declarations share a path, the case that reaches the
   file fails and says why, and the file is left as it was. When a case or hook fails during the run, the file is also kept byte for
-  byte, and a warning names it as not recorded again. The promise of 0.1.0 still holds: only a
-  `-u` run that reaches every case replaces such a file.
+  byte, and a warning names it as not recorded again. A file no case reached, which the run may
+  not replace, is kept and named in the same warning. When every case and hook passed but the
+  replacement cannot be written, because the file changed during the run or the write failed,
+  the file is left as it is, and the run reports a new `snapshot-error` event, counts it in the
+  new `totals.snapshot_errors`, and exits with code 2, which still means the run did not hold
+  together. In 0.1.0 a file that changed was named in a warning and the run exited with code 0,
+  and a write that failed ended the run without `run-end`. The promise of
+  0.1.0 still holds: only a `-u` run that reaches every case replaces such a file.
 - A snapshot file or a `match_inline_snapshot` source that cannot be written no longer ends the
   run without `run-end`. Each is named with why in a warning before the run ends, and the rest
-  are still written.
+  are still written. A `match_inline_snapshot` source is now written to a temporary file beside
+  it and then put in place, as a snapshot file already was, so a write that fails part way
+  leaves the spec as it was. Something at a snapshot file's place that cannot be read at all,
+  such as a directory, still fails the cases of that spec that take a snapshot, with the reason;
+  a warning now names it as well, and nothing is written over it or removed from it.
 
 ## 0.1.0 — 2026-09-03
 

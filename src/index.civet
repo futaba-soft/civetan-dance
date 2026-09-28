@@ -1651,7 +1651,7 @@ run_body := (options: RunOptions): Promise<Summary> =>
   # Do not write snapshots while timed-out work may still mutate values either.
   nothing: Flushed := {
     written: 0, obsolete: [], removed: [], dropped: [], conflicts: [], unwritten: [], failed: []
-    unrecovered: [], withheld: []
+    unrecovered: [], unreplaced: [], unreadable: [], withheld: []
   }
   flushing := not project_error and run_gate("snapshot_flush")
   snaps := flushing ? flush_snapshots(ran) : nothing
@@ -1694,6 +1694,15 @@ run_body := (options: RunOptions): Promise<Summary> =>
     emit { type: "note", level: "warn", text:
       `${snaps.unrecovered.length} snapshot files could not be read and were not recorded again:`
       + ` ${snaps.unrecovered.join ", "}. Each was left as it was` }
+  if snaps.unreadable.length
+    emit { type: "note", level: "warn", text:
+      `${snaps.unreadable.length} snapshot files could not be read: ${snaps.unreadable.join ", "}.`
+      + " What they hold was neither compared, written nor removed" }
+  # Every owner of the spec passed and -u was to replace the file, so the run may not end as if
+  # it had: this is the run failing to do what it set out to, as a runtime error is.
+  for lost of snaps.unreplaced
+    totals.snapshot_errors++
+    emit { type: "snapshot-error", path: lost.path, message: lost.message }
   if snaps.withheld.length
     emit { type: "note", level: "warn", text:
       `${snaps.withheld.length} snapshots were not recorded, since their owners share their path`

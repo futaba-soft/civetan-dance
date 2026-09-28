@@ -187,7 +187,7 @@ describe "docs acceptance of backend assertion authority", ->
           ]
         } } }
         { type: "run-end", totals: { passed: 1, failed: 0, skipped: 0, todo: 0, filtered: 0,
-          excluded: 0, blocked: 0, file_errors: 0, hook_errors: 0, runtime_errors: 0 } }
+          excluded: 0, blocked: 0, file_errors: 0, hook_errors: 0, runtime_errors: 0, snapshot_errors: 0 } }
       ].map((event) -> JSON.stringify event).join("\n")
     })
     { fence, assertion, result_for }

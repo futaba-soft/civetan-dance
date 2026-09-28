@@ -50,10 +50,16 @@ more: those of a case or suite hook gone from a spec that loaded completely, und
 run ran, and the keys a passing owner no longer asks for. It keeps the records of cases that
 were skipped, todo, blocked or failed, of projects the run did not run, and of cases that share
 a path with another. Without `-u`, such a run counts the records it would remove in a warning.
-A narrowed run removes nothing and counts nothing as unused. A snapshot file that loses its last record is deleted. A snapshot
+A narrowed run removes nothing and counts nothing as unused. `.only` narrows the run it is
+loaded into: under `-j 1` that is every file, and with `-j 2` or more only its own file's
+worker, so the other files are run whole and their records are tidied as above. A snapshot file
+that loses its last record is deleted. A snapshot
 file this version cannot read is replaced only by a `-u` run with no `-g`, `-f`, `.only` or
 `--browser-project` in which every case and suite hook of that spec passes; otherwise it is left
-as it was and the run says so. See
+as it was and the run names it in a warning, whether or not a case reached it. When every case
+and hook passed but the replacement could not be written, because the file changed during the
+run or the write failed, the file is left as it is, the run reports a `snapshot-error`, and it
+exits with code 2. See
 [When a record is removed](writing-specs.md#when-a-record-is-removed).
 
 `--init` creates `civetconfig.json` with the required operators, or checks the existing
