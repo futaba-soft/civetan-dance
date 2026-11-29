@@ -13,13 +13,13 @@
     "behaviour-driven"
   ],
   "license": "MIT",
-  "homepage": "https://github.com/synpuls/civetan-dance#readme",
+  "homepage": "https://github.com/futaba-soft/civetan-dance#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/synpuls/civetan-dance.git"
+    "url": "git+https://github.com/futaba-soft/civetan-dance.git"
   },
   "bugs": {
-    "url": "https://github.com/synpuls/civetan-dance/issues"
+    "url": "https://github.com/futaba-soft/civetan-dance/issues"
   },
   "type": "module",
   "imports": {

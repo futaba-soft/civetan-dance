@@ -4,7 +4,7 @@ What changed, and what that means for code already written against it. Dates are
 the version was published.
 
 The rules for what counts as a break are in
-[docs/releasing.md](https://github.com/synpuls/civetan-dance/blob/main/docs/releasing.md).
+[docs/releasing.md](https://github.com/futaba-soft/civetan-dance/blob/main/docs/releasing.md).
 
 ## 0.1.0 — 2026-09-03
 

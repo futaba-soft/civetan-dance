@@ -60,4 +60,4 @@ The `?civetan-resolve=` query is an internal implementation detail and may
 change without notice. Spec paths containing a literal `?` are unsupported.
 
 Implementation notes for the bundled adapters are in
-[`src/adapters/README.md`](https://github.com/synpuls/civetan-dance/blob/main/src/adapters/README.md).
+[`src/adapters/README.md`](https://github.com/futaba-soft/civetan-dance/blob/main/src/adapters/README.md).

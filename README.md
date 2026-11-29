@@ -139,4 +139,4 @@ concurrency settings.
 - [Module runtime contract](docs/module-runtime.md)
 
 Examples of every built-in matcher are also available in
-[`spec/examples/matchers.spec.civet`](https://github.com/synpuls/civetan-dance/blob/main/spec/examples/matchers.spec.civet).
+[`spec/examples/matchers.spec.civet`](https://github.com/futaba-soft/civetan-dance/blob/main/spec/examples/matchers.spec.civet).

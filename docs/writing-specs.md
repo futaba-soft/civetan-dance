@@ -85,7 +85,7 @@ the case.
 | Asymmetric | `any Ctor`, `containing x`, `matching /re/` |
 
 The repository's
-[`spec/examples/matchers.spec.civet`](https://github.com/synpuls/civetan-dance/blob/main/spec/examples/matchers.spec.civet)
+[`spec/examples/matchers.spec.civet`](https://github.com/futaba-soft/civetan-dance/blob/main/spec/examples/matchers.spec.civet)
 contains executable examples of every matcher.
 
 ## Asynchronous prerequisites

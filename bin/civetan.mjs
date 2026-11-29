@@ -214,7 +214,7 @@ const keeps_contract = (runtime, who) => {
       // A URL rather than a path in this package: the contract is not one of the files
       // that ship, and a consumer cannot open what they did not install.
       bad(`the module runtime from ${who} has no ${name}(). See`
-        + " https://github.com/synpuls/civetan-dance/blob/main/docs/module-runtime.md")
+        + " https://github.com/futaba-soft/civetan-dance/blob/main/docs/module-runtime.md")
     }
   }
   return runtime
